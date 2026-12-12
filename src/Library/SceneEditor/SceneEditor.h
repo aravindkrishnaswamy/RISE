@@ -167,6 +167,14 @@ namespace RISE
 
 		//! Objects touched by ScaleObjectFromAnchor since load/save; feeds HasUnsavedChanges() and DirtySnapshot.
 		const std::unordered_set<std::string>& ScaleFromAnchorSet() const { return mScaleFromAnchorSet; }
+		//! Standard document behaviour: undoing or redoing back to the state that was loaded or last saved
+		//! clears the edit-dirt, as a save would.  Call after an Undo / Redo has fully landed (the controller's
+		//! pending CST commits included).  Cheap unless the history stands exactly at the save point (a token
+		//! compare); there the Document is hashed against the save point's, so a mutation that never went through
+		//! the history cannot be mistaken for the saved state.  An edit made after undoing past the save point
+		//! discards the record that led back to it, so the token can never match again.  Returns true iff it cleared.
+		bool ReconcileSavePoint();
+
 		void ClearDirtyState()
 		{
 			mDirtyTracker.Clear();
@@ -425,6 +433,15 @@ namespace RISE
 		RISE::Cst::CstHeadVersion mSavedHeadVersion;          // clean baseline at bind / last save
 
 		void CaptureSavedHeadVersion_();
+
+		//! The save point: where the undo history stood, and what the Document read, when the scene was loaded or
+		//! last saved.  `mSavePointHashed` is false when no Document was retained to read (a legacy scene): then
+		//! no history move can return to the save point.  See ReconcileSavePoint.
+		bool                mSavePointHashed = false;
+		bool                mSavePointEmptyHistory = true;   ///< the undo stack was empty at the save point
+		unsigned long long  mSavePointSeq = 0;               ///< else the top undo record's historySeq
+		std::uint64_t       mSavePointHash = 0;              ///< FNV-1a of the serialized Document at the save point
+		bool CurrentDocumentHash_( std::uint64_t& outHash ) const;
 		bool HeadDiffersFromSaved_() const { return mHeadDiffersCached.load( std::memory_order_acquire ); }
 		//! Recompute cached revision floor; requires stable Document (caller holds mutation lock).
 		void RecomputeHeadDiffers_();

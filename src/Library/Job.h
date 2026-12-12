@@ -668,7 +668,7 @@ namespace RISE
 			const char* rasterizerKind, const FireExternalRenderConfig& config,
 			const Rect* region, Scalar nominalTime );
 		bool DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-			bool availability );
+			bool availability ) const;
 
 		// Simulation M4: simulations declared by the scene (see IJob::AddSimulation).
 		bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,

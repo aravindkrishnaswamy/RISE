@@ -3547,6 +3547,8 @@ bool SceneEditController::UndoInner_( HarnessHistoryResult* step, const std::fun
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
 	// P1: re-validate the selection UNCONDITIONALLY -- a stale selection (selected
 	// entity gone, e.g. removed externally) must clear on ANY undo attempt, incl. an
 	// atomic no-op composite undo (didWork == false -> the gated refresh is skipped).
@@ -3627,6 +3629,8 @@ bool SceneEditController::RedoInner_( HarnessHistoryResult* step, const std::fun
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
 	// P1: see Undo -- re-validate selection on any redo attempt (a harness's: at the window's next poll).
 	if( step ) mSelectionRevalidatePending.store( true, std::memory_order_release );
 	else DropStaleSelection_();
@@ -7225,30 +7229,9 @@ bool SceneEditController::GetAnimationOptions( double& timeStart, double& timeEn
 bool SceneEditController::TimelineRangeLocked_( double& timeStart, double& timeEnd,
                                                 unsigned int& numFrames ) const
 {
+	// The Job's own answer: the declared animation, else the span of the simulation assets (Job::GetAnimationOptions).
 	bool doFields = false, invertFields = false;
-	if( !mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields ) ) return false;
-	// Simulation M3c: a scene that declares no animation but has simulation
-	// assets gets the span of their frames (time maps only; no I/O).
-	const IScene* scene = mJob.GetScene();
-	double s = 0, e = 0;
-	unsigned int n = 0;
-	if( !scene || !scene->GetAnimator() ||
-		scene->GetAnimator()->GetActiveAnimationOptions( s, e, n, doFields, invertFields ) ) return true;
-	std::vector<Simulation::TimelineRange> ranges;
-	mJob.DescribeTimeVaryingAssets( ranges, false );
-	if( ranges.empty() ) return true;
-	double start = ranges[0].start, end = ranges[0].end, interval = 0;
-	for( const Simulation::TimelineRange& r : ranges ) {
-		start = std::min( start, r.start );
-		end = std::max( end, r.end );
-		if( r.interval > 0 && ( interval == 0 || r.interval < interval ) ) interval = r.interval;
-	}
-	if( !std::isfinite( start ) || !std::isfinite( end ) || !( end > start ) || !( interval > 0 ) ) return true;
-	timeStart = start;
-	timeEnd = end;
-	const double frames = std::floor( ( end - start ) / interval + 0.5 ) + 1.0;
-	numFrames = frames > 1.0 && frames < 1e7 ? static_cast<unsigned int>( frames ) : 2u;
-	return true;
+	return mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields );
 }
 
 bool SceneEditController::GetHasAnimation( bool& hasAnimation ) const
