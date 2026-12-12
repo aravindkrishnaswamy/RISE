@@ -2180,6 +2180,29 @@ namespace RISE
 				HarnessRunCheck( const HarnessRunCheck& ) = delete;
 				HarnessRunCheck& operator=( const HarnessRunCheck& ) = delete;
 			};
+
+			//! Doc 94 Q7 fairness: every harness call that may edit the scene holds a turn the user's scrub
+			//! gives way to (SceneEditController::HarnessEditTurn), so a drag cannot lock it out of the scene
+			//! locks.  Held here, the one choke point, so a new verb has it unless it is read-safe.  Not taken
+			//! by the calls that are themselves playhead or process control (timeline, sim_seek, live start /
+			//! stop, bake / cancel: a turn would only slow the scrub they drive or wait on), nor by the
+			//! app-state reads (their scene reads are bounded and answer "busy").
+			bool TakesHarnessEditTurn( const std::string& verb )
+			{
+				if( IsReadSafeVerb( verb ) || verb == "app_state" || verb == "read_log" || verb == "timeline" ) return false;
+				return !IsAgentSimulationControlVerb( verb ) || verb == "sim_param_set";
+			}
+			struct HarnessEditTurnScope
+			{
+				std::unique_ptr<SceneEditController::HarnessEditTurn> turn;
+				HarnessEditTurnScope( AgentSession* s, const std::string& verb )
+				{
+					if( s && s->IsHarnessLabelled() && s->SimulationController() && TakesHarnessEditTurn( verb ) )
+						turn.reset( new SceneEditController::HarnessEditTurn( *s->SimulationController() ) );
+				}
+				HarnessEditTurnScope( const HarnessEditTurnScope& ) = delete;
+				HarnessEditTurnScope& operator=( const HarnessEditTurnScope& ) = delete;
+			};
 		}
 
 		std::string AgentRpcDispatcher::HandleLine( const std::string& jsonRpcRequest )
@@ -2236,6 +2259,7 @@ namespace RISE
 				// however deep inside a composite -- is attributed to what the harness called.
 				AgentSession::ScopedCurrentVerb currentVerb( mSession.get(), m );
 				const HarnessRunCheck liveRunCheck( mSession.get(), m );
+				const HarnessEditTurnScope editTurn( mSession.get(), m );   // after liveRunCheck: ends before its resync
 
 				// (5) `params` is optional; when present it must be an object
 				// (this set uses named params only).  Absent -> empty object.

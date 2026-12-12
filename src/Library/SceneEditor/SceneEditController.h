@@ -2190,6 +2190,31 @@ namespace RISE
 			RISE::Cst::CstHeadVersion head;
 		};
 		HarnessGraphResult HarnessGraphEdit( const HarnessGraphRequest& request, const AgentEditAttribution& who );
+
+		//! Doc 94 Q7 fairness: a harness call that may edit the scene, from before its first scene lock to its
+		//! end.  A scrub step (the user's drag, or the playback clock: TimeScrubTo_) takes mLiveMutex, the
+		//! admission lock and mMutex and lets them go only to take them again at once, and the platform's
+		//! mutexes are not fair (Darwin's are first-fit), so a harness call waiting on the same locks could
+		//! lose to step after step for as long as the drag lasts.  While a turn is alive, each scrub step
+		//! first pauses, holding no lock, until a turn ends or kHarnessEditTurnMs (25 ms) pass: a woken waiter
+		//! gets the lock the step let go, and a short edit finishes before the step goes on.  So the two take
+		//! turns -- a harness lock wait is about one step, a step waits about one short edit -- and a long
+		//! harness call slows the scrub by at most the pause per step.  No turn alive: one atomic load.
+		//! Reentrant per thread (only the outermost counts; a thread inside a turn never pauses its own
+		//! scrub).  AgentRpcDispatcher holds one around every harness call that may edit (one choke point,
+		//! so a new verb has it by default).  Any thread; takes only a leaf lock.
+		class HarnessEditTurn
+		{
+		public:
+			explicit HarnessEditTurn( SceneEditController& controller );
+			~HarnessEditTurn();
+		private:
+			SceneEditController& mController;
+			bool mOutermost;
+			HarnessEditTurn( const HarnessEditTurn& ) = delete;
+			HarnessEditTurn& operator=( const HarnessEditTurn& ) = delete;
+		};
+
 		//! The controller is being torn down: nothing will be admitted again (no lock).
 		bool SceneClosingNow() const
 		{
@@ -3295,19 +3320,12 @@ namespace RISE
 			std::string& error );
 		bool EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene );
 		bool LockLiveBounded_( std::unique_lock<std::mutex>& liveLk );
-		//! Doc 94 Q7 fairness.  A scrub step (the user's drag, or the playback clock) takes mLiveMutex, the
-		//! admission lock and mMutex and lets them go only to take them again at once; the platform's mutexes
-		//! are not fair, so a harness's graph edit waiting on the same locks could lose to every step for as
-		//! long as the drag lasts.  While such an edit waits (a HarnessEditTurn_ is alive), each scrub step
-		//! first lets it go -- holding no lock, for at most kHarnessEditTurnMs, and only until one harness
-		//! edit has finished -- so the two take turns: neither locks the other out, and a step waits for at
-		//! most one edit.
-		struct HarnessEditTurn_;
+		//! HarnessEditTurn's side of the scrub (see it): called by TimeScrubTo_ before any lock of the step.
 		void YieldToWaitingHarnessEdit_();
 		std::mutex                           mHarnessTurnMutex;
 		std::condition_variable              mHarnessTurnCV;
-		std::atomic<int>                     mHarnessEditsWaiting { 0 };	//!< changed under mHarnessTurnMutex
-		std::uint64_t                        mHarnessEditsDone = 0;		//!< (mHarnessTurnMutex)
+		std::atomic<int>                     mHarnessEditsWaiting { 0 };	//!< live HarnessEditTurns; changed under mHarnessTurnMutex
+		std::uint64_t                        mHarnessEditsDone = 0;		//!< ended HarnessEditTurns (mHarnessTurnMutex)
 		void RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live );
 		std::size_t RetiringRuns_();
 		// M5 (appended): the bake manager's frames generation last refreshed.

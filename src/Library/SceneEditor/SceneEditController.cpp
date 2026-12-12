@@ -3229,37 +3229,39 @@ bool SceneEditController::ApplySceneTimeLocked_( const double t, const bool with
 
 namespace
 {
-	//! The longest a scrub step lets a waiting harness edit go first (YieldToWaitingHarnessEdit_).  An edit
-	//! that is still running then holds the admission lock the step waits on anyway; this only bounds the
-	//! case in which the edit itself waits on something the scrub's caller holds.
-	constexpr int kHarnessEditTurnMs = 100;
+	//! The longest one scrub step pauses for a live HarnessEditTurn (YieldToWaitingHarnessEdit_): long
+	//! enough for a woken lock waiter to run and for a short edit to finish; short enough that a long
+	//! harness call slows a drag only slightly.  An edit that outlasts it holds the admission lock the step
+	//! then waits on anyway.
+	constexpr int kHarnessEditTurnMs = 25;
+	//! This thread's HarnessEditTurn depth (only the outermost counts; a thread inside one never pauses).
+	thread_local int tHarnessEditTurnDepth = 0;
 }
 
-//! A harness edit's claim on the next turn: alive from before the edit's first scene lock to its end.
-struct SceneEditController::HarnessEditTurn_
+SceneEditController::HarnessEditTurn::HarnessEditTurn( SceneEditController& controller ) :
+  mController( controller ), mOutermost( tHarnessEditTurnDepth++ == 0 )
 {
-	SceneEditController& controller;
-	explicit HarnessEditTurn_( SceneEditController& c ) : controller( c )
+	if( !mOutermost ) return;
+	std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+	mController.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+}
+
+SceneEditController::HarnessEditTurn::~HarnessEditTurn()
+{
+	--tHarnessEditTurnDepth;
+	if( !mOutermost ) return;
 	{
-		std::lock_guard<std::mutex> lk( controller.mHarnessTurnMutex );
-		controller.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+		std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+		mController.mHarnessEditsWaiting.fetch_sub( 1, std::memory_order_acq_rel );
+		++mController.mHarnessEditsDone;
 	}
-	~HarnessEditTurn_()
-	{
-		{
-			std::lock_guard<std::mutex> lk( controller.mHarnessTurnMutex );
-			controller.mHarnessEditsWaiting.fetch_sub( 1, std::memory_order_acq_rel );
-			++controller.mHarnessEditsDone;
-		}
-		controller.mHarnessTurnCV.notify_all();
-	}
-	HarnessEditTurn_( const HarnessEditTurn_& ) = delete;
-	HarnessEditTurn_& operator=( const HarnessEditTurn_& ) = delete;
-};
+	mController.mHarnessTurnCV.notify_all();
+}
 
 void SceneEditController::YieldToWaitingHarnessEdit_()
 {
 	if( mHarnessEditsWaiting.load( std::memory_order_acquire ) == 0 ) return;	// the common case: no lock
+	if( tHarnessEditTurnDepth > 0 ) return;	// a harness call that moves the playhead itself
 	std::unique_lock<std::mutex> lk( mHarnessTurnMutex );
 	const std::uint64_t done = mHarnessEditsDone;
 	mHarnessTurnCV.wait_for( lk, std::chrono::milliseconds( kHarnessEditTurnMs ), [&]{
@@ -3269,7 +3271,7 @@ void SceneEditController::YieldToWaitingHarnessEdit_()
 bool SceneEditController::TimeScrubTo_( double t, const bool withoutHistory )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
-	// Doc 94 Q7: a harness edit waiting for the scene goes first (bounded; before any lock of this step).
+	// Doc 94 Q7: a harness call that may edit goes first (HarnessEditTurn; bounded, before any lock of this step).
 	YieldToWaitingHarnessEdit_();
 	// Simulation M3c: with a live simulation attached, time cannot pass its
 	// latest published frame (clamped; LastSceneTime reports the result).
@@ -18791,8 +18793,6 @@ SceneEditController::HarnessGraphResult SceneEditController::HarnessGraphEdit(
 	// Asked before the scene lock is: a render that owns the scene holds it for its whole run.
 	if( RenderOwnsSceneNow() )
 		return fail( "render_owns_scene", "a production or agent render owns the scene; retry when it ends", true );
-	// From before its first scene lock to its end: a scrub in progress lets it through (YieldToWaitingHarnessEdit_).
-	const HarnessEditTurn_ turn( *this );
 
 	const bool isRewire = q.action == "check" || q.action == "connect";
 
