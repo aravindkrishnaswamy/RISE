@@ -669,6 +669,9 @@ namespace RISE
 			const Rect* region, Scalar nominalTime );
 		bool DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
 			bool availability ) const;
+		//! Spans of the simulation caches rigid bodies follow (their playback is object keyframes, so no geometry
+		//! carries the range); GetAnimationOptions folds them into the timeline of a scene that declares none.
+		std::vector<Simulation::TimelineRange> transformSourceRanges;
 
 		// Simulation M4: simulations declared by the scene (see IJob::AddSimulation).
 		bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,

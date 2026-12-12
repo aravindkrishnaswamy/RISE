@@ -83,7 +83,7 @@ namespace RISE
 			const bool initialBinding = ( mJob != job );
 			mJob = job;
 			if( initialBinding ) {
-				CaptureSavedHeadVersion_();
+				CaptureSavedHeadVersion_( nullptr );
 			} else {
 				RecomputeHeadDiffers_();
 				RecomputeHasUnsavedChangesCached_();
@@ -175,11 +175,13 @@ namespace RISE
 		//! discards the record that led back to it, so the token can never match again.  Returns true iff it cleared.
 		bool ReconcileSavePoint();
 
-		void ClearDirtyState()
+		//! `documentHash` (HashDocument of the Document the save wrote), when the caller already has it, spares the
+		//! hash of the live Document under the controller's lock; null reads it here.
+		void ClearDirtyState( const std::uint64_t* documentHash = nullptr )
 		{
 			mDirtyTracker.Clear();
 			mScaleFromAnchorSet.clear();
-			CaptureSavedHeadVersion_();
+			CaptureSavedHeadVersion_( documentHash );
 			FireDirtyChangedIfTransitioned();
 		}
 
@@ -432,7 +434,7 @@ namespace RISE
 		std::atomic<bool> mHasUnsavedChangesCached{ false };  // lock-free combined dirty answer
 		RISE::Cst::CstHeadVersion mSavedHeadVersion;          // clean baseline at bind / last save
 
-		void CaptureSavedHeadVersion_();
+		void CaptureSavedHeadVersion_( const std::uint64_t* documentHash );
 
 		//! The save point: where the undo history stood, and what the Document read, when the scene was loaded or
 		//! last saved.  `mSavePointHashed` is false when no Document was retained to read (a legacy scene): then
@@ -442,6 +444,11 @@ namespace RISE
 		unsigned long long  mSavePointSeq = 0;               ///< else the top undo record's historySeq
 		std::uint64_t       mSavePointHash = 0;              ///< FNV-1a of the serialized Document at the save point
 		bool CurrentDocumentHash_( std::uint64_t& outHash ) const;
+	public:
+		//! FNV-1a of a Document's serialized bytes: the save point's identity of content.  Pure; safe off the lock
+		//! on a snapshot.
+		static std::uint64_t HashDocument( const RISE::Cst::Document& doc );
+	private:
 		bool HeadDiffersFromSaved_() const { return mHeadDiffersCached.load( std::memory_order_acquire ); }
 		//! Recompute cached revision floor; requires stable Document (caller holds mutation lock).
 		void RecomputeHeadDiffers_();

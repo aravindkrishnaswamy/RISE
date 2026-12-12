@@ -2123,6 +2123,7 @@ void Job::DestroyContainers()
 		fireAuthoredConfigDigests.clear();
 		fireSequenceControllers.clear();
 		fireSequenceManifests.clear();
+		transformSourceRanges.clear();
 		MediumMap::iterator it;
 		for( it = mediaMap.begin(); it != mediaMap.end(); ++it ) {
 			safe_release( it->second );
@@ -11816,6 +11817,16 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 	bool first = true;
 	unsigned keys = 0;
 	const double end = frames.back().first;
+	{
+		Simulation::TimelineRange range;
+		range.name = object;
+		range.start = frames.front().first;
+		range.end = end;
+		range.availableEnd = end;
+		range.interval = interval;
+		range.framesAvailable = range.framesTotal = frames.size();
+		transformSourceRanges.push_back( range );
+	}
 	for( const auto& fr : frames ) {
 		for( const double d : { -0.25*interval, 0.0, 0.25*interval } ) {
 			const double t = fr.first + d;
@@ -21166,16 +21177,19 @@ bool Job::GetAnimationOptions(
 	// Prefer the ACTIVE named animation's options (so the GUI timeline range
 	// and renderanimation-using-options follow the selected animation); fall
 	// back to the legacy global preset when nothing is declared.
-	if( pScene && pScene->GetAnimator() &&
-		pScene->GetAnimator()->GetActiveAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields ) ) {
-		return true;
-	}
+	// A keyframe creates an implicit `(default)` animation (0-1, 30 frames): that is not a declaration, and must not
+	// hide the simulation span below.  Only a stated animation (animation_options / a declared one) is final.
+	const bool animatorHasOptions = pScene && pScene->GetAnimator() &&
+		pScene->GetAnimator()->GetActiveAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields );
+	if( animatorHasOptions && pScene->GetAnimator()->IsActiveAnimationDeclared() ) return true;
+	if( !animatorHasOptions ) {
 
 	time_start    = animOptions.time_start;
 	time_end      = animOptions.time_end;
 	num_frames    = animOptions.num_frames;
 	do_fields     = animOptions.do_fields;
 	invert_fields = animOptions.invert_fields;
+	}
 
 	// Simulation M3c: a scene that declares no animation but has simulation assets runs over the span of their
 	// frames (time maps only; no I/O).  This is THE timeline: the window's playhead, its Render Animation, a
@@ -21183,6 +21197,8 @@ bool Job::GetAnimationOptions(
 	// moment everywhere -- start + i * (end - start) / (frames - 1).
 	std::vector<Simulation::TimelineRange> ranges;
 	DescribeTimeVaryingAssets( ranges, false );
+	// A rigid body's playback is keyframes (SetObjectTransformSource), whose span is its cache's.
+	ranges.insert( ranges.end(), transformSourceRanges.begin(), transformSourceRanges.end() );
 	if( ranges.empty() ) return true;
 	double start = ranges[0].start, end = ranges[0].end, interval = 0;
 	for( const Simulation::TimelineRange& r : ranges ) {

@@ -2544,6 +2544,43 @@ static void TestUndoToCleanDirtyState()
 }
 
 //////////////////////////////////////////////////////////////////////
+// Test 16b: the save point's hash guard.  The Document changes WITHOUT a history record (a Job-level CST param
+// edit, as a panel path that does not push history would make), then an edit and its undo bring the HISTORY back
+// to the save point's position -- but the Document is not the saved one, so it must stay dirty.  RED-PROVE: a
+// reconcile that compares history position only clears it.
+//////////////////////////////////////////////////////////////////////
+static void TestUndoHashGuard()
+{
+	std::cout << "Test 16b: undo to the save-point position with a non-history Document change stays dirty..." << std::endl;
+
+	const char* tmp = "agentlive_hashguard.RISEscene";
+	Job* pJob = LoadScene( kBaseScene, tmp );
+	Check( pJob != nullptr, "base scene loads via the CST path" );
+	if( !pJob ) return;
+	{
+		TestController c( *pJob, /*simulatedRenderMs*/2 );
+		c.Start();
+		Check( c.ForTest_WaitForRenders( 1, 2000 ), "initial render fires" );
+		Check( !c.HasUnsavedChanges(), "clean before any edit" );
+
+		const int code = pJob->ApplyCstParamEdit( "lum", "lambertian_luminaire_material", "scale", 0, "3.0" );
+		Check( code != 0, "(premise) a Job-level CST edit lands without a history record" );
+		Check( c.Editor().History().UndoDepth() == 0, "(premise) the history is still empty" );
+
+		const SceneEditController::AgentCommitResult applied =
+			c.ApplyAgentParamEdit( String( "lum" ), String( "lambertian_luminaire_material" ),
+			                       String( "scale" ), String( "7.0" ), nullptr );
+		Check( applied.applied && c.HasUnsavedChanges(), "an agent edit is dirty" );
+		c.Undo();
+		Check( c.Editor().History().UndoDepth() == 0, "(premise) the history is back at the save point's position" );
+		Check( c.HasUnsavedChanges(), "MONEY: ... but the Document is not the saved one, so it stays DIRTY" );
+		c.Stop();
+	}
+	pJob->release();
+	std::remove( tmp );
+}
+
+//////////////////////////////////////////////////////////////////////
 // Test 18 (P1-1 fix, round 1): a MULTI-TOKEN param value (`color 1 1 1`) must
 // round-trip through capture+Undo WITHOUT truncation.  RED-PROVE: at the
 // pre-fix parent, AgentReadFirstParamValue / S2ChunkParamValue kept only the
@@ -6802,6 +6839,7 @@ int main()
 	TestCodeThreeUndo();
 	TestConflictGateAfterUndo();
 	TestUndoToCleanDirtyState();
+	TestUndoHashGuard();
 	TestMultiTokenParamUndo();
 	TestOccAwareParamRemoveUndo();
 	TestArmedCodeThreeRevert();
