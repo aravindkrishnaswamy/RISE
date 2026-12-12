@@ -205,6 +205,136 @@ void Saturation()
     Check(!AdvanceCell(m,wet,conflict,options,1,untouched,error) && untouched.state.temperatureK == 4321,
           "ambiguous simultaneous prescribed and solved rates refuse transactionally");
 }
+void TemperatureFloor()
+{
+    Materials m;
+    std::string error;
+    if (!DefaultMaterials(m,error)) {
+        Check(false,"low temperature materials load");
+        return;
+    }
+    Options options;
+    CellState cold{1,.2,.1,250};
+    CellForcing forcing;
+    forcing.gasTemperatureK = 250;
+    forcing.incidentRadiationWPerM2 = Black(250);
+    forcing.convectionWPerM2K = 100;
+    StepResult result;
+    result.state.temperatureK = 4321;
+    Check(!AdvanceCell(m,cold,forcing,options,1,result,error) && result.state.temperatureK == 4321,
+          "default V1 bed still refuses a 250 K state");
+    options.minimumTemperatureK = 250;
+    Check(Advance(m,cold,forcing,options,1,result) && result.state.temperatureK == 250 &&
+          result.floorHeatingWPerM3 == 0 && result.radiationNetWPerM2 == 0,
+          "V2 wet bed is exactly stationary at its 250 K floor");
+    // Below 300 K the parcel-side graphite continuation is linear in Cp.
+    // Integrate the value and derivative of the frozen polynomial at 300 K.
+    const auto& record = RISE::FireSimulationThermochemistryRecord::OpenSubsetV1();
+    const auto* graphite = record.FindSpecies("C(gr)");
+    if (!graphite || graphite->segments.empty()) {
+        Check(false,"reference graphite polynomial available");
+        return;
+    }
+    double cp = 0, derivative = 0;
+    Check(record.CpJPerKGK("C(gr)",300,cp,&error),"reference graphite Cp available");
+    for (int i=0; i<7; ++i) {
+        derivative += (i-2)*graphite->segments.front().coefficients[i]*std::pow(300.,i-3);
+    }
+    derivative *= 8314.46261815324/graphite->molecularWeightKGPerKMol;
+    const double h = -50*cp + 1250*derivative + .2*(-2438000-50*4180)
+                   + .1*(ReferenceH("C7H16,n-heptane",371.58)-316000+2240*(250-371.58));
+    Check(Near(result.finalEnthalpyJPerM2,h),
+          "250 K graphite continuation and both liquid anchors match independent energy");
+    forcing.gasHeadroomAboveFloorJPerM3 = 1;
+    Check(!AdvanceCell(m,cold,forcing,options,1,result,error),
+          "gas at the selected lower bound cannot have headroom");
+    forcing.gasHeadroomAboveFloorJPerM3 = 1000;
+    forcing.gasTemperatureK = 300;
+    Check(Advance(m,cold,forcing,options,1,result) && result.state.temperatureK > 250 &&
+          result.state.temperatureK < 300 && result.floorHeatingWPerM3 == -1000 &&
+          result.state.pendingCoolingJPerM2 > 0,
+          "300 K gas above the V2 floor supplies sensible heat up to its headroom");
+    Conservation(result,forcing,1);
+    forcing.gasTemperatureK = 249;
+    Check(!AdvanceCell(m,cold,forcing,options,1,result,error),"gas below floor refuses");
+    options.minimumTemperatureK = 249;
+    forcing.gasTemperatureK = 300;
+    Check(!AdvanceCell(m,cold,forcing,options,1,result,error),"floors below the V2 domain refuse");
+}
+void CoolingBank()
+{
+    Materials m;
+    std::string error;
+    if (!DefaultMaterials(m,error)) {
+        Check(false,"cooling materials load");
+        return;
+    }
+    Options options;
+    options.emissivity = 0;
+    CellState bed;
+    CellForcing forcing;
+    forcing.gasTemperatureK = 400;
+    forcing.convectionWPerM2K = 100;
+    forcing.cellHeightM = .25;
+    forcing.gasHeadroomAboveFloorJPerM3 = 400;
+    StepResult first;
+    if (!Advance(m,bed,forcing,options,1,first)) {
+        Check(false,"initial gas clamp admits a partial thermal exchange");
+        return;
+    }
+    const double carry = 100*(400-first.state.temperatureK)-100;
+    Check(carry > 0 && Near(first.unextractedCoolingJPerM2,carry) &&
+          Near(first.state.pendingCoolingJPerM2,carry) && bed.pendingCoolingJPerM2 == 0,
+          "tentative bed banks precisely the unmet cooling without changing the input");
+    Check(Near(ReferenceBedH(first.state)-ReferenceBedH(bed),100),
+          "the pending exchange does not heat the bed early");
+    Conservation(first,forcing,1);
+
+    // Partial payment with a changed timestep. Replaying the same frozen
+    // trial, and rejecting an invalid one, cannot debit the stored energy.
+    forcing.gasHeadroomAboveFloorJPerM3 = 24000;
+    StepResult partial,replay;
+    Check(Advance(m,first.state,forcing,options,.5,partial) &&
+          Advance(m,first.state,forcing,options,.5,replay) &&
+          partial.state.pendingCoolingJPerM2 == replay.state.pendingCoolingJPerM2 &&
+          partial.state.temperatureK == replay.state.temperatureK,
+          "a retried thermal exchange consumes no additional bank");
+    const double left = carry + .5*100*(400-partial.state.temperatureK)-6000;
+    Check(left > 0 && left < carry && Near(partial.state.pendingCoolingJPerM2,left) &&
+          Near(partial.floorHeatingWPerM3,-48000) && partial.unextractedCoolingJPerM2 == 0,
+          "only spare gas headroom repays the carry in joules per square metre");
+    Conservation(partial,forcing,.5);
+    const CellState frozen = partial.state;
+    forcing.gasTemperatureK = 300;
+    Check(!AdvanceCell(m,frozen,forcing,options,.5,partial,error) &&
+          partial.state.pendingCoolingJPerM2 == frozen.pendingCoolingJPerM2,
+          "gas at the floor with positive headroom refuses transactionally");
+    forcing.gasHeadroomAboveFloorJPerM3 = 0;
+    StepResult reversed;
+    Check(Advance(m,frozen,forcing,options,.5,reversed) &&
+          reversed.state.pendingCoolingJPerM2 == frozen.pendingCoolingJPerM2 &&
+          reversed.floorHeatingWPerM3 > 0,
+          "deferred cooling cannot reverse heat flow from hot bed to cold gas");
+    Conservation(reversed,forcing,.5);
+
+    forcing.gasTemperatureK = 600;
+    forcing.gasHeadroomAboveFloorJPerM3 = 1e6;
+    StepResult paid;
+    Check(Advance(m,frozen,forcing,options,1,paid) && paid.state.pendingCoolingJPerM2 == 0 &&
+          Near(-paid.floorHeatingWPerM3*.25,100*(600-paid.state.temperatureK)+left),
+          "spare headroom returns the full balance once");
+    Conservation(paid,forcing,1);
+    Check(Near(ReferenceBedH(paid.state)-ReferenceBedH(bed),
+               6100-paid.floorHeatingWPerM3*.25),
+          "three-step JANAF energy closes over bank, partial payment, and discharge");
+
+    CellState bad = frozen;
+    for (double invalid : {-1.,std::numeric_limits<double>::infinity()}) {
+        bad.pendingCoolingJPerM2 = invalid;
+        Check(!AdvanceCell(m,bad,forcing,options,1,paid,error) && paid.state.pendingCoolingJPerM2 == 0,
+              "invalid pending cooling refuses transactionally");
+    }
+}
 void BedCells(){
  Materials m;std::string e;const bool materials=DefaultMaterials(m,e);Check(materials,"default JANAF bed materials load");if(!materials)return;
  const auto& ref=RISE::FireSimulationMethaneRecord::PhysicalV1();
@@ -220,7 +350,7 @@ void BedCells(){
  CellState warm=dry;warm.temperatureK=500;CellForcing convective;convective.convectionWPerM2K=100;StepResult convected;
  Check(Advance(m,warm,convective,noRad,1,convected)&&convected.state.temperatureK<500,"hot bed heats bottom gas through sensible source");
  Check(Near(convected.finalEnthalpyJPerM2-convected.initialEnthalpyJPerM2,-100*(convected.state.temperatureK-300)),"implicit convective exchange satisfies independent endpoint equation");Conservation(convected,convective,1);
- CellForcing clamp;clamp.gasTemperatureK=400;clamp.convectionWPerM2K=100;clamp.cellHeightM=.1;clamp.gasHeadroomAbove300JPerM3=1000;StepResult cooled;
+ CellForcing clamp;clamp.gasTemperatureK=400;clamp.convectionWPerM2K=100;clamp.cellHeightM=.1;clamp.gasHeadroomAboveFloorJPerM3=1000;StepResult cooled;
  Check(Advance(m,dry,clamp,noRad,1,cooled),"cold bed solves with finite gas cooling headroom");Check(cooled.floorHeatingWPerM3==-1000&&cooled.unextractedCoolingJPerM2>0,"volumetric cooling stops at300K headroom");
  Check(Near(cooled.finalEnthalpyJPerM2-cooled.initialEnthalpyJPerM2,100),"throttled cooling gives only realizable energy to bed");Conservation(cooled,clamp,1);
  CellState wet;wet.waterMassKGPerM2=.2;wet.temperatureK=350;CellForcing evap;evap.gasTemperatureK=350;evap.requestedWaterEvaporationKGPerM2S=.01;evap.cellHeightM=.125;evap.depositionEnthalpyWPerM2=.01*m.water.LatentHeat(350);StepResult vapor;
@@ -295,4 +425,4 @@ void BedCells(){
 
 }
 }
-int main(){Columns();BedCells();MixedDeposition();Saturation();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
+int main(){Columns();BedCells();MixedDeposition();Saturation();TemperatureFloor();CoolingBank();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}

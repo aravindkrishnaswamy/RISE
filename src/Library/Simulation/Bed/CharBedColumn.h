@@ -24,6 +24,9 @@ struct Materials {
 bool DefaultMaterials(Materials&, std::string& error); // graphite, water, heptane liquid proxy
 struct CellState {
  double charMassKGPerM2=1, waterMassKGPerM2=0, fuelMassKGPerM2=0, temperatureK=300;
+ // Gas cooling deferred by the floor. This energy enters the thermal
+ // enthalpy only when a subsequent tentative step can actually extract it.
+ double pendingCoolingJPerM2=0;
 };
 struct CellForcing {
  double incidentRadiationWPerM2=0, gasTemperatureK=300, convectionWPerM2K=0;
@@ -32,10 +35,11 @@ struct CellForcing {
  // Additional endothermic pyrolysis burden beyond the fuel vaporization enthalpy.
  double pyrolysisExcessJPerKG=0;
  double cellHeightM=1;
- // Exact bottom-cell sensible enthalpy above the V1 300 K floor, frozen at step start.
- double gasHeadroomAbove300JPerM3=0;
+ // Exact bottom-cell sensible enthalpy above minimumTemperatureK, frozen at step start.
+ double gasHeadroomAboveFloorJPerM3=0;
 };
 struct Options {
+ // The shared bed/gas floor defaults to V1's 300 K. V2 may use 250 K.
  double emissivity=0.92, minimumTemperatureK=300, maximumTemperatureK=5000;
  // Solve evaporation and fuel outgassing at saturation instead of prescribing
  // rates. Both requested rates must be zero when this option is enabled.
@@ -47,7 +51,8 @@ struct StepResult {
  double waterEvaporationKGPerM2S=0, fuelOutgassingKGPerM2S=0;
  double waterVaporSourceKGPerM3S=0, fuelVaporSourceKGPerM3S=0;
  double floorHeatingWPerM3=0, waterVaporEnthalpyWPerM3=0, fuelVaporEnthalpyWPerM3=0;
- double radiationNetWPerM2=0, pyrolysisReactionWPerM2=0, unextractedCoolingJPerM2=0;
+ double radiationNetWPerM2=0, pyrolysisReactionWPerM2=0;
+ double unextractedCoolingJPerM2=0; // new deferral in this step only
 };
 double Enthalpy(const Materials&, const CellState&);
 // Frozen input snapshot -> tentative output; no caller mutation on refusal.

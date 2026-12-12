@@ -21,9 +21,9 @@ bool Validate(const Materials& m,const CellState& s,const CellForcing& f,const O
   return Fail(error,"invalid bed interval, temperature bounds or emissivity");
  if((s.waterMassKGPerM2>0&&s.temperatureK>m.water.boilingTemperature)||(s.fuelMassKGPerM2>0&&s.temperatureK>m.fuel.boilingTemperature))
   return Fail(error,"initial retained liquid exceeds its boiling temperature");
- if(!Temperature(f.gasTemperatureK)||f.gasTemperatureK<300||!Nonnegative(f.incidentRadiationWPerM2)||!Nonnegative(f.convectionWPerM2K)||!Nonnegative(f.waterDepositionKGPerM2S)||!Nonnegative(f.fuelDepositionKGPerM2S)||!std::isfinite(f.depositionEnthalpyWPerM2)||!Nonnegative(f.requestedWaterEvaporationKGPerM2S)||!Nonnegative(f.requestedPyrolysisKGPerM2S)||!Nonnegative(f.pyrolysisExcessJPerKG)||!std::isfinite(f.cellHeightM)||!(f.cellHeightM>0)||!Nonnegative(f.gasHeadroomAbove300JPerM3))
+ if(!Temperature(f.gasTemperatureK)||f.gasTemperatureK<300||!Nonnegative(f.incidentRadiationWPerM2)||!Nonnegative(f.convectionWPerM2K)||!Nonnegative(f.waterDepositionKGPerM2S)||!Nonnegative(f.fuelDepositionKGPerM2S)||!std::isfinite(f.depositionEnthalpyWPerM2)||!Nonnegative(f.requestedWaterEvaporationKGPerM2S)||!Nonnegative(f.requestedPyrolysisKGPerM2S)||!Nonnegative(f.pyrolysisExcessJPerKG)||!std::isfinite(f.cellHeightM)||!(f.cellHeightM>0)||!Nonnegative(f.gasHeadroomAboveFloorJPerM3))
   return Fail(error,"invalid bed forcing or gas cooling headroom");
- if(f.gasTemperatureK==300&&f.gasHeadroomAbove300JPerM3!=0)return Fail(error,"gas at the300K floor has no cooling headroom");
+ if(f.gasTemperatureK==300&&f.gasHeadroomAboveFloorJPerM3!=0)return Fail(error,"gas at the300K floor has no cooling headroom");
  return true;
 }
 }
@@ -61,7 +61,7 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  double waterRate = std::min(f.requestedWaterEvaporationKGPerM2S,waterLimit);
  double fuelRate = std::min(f.requestedPyrolysisKGPerM2S,fuelLimit);
  double lo=o.minimumTemperatureK,hi=o.maximumTemperatureK;
- const double coolingLimit=f.gasHeadroomAbove300JPerM3*f.cellHeightM/dt;
+ const double coolingLimit=f.gasHeadroomAboveFloorJPerM3*f.cellHeightM/dt;
  const auto wall=[&](double t){return std::max(f.convectionWPerM2K*(t-f.gasTemperatureK),-coolingLimit);};
  const auto radiation=[&](double t){return o.emissivity*(f.incidentRadiationWPerM2-Black(t));};
  const double initialCharH=m.charcoal.CondensedEnthalpy(s.temperatureK);
