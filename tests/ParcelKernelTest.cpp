@@ -219,8 +219,17 @@ int main(){
  DropletLifetime(heptane, 300);
  DropletLifetime(heptane, 600);
  DropletLifetime(propane, 300);
+ // Initial d2 slope against the analytic stagnant-gas Godsave law; the
+ // short step bounds thermal drift without changing thermophysical properties.
+ auto iso=water;iso.absorptionEfficiency=0;
  MediumSample air;air.gravity={0,0,0};air.temperature=300;
- ParcelStep step;
+ const Parcel p=Make(iso,100e-6,300);ParcelStep step;
+ Check(AdvanceParcel(iso,p,air,1e-6,step,error),"d2 fixture advances");
+ const double x=iso.SaturationPressure(300)/air.pressure;
+ const double ys=x*iso.molarMass/(x*iso.molarMass+(1-x)*air.carrierMolarMass);
+ const double slope=-8*air.density*air.diffusivity/iso.density*std::log1p(ys/(1-ys));
+ const double actual=4*(std::pow(ParcelRadius(iso,step.parcel.mass),2)-1e-8)/1e-6;
+ Check(std::abs(actual-slope)/std::abs(slope)<0.01,"Godsave d2-law error below1percent");
  for(const auto& s:{propane,heptane}) {
   const double t=s.id=="propane"?231.02:300.0;const auto drop=Make(s,100e-6,t);
   Check(AdvanceParcel(s,drop,air,1e-4,step,error)&&step.parcel.mass>0&&step.parcel.mass<drop.mass,"propane and heptane evaporate in300K dry air");
