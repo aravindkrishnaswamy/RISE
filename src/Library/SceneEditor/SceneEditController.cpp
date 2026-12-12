@@ -3227,9 +3227,52 @@ bool SceneEditController::ApplySceneTimeLocked_( const double t, const bool with
 	return mEditor.Apply( edit );
 }
 
+namespace
+{
+	//! The longest one scrub step pauses for a live HarnessEditTurn (YieldToWaitingHarnessEdit_): long
+	//! enough for a woken lock waiter to run and for a short edit to finish; short enough that a long
+	//! harness call slows a drag only slightly.  An edit that outlasts it holds the admission lock the step
+	//! then waits on anyway.
+	constexpr int kHarnessEditTurnMs = 25;
+	//! This thread's HarnessEditTurn depth (only the outermost counts; a thread inside one never pauses).
+	thread_local int tHarnessEditTurnDepth = 0;
+}
+
+SceneEditController::HarnessEditTurn::HarnessEditTurn( SceneEditController& controller ) :
+  mController( controller ), mOutermost( tHarnessEditTurnDepth++ == 0 )
+{
+	if( !mOutermost ) return;
+	std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+	mController.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+}
+
+SceneEditController::HarnessEditTurn::~HarnessEditTurn()
+{
+	--tHarnessEditTurnDepth;
+	if( !mOutermost ) return;
+	{
+		std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+		mController.mHarnessEditsWaiting.fetch_sub( 1, std::memory_order_acq_rel );
+		++mController.mHarnessEditsDone;
+	}
+	mController.mHarnessTurnCV.notify_all();
+}
+
+void SceneEditController::YieldToWaitingHarnessEdit_()
+{
+	if( mHarnessEditsWaiting.load( std::memory_order_acquire ) == 0 ) return;	// the common case: no lock
+	if( tHarnessEditTurnDepth > 0 ) return;	// a harness call that moves the playhead itself
+	std::unique_lock<std::mutex> lk( mHarnessTurnMutex );
+	const std::uint64_t done = mHarnessEditsDone;
+	mHarnessTurnCV.wait_for( lk, std::chrono::milliseconds( kHarnessEditTurnMs ), [&]{
+		return mHarnessEditsWaiting.load( std::memory_order_acquire ) == 0 || mHarnessEditsDone != done; } );
+}
+
 bool SceneEditController::TimeScrubTo_( double t, const bool withoutHistory )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
+	// Doc 94 Q7: a harness call that may edit goes first (HarnessEditTurn; bounded, before any lock of this step).
+	YieldToWaitingHarnessEdit_();
 	// Simulation M3c: with a live simulation attached, time cannot pass its
 	// latest published frame (clamped; LastSceneTime reports the result).
 	// Held to the end, so a live restart cannot rebind between the clamp and
