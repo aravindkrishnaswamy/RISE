@@ -3806,28 +3806,22 @@ static bool BBoxEqual( const BoundingBox& a, const BoundingBox& b )
 
 int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<NodeId>& chunkIds, std::vector<std::string>* diagnostics )
 {
+	bool invalidSource = false;
+	return DeriveToJobIncremental( doc, pJob, chunkIds, diagnostics, invalidSource );
+}
+
+int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<NodeId>& chunkIds, std::vector<std::string>* diagnostics, bool& invalidSource )
+{
+	invalidSource = false;
 	std::vector<std::string> local;
 	std::vector<std::string>& diags = diagnostics ? *diagnostics : local;
 	const std::map<std::string, const IAsciiChunkParser*>& registry = DescriptorRegistry();
 
-	// Animated scenes are refused wholesale (review P1.8/timeline): a `timeline`
-	// caches a raw POINTER to its animated element (AddKeyframeToAnimation ->
-	// GetItem(element)), and references that element + its owning `animation` as
-	// ValueKind::String, not Reference -- so those edges are INVISIBLE to the static
-	// reference graph the closure is built from.  Recreating a timeline-referenced
-	// element would dangle the cached keyframe pointer, and the closure would not
-	// include the timeline to re-resolve it.  Until the resolver tracks timeline
-	// references (a later slice -- promote them to Reference with an element_type-keyed
-	// category so the closure includes the timeline), the whole incremental falls back
-	// to a full derive whenever the Job has ANY animation.  This is an O(1) query (the
-	// Animator's declared-animation count; a `timeline` keyframe declares the implicit
-	// "(default)" animation, so it is counted) -- it does NOT scan the document,
-	// preserving the O(closure . log N) cost for non-animated scenes (review: the
-	// earlier O(N) doc-scan made the incremental O(N), failing the ~flat-in-N gate).
-	if( pJob.GetAnimationCount() > 0 ) {
-		diags.push_back( "incremental: the Job has an animation/timeline whose String element references the static graph cannot trace; fall back to a full derive" );
-		return 0;
-	}
+	// Timelines contain raw pointers the reference graph cannot trace.
+	// Only permit animated edits when every affected object keeps its
+	// address and all source motion is prepared before any mutation.
+	const bool animated = pJob.GetAnimationCount() > 0;
+	std::vector<std::function<void()>> sourceCommits;
 
 	// scene_variant is baked whole-document (doc 63): an incremental edit cannot re-run the bake, so a Job with
 	// any declared/active scene variant falls back to a full re-derive (which re-bakes).  O(1) engine query.
@@ -4096,19 +4090,24 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 			diags.push_back( p.node->role + " '" + p.name + "': not present in the derived Job (a rename or stale closure); refusing -- nothing mutated (review P1.7)" );
 			return 0;
 		}
-		// Binding a transform source can fail after AddObject has re-pointed the
-		// object (invalid source, degenerate pose, or unusable cached motion).
-		// Entity-only rollback cannot restore its pose or derived Animator keys.
-		// Refuse the whole batch before mutation; the caller can fully re-derive.
-		// Removing a source remains incremental: clearing an existing object's
-		// tracked binding and derived keys cannot fail.
+		std::function<void()> commit;
 		if( p.node->role == "standard_object" ) {
-			const auto source = p.bag.GetString("transform_source", "none");
-			if( !source.empty() && source != "none" ) {
-				diags.push_back("standard_object '" + p.name + "': transform_source binding requires a full derive; refusing -- nothing mutated");
+			if( auto* job = dynamic_cast<Job*>( &pJob ) ) {
+				if( !job->PrepareTransformSourceEdit( doc, p.index, *p.parser, p.bag, commit ) ) {
+					invalidSource = true;
+					diags.push_back( "standard_object '" + p.name + "': invalid transform_source or authored pose" );
+					return 0;
+				}
+			} else if( p.bag.GetString("transform_source", "none") != "none" ) {
+				diags.push_back( "standard_object '" + p.name + "': host cannot stage transform_source" );
 				return 0;
 			}
 		}
+		if( animated && !commit ) {
+			diags.push_back( "incremental: the Job has an animation/timeline whose String element references the static graph cannot trace; fall back to a full derive" );
+			return 0;
+		}
+		if( commit ) sourceCommits.push_back( std::move(commit) );
 		for( const ParameterDescriptor& pd : p.parser->Describe().parameters ) {
 			// DL-156: preflight the arity of every declared vector/matrix parameter on an
 			// OBJECT chunk before any mutation or Finalize runs.  An object's Finalize calls
@@ -4362,6 +4361,7 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 		pJob.ComposeObjectHierarchy();
 		return 0;
 	}
+	for( auto& commit : sourceCommits ) commit();
 	releaseCaps();   // success: the new entities are live; drop the capture refs on the originals
 
 	// OPTIONAL-SLOT REMOVAL (workstream #3): every entity + object re-point succeeded, so clear

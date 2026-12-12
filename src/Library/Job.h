@@ -64,6 +64,8 @@
 namespace RISE
 {
 	class MultichannelHeterogeneousMedium;
+	class IAsciiChunkParser;
+	class ParseStateBag;
 	namespace Implementation
 	{
 		class FireSequenceManifest;
@@ -477,7 +479,8 @@ namespace RISE
 			std::string	stamp;									//!< the cache generation the keys came from ("" = none)
 		};
 		std::map<std::string, TransformSourceState>	transformSourceStates;	//!< by object name
-		bool DeriveTransformSourceKeys_( const char* object, TransformSourceState& state, std::string& error );
+		bool DeriveTransformSourceKeys_( const char* object, TransformSourceState& state,
+			const Simulation::IReadOnlyCacheSnapshot* held, std::string& error );
 		//! The authored poses a scene-input capture reads the driven objects at.
 		std::map<std::string, Simulation::SceneObjectInputProvider::AuthoredPose> TransformSourceAuthoredPoses_() const;
 		//! The snapshot a transform_source of `simulation` follows now: the live
@@ -2438,6 +2441,10 @@ namespace RISE
 
 		//! Simulation M6: an object follows a body of a transform.v1 output
 		//! (IJob::SetObjectTransformSource).
+		//! Preflight the source and derived timelines of an incremental edit.
+		//! Invoke commit (if set) only after all in-place repoints succeeded.
+		bool PrepareTransformSourceEdit( const Cst::Document& doc, int index, const IAsciiChunkParser& parser, const ParseStateBag& bag,
+			std::function<void()>& commit );
 		bool SetObjectTransformSource( const char* object, const char* source );
 
 		//! Re-derives the keyframes of every transform_source object whose

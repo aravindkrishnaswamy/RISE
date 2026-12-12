@@ -1,7 +1,11 @@
+#include "../src/Library/Simulation/SimulationHost.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/SceneEditor/ConnectionLegality.h"
 #include "../src/Library/Parsers/AsciiCommandParser.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Simulation/SimulationTransform.h"
+#include "../src/Library/Interfaces/IAnimator.h"
+#include "../src/Library/Interfaces/IScene.h"
 #include "../src/Library/Simulation/Rigid/RigidSolver.h"
 #include "../src/Library/Interfaces/IGeometryManager.h"
 #include "../src/Library/Interfaces/IObjectManager.h"
@@ -161,19 +165,83 @@ int main() {
   changed->release();original->release();
  }
  {
-  // The public edit path must fully re-derive valid edits on bound objects
-  // when incremental application refuses to mutate transform-source state.
+		// Rebinding a pose must preserve the live object and unrelated scene state.
   const std::string path=TestSupport::ScratchTestRoot("rise-cst-transform-fallback-")+".RISEscene";
   {std::ofstream out(path);out<<"RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nbody ball sphere 0.1\nbody orb sphere 0.1\n}\nsphere_geometry\n{\nname sphere\nradius 0.1\n}\nstandard_object\n{\nname first\ngeometry sphere\ntransform_source drop.bodies[ball]\n}\n";}
   Job* job=new Job();
   Check(job->LoadAsciiSceneViaCst(path.c_str()),"transform fallback fixture loads retained document");
-  Check(job->ApplyCstParamEdit("first","object","position",0,"3 0 0")==2,"bound-object edit takes successful full-derive fallback");
+		const auto* original = job->GetObjects()->GetItem("first");
+		Check(job->ApplyCstParamEdit("first","object","position",0,"3 0 0")==1 &&
+			job->GetObjects()->GetItem("first") == original, "bound-object edit is incremental");
   const auto* object=job->GetObjects()->GetItem("first");
-  Check(object && object->GetFinalTransformMatrix()._30==3 && job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"full fallback preserves transform binding and applies authored pose");
-  Check(job->ApplyCstParamEdit("first","object","transform_source",0,"drop.bodies[orb]")==2 &&
+  Check(object && object->GetFinalTransformMatrix()._30==3 && job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"incremental edit preserves transform binding and applies authored pose");
+  Check(job->ApplyCstParamEdit("first","object","transform_source",0,"drop.bodies[orb]")==1 && job->GetObjects()->GetItem("first")==original &&
    job->GetCstDocument() && SerializeCst(*job->GetCstDocument()).find("transform_source drop.bodies[orb]")!=std::string::npos &&
-   job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"valid transform-source update succeeds through full-derive fallback");
+   job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"valid transform-source update succeeds incrementally");
   job->release();
  }
+	{
+		using namespace Simulation;
+		const std::filesystem::path root = TestSupport::ScratchRunDir("rise_cst_pose_", "cache");
+		std::string error;
+		CacheDescription description;
+		description.producer = "test.transforms";
+		description.producerVersion = "1";
+		description.count = 2;
+		description.interval = 1;
+		description.outputs = {{"bodies", TransformCodec, {{"position", "m", "f64x3"}}}};
+		const std::size_t budget = 1u << 20;
+		CacheWriter writer;
+		bool ready = MakeCacheKey("test.transforms", "1", RISECBOR64::Value::MapValue({}), {}, description.key, error);
+		description.epoch = DeriveEpoch(description.key, "");
+		ready = ready && writer.Begin(root, description, "", false, budget, error);
+		for (unsigned index = 0; index < 2; ++index) {
+			TransformFrame frame;
+			frame.time = index;
+			frame.bodies.resize(2);
+			frame.bodies[0].name = "ball";
+			frame.bodies[0].position[0] = index;
+			frame.bodies[1].name = "orb";
+			frame.bodies[1].position[0] = 2 * index;
+			Bytes bytes;
+			ready = ready && EncodeTransforms(frame, budget, bytes, error) &&
+				writer.Append(index, "bodies", index, bytes, error);
+		}
+		Check(ready && writer.Seal(error), "two-body transform fixture publishes");
+		const std::string path = TestSupport::ScratchTestRoot("rise-cst-motion-") + ".RISEscene";
+		{
+			std::ofstream out(path);
+			out << "RISE ASCII SCENE 7\nsimulation_cache\n{\nname drop\ncache " << root.string() << "\n}\n"
+				"sphere_geometry\n{\nname sphere\nradius 0.1\n}\n"
+				"standard_object\n{\nname first\ngeometry sphere\nposition 1 0 0\ntransform_source drop.bodies[ball]\n}\n"
+				"rigid_simulation\n{\nname late\nbody ball sphere 0.1\n}\n";
+		}
+		auto* job = new Job();
+		Check(job->LoadAsciiSceneViaCst(path.c_str()), "cached transform fixture loads");
+		const auto* original = job->GetObjects()->GetItem("first");
+		auto follows = [&](double position) {
+			job->GetScene()->GetAnimator()->EvaluateAtTime(1);
+			const auto* object = job->GetObjects()->GetItem("first");
+			return original && object == original && object->GetFinalTransformMatrix()._30 == position;
+		};
+		Check(follows(2), "initial trajectory applies the cached displacement");
+		const int moved = job->ApplyCstParamEdit("first", "object", "position", 0, "4 0 0");
+		Check(moved == 1 && follows(5), "moving an animated object replaces derived keys in place");
+		const int rebound = job->ApplyCstParamEdit("first", "object", "transform_source", 0, "drop.bodies[orb]");
+		Check(rebound == 1 && follows(6), "switching to another body replaces its motion");
+		const int invalid = job->ApplyCstParamEdit("first", "object", "transform_source", 0, "drop.bodies[missing]");
+		Check(invalid == 0 && follows(6), "missing cached body leaves the last accepted motion intact");
+		auto current = std::make_shared<CacheSnapshot>();
+		Check(CacheSnapshot::Open(root, budget, *current, error), "live transform snapshot opens");
+		unsigned reads = 0;
+		job->SetLiveTransformProvider("drop", [&] { ++reads; return current; });
+		const int live = job->ApplyCstParamEdit("first", "object", "position", 0, "5 0 0");
+		Check(live == 1 && reads == 1 && follows(7), "an edit samples one generation of a live source");
+		const auto text = SerializeCst(*job->GetCstDocument());
+		const int forward = job->ApplyCstParamEdit("first", "object", "transform_source", 0, "late.bodies[ball]");
+		Check(forward == 0 && follows(7) && text == SerializeCst(*job->GetCstDocument()),
+			"an edit cannot create a forward reference that would fail on reload");
+		job->release();
+	}
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }

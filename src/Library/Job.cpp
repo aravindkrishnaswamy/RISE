@@ -67,6 +67,7 @@
 #include "Geometry/SimulatedPointsGeometry.h"
 #include "Painters/SimulatedGridScalarPainter.h"
 #include "Animation/Animator.h"
+#include "Parsers/IAsciiChunkParser.h"
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -11677,6 +11678,68 @@ namespace
 	}
 }
 
+// A full derive constructs the object's local pose before composing its
+// parent. Reuse that parser for exactly one geometry-free object. The new
+// keys belong to the stable live object, but remain on a private timeline
+// until every member of the incremental edit has passed preflight.
+bool Job::PrepareTransformSourceEdit( const Cst::Document& doc, int index, const IAsciiChunkParser& parser, const ParseStateBag& bag,
+	std::function<void()>& commit )
+{
+	const std::string name = bag.GetString( "name", "noname" );
+	const std::string source = bag.GetString( "transform_source", "none" );
+	const bool clearing = source.empty() || source == "none";
+	if( clearing && !transformSourceStates.count( name ) ) return true;
+	auto* target = pObjectManager ? pObjectManager->GetItem( name.c_str() ) : nullptr;
+	auto* animator = pScene ? dynamic_cast<Implementation::Animator*>( pScene->GetAnimator() ) : nullptr;
+	if( !target || !animator ) return false;
+	if( clearing ) {
+		commit = [this,name] { SetObjectTransformSource( name.c_str(), "none" ); };
+		return true;
+	}
+
+	const std::string simulation = source.substr( 0, source.find('.') );
+	const auto spec = simulationsMap.find( simulation );
+	if( spec == simulationsMap.end() ) return false;
+	// A full derive sees only earlier declarations. The live map also
+	// contains later ones, which would break a save and reload.
+	const auto producer = Cst::DocFindByName( doc, spec->second.keyword + "/" + simulation );
+	const int declared = Cst::DocIndexOfNodeId( doc, producer, nullptr );
+	if( declared < 0 || declared >= index ) return false;
+
+	struct PoseJob final : Job
+	{
+		std::shared_ptr<Implementation::ElementTimeline> keys;
+		bool AddKeyframe( const char*, const char*, const char* param, const char* value,
+			const double time, const char*, const char* ) override
+		{
+			return keys->InsertKeyframe( String(), param, value, time, nullptr );
+		}
+	} staging;
+	staging.keys = std::make_shared<Implementation::ElementTimeline>( target );
+	staging.simulationsMap.insert( *spec );
+	const auto live = liveTransformProviders.find( simulation );
+	if( live != liveTransformProviders.end() ) staging.liveTransformProviders.insert( *live );
+
+	ParseStateBag pose( &parser.Describe() );
+	for( const char* key : {"name", "position", "scale", "orientation", "quaternion",
+			"matrix", "mirror", "transform_source"} ) {
+		const auto input = bag.Singles().find( key );
+		if( input != bag.Singles().end() ) pose.SetSingle( key, input->second );
+	}
+	if( !parser.Finalize( pose, staging ) || pose.HadHardError() ) return false;
+	const auto state = staging.transformSourceStates.find( name );
+	if( state == staging.transformSourceStates.end() ) return false;
+	commit = [this,name,target,animator,keys=staging.keys,binding=std::move(state->second)]() mutable {
+		// Reuse the exact keys derived from the validated cache generation.
+		// No second read, even when a live producer publishes during the edit.
+		if( transformSourceStates.count( name ) || !keys->IsEmpty() )
+			animator->ReplaceTransformKeys( target, *keys );
+		transformSourceObjects.insert( name );
+		transformSourceStates[name] = std::move( binding );
+	};
+	return true;
+}
+
 // Simulation M6: `transform_source <simulation>.<output>[<body>]`.  The body's
 // motion becomes ordinary keyframes on the object's `position` and
 // `orientation` (the default animation), so scrubbing, playback, the viewport
@@ -11692,6 +11755,9 @@ namespace
 // keys (RefreshTransformSources), through the same code, replacing the old ones.
 bool Job::SetObjectTransformSource( const char* object, const char* source )
 {
+	// Incremental derivation has already staged this binding and commits
+	// it with the other pending objects, after leaving repoint mode.
+	if( m_bIncrementalRepoint ) return true;
 	const auto fail = []( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::SetObjectTransformSource:: %s", message.c_str() );
 		SetFinalizeDiagIfEmpty( message );
@@ -11750,10 +11816,10 @@ bool Job::SetObjectTransformSource( const char* object, const char* source )
 		state.authoredOrientation = ov;
 	}
 	std::string snapshotError;
-	state.stamp = TransformSourceStamp( TransformSourceSnapshot_( state.simulation, spec->second.cacheDir, snapshotError ).get(),
-		state.output, liveTransformProviders.count( state.simulation ) != 0 );
+	const auto held = TransformSourceSnapshot_( state.simulation, spec->second.cacheDir, snapshotError );
+	state.stamp = TransformSourceStamp( held.get(), state.output, liveTransformProviders.count( state.simulation ) != 0 );
 	std::string error;
-	if( !DeriveTransformSourceKeys_( object, state, error ) ) return fail( error );
+	if( !DeriveTransformSourceKeys_( object, state, held.get(), error ) ) return fail( error );
 	transformSourceObjects.insert( object );
 	transformSourceStates[object] = state;
 	return true;
@@ -11807,8 +11873,8 @@ bool Job::RefreshTransformSources( bool& changed, std::string& error )
 		IKeyframable* pObj = pObjectManager ? pObjectManager->GetItem( object.c_str() ) : 0;
 		if( spec == simulationsMap.end() || !pObj ) continue;
 		std::string snapshotError;
-		const std::string stamp = TransformSourceStamp( TransformSourceSnapshot_( state.simulation, spec->second.cacheDir, snapshotError ).get(),
-			state.output, liveTransformProviders.count( state.simulation ) != 0 );
+		const auto held = TransformSourceSnapshot_( state.simulation, spec->second.cacheDir, snapshotError );
+		const auto stamp = TransformSourceStamp( held.get(), state.output, liveTransformProviders.count( state.simulation ) != 0 );
 		if( stamp == state.stamp ) continue;
 		// Replace the keys: drop the old ones, put the body back at its authored
 		// pose (where it stays when the cache is gone), derive again from the cache.
@@ -11824,7 +11890,7 @@ bool Job::RefreshTransformSources( bool& changed, std::string& error )
 		state.stamp = stamp;
 		changed = true;
 		std::string why;
-		if( !DeriveTransformSourceKeys_( object.c_str(), state, why ) ) error += ( error.empty() ? "" : "; " ) + why;
+		if( !DeriveTransformSourceKeys_( object.c_str(), state, held.get(), why ) ) error += ( error.empty() ? "" : "; " ) + why;
 	}
 	return error.empty();
 }
@@ -11832,7 +11898,8 @@ bool Job::RefreshTransformSources( bool& changed, std::string& error )
 // Derives the object's keyframes from the cache `state` names.  No cache yet
 // leaves the object where it is, with a warning, and succeeds; a cache that
 // lacks the body fails with `error`.
-bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& state, std::string& error )
+bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& state,
+	const Simulation::IReadOnlyCacheSnapshot* held, std::string& error )
 {
 	error.clear();
 	const auto failWith = [&]( const std::string& message ) { error = message; return false; };
@@ -11842,8 +11909,6 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 	const auto spec = simulationsMap.find( simulation );
 	if( spec == simulationsMap.end() ) return failWith( std::string( "standard_object `" ) + object + "`: simulation `" + simulation + "` is gone" );
 	std::string cacheError;
-	const std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot> held =
-		TransformSourceSnapshot_( simulation, spec->second.cacheDir, cacheError );
 	if( !held ) {
 		GlobalLog()->PrintEx( eLog_Warning, "Job::SetObjectTransformSource:: `%s`: simulation `%s` has no cache yet (%s); "
 			"the object stays at its authored pose until it is baked (rise-sim bake <scene> %s)", object, simulation.c_str(),
@@ -18779,7 +18844,11 @@ int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId
 
 	// Fast path: incremental re-derive of just the closure.
 	std::vector<std::string> idiags;
-	const int applied = RISE::Cst::DeriveToJobIncremental( d1, *this, closure, &idiags );
+	bool invalidSource = false;
+	const int applied = RISE::Cst::DeriveToJobIncremental( d1, *this, closure, &idiags, invalidSource );
+	// A bad source (including a live cache with no such body) is a hard
+	// refusal. A full derive would drop live providers and read stale disk state.
+	if( invalidSource ) return 0;
 	if( applied == (int)closure.size() && idiags.empty() ) {
 		pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit
 		BumpCstHeadRevision();   // Facet 5 slice 1a: the retained Document content changed -> bump revision (uuid unchanged)

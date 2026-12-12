@@ -184,6 +184,26 @@ bool Animator::RemoveKeyframes( IKeyframable* element, const String& param, cons
 	return removed;
 }
 
+// Nothing is parsed or evaluated at commit. The staged keys already target
+// element. Replace only its two derived tracks, leaving unrelated parameters
+// and all named animations untouched.
+void Animator::ReplaceTransformKeys( IKeyframable* element, ElementTimeline& prepared )
+{
+	RemoveKeyframes( element, "position", String() );
+	RemoveKeyframes( element, "orientation", String() );
+	if( prepared.IsEmpty() ) return;
+
+	const String animation( DEFAULT_ANIM_NAME );
+	EnsureAnimation( animation );
+	auto& timeline = elements[element];
+	if( !timeline ) {
+		timeline = new ElementTimeline( element );
+		GlobalLog()->PrintNew( timeline, __FILE__, __LINE__, "element timeline" );
+		element->addref();
+	}
+	timeline->AdoptPreparedKeys( prepared, animation );
+}
+
 void Animator::EvaluateAtTime( const Scalar time )
 {
 	// EvaluateAtTime is called once per temporal sample during motion blur,
