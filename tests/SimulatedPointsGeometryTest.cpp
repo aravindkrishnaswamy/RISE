@@ -1181,6 +1181,48 @@ void TestWorldEmitter( const fs::path& scratch, const std::string& common, const
 	dark->release();
 }
 
+void TestAdjacentHotColdPoles( const fs::path& scratch )
+{
+	// Both facing poles are exposed. The gap is smaller than the roundoff
+	// allowance at this x coordinate, but exactly representable along y.
+	const double r = std::ldexp(1.,-10), gap = std::ldexp(1.,-32);
+	const Point3 hot(32768,r,0), cold(32768,r+gap,0);
+	Fixture fx;
+	fx.n = 2;
+	fx.count = 1;
+	fx.velocities = false;
+	SimulatedPointsGeometry::Options options;
+	options.allowAreaLight = true;
+	options.areaLightMinTemperatureK = 500;
+	options.source.colorAttribute = "temperature";
+	for( const unsigned hotIndex : {0u,1u} ) {
+		auto frame = fx.Frame(0);
+		frame.positions = {Bits(32768),Bits(0),Bits(0), Bits(32768),Bits(0),Bits(0)};
+		frame.positions[3*(1-hotIndex)+1] = Bits(2*r+gap);
+		frame.radii = {Bits(r),Bits(r)};
+		frame.attributes[0].values = {Bits(300),Bits(300)};
+		frame.attributes[0].values[hotIndex] = Bits(1800);
+		const auto root = scratch / ("adjacent-poles-" + std::to_string(hotIndex));
+		Check( WriteCache(root,fx,122+hotIndex,1,"preview",{{0,frame}}), "adjacent poles cache" );
+		std::string error;
+		auto* cloud = Bind(root,options,error);
+		Check( cloud != nullptr, "adjacent poles bind", error );
+		if( !cloud ) continue;
+		SimulatedPointsGeometry::AreaLightSample pole;
+		pole.valid = true;
+		pole.primitive = 1-hotIndex;
+		pole.point = cold;
+		const bool exposed = !cloud->AreaLightPointBuried(pole);
+		const bool supportsHot = cloud->AreaLightSupportsPoint(hot);
+		const bool supportsCold = cloud->AreaLightSupportsPoint(cold);
+		std::printf("  adjacent poles hot index %u, hot/cold support %d/%d, cold exposed %d\n",
+			hotIndex,int(supportsHot),int(supportsCold),int(exposed));
+		Check( supportsHot && cloud->GetArea()==FOUR_PI*r*r, "only the hot sphere contributes proposal area" );
+		Check( exposed && !supportsCold, "adjacent exposed cold pole has zero conditional support" );
+		cloud->release();
+	}
+}
+
 void TestTinyHotEmitter( const fs::path& scratch )
 {
 	// Appending the small sphere to the large one rounds away its
@@ -1387,6 +1429,7 @@ void TestV2EmberRender(const fs::path& scratch) {
   safe_release(job);
  }
  TestWorldEmitter( scratch, common, spheres );
+ TestAdjacentHotColdPoles( scratch );
  TestTinyHotEmitter( scratch );
  TestPhotonProposal( scratch );
  struct Mode { const char* name; const char* settings; };
