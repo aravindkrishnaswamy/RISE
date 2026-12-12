@@ -860,7 +860,7 @@ namespace
 		// Apply this before suppression, including stochastic SMS paths
 		// that have no replay record and the HWSS-to-NM handoff.
 		return !pLS || !pLS->IsLuminaryInLightTable( ri.pObject ) ||
-			!LightSampler::AreaLightSupportsPoint( *ri.pObject, ri.geometric.ptIntersection, ri.geometric.ray.Dir() );
+			!Implementation::LightSampler::AreaLightSupportsPoint( *ri.pObject, ri.geometric.ptIntersection, ri.geometric.ray.Dir() );
 	}
 
 	//! DL-295 (docs/DEBT_LEDGER.md section 9):
