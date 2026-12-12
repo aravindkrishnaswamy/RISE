@@ -202,7 +202,6 @@ constexpr char legacyName[] = "legacy";
 constexpr char restoreName[] = ".rise-sim.restore.checkpoint";
 constexpr char checkpointMagic[] = "RISEFSA1";
 constexpr char checkpointFormat[] = "rise.fire.methane.solver-checkpoint.v1";
-const std::size_t frameBudget = SimulationGridCodecBudget();
 constexpr double capstoneCadenceS = 0.0625;
 
 // Setting text of an option value ("" = leave the setting unset).
@@ -1112,6 +1111,7 @@ bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const Fire
 	const double time=step.simulationTimeS;
 	if (!std::isfinite(time)) return Fail(error,frame+"the frame time is not finite");
 	GridFrame grid;
+	const std::size_t frameBudget = SimulationGridCodecBudget();
 	Bytes payload,receipt;
 	if (!FireRun::BuildProductionTemporalGridFrame(*step.values,template_.Channels(),grid,error) ||
 		!EncodeGrid(grid,frameBudget,payload,error))

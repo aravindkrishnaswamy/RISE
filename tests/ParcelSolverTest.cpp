@@ -2,6 +2,7 @@
 #include "../src/Library/Simulation/Parcels/ParcelSolver.h"
 #include "../src/Library/Simulation/Parcels/ParcelParameterSchema.h"
 #include "../src/Library/Simulation/SimulationPoints.h"
+#include "../src/Library/Simulation/Fire/FireRunHostMemory.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Parcels/ParcelPorts.h"
 #include "../src/Library/Simulation/BuiltinSolvers.h"
@@ -437,6 +438,15 @@ int main(){
  Check(points.Count()==3 && points.ids==std::vector<std::uint64_t>{0,256,512},"sorted deterministic parcel IDs");
  Check(points.radii.size()==3 && std::fabs(F32(points.radii[0])-2e-4)<1e-11,"liquid radius is cbrt(multiplicity) times physical radius");
  Bytes checkpoint;Check(s->Checkpoint(checkpoint,error),"checkpoint after initial publication");
+	{
+		SolverDescription description;
+		auto constrained = New(Params(), description, error);
+		auto& physical = FireRunHostMemory::Overrides().physicalBytes;
+		const auto original = physical.exchange(128);
+		const bool refused = constrained && !constrained->Restore(checkpoint, error);
+		physical.store(original);
+		Check(refused && constrained->Restore(checkpoint, error), "parcel checkpoint respects the current host codec budget");
+	}
  MemoryCheckpointSink stream;Check(s->CheckpointTo(stream,error),"streamed checkpoint writes");
  SolverDescription rd;auto restored=New(Params(),rd,error);MemoryCheckpointSource source(stream.bytes);
  Check(restored && restored->RestoreFrom(source,error) && source.Remaining()==0,"streamed checkpoint restores exactly");

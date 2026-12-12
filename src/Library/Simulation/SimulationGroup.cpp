@@ -36,7 +36,6 @@ const char* const kGroupManifestName = "rise-sim.group.cbor";
 namespace {
 using V = RISECBOR64::Value;
 namespace fs = std::filesystem;
-const std::size_t CodecBudget = SimulationGridCodecBudget();
 constexpr const char* StateFormat = "rise.simulation.group.state.v1";
 constexpr const char* StateFormatV2 = "rise.simulation.group.state.v2";
 constexpr double SimQuantum = 0x1p-22;
@@ -97,11 +96,11 @@ bool PayloadVector(const std::string& codec, const Bytes& bytes, const StaticPay
 	auto put = [&](double x, int g) { v.push_back(x); group.push_back(g); };
 	if (codec == "field.v1") {
 		FieldFrame f;
-		if (!DecodeField(bytes, CodecBudget, f, error)) return false;
+		if (!DecodeField(bytes, SimulationGridCodecBudget(), f, error)) return false;
 		for (std::size_t c = 0; c < f.channels.size(); ++c) for (auto w : f.channels[c].values) put(FromF32(w), static_cast<int>(c));
 	} else if (codec == TransformCodec) {
 		TransformFrame f;
-		if (!DecodeTransforms(bytes, CodecBudget, f, error)) return false;
+		if (!DecodeTransforms(bytes, SimulationGridCodecBudget(), f, error)) return false;
 		for (const auto& b : f.bodies) {
 			for (double x : b.position) put(x, 0);
 			for (double x : b.orientation) put(x, 1);
@@ -110,12 +109,12 @@ bool PayloadVector(const std::string& codec, const Bytes& bytes, const StaticPay
 		}
 	} else if (codec == "mesh.v1" || codec == "mesh.v2") {
 		MeshFrame m;
-		if (!DecodeMesh(bytes, CodecBudget, resolve, m, error)) return false;
+		if (!DecodeMesh(bytes, SimulationGridCodecBudget(), resolve, m, error)) return false;
 		for (auto w : m.positions) put(FromF32(w), 0);
 		for (auto w : m.velocities) put(FromF32(w), 1);
 	} else if (codec == "grid.v1") {
 		GridFrame g;
-		if (!DecodeGrid(bytes, CodecBudget, g, error)) return false;
+		if (!DecodeGrid(bytes, SimulationGridCodecBudget(), g, error)) return false;
 		for (std::size_t c = 0; c < g.channels.size(); ++c) {
 			for (auto w : g.channels[c].background) put(FromF32(w), static_cast<int>(c));
 			for (const auto& b : g.channels[c].blocks) for (auto w : b.values) put(FromF32(w), static_cast<int>(c));
@@ -134,12 +133,12 @@ bool ReplaceVector(const std::string& codec, const Bytes& bytes, const std::vect
 	auto next = [&]() { const double x = k < v.size() ? v[k++] : 0.0; return x == 0 ? 0.0 : x; };
 	if (codec == "field.v1") {
 		FieldFrame f;
-		if (!DecodeField(bytes, CodecBudget, f, error)) return false;
+		if (!DecodeField(bytes, SimulationGridCodecBudget(), f, error)) return false;
 		for (auto& c : f.channels) for (auto& w : c.values) w = F32(next());
-		if (!EncodeField(f, CodecBudget, *result, error)) return false;
+		if (!EncodeField(f, SimulationGridCodecBudget(), *result, error)) return false;
 	} else if (codec == TransformCodec) {
 		TransformFrame f;
-		if (!DecodeTransforms(bytes, CodecBudget, f, error)) return false;
+		if (!DecodeTransforms(bytes, SimulationGridCodecBudget(), f, error)) return false;
 		for (auto& b : f.bodies) {
 			for (double& x : b.position) x = next();
 			for (double& x : b.orientation) x = next();
@@ -147,28 +146,28 @@ bool ReplaceVector(const std::string& codec, const Bytes& bytes, const std::vect
 			for (double& x : b.angularVelocity) x = next();
 			if (!CanonicalQuaternion(b.orientation)) return Fail(error, "relaxed orientation degenerate");
 		}
-		if (!EncodeTransforms(f, CodecBudget, *result, error)) return false;
+		if (!EncodeTransforms(f, SimulationGridCodecBudget(), *result, error)) return false;
 	} else if (codec == "mesh.v1" || codec == "mesh.v2") {
 		MeshTopology top;
 		if (!PeekMeshTopology(bytes, top, error) || !top.reference.empty()) return Fail(error, "only self-contained meshes are relaxed");
 		MeshFrame m;
-		if (!DecodeMesh(bytes, CodecBudget, m, error)) return false;
+		if (!DecodeMesh(bytes, SimulationGridCodecBudget(), m, error)) return false;
 		for (auto& w : m.positions) w = F32(next());
 		for (auto& w : m.velocities) w = F32(next());
-		if (codec == "mesh.v1") { if (!EncodeMesh(m, CodecBudget, *result, error)) return false; }
+		if (codec == "mesh.v1") { if (!EncodeMesh(m, SimulationGridCodecBudget(), *result, error)) return false; }
 		else {
 			Bytes fixed;
 			std::string digest;
-			if (!EncodeMeshV2(m, MeshStaticLayout(), CodecBudget, *result, fixed, digest, error)) return false;
+			if (!EncodeMeshV2(m, MeshStaticLayout(), SimulationGridCodecBudget(), *result, fixed, digest, error)) return false;
 		}
 	} else if (codec == "grid.v1") {
 		GridFrame g;
-		if (!DecodeGrid(bytes, CodecBudget, g, error)) return false;
+		if (!DecodeGrid(bytes, SimulationGridCodecBudget(), g, error)) return false;
 		for (auto& c : g.channels) {
 			for (auto& w : c.background) w = F32(next());
 			for (auto& b : c.blocks) for (auto& w : b.values) w = F32(next());
 		}
-		if (!EncodeGrid(g, CodecBudget, *result, error)) return false;
+		if (!EncodeGrid(g, SimulationGridCodecBudget(), *result, error)) return false;
 	} else return Fail(error, "no numeric view of codec " + codec);
 	if (k != v.size()) return Fail(error, "numeric payload layout changed during relaxation");
 	out = std::move(result);
@@ -185,7 +184,7 @@ bool RemapGridNumbers(const Bytes& oldBytes,const std::vector<double>& old,const
  std::vector<double>& result,std::string& error)
 {
  GridFrame src,dst;
- if(!DecodeGrid(oldBytes,CodecBudget,src,error)||!DecodeGrid(targetBytes,CodecBudget,dst,error))return false;
+ if(!DecodeGrid(oldBytes,SimulationGridCodecBudget(),src,error)||!DecodeGrid(targetBytes,SimulationGridCodecBudget(),dst,error))return false;
  if(src.channels.size()!=dst.channels.size())return Fail(error,"dose channel count changed");
  std::size_t at=0;result.clear();
  for(std::size_t c=0;c<src.channels.size();++c) {
@@ -211,7 +210,7 @@ bool RemapGridNumbers(const Bytes& oldBytes,const std::vector<double>& old,const
 bool PruneDose(GridDose& dose,std::string& error)
 {
  if(!dose.layout)return true;
- GridFrame grid;if(!DecodeGrid(*dose.layout,CodecBudget,grid,error))return false;
+ GridFrame grid;if(!DecodeGrid(*dose.layout,SimulationGridCodecBudget(),grid,error))return false;
  std::vector<double> compact;std::size_t at=0;bool any=false;
  for(auto& c:grid.channels) {
   std::array<double,3> background{};
@@ -227,7 +226,7 @@ bool PruneDose(GridDose& dose,std::string& error)
   c.blocks=std::move(kept);
  }
  if(!any){dose={};return true;}
- auto bytes=std::make_shared<Bytes>();if(!EncodeGrid(grid,CodecBudget,*bytes,error))return false;
+ auto bytes=std::make_shared<Bytes>();if(!EncodeGrid(grid,SimulationGridCodecBudget(),*bytes,error))return false;
  dose.layout=bytes;dose.values=std::move(compact);return true;
 }
 
@@ -237,7 +236,7 @@ bool TransferSupport(const std::shared_ptr<const Bytes>& input,const std::vector
  output=input;if(transfers.empty())return true;
  std::shared_ptr<const Bytes> canonical,other;
  if(!CanonicalizeSparseGridPair(*input,*input,canonical,other,error))return false;
- GridFrame support;if(!DecodeGrid(*canonical,CodecBudget,support,error))return false;
+ GridFrame support;if(!DecodeGrid(*canonical,SimulationGridCodecBudget(),support,error))return false;
  const auto base=support;
  for(const auto& transfer:transfers) {
   const auto src=std::find_if(base.channels.begin(),base.channels.end(),[&](const GridChannel& c){return c.name==transfer.sourceChannel;});
@@ -258,14 +257,14 @@ bool TransferSupport(const std::shared_ptr<const Bytes>& input,const std::vector
   }
   dst->blocks.clear();for(auto& b:blocks)dst->blocks.push_back(std::move(b.second));
  }
- Bytes bytes;if(!EncodeGrid(support,CodecBudget,bytes,error))return false;
+ Bytes bytes;if(!EncodeGrid(support,SimulationGridCodecBudget(),bytes,error))return false;
  return CanonicalizeSparseGridPair(*canonical,bytes,output,other,error);
 }
 bool ApplyDoseTransfers(const Bytes& bytes,const std::vector<DoseTransfer>& transfers,const std::vector<double>& before,
  std::vector<double>& after,double dt,std::string& error)
 {
  if(transfers.empty())return true;
- GridFrame grid;if(!DecodeGrid(bytes,CodecBudget,grid,error))return false;
+ GridFrame grid;if(!DecodeGrid(bytes,SimulationGridCodecBudget(),grid,error))return false;
  struct Layout {const GridChannel* channel=nullptr;std::size_t background=0;std::map<std::array<std::int32_t,3>,std::size_t> blocks;};
  std::map<std::string,Layout> layout;std::size_t offset=0;
  for(const auto& c:grid.channels) {
@@ -584,7 +583,7 @@ bool SimulationGroup::AddCachedMember(const std::string& name, std::shared_ptr<c
 	m->cached = true;
 	m->foreign = foreign;
 	m->snapshot = snapshot;
-	m->feed = std::make_unique<CachedPortFeed>(snapshot, CodecBudget);
+	m->feed = std::make_unique<CachedPortFeed>(snapshot, SimulationGridCodecBudget());
 	for (const auto& o : snapshot->Description().outputs) m->feed->Bind(o.name, o.name);
 	members_.push_back(std::move(m));
 	return true;
@@ -1166,7 +1165,7 @@ bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>&
  // Canonicalization is unconditional, including uniform inactive bricks.
  if(!CanonicalizeSparseGridPair(*raw,l.carryDose.layout?*l.carryDose.layout:*raw,layout,oldLayout,error))return false;
  std::vector<double> numbers,carry;std::vector<int> groups;
- GridFrame schema;if(!DecodeGrid(*layout,CodecBudget,schema,error))return false;
+ GridFrame schema;if(!DecodeGrid(*layout,SimulationGridCodecBudget(),schema,error))return false;
  if(schema.channels.size()!=l.accept.channels.size())return Fail(error,"dose payload channel count differs from its declaration");
  for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l.accept.channels[c].name||schema.channels[c].units!=l.accept.channels[c].units||schema.channels[c].components!=l.accept.channels[c].components)return Fail(error,"dose payload channel differs from its declaration");
  if(!PayloadVector("grid.v1",*layout,{},numbers,groups,error))return false;
@@ -1201,7 +1200,7 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
   std::shared_ptr<const Bytes> raw;const bool ok=ServeRawAdapted(*l,raw,error,true);
   if(!ok)return false;
   if(!raw){next.push_back(l->carryDose);continue;}
-  GridFrame schema;if(!DecodeGrid(*raw,CodecBudget,schema,error))return false;
+  GridFrame schema;if(!DecodeGrid(*raw,SimulationGridCodecBudget(),schema,error))return false;
   if(schema.channels.size()!=l->accept.channels.size())return Fail(error,"dose offer channel count mismatch");
   for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l->accept.channels[c].name||schema.channels[c].units!=l->accept.channels[c].units||schema.channels[c].components!=l->accept.channels[c].components)return Fail(error,"dose offer channel schema mismatch");
   const bool stale=!members_[l->from]->cached && l->rawOfferTime<=stepStart_;
@@ -1461,7 +1460,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 			std::map<int, std::pair<double,double>> sums;   // group -> (num, den)
 			auto& last = lastR[p.link];
    if(p.link->accept.codec=="grid.v1") {
-    GridFrame grid;if(!DecodeGrid(*p.canonicalServed,CodecBudget,grid,error))return false;
+    GridFrame grid;if(!DecodeGrid(*p.canonicalServed,SimulationGridCodecBudget(),grid,error))return false;
     V::Values channels;
     for(const auto& c:grid.channels) {V::Values blocks;for(const auto& b:c.blocks)blocks.push_back(V::ArrayValue({V::Signed(b.origin[0]),V::Signed(b.origin[1]),V::Signed(b.origin[2]),V::Unsigned(b.dimensions[0]),V::Unsigned(b.dimensions[1]),V::Unsigned(b.dimensions[2])}));channels.push_back(V::ArrayValue({V::String(c.name),V::ArrayValue(blocks)}));}
     const std::string layout=Hash(V::ArrayValue(channels));
@@ -1628,12 +1627,12 @@ bool SimulationGroup::RestoreCarryDose(const V* value,std::string& error)
   if(index==links_.size() || !links_[index]->hasConservedDose || !seen.insert(index).second)return Fail(error,"unknown or duplicate dose connection");
   auto& d=pending[index];d.layout=std::make_shared<const Bytes>(a[1].GetBytes());
   std::vector<double> numeric;std::vector<int> groups;
-  GridFrame schema;if(!DecodeGrid(*d.layout,CodecBudget,schema,error))return false;
+  GridFrame schema;if(!DecodeGrid(*d.layout,SimulationGridCodecBudget(),schema,error))return false;
   const auto& channels=links_[index]->accept.channels;
   if(schema.channels.size()!=channels.size())return Fail(error,"dose checkpoint channel count mismatch");
   for(std::size_t c=0;c<channels.size();++c)if(schema.channels[c].name!=channels[c].name||schema.channels[c].units!=channels[c].units||schema.channels[c].components!=channels[c].components)return Fail(error,"dose checkpoint channel schema mismatch");
   if(!PayloadVector("grid.v1",*d.layout,{},numeric,groups,error))return false;
-  const auto& bits=a[2].GetBytes();if(numeric.size()>CodecBudget/8 || bits.size()!=numeric.size()*8)return Fail(error,"invalid dose vector size");
+  const auto& bits=a[2].GetBytes();if(numeric.size()>SimulationGridCodecBudget()/8 || bits.size()!=numeric.size()*8)return Fail(error,"invalid dose vector size");
   d.values.resize(numeric.size());
   for(std::size_t i=0;i<d.values.size();++i) {
    std::uint64_t w=0;for(unsigned b=0;b<8;++b)w|=std::uint64_t(bits[8*i+b])<<(8*b);

@@ -88,10 +88,8 @@ namespace FireRunHostMemory
 #endif
         return sample;
     }
-    //! M8b: physical memory of the host in bytes; zero when unknown.
-    inline std::uint64_t PhysicalBytes()
+    inline std::uint64_t QueryPhysicalBytes()
     {
-        if(const std::uint64_t fixed=Overrides().physicalBytes.load())return fixed;
 #if defined(__APPLE__)
         std::uint64_t physical=0u;std::size_t size=sizeof(physical);
         if(sysctlbyname("hw.memsize",&physical,&size,nullptr,0)!=0||size!=sizeof(physical))return 0u;
@@ -105,6 +103,14 @@ namespace FireRunHostMemory
 #else
         return 0u;
 #endif
+    }
+    //! Read the effective host capacity on each admission. Cache only the
+    //! OS hardware query, lazily, outside startup and the per-brick hot path.
+    inline std::uint64_t PhysicalBytes()
+    {
+        if(const auto fixed=Overrides().physicalBytes.load())return fixed;
+        static const std::uint64_t installed=QueryPhysicalBytes();
+        return installed;
     }
     struct Policy {
         std::uint64_t ceiling=0u,reserve=0u;

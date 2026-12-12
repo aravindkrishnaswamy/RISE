@@ -5,6 +5,7 @@
 #include "ParcelPorts.h"
 #include "../SimulationPoints.h"
 #include "../SimulationGrid.h"
+#include "../SimulationPortAdapters.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -18,7 +19,6 @@ namespace {
 using namespace Parcels;
 using V=RISECBOR64::Value;
 constexpr double Pi=3.1415926535897932384626433832795;
-constexpr std::size_t Budget=std::size_t(1)<<30;
 constexpr const char* StateFormat="dispersed.parcels.state.v2";
 bool Fail(std::string& error,const std::string& text){error=text;return false;}
 bool Number(const V& v,double& out) {
@@ -149,7 +149,7 @@ bool ParcelSolver::Configure(const V& parameters,const ISceneInputs& inputs,Solv
   if(!inputs.Identity(candidate.emitterName,hash,error) || !inputs.Sample(candidate.emitterName,0,bytes,codec,error))return false;
   if(!bytes || (codec!="mesh.v1" && codec!="mesh.v2"))return Fail(error,"parcel emitter requires a mesh input");
   auto resolver=[&inputs](const std::string& digest,std::size_t budget,std::shared_ptr<const Bytes>& payload,std::string& detail){return inputs.ResolveStatic(digest,budget,payload,detail);};
-  if(!DecodeMesh(*bytes,Budget,resolver,candidate.emitterMesh,error))return false;
+  if(!DecodeMesh(*bytes,SimulationGridCodecBudget(),resolver,candidate.emitterMesh,error))return false;
   const auto& mesh=candidate.emitterMesh;
   if(mesh.positionUnits!="m" || (!mesh.velocities.empty() && mesh.velocityUnits!="m/s"))return Fail(error,"parcel emitter mesh must use metres and metres per second");
   double total=0;
@@ -239,7 +239,7 @@ bool ParcelSolver::BuildSources(Bytes& bytes,double duration,const std::vector<C
   }
   frame.channels.push_back(std::move(ch));
  }
- return EncodeGrid(frame,Budget,bytes,error);
+ return EncodeGrid(frame,SimulationGridCodecBudget(),bytes,error);
 }
 
 bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error) {
@@ -250,7 +250,7 @@ bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error
   if(status==PortStatus::Failed)return false;
   if(status==PortStatus::Ready) {
    if(!bytes)return Fail(error,"medium_state offered a null payload");
-   GridFrame frame;if(!DecodeGrid(*bytes,Budget,frame,error))return false;
+   GridFrame frame;if(!DecodeGrid(*bytes,SimulationGridCodecBudget(),frame,error))return false;
    const auto schema=MediumStatePort();if(frame.channels.size()!=schema.channels.size())return Fail(error,"medium_state must contain the nine canonical channels");
    const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
    for(std::size_t k=0;k<frame.channels.size();++k) {
@@ -301,7 +301,7 @@ bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& e
  }
  if(!frame.velocities.empty())frame.velocityUnits="m/s";
  frame.attributes={std::move(mass),std::move(multiplicity),std::move(temperature)};
- auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,Budget,*points,error))return false;
+ auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,SimulationGridCodecBudget(),*points,error))return false;
  Bytes sources;
  if(!BuildSources(sources,s_.next?s_.time-c_.OutputTime(s_.next-1):0,s_.outputLedger,error))return false;
  auto grid=std::make_shared<Bytes>(std::move(sources));
@@ -429,7 +429,7 @@ bool ParcelSolver::Checkpoint(Bytes& state,std::string& error) {
 }
 bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  started_=false;if(!configured_)return Fail(error,"configure parcels before Restore");
- V value;if(!CanDecodeCanonicalRecord(bytes,Budget) || !RISECBOR64::DecodeCanonical(bytes,value,&error) || value.GetType()!=V::Map || value.GetMap().size()!=17)return Fail(error,"invalid parcel checkpoint");
+ V value;if(!CanDecodeCanonicalRecord(bytes,SimulationGridCodecBudget()) || !RISECBOR64::DecodeCanonical(bytes,value,&error) || value.GetType()!=V::Map || value.GetMap().size()!=17)return Fail(error,"invalid parcel checkpoint");
  auto field=[&](const char* name,V::Type type)->const V*{const V* v=value.Find(name);return v && v->GetType()==type?v:nullptr;};
  const auto* format=field("format",V::Text);const auto* key=field("configuration",V::Text);
  if(!format || format->GetText()!=StateFormat || !key || key->GetText()!=c_.key)return Fail(error,"parcel checkpoint configuration differs");
@@ -451,7 +451,7 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
  candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
  GridFrame grid;const auto sourceSchema=ContinuumSourcesPort();
- if(!DecodeGrid(sources->GetBytes(),Budget,grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");
+ if(!DecodeGrid(sources->GetBytes(),SimulationGridCodecBudget(),grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");
  const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
  for(std::size_t i=0;i<grid.channels.size();++i) {
   const auto& ch=grid.channels[i];const auto& expected=sourceSchema.channels[i];
