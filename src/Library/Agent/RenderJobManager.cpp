@@ -22,6 +22,7 @@
 #include "../Parsers/ChunkParserRegistry.h"
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IRasterizer.h"
+#include "../Interfaces/IScenePriv.h"
 #include "../Interfaces/ILogPriv.h"
 #include "../Interfaces/IProgressCallback.h"
 #include "../Utilities/MediaPathLocator.h"
@@ -34,6 +35,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -759,7 +761,20 @@ namespace RISE
 			rast->AddRasterizerOutput( sink );
 			WorkerProgress_ progress( status );
 			pJob->SetProgress( &progress );
-			const bool ok = pJob->Rasterize();
+			// Doc 94 Q4: a window's job renders the moment its playhead showed, as the window's own production
+			// render does: keyframes posed there (the animator), photon maps regenerated there, and simulated
+			// geometry and time-varying media installed there (the prepared path's nominal time).
+			bool ok = false;
+			const JsonValue* sceneTime = job.find( "sceneTime" );
+			if( sceneTime && sceneTime->isNumber() && std::isfinite( sceneTime->asNumber() ) ) {
+				const double t = sceneTime->asNumber();
+				if( const IScene* scene = pJob->GetScene() ) {
+					scene->SetSceneTimeForPreview( t );
+					scene->SetSceneTime( t );
+				}
+				ok = pJob->RasterizeAtSceneTime( t );
+			}
+			else ok = pJob->Rasterize();
 			pJob->SetProgress( nullptr );
 			if( !ok ) {
 				status.Write( "failed", 0, "the render failed (see the job log)" );
@@ -1217,6 +1232,8 @@ namespace RISE
 			jj.set( "scene", JsonValue::MakeString( ( dir / kSceneFile ).string() ) );
 			jj.set( "sceneFile", JsonValue::MakeString( request.sceneFile ) );
 			jj.set( "sceneDirectory", JsonValue::MakeString( request.sceneDirectory ) );
+			if( request.hasSceneTime && std::isfinite( request.sceneTime ) )   // doc 94 Q4: the window's playhead
+				jj.set( "sceneTime", JsonValue::MakeNumber( request.sceneTime ) );
 			jj.set( "ownerPid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
 			jj.set( "ownerStamp", JsonValue::MakeString( std::to_string(
 				Simulation::ProcessStartStamp( Simulation::CurrentProcessId() ) ) ) );
@@ -1237,6 +1254,8 @@ namespace RISE
 			e->info.clamped = report.clamped;
 			e->info.snapshotUuid = request.snapshotUuid;
 			e->info.snapshotRevision = request.snapshotRevision;
+			e->info.hasSceneTime = request.hasSceneTime && std::isfinite( request.sceneTime );
+			e->info.sceneTime = e->info.hasSceneTime ? request.sceneTime : 0;
 			e->info.plannedOutput = stem + format->ext;
 			e->sceneKey = request.sceneFile.empty() ? request.projectRoot : request.sceneFile;
 			e->rootPin = jail->Pin();

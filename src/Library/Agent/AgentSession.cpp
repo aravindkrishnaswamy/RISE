@@ -95,6 +95,7 @@
 #include "../Scene.h"   // G1 (2026-08-10, render{isolate:}): concrete Scene::BumpLightTopologyGeneration -- the luminary-list rebuild trigger the object-solo apply/restore pair needs (not on IScenePriv; same downcast RayCaster.cpp's SceneLightGeneration uses)
 #include "../RISE_API.h"
 #include "ImageFileCheck.h"   // Doc 93 P3: bounds a harness-named image file before any decoder sees it
+#include "../Geometry/SimulatedMeshGeometry.h"   // doc 94 Q4: SceneBindsSimulatedMesh (render at the playhead)
 #include "../SceneEditor/SceneEditController.h"   // Facet 5 slice 1b: LIVE-mode routing through the render-safe edit path
 #include "../SceneEditor/CameraIntrospection.h"   // preview-render: ephemeral camera-pose override
 #include "../SceneEditor/ChunkDescriptorRegistry.h"
@@ -31020,7 +31021,19 @@ namespace RISE
 						"AgentSession::ForTest_ThrowBeforeRasterize: test-only forced throw immediately before Rasterize()" );
 				}
 
-				rendered = mJob->Rasterize();
+				// Doc 94 Q4: a window's render shows the moment its playhead shows.  A scene with
+				// simulated geometry or time-varying media renders through the prepared path, which
+				// poses it (every keyframe with it) at the time it is GIVEN: Rasterize() gives the
+				// animation's start, so such a scene is given the playhead -- the same test and call
+				// as SceneEditController::RequestProductionRender.  Any other scene is already posed
+				// at the playhead by the scrub path, and renders as before.  Photon maps are NOT
+				// regenerated here (the window's production render does that, SetSceneTime): an agent
+				// render is a capped preview, and its photon maps are those last traced.  Headless (no
+				// controller, no playhead) keeps the start.
+				const IScene* const renderScene = mJob->GetScene();
+				const bool timeVarying = mController && renderScene &&
+					( renderScene->HasTimeVaryingMedia() || Implementation::SceneBindsSimulatedMesh( *renderScene ) );
+				rendered = timeVarying ? mJob->RasterizeAtSceneTime( mController->LastSceneTime() ) : mJob->Rasterize();
 				if( mController ) {
 					// Read the cancel state BEFORE clearing the progress
 					// hook -- IsCancelRequested() is a query, not a

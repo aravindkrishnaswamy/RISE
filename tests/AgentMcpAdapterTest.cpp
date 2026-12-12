@@ -1911,9 +1911,10 @@ int main()
 			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
 			"set_reference_image",   // doc 93 P3: Headless/GuiFull only
 			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
-			"app_state", "read_log", "undo", "redo" };   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
+			"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
+			"timeline" };   // doc 94 Q4: GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 67, "S3 literal tool roster has 67 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's six)" );
+		Check( kAllCount == 68, "S3 literal tool roster has 68 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's seven)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1935,7 +1936,8 @@ int main()
 			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
 			// gates stay 68,000.
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  62, 80000 },
+			// Doc 94 Q4: +timeline in GuiFull only (the window's transport).
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  63, 80000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
@@ -2298,7 +2300,7 @@ int main()
 				}
 				close();
 			}
-			Check( files == 4 && audited >= 44, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
+			Check( files == 4 && audited >= 45, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
 			for( const Reasoned& r : kReadButNotListed ) {
 				bool stillRead = false;   // an exception whose key is no longer read anywhere is stale
 				for( const char* file : { "src/Library/Agent/AgentRpc.cpp" } ) {

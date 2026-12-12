@@ -105,7 +105,8 @@
 //      A live run belongs to the SESSION that started it and ends with it:
 //      every way a session closes (DELETE, eviction, expiry, revoke, access
 //      change, scene swap) reaches OnSessionClosed, which calls
-//      SceneEditController::EndHarnessPlayback( label ).  Playback the user
+//      SceneEditController::EndHarnessSession( label ) (its run, its timeline
+//      playback, and the playhead back where the user had it: doc 94 Q4).  Playback the user
 //      started, or took over, is not touched.
 //        * The verbs run on the serve thread, on the controller's own
 //          locks; nothing is sent to the main thread.  (The in-app agent
