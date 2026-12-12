@@ -652,3 +652,12 @@ swapped back 5 to 30 ms after the read, after which `save_scene{copyTo}` wrote t
   window refuses to read a FIFO" (`opened`) and "no session reads what the FIFO carried" fail, deterministically.
 - **P3s.** The index rebuilt after a copy-then-set and the `use_count()` copy-on-write test are left as they are
   (noted by the review; the rebuild is O(n) once per shared copy).
+- **Merge and gate.** Master `66acdb691` (the Delete-undo anchor fix) merged as `b5c668aa1` (one doc conflict:
+  the Q3 follow-up section is kept before the Q2 sections). One gate over the fix and the merge:
+  `AgentHarnessEndpointTest` 812, `AgentMcpAdapterTest` 7,552, `AgentLiveReadTest` 392, `AgentLiveCommitTest` 897,
+  `AgentSkillsTest` 630, `AgentCliStdioSuiteTest` (13 + 41), `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231,
+  `SceneEditTransactionTest` 275, `EntityTemplatesTest` 550, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68,
+  and the 29 JsonValue users of the last round (all passing; `RenderJobManagerTest` 227 with `RISE_MEDIA_PATH`);
+  `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI`
+  Development build. `tools/list` unchanged: GuiFull/Commit 62 tools, 67,199 bytes; Headless/Commit 58, 65,396;
+  Headless/Read 58, 66,353.
