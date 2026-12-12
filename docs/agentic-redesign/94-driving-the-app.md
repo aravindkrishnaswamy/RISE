@@ -826,3 +826,38 @@ working guide does not name them: it must name only verbs both classes can call,
 panel and pane strips re-reading on `harnessViewEpoch`), the dialog refusal, the Edit menu relabelling after a
 promote, and the lease's restore at the real poll. The library half of each is tested with a thread playing the
 window.
+
+**`tools/list`** (GuiFull gate 80,000): GuiFull/Commit 64 tools, 69,697 bytes (+2,498: `view` 1,856, `select` 642);
+Headless/Commit 58, 65,396; Headless/Read 58, 66,353; Headless/Propose 41, 46,961; GuiReview 22, 29,141 (unchanged).
+
+**Red-proofs** (temporary edits on top of the commit, reverted with `git checkout -- src`; several in one build
+where their assertions are disjoint).
+
+| Mutation | Failing assertions |
+|---|---|
+| The gate without its pointer-down check (alone: still refused by the open-composite check, two layers) and without the open-edit check | "Q5 MONEY: a view change during the user's orbit drag" (the free-fly landed under the drag), and the checks after it that assume pane 0 untouched |
+| The user-view ownership check removed | "Q5 MONEY: the user's own named view is neither overwritten nor deleted", "named_delete removes a harness's view" (the user's twin went first) |
+| The selection board not updated after a select | "Q5 MONEY: select picks the object; app_state shows it at once" |
+| `view` / `select` not grouped in the activity list | "Q5 MONEY: the view calls are in the Harness activity list, grouped (20 rows ...)" |
+| `SameCameraPose` compares the stored up again | "Q5 MONEY: render{view} takes the name view{named_capture} made, and draws the view named_restore shows (sameView)" |
+| A request not taken in time left pending (no abandon, no reset) | "Q5 MONEY: the window's late run of an abandoned request does nothing", and the three cancellation checks' late runs |
+| `OnSessionClosed` does not release the lease | every lease check ("at the window's next poll the user's view is back", "Revoke gives the user's view back", ...) |
+| The promote's attribution note removed | "Q5 the step is labelled with the client's name" (the step read "Add Camera"), the activity count |
+| The scene-request block does not abandon a view request | "Q5 MONEY: an access change / Revoke / a scene switch abandons a waiting view request at once" (each 20,001 ms: the host thread waited behind it) |
+| The per-action argument check removed | "Q5 MONEY: an argument that does not belong to the action is -32602" (`home{name}` ran) |
+| The lease's end all-or-nothing again | "Q5 MONEY: ... and the part the user did not touch (the home view) is given back" |
+| The lease's take replaces the user's view wholesale again | "Q5 (premise) no lease; pane 0 on the scene camera", "Q5 MONEY: at the window's next poll the user's view is back" |
+| `view` / `select` routable for Headless | `AgentMcpAdapterTest` "Q5 Headless/Commit hides view and select", "S3 Headless/Commit advertises the expected tool count" |
+| The poll does not process the lease | every lease check |
+
+Not red-proved separately: the early `render_owns_scene` refusal (the setters refuse behind a render too, and the
+`refused` path re-asks why: two layers), the `transaction_open` check, and the window's own refusals in
+`RenderViewModel` (no seam without a window; the bridge passes them through, tested with the stand-in window).
+
+**Suites (final tree).** `AgentHarnessEndpointTest` 907 (`--q5` 91), `AgentMcpAdapterTest` 7,714, `AgentLiveReadTest`
+425 (the audit calls `view` and `select`, the window's part included: its hook runs the request on the calling
+thread), `AgentLiveCommitTest` 897, `AgentSkillsTest` 632, `AgentCliStdioSuiteTest` (2 sub-suites),
+`AgentViewportReadTest` 463, `ViewportPaneSchedulerTest` 909, `ViewportConfigAndPoseSuiteTest` (3),
+`SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing;
+`tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or RISE sources in the Xcode
+`RISE-GUI` Development build.
