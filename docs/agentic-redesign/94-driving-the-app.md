@@ -46,7 +46,7 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 | Q4 | Timeline transport for any animation; the P5 takeover rules hold; `render` follows the playhead | SHIPPED 2026-12-12; review P1s fixed and red-proved |
 | Q5 | View control, named views, scene camera, viewport mode, selection (`view`, `select`); the view lease | SHIPPED 2026-12-12; review P1 fixed and red-proved |
 | Q6 | Animation and region render jobs; bake resume; live reset and record | planned |
-| Q7 | Graph rewire and duplicate with the canvas's legality checks | planned |
+| Q7 | Graph rewire and duplicate with the canvas's legality checks (`graph`) | SHIPPED 2026-12-12; review P1 (delete deadlock) fixed and red-proved |
 | Q8 | Guide, parity statement, stress tool coverage, docs | planned |
 
 Each slice: red-proof every guarantee, independent adversarial review to zero P1, merge, then gate.
