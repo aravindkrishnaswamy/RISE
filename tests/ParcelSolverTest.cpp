@@ -183,6 +183,84 @@ ParcelGroup MakeParcelGroup(const V& params,const PortDeclaration& port,double f
   && p.group->Configure(policy,EmptySceneInputs(),error);
  if(ok && start)ok=p.group->Start(error);if(!ok){p.group.reset();p.consumer=nullptr;}return p;
 }
+// The producer remains active for several exchanges, then runs dry. A full
+// group checkpoint covers both solvers, the nine-channel offers and any carry.
+void SustainedGroupEvaporation(double fps, bool implicit, bool fresh)
+{
+    const std::string label = "multi-step spray " + std::to_string(fps)
+        + (implicit ? " implicit" : " staggered") + (fresh ? " GS" : " Jacobi");
+    const unsigned count = 128;
+    const double radius = 20e-6;
+    auto params = Changed(Params(), "frames", V::Unsigned(10));
+    params = Changed(params, "frame_rate", V::Float(fps));
+    params = Changed(params, "parcel_count", V::Unsigned(count));
+    params = Changed(params, "radius", V::Float(radius));
+    params = Changed(params, "ambient_temperature", V::Float(600));
+    // Params sets multiplicity to eight. Compare the entire production and
+    // delivery against the physical inventory, independent of source offers.
+    const double inventory = count * 8 * (4.0 / 3) * std::acos(-1.0) * 1000 * radius * radius * radius;
+    std::string error;
+    SolverDescription d;
+    auto reference = New(params, d, error);
+    PortDeclaration port;
+    for (const auto& q : d.ports) {
+        if (q.offers && q.name == "continuum_sources") port = q;
+    }
+    auto serial = MakeParcelGroup(params, port, fps, implicit, fresh, true, error);
+    const auto parallelParams = Changed(params, "workers", V::Unsigned(4));
+    auto parallel = MakeParcelGroup(parallelParams, port, fps, implicit, fresh, true, error);
+    bool ok = reference && reference->Start(error) && serial.group && parallel.group;
+    Sink sink;
+    Offers offers;
+    unsigned active = 0, drains = 0;
+    double produced = 0;
+    Bytes state;
+    for (unsigned i = 0; ok && i < 9 && drains < 5; ++i) {
+        const double start = serial.group->Time();
+        AdvanceRequest request;
+        request.mode = AdvanceRequest::Mode::MacroStep;
+        AdvanceResult result;
+        Bytes threaded;
+        ok = serial.group->StepMacro(error) && parallel.group->StepMacro(error)
+            && serial.group->Checkpoint(state, error) && parallel.group->Checkpoint(threaded, error);
+        if (!ok) break;
+        Check(state == threaded, label + " checkpoint identical at 1 and 4 workers, step " + std::to_string(i + 1));
+        request.macroEnd = serial.group->Time();
+        GridFrame sources;
+        ok = reference->Advance(request, sink, &offers, nullptr, result, error)
+            && offers.lastTime == request.macroEnd
+            && DecodeGrid(offers.values["continuum_sources"], 1u << 20, sources, error);
+        if (!ok) break;
+        double rate = -1;
+        for (const auto& c : sources.channels) {
+            if (c.name == "mass_rate_h2o") rate = F32(c.blocks.empty() ? c.background[0] : c.blocks[0].values[0]);
+        }
+        if (rate > 0) {
+            ++active;
+            Check(drains == 0, label + " no new production after cessation");
+        } else {
+            Check(rate == 0, label + " exhausted spray has zero source");
+            ++drains;
+        }
+        produced += rate * (request.macroEnd - start);
+        const double delivered = serial.consumer->MassDose();
+        Check(delivered <= produced, label + " never overshoots actual production");
+        if (drains == 1) {
+            Check(std::abs(delivered - produced) < 1e-7 * produced,
+                label + " first cessation step drains more than 99.99999 percent");
+        }
+    }
+    Check(ok && active >= 2 && drains == 5, label + " sustains production before five drain steps " + error);
+    if (!ok || !serial.consumer) return;
+    Check(std::abs(produced - inventory) <= 1e-7 * inventory
+        && std::abs(serial.consumer->MassDose() - inventory) <= 1e-7 * inventory,
+        label + " produced and delivered mass both close against initial inventory");
+    V checkpoint;
+    Check(RISECBOR64::DecodeCanonical(state, checkpoint) && checkpoint.Find("format")
+        && checkpoint.Find("format")->GetText() == "rise.simulation.group.state.v1",
+        label + " returns to a carry-free v1 checkpoint");
+}
+
 void RealParcelGroupPulse(double fps,bool implicit,bool fresh) {
  const std::string label="real parcel group "+std::to_string(fps)+(implicit?" implicit":" staggered")+(fresh?" GaussSeidel":" Jacobi");
  const V params=Changed(Changed(Changed(Changed(Changed(Params(),"frames",V::Unsigned(10)),"frame_rate",V::Float(fps)),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000));
@@ -325,6 +403,11 @@ int main(){
  Check(RegisterParcelParameterSchema(error) && RegisterParcelParameterSchema(error),"schema registration is idempotent: "+error);
  for (const char* name : {"water", "propane", "heptane"}) DefaultEvaporation(name);
  DefaultEvaporation("water", true);
+ for (double fps : {30., 32.}) {
+     for (bool implicit : {false, true}) {
+         for (bool fresh : {false, true}) SustainedGroupEvaporation(fps, implicit, fresh);
+     }
+ }
  const auto* schema=FindSolverSchema(ParcelSolverId);
  Check(schema && schema->solverId==ParcelSolverId,"schema is discoverable");
  SolverDescription d;
