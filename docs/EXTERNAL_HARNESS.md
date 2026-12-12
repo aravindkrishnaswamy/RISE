@@ -190,18 +190,23 @@ can. Instead, `open_scene` / `new_scene` with an ABSOLUTE `path` that the curren
 contain (or with no root at all) ask YOU: RISE records one folder request (the scene's own folder, or
 the harness's `root` argument, an existing absolute folder that contains the scene) and the call
 answers at once `{ok:false, retriable:true, status:"awaiting_approval"}`. A banner under the window's
-top bar names the harness (its label, quoted: the harness chose it) and the full folder path, and
-offers Allow / Deny. Only you can answer it; no MCP verb can.
+top bar names the harness (its label, quoted: the harness chose it; control and bidirectional
+characters are shown escaped) and the full folder path, and offers Allow / Deny. Only you can answer
+it; no MCP verb can.
 
-- Allow pins that folder by identity as the project root (until a Revoke, quitting RISE, or a scene
-  you open yourself), and the harness's next identical call goes through the rules above (unsaved
-  work is still refused). A folder moved or replaced after you allowed it is refused.
+- Allow pins that folder by identity as THE project root of the window: every connected harness with
+  Full control may then open, create and write files under it (not only the one that asked), until a
+  Revoke, quitting RISE, or a scene you open yourself. The asking harness's next identical call goes
+  through the rules above (unsaved work is still refused). A folder moved or replaced after you
+  allowed it is refused.
 - Deny: the harness's next call for that folder answers `{ok:false, retriable:false,
   status:"declined"}` once, and the request is gone.
 - One request at a time (another one is refused, retriable); it expires after 5 minutes; a Revoke,
-  leaving Full control, or quitting RISE clears it. `app_state` reports it as `rootRequest:
+  leaving Full control, quitting RISE, or the asking harness disconnecting clears it. `app_state` reports it as `rootRequest:
   {folder, label, state:"waiting"|"declined"}`.
-- The filesystem root `/`, your home folder and any folder above it are refused without asking.
+- The filesystem root `/`, your home folder, any folder above it and any volume's mount point (such as
+  `/System/Volumes/Data` or `/Volumes/<disk>`) are refused without asking, checked by identity so no
+  other spelling of them gets through.
 
 Other transports (same server, different flags):
 
