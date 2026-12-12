@@ -19120,12 +19120,23 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironmentInner_
 	// bound-replacement path is SetEnvironmentFile / RemoveEnvironment-then-Add).
 	std::string activeName;
 	bool alreadyBound = false;
+	bool activeHasChunk = false;
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
 		activeName = mJob.GetActiveRasterizerName();
 		if( !activeName.empty() ) {
 			alreadyBound = !mJob.GetRasterizerParameter( activeName.c_str(), "radiance_map" ).empty();
+			activeHasChunk = !mJob.CstSingletonChunkText( activeName.c_str() ).empty();
 		}
+	}
+	// The step's undo swaps the active rasterizer's chunk text (PanelStep_), so an active
+	// rasterizer the scene has no chunk for (switched to in the viewport) would leave the
+	// binding unrecorded in whichever chunk the re-derive lands it in.
+	if( !activeName.empty() && !activeHasChunk ) {
+		rej.message = String( "the active rasterizer has no chunk in this scene; switch the viewport to the scene's own rasterizer first" );
+		std::lock_guard<std::mutex> hlk( mMutex );
+		rej.headVersion = mJob.GetCstHeadVersion();
+		return rej;
 	}
 	if( activeName.empty() || !RasterizerSupportsRadianceMapEdit( activeName ) ) {
 		rej.message = String( "the active rasterizer takes no environment map (use a PT/BDPT/VCM rasterizer)" );
