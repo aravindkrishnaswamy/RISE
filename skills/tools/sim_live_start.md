@@ -22,13 +22,14 @@ It becomes the USER'S as soon as they press play, pause or stop, scrub the timel
 - The user is playing or scrubbing the timeline, or has a live run attached. Do not work around it: ask them.
 - One live run is already attached: yours (`sim_live_stop` it first) or another harness session's.
 - `retriable:true`: a render owns the scene, or the previous run's solver is still finishing. Call again shortly.
+- A coupled simulation (a `simulation_group` member, or one with `port_source` lines): it runs only in its coupled run, so bake that run with `sim_bake` and play its cache.
 - A simulation that is not interactive, that takes another simulation's output as a scene input, or that is too large: its setup would take more than 2 s or its run more than 1 GiB (for a cloth of 121 frames, about 75,000 vertices; a liquid that publishes particles or fields gets there with few cells). The message names the size and the limits. Bake it.
 
 A run also stops by itself when the frames it keeps reach 1 GiB, whatever was estimated. Your next result carries `liveSimulation: "live run of `pool` stopped: it reached the 1 GiB live limit; use sim_bake"`. The frames it has can still be played (`sim_seek`) until you `sim_live_stop` it.
 
 ## Editing while it runs
 
-An edit that does not change the simulation's setup leaves the run playing. One that does (its parameters, its colliders, its consumer), yours or the user's, stops it: the result of your edit, or of your next call, carries `liveSimulation: "live run of `flag` stopped: its setup changed; call sim_live_start again"`. Finish the edits, then start it again.
+An edit that does not change the simulation's setup leaves the run playing. One that does (its parameters, its colliders, its consumer), yours or the user's, stops it: the result of your edit, or of your next call, carries `liveSimulation: "live run of `flag` stopped: its setup changed; call sim_live_start again"`. Finish the edits, then start it again. An edit after which the scene does not take the run at all (its consumer is gone, or it became coupled) says why instead, and a new start is refused for the same reason.
 
 ## Parameters
 

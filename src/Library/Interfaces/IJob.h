@@ -5118,6 +5118,14 @@ namespace RISE
 		//! NB: appended at the IJob tail (append-only ABI convention).
 		virtual bool SetAnimationTemporalOptions(const AnimationTemporalConfig&) { return false; }
 
+		//! Removes the named scalar painter (the IScalarPainterManager entry
+		//! created by `scalar_painter` / AddPainterChannelScalarPainter etc.).
+		//! Unknown name: returns false and records a finalize diagnostic.
+		//! Objects/materials still holding the painter keep their reference
+		//! (the manager only drops its own), exactly as RemovePainter.
+		//! NB: appended at the IJob tail (append-only ABI convention).
+		virtual bool RemoveScalarPainter( const char* /*name*/ ) { return false; }
+
 	};
 
 

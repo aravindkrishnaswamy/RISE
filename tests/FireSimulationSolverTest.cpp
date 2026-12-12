@@ -5730,11 +5730,16 @@ int main()
 			ParseMethaneSootSheetOxidation("1")==1&&ParseMethaneSootSheetOxidation("")==-1&&
 			ParseMethaneSootSheetOxidation("2")==-1&&ParseMethaneSootSheetOxidation("11")==-1,
 			"r273 poor-burn opt-ins parse unset as off and reject malformed values");
-		Check((std::getenv("RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP")||
-			MethaneSootRadiativeFractionCapSetting()==-1.0)&&
-			(std::getenv("RISE_FIRE_SOOT_SHEET_OXIDATION")||
-			MethaneSootSheetOxidationSetting()==0),
-			"r273 poor-burn opt-ins are off when their variables are unset");
+		{
+			FireRunConfig poorBurn;
+			const bool unsetOff=MethaneSootRadiativeFractionCapSetting(poorBurn)==-1.0&&
+				MethaneSootSheetOxidationSetting(poorBurn)==0;
+			poorBurn.Set(FireRunSetting::SootRadiativeFractionCap,"0.45");
+			poorBurn.Set(FireRunSetting::SootSheetOxidation,"1");
+			Check(unsetOff&&MethaneSootRadiativeFractionCapSetting(poorBurn)==0.45&&
+				MethaneSootSheetOxidationSetting(poorBurn)==1,
+				"r273 poor-burn opt-ins are off when their run settings are unset and follow them when set");
+		}
 		const double chi=0.2;
 		MethaneReactionStep sootStep=step;sootStep.deltaTimeS=0.001;sootStep.mixingTimeS=5.0;
 		sootStep.primaryEligible=true;sootStep.sootOxidationEnabled=true;
@@ -5909,7 +5914,7 @@ int main()
 			Check(ParseMethaneSootSelfAbsorption(0)==0&&ParseMethaneSootSelfAbsorption("0")==0&&
 				ParseMethaneSootSelfAbsorption("1")==1&&ParseMethaneSootSelfAbsorption("")==-1&&
 				ParseMethaneSootSelfAbsorption("yes")==-1&&ParseMethaneSootSelfAbsorption("10")==-1&&
-				(std::getenv("RISE_FIRE_SOOT_SELF_ABSORPTION")||MethaneSootSelfAbsorptionSetting()==0),
+				MethaneSootSelfAbsorptionSetting(FireRunConfig())==0,
 				"r273 self-absorption opt-in parses unset as off and rejects malformed values");
 			std::vector<double> columnEscape,clearEscape;const double slab=0.7;
 			const bool columnBuilt=ComputeMethaneSootColumnEscape(1u,1u,3u,0.5,{0.0,slab/0.5,0.0},columnEscape,&error)&&

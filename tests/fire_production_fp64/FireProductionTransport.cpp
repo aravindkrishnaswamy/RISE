@@ -643,7 +643,7 @@ namespace RISEFireProductionFP64
 			for(const std::size_t value:pair.packedFaceOffset)HashEOSUInt64(hash,value);
 			// M8b, fast mode (as the Metal owner's): a lineage token over the stage's
 			// authenticated inputs and parents below, not a hash of the payload bytes.
-			if(!::RISE::FireSim::FireFastMode()){
+			if(!stage.fastLineageIdentity){
 			auto payload=[&stage,&pair](std::uint64_t value){
 				HashFluxValues(value,pair.lowFlux);HashFluxValues(value,pair.fluxDelta);
 				HashPrescribedInlet(value,stage);
@@ -1225,7 +1225,7 @@ namespace RISEFireProductionFP64
 
 	void FireProductionFrozenSourcePacketSeal::FinalizeIdentities()
 	{
-		if(::RISE::FireSim::FireFastMode()){
+		if(fastMode_){
 			// Fast mode: lineage tokens bound to the source input, not content hashes.
 			std::uint64_t content=UINT64_C(14695981039346656037);
 			static const char domain[]="RISE fast-mode frozen source content token v1";
@@ -1297,7 +1297,7 @@ namespace RISEFireProductionFP64
 		for(const std::vector<double>* values:diagnostic)for(const double value:*values)
 			if(!std::isfinite(value)||(value==0.0&&std::signbit(value)))return Fail(error,
 				"canonical frozen source-packet diagnostic is noncanonical");
-		if((!::RISE::FireSim::FireFastMode()&&
+		if((!fastMode_&&
 			 (packetContentIdentity_!=SourcePacketContentIdentity(*this)||
 			  globalRadiationIdentity_!=SourceGlobalRadiationIdentity(*this)))||
 			packetIdentity_!=SourcePacketIdentity(*this))return Fail(error,
@@ -1325,7 +1325,7 @@ namespace RISEFireProductionFP64
 			conservativeValues.size()!=9u*cells||temperatureK.size()!=cells||
 			seal.BeginningTemperatureK().size()!=cells||
 			!SameFloatVectorBits(seal.BeginningTemperatureK(),temperatureK)||
-			(!::RISE::FireSim::FireFastMode()&&
+			(!seal.FastMode()&&
 			 seal.BeginningStateIdentity()!=CanonicalSourceBeginningStateIdentity(
 				shape,conservativeValues,temperatureK)))return Fail(error,
 				"canonical frozen source beginning-state parent differs");
@@ -2710,7 +2710,8 @@ namespace RISEFireProductionFP64
 		const std::uint64_t attemptIdentity,const FireProductionScalarHeunFluxRole role,
 		const FireProductionScalarFCTRequest& advectiveRequest,
 		const FireProductionScalarPhysicalFluxPrerequisiteRequest& physicalRequest,
-		FireProductionScalarHeunFluxStage& result,std::string* error )
+		FireProductionScalarHeunFluxStage& result,std::string* error,
+		const bool fastLineageIdentity )
 	{
 		result=FireProductionScalarHeunFluxStage();
 		try {
@@ -2859,6 +2860,7 @@ namespace RISEFireProductionFP64
 					computed.advectiveGasFluxDeltaKGPerM2S[axis][face]=advectiveDelta;
 				}
 			}
+			computed.fastLineageIdentity=fastLineageIdentity;
 			computed.compositionIdentity=HeunFluxStageIdentity(computed);
 			if(!ValidScalarHeunFluxStage(computed,error,true))return false;
 			result=std::move(computed);if(error)error->clear();return true;
@@ -2942,7 +2944,7 @@ namespace RISEFireProductionFP64
 				return Fail(error,"scalar base divergence-target parent identity is invalid");
 			FireProductionScalarHeunFluxStage stage;
 			if(!ComposeFireProductionScalarHeunFluxStageCPU(attemptIdentity,fluxRole,
-				advectiveRequest,physicalRequest,stage,error))return false;
+				advectiveRequest,physicalRequest,stage,error,source.FastMode()))return false;
 			const RISE::FireSimulationMethaneRecord* pRecord=
 				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(source.MethaneRecordId());
 			if(!pRecord)return Fail(error,"scalar base divergence-target fuel record is unknown");
@@ -2987,7 +2989,7 @@ namespace RISEFireProductionFP64
 			},1024u);
 			if(temperatureFailure.Failed())return Fail(error,temperatureFailure.Message().c_str());
 			if(role==FireProductionScalarDivergenceTargetRole::R0Base&&
-				!::RISE::FireSim::FireFastMode()&&
+				!source.FastMode()&&
 				CanonicalSourceBeginningStateIdentity(shape,advectiveRequest.beginning,
 					canonicalTemperatureK)!=source.BeginningStateIdentity())return Fail(error,
 						"scalar R0 base divergence-target beginning state differs from source authority");
@@ -3483,6 +3485,7 @@ namespace RISEFireProductionFP64
 				}
 			}
 			computed.fp64ReferenceIdentityVerified=true;
+			computed.fastLineageIdentity=first.fastLineageIdentity;
 			computed.compositionIdentity=HeunFluxStageIdentity(computed);
 			if(!ValidScalarHeunFluxStage(computed,error,true))return false;
 			result=std::move(computed);if(error)error->clear();return true;

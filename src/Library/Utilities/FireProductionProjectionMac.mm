@@ -37,13 +37,13 @@
 
 namespace RISE
 {
-	bool ValidateFireProductionRestorationCycleProbe(
+	bool ValidateFireProductionRestorationCycleProbe( const FireRunConfig& config,
 		unsigned int& cycleCount,bool& enabled,std::string* error )
 	{
 		cycleCount=0u;enabled=false;
-		const char* value=std::getenv("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE");
+		const char* value=config.Get(FireRunSetting::ProductionRestorationCycleProbe);
 		if( !value ) return true;
-		const char* activation=std::getenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE");
+		const char* activation=config.Get(FireRunSetting::RestorationPlateauProbe);
 		if( !activation||std::strcmp(activation,"1")!=0||!*value ) {
 			if( error ) *error="production fire restoration cycle probe is not authorized";
 			return false;
@@ -603,10 +603,10 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 			return context;
 		}
 
-		bool InjectedFailure( const char* stage )
+		// The run's projection fault injection (RISE_FIRE_PROJECTION_TEST_FAILURE=<stage>).
+		bool InjectedFailure( const FireProductionProjectionRequest& request,const char* stage )
 		{
-			const char* value=std::getenv("RISE_FIRE_PROJECTION_TEST_FAILURE");
-			return value&&std::strcmp(value,stage)==0;
+			return FireRunConfig::Or(request.runConfig).Is(FireRunSetting::ProjectionTestFailure,stage);
 		}
 
 		enum ProjectionExecutionKind
@@ -626,13 +626,14 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 				((execution==ProjectionResidentStateOnly||
 					execution==ProjectionResidentTerminal)?
 					request.residentPhysicalOpenVCycleCount:16u):12u;
-			const char* activation=std::getenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE");
-			const char* restorationTest=std::getenv("RISE_FIRE_PRODUCTION_RESTORATION_TEST");
+			const FireRunConfig& config=FireRunConfig::Or(request.runConfig);
+			const char* activation=config.Get(FireRunSetting::RestorationPlateauProbe);
+			const char* restorationTest=config.Get(FireRunSetting::ProductionRestorationTest);
 			if( execution==ProjectionResidentTerminal&&hasOpenBoundary&&activation&&
 				std::strcmp(activation,"1")==0&&restorationTest&&
 				std::strcmp(restorationTest,"removed")==0 ) cycleCount=17u;
 			unsigned int probeCycles=0u;bool probeEnabled=false;
-			if( !ValidateFireProductionRestorationCycleProbe(
+			if( !ValidateFireProductionRestorationCycleProbe(config,
 				probeCycles,probeEnabled,error) ) return false;
 			if( probeEnabled&&(execution==ProjectionResidentRestorationTerminal||
 				execution==ProjectionResidentRestorationStateOnly) )
@@ -1035,7 +1036,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					provisionalOffset[axis]=resident?residentInput->provisionalMomentumByteOffset[axis]:0u;
 					provisionalUpload[axis]=resident?nil:NewBufferWithBytes(context.device,
 						request.provisionalMomentumKGPerM2S[axis].data(),bytes);
-					stored[axis]=InjectedFailure("local_shared")&&axis==1u?
+					stored[axis]=InjectedFailure(request,"local_shared")&&axis==1u?
 						NewSharedBuffer(context.device,bytes):NewBuffer(context.device,bytes);
 					momentum[axis]=NewBuffer(context.device,bytes);
 					velocity[axis]=NewBuffer(context.device,bytes);
@@ -1078,7 +1079,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					level.beta[0]&&level.beta[1]&&level.beta[2];
 				for( unsigned int axis=0;axis<3u;++axis ) allocated=allocated&&provisional[axis]&&
 					(resident||provisionalUpload[axis])&&stored[axis]&&momentum[axis]&&velocity[axis];
-				if( InjectedFailure("buffer") ) allocated=false;
+				if( InjectedFailure(request,"buffer") ) allocated=false;
 				if( !allocated ) {if( error ) *error="production fire projection buffer allocation failed";return false;}
 				bool storageModes=[target storageMode]==MTLStorageModePrivate&&
 					(!burnerBytes||([burner storageMode]==MTLStorageModePrivate&&
@@ -1211,10 +1212,10 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 						[metadataCommand GPUStartTime])*1000.0;
 				}
 				if( !resident ) {
-					id<MTLCommandBuffer> uploadCommand=InjectedFailure("upload_command")?
+					id<MTLCommandBuffer> uploadCommand=InjectedFailure(request,"upload_command")?
 						nil:[context.queue commandBuffer];
 					if( !uploadCommand ) {if( error ) *error="production fire projection upload command allocation failed";return false;}
-					id<MTLBlitCommandEncoder> upload=InjectedFailure("upload_encoder")?
+					id<MTLBlitCommandEncoder> upload=InjectedFailure(request,"upload_encoder")?
 						nil:[uploadCommand blitCommandEncoder];
 					if( !upload ) {if( error ) *error="production fire projection upload encoder allocation failed";return false;}
 					{
@@ -1235,7 +1236,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					for( unsigned int axis=0;axis<3u;++axis ) provisionalUpload[axis]=nil;
 				}
 				id<MTLCommandBuffer> command=[context.queue commandBuffer];
-				if( InjectedFailure("command_buffer") ) command=nil;
+				if( InjectedFailure(request,"command_buffer") ) command=nil;
 				if( !command ) {if( error ) *error="production fire projection command allocation failed";return false;}
 				id<MTLComputeCommandEncoder> encoder=nil;ObserveProjectionInvocation();
 				for( std::size_t index=0;index<hierarchy.size();++index ) {
@@ -1310,7 +1311,8 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 				// velocity meets the unchanged validation band (same post-residual kernel, same band
 				// predicate, never looser). Checked after cycle 11 and every 2 cycles to the fixed count;
 				// the final residual and identity below are then re-encoded exactly as before.
-				const bool adaptiveCycles=FireSim::FireFastAdaptiveVCycles()&&resident&&hasOpenBoundary&&!restoration&&
+				const bool adaptiveCycles=FireSim::FireFastAdaptiveVCycles(FireRunConfig::Or(request.runConfig))&&
+					resident&&hasOpenBoundary&&!restoration&&
 					cycleCount>=13u&&request.outputClassificationMode!=
 						FireProductionProjectionDeriveEndpointOpenClassification;
 				const float adaptiveLength=shape.cellWidthM*static_cast<float>(
@@ -1464,7 +1466,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					Dispatch(encoder,context.identifyResident,1u);[encoder endEncoding];
 				}
 				id<MTLBuffer> injectedInterstageStage=nil;
-				if( InjectedFailure("interstage_transfer") ) {
+				if( InjectedFailure(request,"interstage_transfer") ) {
 					injectedInterstageStage=NewSharedBuffer(context.device,cells*sizeof(float));
 					id<MTLBlitCommandEncoder> injectedBlit=injectedInterstageStage?
 						[command blitCommandEncoder]:nil;
@@ -1478,7 +1480,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					[injectedBlit endEncoding];
 				}
 				id<MTLBuffer> injectedInterstageUpload=nil;
-				if( InjectedFailure("interstage_upload") ) {
+				if( InjectedFailure(request,"interstage_upload") ) {
 					injectedInterstageUpload=NewSharedBuffer(context.device,cells*sizeof(float));
 					id<MTLBlitCommandEncoder> injectedBlit=injectedInterstageUpload?
 						[command blitCommandEncoder]:nil;
@@ -1492,12 +1494,12 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					[injectedBlit endEncoding];
 				}
 				CommitProjectionCommand(command);[command waitUntilCompleted];
-				if( [command status]!=MTLCommandBufferStatusCompleted||InjectedFailure("command") ) {
+				if( [command status]!=MTLCommandBufferStatusCompleted||InjectedFailure(request,"command") ) {
 					if( error ) *error=MetalError("production fire projection command failed",[command error]);return false;}
-				if( InjectedFailure("second_projection") ) ObserveProjectionInvocation();
+				if( InjectedFailure(request,"second_projection") ) ObserveProjectionInvocation();
 				std::uint64_t stagingBytes=0u;
 				if( terminal ) {
-				id<MTLBuffer> pressureStage=InjectedFailure("staging_buffer")?
+				id<MTLBuffer> pressureStage=InjectedFailure(request,"staging_buffer")?
 					nil:NewSharedBuffer(context.device,cells*sizeof(float));
 				std::array<id<MTLBuffer>,3> storedStage,momentumStage,velocityStage,provisionalStage;
 				bool staged=pressureStage!=nil;
@@ -1539,9 +1541,9 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					if( error ) *error="production fire projection staging allocation exceeds certificate";
 					return false;
 				}
-				id<MTLCommandBuffer> stagingCommand=InjectedFailure("staging_command")?
+				id<MTLCommandBuffer> stagingCommand=InjectedFailure(request,"staging_command")?
 					nil:[context.queue commandBuffer];
-				id<MTLBlitCommandEncoder> staging=InjectedFailure("staging_encoder")?
+				id<MTLBlitCommandEncoder> staging=InjectedFailure(request,"staging_encoder")?
 					nil:(stagingCommand?[stagingCommand blitCommandEncoder]:nil);
 				if( !staging ) {if( error ) *error="production fire projection staging encoder allocation failed";return false;}
 				{
@@ -1687,7 +1689,7 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 					([command GPUEndTime]-[command GPUStartTime])*1000.0;
 				result.deviceStartTimeS=[command GPUStartTime];
 				result.deviceEndTimeS=[command GPUEndTime];
-				if( InjectedFailure("output")&&!result.pressurePa.empty() )
+				if( InjectedFailure(request,"output")&&!result.pressurePa.empty() )
 					result.pressurePa[0]=std::numeric_limits<float>::quiet_NaN();
 			}
 			if( !AllFinite(result.pressurePa)||!std::isfinite(result.deviceElapsedMS)||

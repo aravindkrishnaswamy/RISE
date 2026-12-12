@@ -1006,7 +1006,7 @@ namespace RISEFireProductionFP64
 		// projection preserves its class and derives the endpoint class afterwards
 		// from the final velocity; the CPU owner's R2 iterates derive it here, after
 		// the same final correction, so they take the same stop.
-		const bool adaptiveCycles=::RISE::FireSim::FireFastAdaptiveVCycles()&&
+		const bool adaptiveCycles=request.fastAdaptiveVCycles&&
 			request.cpuResidentSchedule&&execution==CPUProjectionResidentPhysical&&
 			HasOpenBoundary(request.boundary)&&cycleCount>=13u;
 		const double adaptiveLength=shape.cellWidthM*static_cast<double>(std::max(nx,std::max(ny,nz)));

@@ -650,7 +650,11 @@ e.g. `port_source surface_air from fire.volume via gas_sample` (cloth.shell m3a.
 `time_interpolation` (`advected`, `linear`, `hold`), `turbulence` (`synthetic`, `none`), `turbulence_time`, `seed`) or the legacy
 `port_source surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature`.  `aerodynamic_drag`
 and `gas_sample` read the downstream's own `surface_state` unless an `aux` is given.  The upstream
-is baked first; its key and the adapter's identity enter the downstream's key.
+is baked first; its key and the adapter's identity enter the downstream's key.  A `simulation_group` member may not
+have `port_source` lines: it is coupled only through its group's `connect` lines, and planning and `rise-sim` refuse
+the group (and show the member why) otherwise.  A coupled simulation (a group member, or a simulation with
+`port_source` lines) runs only in its coupled run: `rise-sim` bakes the group or the `port_source` run, and live
+playback in the viewport refuses it (it steps one solver alone) and names the run to bake.
 
 ## `thinlens_camera` Units & Sensor-Format Presets
 

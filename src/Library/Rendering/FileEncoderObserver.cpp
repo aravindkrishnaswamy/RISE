@@ -666,6 +666,11 @@ namespace
 	{
 		using RISECBOR64::Value;
 		if( !FrameStoreOutput::ValidateFireOutputMetadata(metadata,error) ) return false;
+		if( artifactFidelity != "display_derivative" &&
+			artifactFidelity != FrameStoreOutput::PrimaryArtifactFidelityFor(metadata) ) {
+			error = "fire primary artifact fidelity does not match the render fidelity status";
+			return false;
+		}
 		Value resolvedConfig;
 		Value rendererBuild;
 		if( metadata.resolvedRenderConfigCoreV1.empty() ||
@@ -1220,14 +1225,20 @@ namespace
 			}
 			metadata.primaryArtifactSha256 = primary->Find("artifact_sha256")->GetText();
 			metadata.primaryProvenanceId = primary->Find("provenance_id")->GetText();
-			metadata.primaryArtifactFidelity = "preview_primary";
+			// A single-primary derivative inherits its render's status, so
+			// its primary's fidelity follows from render_fidelity_status.
+			metadata.primaryArtifactFidelity =
+				FrameStoreOutput::PrimaryArtifactFidelityFor(metadata);
 		}
 		if( !FrameStoreOutput::ValidateFireOutputMetadata(metadata,error) ) {
 			error = "fire provenance payload metadata is invalid: "+error;
 			return false;
 		}
-		if( !derivative && fidelity->GetText() != "preview_primary" ) {
-			error = "fire provenance predictive primary is unavailable in schema-v1";
+		// "predictive_primary" iff render_fidelity_status is "predictive" with
+		// no render reason codes; "preview_primary" iff it is "preview".
+		if( !derivative &&
+			fidelity->GetText() != FrameStoreOutput::PrimaryArtifactFidelityFor(metadata) ) {
+			error = "fire provenance primary artifact fidelity does not match render_fidelity_status";
 			return false;
 		}
 		return true;

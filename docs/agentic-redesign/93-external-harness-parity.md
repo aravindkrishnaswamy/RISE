@@ -678,7 +678,14 @@ manager without the lock. Both are fixed for the user's path too.
 the Simulations row offers Stop live. Adopting only reads; pressing the button is the takeover.
 
 **Limits.** One live run for all harness sessions of a window together; `interactive` simulations only,
-the rule the window applies; `fps` at most 1000; no loop, so playback ends with the run.
+the rule the window applies; `fps` at most 1000; no loop, so playback ends with the run. No coupled
+simulation (a `simulation_group` member or a `port_source` simulation; the rule of
+[MULTI_SIMULATION_MOLECULAR_INTERACTION.md](../MULTI_SIMULATION_MOLECULAR_INTERACTION.md) Phase 0 slice 1f,
+merged after P5): the refusal names the run to bake with `sim_bake`. An edit that makes a harness's run
+coupled, or removes its consumer, ends it as any edit of its setup does, but its `liveSimulation` gives that
+reason instead of "call sim_live_start again", which would be refused. Likewise in a status: a group member
+with `port_source` lines of its own is refused, in its row and in its group's, whatever the sizes; the limits
+of a status never leave that refusal `unchecked`.
 
 **A solver can be abandoned.** `ISimulationSolver::Abandon` (additive) asks for the end of a step from inside
 its iterations, for good: the solver can only be destroyed afterwards. It is used only where the run is being

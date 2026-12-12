@@ -10,6 +10,6 @@ int main(int argc,char** argv){
  if(!std::getenv("RISE_R271_TG_MODES")||!std::getenv("RISE_R271_TG_U"))return 1;
  setenv("RISE_R271_WINDOW_S",argv[2],1);
  std::cerr<<"R271_TG_BEGIN modes="<<std::getenv("RISE_R271_TG_MODES")<<" U="<<std::getenv("RISE_R271_TG_U")
-  <<" Cv="<<(std::getenv("RISE_R271_CV")?std::getenv("RISE_R271_CV"):"production")<<" compact="<<FireProductionForceMetalCompactViscousStencil()<<'\n';
+  <<" Cv="<<(std::getenv("RISE_R271_CV")?std::getenv("RISE_R271_CV"):"production")<<" compact="<<FireProductionForceMetalCompactViscousStencil(RISE::FireRunConfigFromEnvironment())<<'\n';
  return RunProductionTemporalCapstoneChild(8.0,0.0625,argv[1],false,true);
 }

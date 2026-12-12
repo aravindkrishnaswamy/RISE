@@ -95,17 +95,17 @@ int Run(const std::filesystem::path& checkpointPath,std::vector<double>& acc){
 		 for(std::size_t y=0;y<shape.ny;++y)for(std::size_t x=0;x<shape.nx;++x){const std::size_t cell=x+shape.nx*(y+shape.ny*z);
 		  if(!eligible[cell])continue;const MethaneCellState& st=checkpoint.states[cell];const CellTransportEvaluation& e=transport[cell];
 		  const double avail=std::min(std::max(0.,st.constituent[MethaneCH4]),std::max(0.,st.constituent[MethaneO2])/s);if(!(avail>0.))continue;
-		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error))return 5;
+		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error,FireFDSMixingTimeSelected(RISE::FireRunConfigFromEnvironment())))return 5;
 		  const double rho=st.GasDensity(),gr=std::max(0.,g*(ambient.GasDensity()-rho)/rho);
 		  const double rd=dx*dx/e.totalDiffusivityM2PerS,ku=e.eddyViscosityM2PerS>0.?std::pow(e.eddyViscosityM2PerS/(tr.VremanCnu()*dx),2.):0.;
 		  const double ru=ku>0.?dx/std::sqrt(2.*ku):1e30,rg=gr>0.?std::sqrt(2.*dx/gr):1e30;
 		  const double rm=std::min({rd,ru,rg});int termR=rm<=tr.ChemicalTimeS()?3:(rm==rd?0:(rm==ru?1:2));
-		  if(!FireFDSMixingTimeSelected()&&std::abs(std::max(tr.ChemicalTimeS(),rm)-tauR)>1e-12*tauR)return 6;  // must reproduce ComputeMixingTimeS
+		  if(!FireFDSMixingTimeSelected(RISE::FireRunConfigFromEnvironment())&&std::abs(std::max(tr.ChemicalTimeS(),rm)-tauR)>1e-12*tauR)return 6;  // must reproduce ComputeMixingTimeS
 		  const double kF=std::pow((e.effectiveViscosityPaS/rho)/(0.1*dx),2.),fd=dx*dx/std::max(e.molecularDiffusivityM2PerS,1e-30),
 		   fu=0.4*dx/std::sqrt(2./3.*kF+1e-10),fg=std::sqrt(2.*dx/(g+1e-10)),fmin=std::max(1e-5,dx/100.);
 		  const double fm=std::min({fd,fu,fg}),tauF=std::max(std::max(tr.ChemicalTimeS(),fmin),fm);
 		  // With RISE_FIRE_FDS_MIXING_TIME=1 the production function must reproduce this independent FDS form.
-		  if(FireFDSMixingTimeSelected()){acc[15]+=1;if(std::abs(tauF-tauR)>1e-12*tauF)return 7;}int termF=tauF==fmin?3:(fm==fd?0:(fm==fu?1:2));
+		  if(FireFDSMixingTimeSelected(RISE::FireRunConfigFromEnvironment())){acc[15]+=1;if(std::abs(tauF-tauR)>1e-12*tauF)return 7;}int termF=tauF==fmin?3:(fm==fd?0:(fm==fu?1:2));
 		  const double eR=-std::expm1(-dt/tauR)*avail,eF=-std::expm1(-dt/tauF)*avail;double* a=&acc[band*16];
 		  a[0]+=eR;a[1]+=eF;a[2+termR]+=eR;a[6+termF]+=eF;a[10]+=eR*tauR;a[11]+=eF*tauF;a[12]+=1;a[13]+=eR*std::log(tauF/tauR);a[14]+=eR*(e.eddyViscosityM2PerS);}}
 		std::cerr<<"state "<<checkpointPath.filename().string()<<" t="<<checkpoint.simulationTimeS<<" dt="<<dt<<'\n';return 0;}
@@ -117,5 +117,5 @@ int main(int argc,char** argv){
  for(int b=0;b<6;++b){const double* a=&acc[b*16];std::cout<<bands[b]<<"  "<<std::setw(7)<<a[12]/(argc-1)<<"   "<<std::setw(6)<<a[1]/a[0]<<"      ";
   for(int t=0;t<4;++t)std::cout<<std::setw(5)<<a[2+t]/a[0]<<' ';std::cout<<"   ";for(int t=0;t<4;++t)std::cout<<std::setw(5)<<a[6+t]/a[1]<<' ';
   std::cout<<"     "<<std::setw(7)<<a[10]/a[0]<<"  "<<std::setw(7)<<a[11]/a[1]<<"   "<<std::setw(6)<<a[13]/a[0]<<'\n';}
- if(FireFDSMixingTimeSelected())std::cout<<"fds_switch_cells_matched "<<[&]{double n=0;for(int b=0;b<6;++b)n+=acc[b*16+15];return n;}()<<'\n';
+ if(FireFDSMixingTimeSelected(RISE::FireRunConfigFromEnvironment()))std::cout<<"fds_switch_cells_matched "<<[&]{double n=0;for(int b=0;b<6;++b)n+=acc[b*16+15];return n;}()<<'\n';
  return 0;}

@@ -149,6 +149,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		return Fail(error, "parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 	for (const auto& p : schema.parameters) {
 		if (p.name == "backend" || p.name == "fuel" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
+		// Run control (workers): passed to Configure only when authored, never defaulted.
+		if (!p.keyed) continue;
 		if (p.name == "soot_lsp_prefactor") { if (!soot.hasSootLspPrefactor) m.emplace_back(p.name, V::String(soot.sootLspPrefactor)); continue; }
 		if (p.name == "soot_ltb_mixing_cap") { if (!soot.hasSootLtbMixingCap) m.emplace_back(p.name, V::String(soot.sootLtbMixingCap)); continue; }
 		if (p.name == "soot_ltb_diameter_nm") { if (!soot.hasSootLtbDiameterNM) m.emplace_back(p.name, V::String(soot.sootLtbDiameterNM)); continue; }
@@ -169,7 +171,12 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 // from the cache's last bake when the scene does not state it.
 bool Predict(const V& completed, const V* baked, V& effective, std::uint64_t& frames, std::string& error)
 {
-	V::Members m = completed.GetMap();
+	// Run-control parameters (workers) never enter the effective parameters or the key.
+	V::Members m;
+	for (const auto& member : completed.GetMap()) {
+		const SchemaParameter* parameter = FindSchemaParameter(FireParameterSchema(), member.first);
+		if (!parameter || parameter->keyed) m.push_back(member);
+	}
 	for (const char* derived : {"frame_origin_s", "end_time_s"}) {
 		if (completed.Find(derived)) continue;
 		const V* b = baked ? baked->Find(derived) : nullptr;
@@ -219,9 +226,9 @@ ParameterSchema Build()
 		"methane 0.30 m pool at 33 kW; propane also supports NIST TN 2162r1 0.37 m at 20.7 / 34.4 / 50.1 kW; "
 		"wood supports 0.30 m / 33 kW, 0.37 m / 34.4 kW, or 0.40 m / 50 kW; Metal, or the "
 		"experimental CPU backend with `backend cpu`; baked by `rise-sim bake <scene>`, never live).  Publishes `volume` "
-		"(grid.v1: carbon, temperature and the chemistry channels a fire_medium binds).  Parameters and their "
-		"legacy environment names: docs/SIMULATION_SOLVER_CONTRACT.md.  A scene bake passes every option "
-		"explicitly, so the legacy RISE_FIRE_* environment never changes a scene's fire.";
+		"(grid.v1: carbon, temperature and the chemistry channels a fire_medium binds).  Parameters and the "
+		"historical RISE_FIRE_* run settings they set: docs/SIMULATION_SOLVER_CONTRACT.md.  The fire library "
+		"never reads the process environment, so only the scene's parameters shape its fire.";
 	auto P = [&s](const char* name, SchemaType type, const char* def, const char* units, const std::string& doc)
 		-> SchemaParameter& {
 		s.parameters.emplace_back();
@@ -255,6 +262,12 @@ ParameterSchema Build()
 		"experimental CPU backend, docs/SIMULATION_SOLVER_CONTRACT.md sections 10-12; different bytes, its own cache). "
 		"Enters the cache key only as cpu");
 	  p.values = {"metal", "cpu"}; }
+	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
+	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
+		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "
+		"count above the host's hardware threads is clamped to them.  Run control: every reduction is "
+		"fixed-order, so it never changes a frame byte, and it never enters the cache key");
+	  range(p, 1, 256); p.keyed = false; }
 	for (const FireSolverOptionInfo& o : FireSolverOptionInfos()) {
 		std::string doc = "Result-affecting fire option (legacy " + o.environment + ")";
 		if (o.parameter == "pilot_duration")

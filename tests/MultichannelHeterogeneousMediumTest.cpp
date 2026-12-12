@@ -9,6 +9,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cctype>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -50,6 +52,7 @@
 #include "../src/Library/Utilities/IndependentSampler.h"
 #include "../src/Library/Utilities/Color/ColorUtils.h"
 #include "../src/Library/Utilities/CPUTopology.h"
+#include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/GaussLegendreQuadrature.h"
 #include "../src/Library/Utilities/MediumTransport.h"
 #include "../src/Library/Utilities/PlanckRadiance.h"
@@ -3061,6 +3064,241 @@ namespace
 		std::filesystem::remove(path);
 	}
 
+	// Slice 2b: a sequence-backed medium re-derives its fidelity from
+	// (sequenceBacked, source qualification, chem record) and each installed
+	// frame's condensed inventory; a frame rollback restores it exactly.
+	class SequenceFidelityMedium final : public MultichannelHeterogeneousMedium
+	{
+	public:
+		SequenceFidelityMedium(
+			const Implementation::FireSequencePreparedFrame& frame,
+			const IPhaseFunction& phase,
+			const std::string* sourceQualification ) :
+		  MultichannelHeterogeneousMedium(
+			frame, std::array<std::array<double,2>,3>{{ {{0.0,0.0}},{{0.0,0.0}},{{0.0,0.0}} }},
+			2, 2, 2, Point3( 0, 0, 0 ), Point3( 1, 1, 1 ), 1.0,
+			FireOpticsPreset::PredictiveV1(), phase,
+			sourceQualification ? *sourceQualification : std::string() )
+		{
+		}
+		bool Install(
+			const Implementation::FireSequencePreparedFrame& frame,
+			std::function<void()>* rollback )
+		{
+			return InstallPreparedFireSequenceFrame(frame,rollback);
+		}
+		bool Rebuild() { return RebuildFireDerivedStructuresForRender(); }
+
+	protected:
+		~SequenceFidelityMedium() override = default;
+	};
+
+	Implementation::FireSequencePreparedFrame MakeFidelityFrame(
+		const double condensed, const bool withCondensed )
+	{
+		Implementation::FireSequencePreparedFrame frame;
+		frame.frameIndex = 0;
+		const auto channel = [&frame]( const char* name, const double value ) {
+			Implementation::FireSequenceDenseChannel dense;
+			dense.name = name;
+			dense.dimensions = {{2u,2u,2u}};
+			dense.values.assign(8u,value);
+			dense.minimum = value;
+			dense.maximum = value;
+			frame.channels[name] = dense;
+		};
+		channel("carbon",0.05);
+		channel("temperature",1500.0);
+		if( withCondensed ) channel("condensed",condensed);
+		return frame;
+	}
+
+	std::vector<std::string> FidelityReasons(
+		const MultichannelHeterogeneousMedium& medium, const bool predictiveRequested )
+	{
+		std::vector<std::string> reasons;
+		for( unsigned int i=0; i<medium.GetFireRenderReasonCodeCount(predictiveRequested); ++i ) {
+			const char* reason = medium.GetFireRenderReasonCode(predictiveRequested,i);
+			reasons.push_back(reason ? reason : "");
+		}
+		return reasons;
+	}
+
+	bool HasFidelityReason( const std::vector<std::string>& reasons, const char* reason )
+	{
+		return std::find(reasons.begin(),reasons.end(),reason) != reasons.end();
+	}
+
+	void TestSequenceFireFidelityRecompute()
+	{
+		std::cout << "Testing sequence-backed fire fidelity recompute" << std::endl;
+		PluginPhase* phase = new PluginPhase();
+		const std::string qualifiedSource = "predictive_qualified";
+		const std::string previewSource = "preview_only";
+
+		SequenceFidelityMedium* qualified = new SequenceFidelityMedium(
+			MakeFidelityFrame(0.0,true),*phase,&qualifiedSource);
+		Check( qualified->IsValid() && qualified->IsTimeVaryingMedium() &&
+			qualified->FireSequenceSourceQualification() == qualifiedSource &&
+			std::string(qualified->GetFireRenderFidelityStatus(true)) == "predictive" &&
+			qualified->FirePredictiveAllowed() && FidelityReasons(*qualified,true).empty(),
+			"a predictive_qualified chem-none sequence with zero condensed inventory is predictive" );
+		Check( std::string(qualified->GetFireRenderFidelityStatus(false)) == "preview" &&
+			FidelityReasons(*qualified,false) == std::vector<std::string>{"requested_preview"},
+			"the same medium rendered in preview carries only requested_preview" );
+
+		std::function<void()> rollback;
+		const bool installed = qualified->Install(MakeFidelityFrame(0.5,true),&rollback);
+		const std::vector<std::string> condensedReasons = FidelityReasons(*qualified,true);
+		Check( installed && !qualified->FirePredictiveAllowed() &&
+			std::string(qualified->GetFireRenderFidelityStatus(true)) == "preview" &&
+			HasFidelityReason(condensedReasons,"producer_unqualified") &&
+			HasFidelityReason(condensedReasons,"chem_none_unqualified") &&
+			HasFidelityReason(condensedReasons,"condensed_organics_ir_unclosed"),
+			"installing a frame with condensed inventory recomputes the fidelity to preview" );
+		Check( qualified->Rebuild() && !qualified->FirePredictiveAllowed() &&
+			FidelityReasons(*qualified,true) == condensedReasons,
+			"rebuilding derived structures keeps the installed frame's fidelity" );
+		if( rollback ) rollback();
+		Check( static_cast<bool>(rollback) && qualified->FirePredictiveAllowed() &&
+			std::string(qualified->GetFireRenderFidelityStatus(true)) == "predictive" &&
+			FidelityReasons(*qualified,true).empty(),
+			"a frame rollback restores the previous frame's fidelity exactly" );
+		Check( qualified->Install(MakeFidelityFrame(0.0,true),nullptr) &&
+			qualified->FirePredictiveAllowed(),
+			"a condensed-free frame keeps a qualified sequence predictive" );
+
+		// A FAILED install rolls itself back: the condensed frame's fidelity,
+		// computed before the derived rebuild failed, must not survive.
+		qualified->ForTest_SetBlockFireDerivedRebuild(true);
+		std::function<void()> failedRollback;
+		const bool blockedInstall = qualified->Install(MakeFidelityFrame(0.5,true),&failedRollback);
+		Check( !blockedInstall && !failedRollback && qualified->FirePredictiveAllowed() &&
+			std::string(qualified->GetFireRenderFidelityStatus(true)) == "predictive" &&
+			FidelityReasons(*qualified,true).empty() &&
+			FidelityReasons(*qualified,false) == std::vector<std::string>{"requested_preview"},
+			"a failed install (derived rebuild refused) restores the previous frame's fidelity" );
+		qualified->ForTest_SetBlockFireDerivedRebuild(false);
+		Check( qualified->Rebuild() && qualified->FirePredictiveAllowed(),
+			"the medium rebuilds and stays predictive after a failed install" );
+		Implementation::FireSequencePreparedFrame mismatched = MakeFidelityFrame(0.5,true);
+		for( auto& entry : mismatched.channels ) {
+			entry.second.dimensions = {{3u,3u,3u}};
+			entry.second.values.assign(27u,entry.second.maximum);
+		}
+		Check( !qualified->Install(mismatched,nullptr) && qualified->FirePredictiveAllowed() &&
+			FidelityReasons(*qualified,true).empty(),
+			"an install refused before mutation leaves the fidelity untouched" );
+		safe_release(qualified);
+
+		SequenceFidelityMedium* previewOnly = new SequenceFidelityMedium(
+			MakeFidelityFrame(0.0,false),*phase,&previewSource);
+		const std::vector<std::string> previewReasons = FidelityReasons(*previewOnly,true);
+		Check( previewOnly->IsValid() && !previewOnly->FirePredictiveAllowed() &&
+			std::string(previewOnly->GetFireRenderFidelityStatus(true)) == "preview" &&
+			HasFidelityReason(previewReasons,"producer_unqualified") &&
+			HasFidelityReason(previewReasons,"chem_none_unqualified"),
+			"a preview_only sequence keeps both producer reasons" );
+		safe_release(previewOnly);
+
+		SequenceFidelityMedium* unspecified = new SequenceFidelityMedium(
+			MakeFidelityFrame(0.0,false),*phase,nullptr);
+		Check( unspecified->IsValid() && !unspecified->FirePredictiveAllowed() &&
+			unspecified->FireSequenceSourceQualification().empty() &&
+			HasFidelityReason(FidelityReasons(*unspecified,true),"producer_unqualified"),
+			"a sequence medium built without a source qualification fails closed" );
+		safe_release(unspecified);
+		safe_release(phase);
+	}
+
+	// Slice 2b: Job::AggregateFireRenderStatus over fake media in a
+	// controlled order (Job's activeMedia set is ordered by pointer, so an
+	// end-to-end render cannot choose the order).
+	class ScriptedFireStatusMedium final : public HomogeneousMedium
+	{
+	public:
+		ScriptedFireStatusMedium( const IPhaseFunction& phase, const char* status,
+			const bool allowed, const unsigned int reasonCount ) :
+		  HomogeneousMedium( RISEPel( 0, 0, 0 ), RISEPel( 1, 1, 1 ), phase ),
+		  status_(status), allowed_(allowed), reasonCount_(reasonCount)
+		{
+		}
+		bool IsFireMedium() const override { return true; }
+		bool FirePredictiveAllowed() const override { return allowed_; }
+		const char* GetFireRenderFidelityStatus( const bool ) const override { return status_; }
+		unsigned int GetFireRenderReasonCodeCount( const bool ) const override { return reasonCount_; }
+		const char* GetFireRenderReasonCode( const bool, const unsigned int index ) const override
+		{
+			return index < reasonCount_ ? "requested_preview" : nullptr;
+		}
+
+	protected:
+		~ScriptedFireStatusMedium() override = default;
+
+	private:
+		const char* status_;
+		const bool allowed_;
+		const unsigned int reasonCount_;
+	};
+
+	void TestMonotonicFireRenderStatusAggregation()
+	{
+		std::cout << "Testing monotonic fire render-status aggregation" << std::endl;
+		PluginPhase* phase = new PluginPhase();
+		ScriptedFireStatusMedium* predictive =
+			new ScriptedFireStatusMedium(*phase,"predictive",true,0u);
+		ScriptedFireStatusMedium* preview =
+			new ScriptedFireStatusMedium(*phase,"preview",false,1u);
+		ScriptedFireStatusMedium* predictiveWithReason =
+			new ScriptedFireStatusMedium(*phase,"predictive",true,1u);
+		ScriptedFireStatusMedium* predictiveNotAllowed =
+			new ScriptedFireStatusMedium(*phase,"predictive",false,0u);
+		ScriptedFireStatusMedium* unknown =
+			new ScriptedFireStatusMedium(*phase,"qualified",true,0u);
+		ScriptedFireStatusMedium* missing =
+			new ScriptedFireStatusMedium(*phase,nullptr,true,0u);
+		const auto aggregate = [](
+			const std::vector<const IMedium*>& media, const bool requested,
+			std::string& status ) {
+			status.clear();
+			bool invalid = false;
+			for( const IMedium* medium : media )
+				Job::AggregateFireRenderStatus(*medium,requested,status,invalid);
+			return invalid;
+		};
+		std::string status;
+		Check( !aggregate({predictive,predictive},true,status) && status == "predictive",
+			"two predictive media aggregate to predictive" );
+		Check( !aggregate({predictive,preview},true,status) && status == "preview",
+			"predictive then preview aggregates to preview" );
+		Check( !aggregate({preview,predictive},true,status) && status == "preview",
+			"preview then predictive stays preview (preview is absorbing)" );
+		Check( !aggregate({predictive,preview,predictive},true,status) && status == "preview",
+			"a preview medium between predictive media keeps the render preview" );
+		Check( !aggregate({preview},false,status) && status == "preview",
+			"a preview request over a preview medium is preview" );
+		Check( aggregate({predictive},false,status) && status == "preview",
+			"a predictive claim without a predictive request is invalid" );
+		Check( aggregate({predictiveWithReason},true,status) && status == "preview",
+			"a predictive claim carrying a reason code is invalid" );
+		Check( aggregate({predictiveNotAllowed},true,status) && status == "preview",
+			"a predictive claim from a medium that does not allow predictive is invalid" );
+		Check( aggregate({unknown},true,status) && status == "preview" &&
+			aggregate({predictive,unknown,predictive},true,status) && status == "preview",
+			"a status outside {preview, predictive} is invalid and never leaves predictive" );
+		Check( aggregate({missing},true,status) && status == "preview",
+			"a missing status is invalid" );
+		Check( !aggregate({},true,status) && status.empty(),
+			"no fire media leave the status empty" );
+		safe_release(missing);
+		safe_release(unknown);
+		safe_release(predictiveNotAllowed);
+		safe_release(predictiveWithReason);
+		safe_release(preview);
+		safe_release(predictive);
+		safe_release(phase);
+	}
+
 	void TestProductionFireFidelityPreflight()
 	{
 		std::cout << "TestProductionFireFidelityPreflight" << std::endl;
@@ -4681,6 +4919,8 @@ int main()
 	TestSceneLanguageAndSceneUnitPropagation();
 	TestBetweenRenderFireMutationRebuildsDerivedStructures();
 	TestProductionFireFidelityPreflight();
+	TestSequenceFireFidelityRecompute();
+	TestMonotonicFireRenderStatusAggregation();
 
 	std::cout << passed << " passed, " << failed << " failed" << std::endl;
 	return failed == 0 ? 0 : 1;

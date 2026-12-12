@@ -3007,7 +3007,10 @@ namespace RISE
 		bool HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r );
 		static bool EstimateSetup_( const SceneLiveConfig_& config, Simulation::SetupEstimate& estimate, std::string& error );
 		static bool HarnessMaySetUp_( const SceneLiveConfig_& config, std::string& error );	//!< the size limits
-		bool StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, std::string& error );
+		//! `why`: the reason the edited scene does not take the run at all (it became coupled, lost its
+		//! consumer, ...); empty when only its setup changed, so that a new start can take it.
+		bool StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, const std::string& why,
+			std::string& error );
 		bool EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene );
 		bool LockLiveBounded_( std::unique_lock<std::mutex>& liveLk );
 		void RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live );

@@ -127,6 +127,12 @@ namespace RISE
 		//! Fixed schema-v1 fire render reason-code membership.
 		bool IsAllowedFireRenderReasonCode( const std::string& reason );
 
+		//! The only primary artifact fidelity a fire render's metadata admits:
+		//! "predictive_primary" iff renderFidelityStatus is "predictive" with no
+		//! render reason codes, "preview_primary" iff it is "preview", and empty
+		//! otherwise (no primary is admissible).
+		std::string PrimaryArtifactFidelityFor( const Metadata& metadata );
+
 		//! Validates the complete semantic fire metadata envelope before render
 		//! authorization or artifact publication.  Empty renderFidelityStatus is
 		//! non-fire metadata and is intentionally rejected by this function.
