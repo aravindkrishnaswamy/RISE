@@ -460,6 +460,23 @@ while the user drags or scrubs, anything plays, a render owns the scene, there i
 would bring back an output location outside the project root; see
 `read_skill{name:"tool:undo"}`. Revoke re-applies nothing: a step a harness undid waits on the redo stack.
 
+### Driving the window (doc 94, Full control)
+
+Under GUI Full control a harness can do what the user does at the window, except the user-only controls (the
+Harness access mode, Revoke, Allow Full Control, approving proposals, provider keys, cancelling the user's own
+render). By class, from `tools/list`:
+
+| Class | Tools | Window verbs |
+|---|---|---|
+| GuiFull / Commit | 66 | `open_scene`, `close_scene` (refused with unsaved work), `undo`, `redo`, `timeline`, `view`, `select`, `graph`; plus `app_state`, `read_log`, `new_scene` |
+| Headless / Commit | 58 | `app_state`, `read_log`, `new_scene` only (no window) |
+| Headless / Read | 58 | the same, read-only |
+| GuiReview / Propose | 22 | none |
+
+`render_job_start{frames}` (animation) and `{region}`, `sim_bake{resume}` and live record / reset are parameters
+of verbs both Headless and Full control have (the window's own jobs are Full control's). Each verb has a page:
+`read_skill{name:"tool:<verb>"}`; `app_state` first says what the window holds. Sections below cover each.
+
 ### The timeline: `timeline` (doc 94 Q4)
 
 Under Full control, `timeline{action}` is the window's transport for any animation (keyframes, baked

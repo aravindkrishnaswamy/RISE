@@ -11,7 +11,7 @@ render job with an edit made while it runs, stale bases and tickets, paths outsi
 project root, and a revert.  Every line the server prints on stdout must be JSON.
 
 Prints a timing table; exits 0 if every assertion held, 1 otherwise, 2 if the server died
-or stopped answering.  Standard library only; about 5 seconds on a development Mac.
+or stopped answering.  Standard library only; a few seconds on a development Mac.
 """
 import argparse
 import json
@@ -411,6 +411,40 @@ def run(srv, step, root):
             out0 = os.path.join(root, out0)
         check(out0 and os.path.isfile(out0) and os.path.getsize(out0) > 100 and os.path.realpath(out0).startswith(os.path.realpath(os.path.join(root, "rendered"))),
               "the image is under <root>/rendered/ (%s)" % out0)
+
+    # ---------------------------------------------------------------- doc 94 Q6: animation and region jobs, bake resume
+    with step("animation job, region job, sim_bake resume"):
+        r, _, _ = srv.tool("insert_chunk", {"chunkText": "animation_options\n{\n\ttime_start 0\n\ttime_end 1\n\tnum_frames 3\n}\n"})
+        check(r and r.get("applied"), "an animation_options chunk with 3 frames landed (%s)" % str(r)[:100])
+        k, _, _ = srv.tool("render_job_start", {"width": 64, "height": 48, "samples": 2, "frames": {"start": 0, "end": 2},
+                                                 "output": "stress_anim.png"})
+        check(k and k.get("ok") and k.get("jobId"), "the 3-frame animation job started (%s)" % str(k)[:100])
+        job = wait_terminal(srv, "render_job_wait", {"jobId": (k or {}).get("jobId", ""), "timeoutMs": 8000}, "job", tries=60)
+        check(job and job.get("state") == "finished", "the animation job finished (%s)" % (job or {}).get("state"))
+        fr = (job or {}).get("frames") or {}
+        check(fr.get("done") == 3 and fr.get("total") == 3, "job.frames reports 3 of 3 (%s)" % fr)
+        frames_on_disk = sorted(f for f in os.listdir(os.path.join(root, "rendered")) if f.startswith("stress_anim") and not "denoised" in f)
+        check(len(frames_on_disk) == 3, "one file per frame under rendered/ (%s)" % frames_on_disk)
+        k, _, _ = srv.tool("render_job_start", {"width": 64, "height": 48, "samples": 2, "frames": {"start": 0, "end": 99}})
+        j2 = wait_terminal(srv, "render_job_wait", {"jobId": (k or {}).get("jobId", ""), "timeoutMs": 5000}, "job") if k and k.get("ok") else None
+        check((k and k.get("ok") is False) or (j2 and j2.get("state") == "failed"), "a frame range past the animation is refused or fails (%s)" % str(k or j2)[:100])
+        k, _, _ = srv.tool("render_job_start", {"width": 64, "height": 48, "samples": 2, "output": "stress_region.png",
+                                                 "region": {"x": 8, "y": 8, "w": 24, "h": 16}})
+        check(k and k.get("ok") and k.get("jobId"), "the region job started (%s)" % str(k)[:100])
+        job = wait_terminal(srv, "render_job_wait", {"jobId": (k or {}).get("jobId", ""), "timeoutMs": 8000}, "job", tries=60)
+        check(job and job.get("state") == "finished", "the region job finished (%s)" % (job or {}).get("state"))
+        k, _, _ = srv.tool("render_job_start", {"width": 64, "height": 48, "samples": 2, "frames": {"start": 0}, "region": {"x": 0, "y": 0, "w": 8, "h": 8}})
+        check(k and k.get("ok") is False, "frames and region cannot be combined (%s)" % str(k)[:100])
+        k, resp, _ = srv.tool("render_job_start", {"width": 64, "height": 48, "region": {"x": 0, "y": 0, "w": 8}})
+        check((k and (k.get("ok") is False or "_error" in k)) or "error" in resp, "a region without all four of x, y, w, h is refused")
+        # The cache from the bake above is complete: there is nothing to continue.
+        sl, _, _ = srv.tool("sim_list", {})
+        b, _, _ = srv.tool("sim_bake", {"simulation": "flag", "resume": True})
+        check(b and b.get("ok") is False and not b.get("jobId"), "sim_bake{resume} of a complete cache is refused, nothing queued (%s)" % str(b)[:120])
+        sl2, _, _ = srv.tool("sim_list", {})
+        check(sl and sl2 and sl["simulations"][0]["state"] == "complete" == sl2["simulations"][0]["state"], "the complete cache is untouched by the refused resume")
+        b, resp, _ = srv.tool("sim_bake", {"simulation": "flag", "resume": True, "force": True})
+        check(("error" in resp) or (b and (b.get("ok") is False or "_error" in b)), "resume takes no force (%s)" % str(b)[:100])
 
     # ---------------------------------------------------------------- stale tickets, paths outside the root
     with step("stale ticket, stale base, paths outside the root"):

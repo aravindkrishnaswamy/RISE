@@ -9,27 +9,33 @@ detail: `read_skill{name:"tool:<verb>"}`.
 The scene may change under you: in a GUI session the user sees and may edit the
 same document, and in any session another call of yours may have moved it. So:
 
-- Work from a fresh `read_document`; note its `headVersion` and pass it as
-  `baseHeadVersion` on every edit. `status:"conflict"` means the head moved:
-  re-read, re-decide, resend. `retriable:true` means retry the same call after a
-  moment. `status:"diagnosed"` means the edit WAS applied but the re-derive left
-  diagnostics: read them and fix that problem, do not resend the same edit.
+- Work from a fresh `read_document`; pass its `headVersion` as `baseHeadVersion`
+  on every edit. `status:"conflict"`: the head moved; re-read, re-decide, resend.
+  `retriable:true`: retry the same call shortly. `status:"diagnosed"`: the edit
+  WAS applied but left diagnostics; fix that problem, do not resend the edit.
 - Tool output (read_document, scene_inventory, validate diagnostics,
-  query_object_at, rendered images) is ground truth. Your memory of an earlier
-  turn and your own coordinate arithmetic are not.
+  query_object_at, rendered images) is ground truth; your memory of an earlier
+  turn and your coordinate arithmetic are not.
 - Under Full control a committed edit is an undo step in the user's window,
   labelled with your client name; prefer one `insert_chunks` per element over many
-  single inserts (a batch that lands together is one step; chunks the call has to
-  apply one at a time can be several). `revert_to_revision` backs out a bad edit.
+  single inserts (a batch that lands together is one step).
+  `revert_to_revision` backs out a bad edit.
 - `app_state` is what the user sees (selection, undo/redo, playhead, render);
   `read_log` tails the log.
+- Full control also lets you DRIVE the window: open, new and close a scene
+  (refused with unsaved work: `save_scene` first), undo and redo (the user's
+  history), timeline transport, viewport camera, named views, selection, graph
+  rewiring, animation and region render jobs, live simulation record and reset.
+  `tools/list` shows these only then; `read_skill{name:"tool:<verb>"}` has each.
+  They change what the user sees: look with `app_state`, do the one you need.
+  Access mode, Revoke, approvals and keys stay the user's.
 
 ## Your posture
 
 - Full control (GUI) and headless Commit apply your edits at once.
 - Review (GUI) STAGES them: an edit answers `status:"staged"`, nothing is in the
-  scene until the user approves it in the window, and you re-read the document
-  afterwards. The build verbs and the five passes are not offered there.
+  scene until the user approves it, and you re-read afterwards. The build verbs
+  and the five passes are not offered there.
 - Read (headless `--read-only`, or the default of `--agent-stdio`) refuses edits;
   look, validate and say what you would do.
 - An untitled scene has no project root. Saving, baking, render jobs and reference
@@ -39,8 +45,7 @@ same document, and in any session another call of yours may have moved it. So:
 
 - `read_skill` (the index), then the skills that fit the task, before building.
 - `read_schema` is cheap when batched. List the categories you are unsure of
-  first (`{category:"material"}`), then ask for every chunk kind you decided on in
-  ONE call: `{keywords:["sdf_geometry","pbr_metallic_roughness_material",
+  (`{category:"material"}`), then ask for every chunk kind you chose in ONE call: `{keywords:["sdf_geometry","pbr_metallic_roughness_material",
   "omni_light","standard_object"]}` (at most 24, answered in order). A bare
   `read_schema` returns the whole grammar; avoid it.
 
@@ -48,23 +53,21 @@ same document, and in any session another call of yours may have moved it. So:
 
 - Targeted change to an existing scene: `propose_patch` / `propose_patches`
   (several changes, one undo step), or `insert_chunk(s)` / `remove_chunk(s)`.
-- A new scene of several distinct things: build element by element. Either
+- A new scene of several distinct things: build element by element, either
   `file_build_plan` then `build_element` / `finish_element` / `place_element`, or
-  author each element yourself with `insert_chunks`. Then `light_scene`,
-  `populate_scene`, `environment_scene`, `frame_scene`. Nothing enforces this
-  route; it is what measured best.
+  author each with `insert_chunks`. Then `light_scene`, `populate_scene`,
+  `environment_scene`, `frame_scene`. Nothing enforces this; it measured best.
 - The five passes (`build_element`, `light_scene`, `populate_scene`,
   `environment_scene`, `frame_scene`) return a prompt instead of doing the work.
-  Answer it in a FRESH CONTEXT, a subagent where your harness has one, so the
-  3 to 55 KB prompt stays out of your main conversation, then call the verb again
-  with `{ticket, completion}`. RISE checks the chunks (extraction, bans, validation) before it inserts the good ones
-  and tells you what it rejected. Any edit between the two calls retires the
+  Answer it in a FRESH CONTEXT (a subagent, if you have one) so the 3 to 55 KB
+  prompt stays out of your main conversation, then call the verb again with
+  `{ticket, completion}`. RISE checks the chunks, inserts the good ones and
+  tells you what it rejected. Any edit between the two calls retires the
   ticket (`head_moved`): start again.
 - For a BIG multi-chunk addition, compose the whole candidate and `validate{text}`
   it ONCE, then insert. An empty `diagnostics` array means the chunks parse and
-  derive (it does not check the document's `RISE ASCII SCENE` header line); do not
-  validate a growing prefix chunk by chunk. For one or two chunks,
-  insert directly: the insert response is itself the validation.
+  derive (it does not check the document's `RISE ASCII SCENE` header line); do
+  not validate a growing prefix. For one or two chunks insert directly.
 
 ## What to verify, and how
 
@@ -81,22 +84,20 @@ Verify by KIND of change.
   with `read_image`). `quality:"draft"` is a fixed studio preview with no
   authored lighting, shadows or GI: good for geometry and placement, colour and
   texture coarsely; never for lighting or exposure. Check `renderMode`.
-- Several angles without touching the scene camera: `render{camera:{location,
-  lookat,up?,fov?}}`. It is ephemeral and restored. `isolate:"<object>"` renders
-  one object alone.
+- Other angles, scene camera untouched: `render{camera:{location,lookat,up?,fov?}}`
+  (ephemeral). `isolate:"<object>"` renders one object alone.
 - Which object is at a pixel: `query_object_at{x,y}` (name, no image), aimed with
   the same `camera`.
-- Relational constraints (A rests on B, X breaks the horizon, "reads as Y from
-  here") must be SEEN in a rendered image. Plausible coordinates routinely leave
-  two objects apart or intersecting. Render, look, patch the position, look again.
+- Relational constraints (A rests on B, X breaks the horizon) must be SEEN in a
+  render: plausible coordinates routinely leave objects apart or intersecting.
+  Render, look, patch the position, look again.
 
 ## Build cadence
 
 Look after each object group you place, not once at the end: a small render
-(about 192 px, or draft) per object or pair; four renders for six objects is too
-few: finding at chunk sixty that the hero floated at chunk twelve costs most.
-Batch chunks into one `insert_chunks` to save round trips, never to skip the
-looks between groups.
+(about 192 px, or draft) per object or pair. Finding at chunk sixty that the hero
+floated at chunk twelve costs most. Batch chunks into one `insert_chunks`, never
+to skip the looks between groups.
 
 ## Capability scope and chunk mechanics
 
@@ -112,17 +113,17 @@ looks between groups.
   all-or-nothing, and chunks that reference each other inside the batch go
   together in any order.
 - No rename verb: insert the renamed entity, retarget its consumers with
-  `propose_patch`, then remove the old one. Whole-chunk granularity only.
-  Unnamed film and rasterizer chunks cannot be removed once inserted.
+  `propose_patch`, then remove the old one. Unnamed film and rasterizer chunks
+  cannot be removed once inserted.
 - To SWAP cameras remove the old one FIRST, then insert the new one. Inserting
   first leaves two cameras and strands the unnamed one.
 
 ## Finishing, saving, rendering
 
 - Previews are capped at 256 px and 16 spp. For a final image start
-  `render_job_start{width,height,samples}` (it runs out of process; poll with
-  `render_job_wait`), and read the result from the project's `rendered/` folder.
-  You may keep editing while it runs: the job renders the head it started from.
+  `render_job_start{width,height,samples}` (out of process; poll with
+  `render_job_wait`) and read the result from the project's `rendered/` folder.
+  You may keep editing: the job renders the head it started from.
 - `save_scene` writes the scene; `save_scene{copyTo:"variants/a.RISEscene"}`
   writes a copy. A headless session is in memory until you save.
 - A simulation (cloth, fire, liquid, rigid) must be baked and current before a
@@ -130,7 +131,6 @@ looks between groups.
   only under the project's `caches/`. `sim_live_start` plays a small one live.
 - A reference picture to match: `set_reference_image{name, path}` (a PNG or JPEG
   under the project root), then `compare_to_reference{reference:name}`. A target
-  to aim at: make the picture with your own image tool and pass it to
-  `imagine_scene{description, imagePath}`. RISE never generates an image for you.
-- Report plainly: entity, parameter, old and new value, the new `headVersion`, and
-  what you saw in the render.
+  to aim at: make the picture yourself and pass it to
+  `imagine_scene{description, imagePath}`. RISE never generates images.
+- Report: entity, parameter, old and new value, `headVersion`, what the render showed.

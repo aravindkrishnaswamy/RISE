@@ -1,6 +1,6 @@
 # 94 — Driving the app: a Full-control harness can do what the user at the window does
 
-Status: IN PROGRESS (Q1 and Q3 built 2026-12-11, pending review). Follows [92](92-external-harness-surface.md) (the external surface) and
+Status: SHIPPED 2026-12-12 (Q1-Q8). Follows [92](92-external-harness-surface.md) (the external surface) and
 [93](93-external-harness-parity.md) (parity with the in-app agent). 93 gave a connected harness everything
 RISE's own agent can do. This doc goes further, at the owner's direction (2026-12-11): "add all the
 necessary features needed for you to drive the app through MCP. That is the ultimate end goal."
@@ -47,7 +47,7 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 | Q5 | View control, named views, scene camera, viewport mode, selection (`view`, `select`); the view lease | SHIPPED 2026-12-12; review P1 fixed and red-proved |
 | Q6 | Animation and region render jobs; bake resume; live reset and record | SHIPPED 2026-12-12; review P1 (refused record wiped the cache) fixed and red-proved |
 | Q7 | Graph rewire and duplicate with the canvas's legality checks (`graph`) | SHIPPED 2026-12-12; review P1 (delete deadlock) fixed and red-proved |
-| Q8 | Guide, parity statement, stress tool coverage, docs | planned |
+| Q8 | Guide, parity statement, stress tool coverage, docs; the canvas Duplicate & Retry fix, `namedViewsMine`, `named_capture{pane}` | SHIPPED 2026-12-12 |
 
 Each slice: red-proof every guarantee, independent adversarial review to zero P1, merge, then gate.
 New verbs are GuiFull-only (hidden for Headless, not listed with `supported:false`, where a headless analogue
@@ -1509,3 +1509,42 @@ abandoned at a lowered setup deadline (`ForTest_SetHarnessBuildWaitMs`; a 4-fram
 rendering any. **Red-proofs:** the harness writer not deferring fails both 13d MONEY checks (`partial frames=1`);
 `Publish` ignoring the deferral fails "MONEY: neither its begin nor its frames touch the manifest on disk"; no
 worker frame maximum fails the open-range check.
+
+## 5. Closing: as built (Q8, 2026-12-12)
+
+**What a Full-control harness can do now.** Eight verbs exist only for GuiFull/Commit: `open_scene`,
+`close_scene`, `undo`, `redo`, `timeline`, `view`, `select`, `graph`. `app_state` and `read_log` answer headless
+(the scene part, the process log) and under Full control; `new_scene` is in both (under Full control it opens in
+the window). Animation (`frames`) and region render jobs, `sim_bake{resume}` and live record / reset are parameters
+of the shared verbs, so Headless has the render-job and bake ones too. GuiReview has none of the window verbs.
+The user-only controls of ruling list 1 are unchanged. The harness learns this from the working guide
+(`skills/agent/working-with-rise.md`, which describes the window verbs without naming them, as it may name only
+verbs both classes can call) and from `tools/list` itself.
+
+**Q8 changes.** The canvas's "Duplicate & Retry" after a `shared` rewire refusal forked the dragged SOURCE; the
+node the refusal names is the TARGET, and RewireConnectionTest 1c' forks the target. It now forks the target,
+re-points the requesting consumer (the target's one parent, or the selected node when there are several; else it
+asks the user to select one) at the fork, then retries the rewire on the fork, which it solely owns.
+`app_state.viewport.namedViewsMine` lists the named views the asking session captured (what it may update or
+delete; omitted when none). `view{action:"named_capture"}` and `named_update` take `pane` (default 0, as before;
+`no_such_pane` past the layout). `tools/harness_stress.py` gained an animation job (3 frames), a region job, the
+frames+region and partial-region refusals, a range past the animation, and `sim_bake{resume}` on a complete cache
+(refused, nothing queued, cache untouched) and with `force` (refused): 85 checks, about 3 seconds.
+
+**Final `tools/list` bytes** (`AgentMcpAdapterTest` S3; gates in brackets):
+
+| Class | Tools | Bytes | Gate |
+|---|---|---|---|
+| GuiFull/Commit | 66 | 73,700 | 80,000 |
+| Headless/Commit | 58 | 66,051 | 68,000 |
+| Headless/Read | 58 | 67,008 | 68,000 |
+| Headless/Propose | 41 | 47,616 | 62,000 |
+| GuiReview/Propose | 22 | 29,141 | 30,000 |
+
+**Known residuals.**
+- Photon maps are not regenerated at the playhead for an agent's render.
+- No movie output: an animation job writes frames; assembling them is the caller's.
+- A user Record of a harness-recorded simulation waits for the harness run to end.
+- The chat transcript is lost on a harness switch, as on a user Open.
+- `check` (the legality pre-check of a rewire) is advisory: the commit re-checks.
+- Pipes are refused for scene loads (`open_scene`, `new_scene`).
