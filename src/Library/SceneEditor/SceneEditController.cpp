@@ -15061,6 +15061,7 @@ bool SceneEditController::UpdateNamedView( unsigned int idx )
 			return false;
 		}
 		mNamedViews[idx].pose = snap;
+		mNamedViews[idx].harnessOwner.clear();   // doc 94 Q5 review P2: the user's update makes the view theirs
 		updatedName = targetName;
 	}
 	// review-r2 P1: panes bound to this view must follow it.  Called AFTER
@@ -23613,12 +23614,12 @@ void SceneEditController::CaptureHarnessViewStateLocked_( HarnessViewState_& out
 		p.mode = static_cast<int>( pc.mode );
 		if( pc.vantageKind == PaneVantageKind::FreeFly ) {
 			p.posed = true;
-			p.pose  = active ? live : pc.pose;
+			// Not yet realized (configDirty: the next switch re-realizes from the config): the config's pose.
+			p.pose  = ( active && ( mCurrentPane == i || !mPaneRender[i].configDirty ) ) ? live : pc.pose;
 		}
 		else if( pc.vantageKind == PaneVantageKind::NamedView ) p.ref = pc.namedViewRef.c_str();
 		else if( pc.vantageKind == PaneVantageKind::SceneCameraNamed ) p.ref = pc.sceneCameraRef.c_str();
 	}
-	out.visible = PaneCountForLayout( mViewportLayout );
 	out.xray    = mViewportXray;
 	out.hasHome = mHasHomeView;
 	if( mHasHomeView ) out.home = mHomeView;
@@ -23635,10 +23636,10 @@ bool SceneEditController::CaptureHarnessViewState_( HarnessViewState_& out ) con
 
 bool SceneEditController::SameHarnessViewState_( const HarnessViewState_& a, const HarnessViewState_& b )
 {
-	// The panes both layouts show: a pane the layout hides is not on screen, and the user's layout switch
-	// alone (Single <-> Quad) moves no view.
-	const unsigned int shown = std::min( a.visible, b.visible );
-	for( unsigned int i = 0; i < shown && i < kViewportPaneCount; ++i ) {
+	// Every pane, shown or hidden: a hidden pane keeps its binding and mode, and shows them again when the layout
+	// does (review P1: comparing only the panes both layouts show let a pane the user set up after a layout switch
+	// be "given back").
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
 		const HarnessViewState_::Pane& p = a.panes[i];
 		const HarnessViewState_::Pane& q = b.panes[i];
 		if( p.kind != q.kind || p.posed != q.posed || p.ref != q.ref || p.mode != q.mode ) return false;
@@ -23650,8 +23651,7 @@ bool SceneEditController::SameHarnessViewState_( const HarnessViewState_& a, con
 
 void SceneEditController::MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last )
 {
-	const unsigned int shown = std::min( now.visible, last.visible );
-	for( unsigned int i = 0; i < shown && i < kViewportPaneCount; ++i ) {
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
 		const HarnessViewState_::Pane& p = now.panes[i];
 		const HarnessViewState_::Pane& q = last.panes[i];
 		const bool sameBinding = p.kind == q.kind && p.ref == q.ref && p.posed == q.posed && ( !p.posed || SameCameraSnapshot_( p.pose, q.pose ) );
@@ -23663,7 +23663,6 @@ void SceneEditController::MergeChangedViewParts_( HarnessViewState_& dst, const 
 		}
 		if( p.mode != q.mode ) dst.panes[i].mode = p.mode;
 	}
-	dst.visible = now.visible;
 	if( now.xray != last.xray ) dst.xray = now.xray;
 	if( now.hasHome != last.hasHome || ( now.hasHome && !SameCameraSnapshot_( now.home, last.home ) ) ) {
 		dst.hasHome = now.hasHome;
@@ -23675,7 +23674,8 @@ void SceneEditController::MergeChangedViewParts_( HarnessViewState_& dst, const 
 bool SceneEditController::RestoreHarnessViewState_( const HarnessViewState_& s )
 {
 	// The user's own setters, in the order the user would use them: the active camera first (a pane on the
-	// scene camera follows it), then each visible pane, then x-ray and the home slot.
+	// scene camera follows it), then each pane, then x-ray and the home slot.  A pane the layout hides now is set
+	// the way its setters would (the setters refuse a hidden pane): it shows the user's view when it is shown.
 	HarnessViewState_ now;
 	if( !CaptureHarnessViewState_( now ) ) return false;
 	bool all = true;
@@ -23697,9 +23697,13 @@ bool SceneEditController::RestoreHarnessViewState_( const HarnessViewState_& s )
 		std::lock_guard<std::mutex> lk( mMutex );
 		visible = PaneCountForLayout( mViewportLayout );
 	}
-	for( unsigned int i = 0; i < visible; ++i ) {
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
 		const HarnessViewState_::Pane& want = s.panes[i];
 		const HarnessViewState_::Pane& have = now.panes[i];
+		if( i >= visible ) {
+			if( !RestoreHiddenPane_( i, want, have ) ) all = false;
+			continue;
+		}
 		if( want.mode != have.mode && !SetPaneRenderMode( i, ViewModeName_( want.mode ) ) ) all = false;
 		const bool sameBinding = want.kind == have.kind && want.ref == have.ref && want.posed == have.posed &&
 		                         ( !want.posed || SameCameraSnapshot_( want.pose, have.pose ) );
@@ -23721,6 +23725,45 @@ bool SceneEditController::RestoreHarnessViewState_( const HarnessViewState_& s )
 		mHomeView    = s.hasHome ? s.home : CameraSnapshot();
 	}
 	return all;
+}
+
+bool SceneEditController::RestoreHiddenPane_( unsigned int i, const HarnessViewState_::Pane& want, const HarnessViewState_::Pane& have )
+{
+	const bool sameBinding = want.kind == have.kind && want.ref == have.ref && want.posed == have.posed &&
+	                         ( !want.posed || SameCameraSnapshot_( want.pose, have.pose ) );
+	if( sameBinding && want.mode == have.mode ) return true;
+	if( i == 0 || i >= kViewportPaneCount ) return false;   // pane 0 is always shown
+	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
+	std::unique_lock<std::mutex> lk( mMutex );
+	if( i < PaneCountForLayout( mViewportLayout ) ) return false;   // shown again meanwhile: not this path
+	CancelAndParkRender_( lk );   // a named scene camera's pose is read from the live manager
+	const IScene* scene = mJob.GetScene();
+	if( !scene ) return false;
+	PaneConfig& pc = mPaneConfigs[i];
+	bool ok = true;
+	if( want.mode != have.mode ) {
+		pc.mode = static_cast<Implementation::ViewportRenderMode>( want.mode );
+		mPaneModeSnapshots[i].store( want.mode, std::memory_order_release );
+	}
+	if( !sameBinding ) {
+		// As SetPaneVantage* / PaneEnterFreeFly write the config; a binding whose target is gone falls back to the
+		// scene camera, as the shown panes do.
+		PaneVantageKind kind = static_cast<PaneVantageKind>( want.kind );
+		CameraSnapshot pose = want.pose;
+		if( kind == PaneVantageKind::NamedView && !FindNamedViewPose( String( want.ref.c_str() ), pose ) ) { kind = PaneVantageKind::SceneCamera; ok = false; }
+		if( kind == PaneVantageKind::SceneCameraNamed && !CaptureNamedSceneCameraSnapshot( *scene, String( want.ref.c_str() ), pose ) ) { kind = PaneVantageKind::SceneCamera; ok = false; }
+		pc.vantageKind    = kind;
+		pc.pose           = kind == PaneVantageKind::SceneCamera ? CameraSnapshot() : pose;
+		pc.namedViewRef   = kind == PaneVantageKind::NamedView ? String( want.ref.c_str() ) : String();
+		pc.sceneCameraRef = kind == PaneVantageKind::SceneCameraNamed ? String( want.ref.c_str() ) : String();
+		mPaneRender[i].poseActive = false;   // realized from the config when the pane is shown
+	}
+	mPaneRender[i].configDirty = true;
+	mEditPending.store( true, std::memory_order_release );
+	lk.unlock();
+	mCV.notify_one();
+	return ok;
 }
 
 void SceneEditController::ProcessHarnessViewLease_()
@@ -23766,6 +23809,19 @@ bool SceneEditController::ForTest_HarnessViewLeaseHeld() const
 {
 	std::lock_guard<std::mutex> lk( mHarnessViewMutex );
 	return mHarnessViewLeased;
+}
+
+bool SceneEditController::ForTest_HarnessViewPane( unsigned int pane, int& kind, bool& posed, CameraSnapshot& pose,
+	std::string& mode ) const
+{
+	if( pane >= kViewportPaneCount ) return false;
+	HarnessViewState_ st;
+	if( !CaptureHarnessViewState_( st ) ) return false;
+	kind  = st.panes[pane].kind;
+	posed = st.panes[pane].posed;
+	pose  = st.panes[pane].pose;
+	mode  = ViewModeName_( st.panes[pane].mode );
+	return true;
 }
 
 bool SceneEditController::ForTest_HarnessViewRestorePending() const
@@ -24012,13 +24068,23 @@ SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInne
 		const int n = findView( q.name, idx, owner );
 		if( n == 0 ) return refuse( false, "not_found", "no named view is called '" + q.name + "'" );
 		if( n > 1 ) return refuse( false, "ambiguous", std::to_string( n ) + " named views are called '" + q.name + "'; the user's panel tells them apart" );
+		// Review P2: only a view THIS session captured (and the user has not updated since) may be overwritten or
+		// removed; the user's, and another harness's, are restore and promote only.
 		if( a != "named_promote" && owner.empty() )
-			return refuse( false, "user_view", "'" + q.name + "' is the user's own named view, which a harness may restore or promote "
-				"but not " + ( a == "named_update" ? "overwrite" : "delete" ) + " (named views are not saved and have no undo); "
-				"capture one of your own" );
+			return refuse( false, "user_view", "'" + q.name + "' is the user's named view (theirs, or one they updated), which a "
+				"harness may restore or promote but not " + ( a == "named_update" ? "overwrite" : "delete" ) +
+				" (named views are not saved and have no undo); capture one of your own" );
+		if( a != "named_promote" && owner != std::string( who.who.c_str() ) )
+			return refuse( false, "not_yours", "'" + q.name + "' was captured by another harness session; you may restore or "
+				"promote it, but update or delete only the views you captured" );
 		r.pane = 0;
 		if( a == "named_update" ) {
 			if( !UpdateNamedView( idx ) ) return refused( "the update" );
+			{
+				// UpdateNamedView marks the view the user's (it is the panel's action); this update is the harness's.
+				std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+				if( idx < mNamedViews.size() && mNamedViews[idx].name == q.name.c_str() ) mNamedViews[idx].harnessOwner = who.who.c_str();
+			}
 			r.summary = "named_update " + q.name;
 		}
 		else if( a == "named_delete" ) {

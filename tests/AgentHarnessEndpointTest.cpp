@@ -4717,7 +4717,23 @@ static void TestQ5View( const std::string& scenePath )
 		return a.size() == 3 && std::fabs( a.at( 0 ).asNumber() - x ) < 1e-6 && std::fabs( a.at( 1 ).asNumber() - y ) < 1e-6 &&
 		       std::fabs( a.at( 2 ).asNumber() - z ) < 1e-6;
 	};
-	const auto pose = [&]( unsigned int pane, CameraSnapshot& out ) { return C.GetViewportPose( out, pane ); };
+	// Read under the scene lock (the window's getters try-lock and answer "no" while a pass holds it: under load
+	// that made a check read a held pose as absent).
+	const auto pose = [&]( unsigned int pane, CameraSnapshot& out ) {
+		int kind = 0; bool posed = false; std::string mode;
+		return C.ForTest_HarnessViewPane( pane, kind, posed, out, mode ) && posed;
+	};
+	const auto freeFly = [&]( unsigned int pane ) { CameraSnapshot s; return pose( pane, s ); };
+	const auto paneKind = [&]( unsigned int pane ) {
+		int kind = -1; bool posed = false; std::string mode; CameraSnapshot s;
+		C.ForTest_HarnessViewPane( pane, kind, posed, s, mode );
+		return kind;
+	};
+	const auto paneMode = [&]( unsigned int pane ) {
+		int kind = -1; bool posed = false; std::string mode; CameraSnapshot s;
+		C.ForTest_HarnessViewPane( pane, kind, posed, s, mode );
+		return mode;
+	};
 	const auto rev = [&]() { return S.job->GetCstHeadVersion().revision; };
 	SceneEditController::HostWindowState host;
 	const auto poll = [&]() { C.PublishHostWindowState( host ); };   // the window's half-second poll (its thread: here the test's)
@@ -4746,7 +4762,7 @@ static void TestQ5View( const std::string& scenePath )
 		Check( !ok( h ) && h.get( "reason" ).asString() == "no_home" && !h.get( "retriable" ).asBool( true ),
 		       "Q5 home with no home view set: no_home, not retriable: " + msg( h ) );
 		const JsonValue p = call( sid, "view", "{\"action\":\"free_fly\",\"pane\":1}" );
-		Check( !ok( p ) && p.get( "reason" ).asString() == "no_such_pane" && !C.IsFreeFlyActive( 0 ),
+		Check( !ok( p ) && p.get( "reason" ).asString() == "no_such_pane" && !freeFly( 0 ),
 		       "Q5 a pane the layout does not show: no_such_pane: " + msg( p ) );
 		const JsonValue sc = call( sid, "view", "{\"action\":\"scene_camera\",\"pane\":0,\"name\":\"cam_side\"}" );
 		Check( !ok( sc ) && sc.get( "reason" ).asString() == "refused" && sc.get( "message" ).asString().find( "select" ) != std::string::npos,
@@ -4769,13 +4785,13 @@ static void TestQ5View( const std::string& scenePath )
 		Check( invalid( call( sid, "view", "{\"action\":\"named_capture\"}" ) ), "Q5 named_capture without name is -32602" );
 		Check( invalid( call( sid, "select", "{\"category\":\"rasterizer\",\"name\":\"x\"}" ) ), "Q5 select of a rasterizer is -32602 (it activates; not a view)" );
 		Check( invalid( call( sid, "select", "{\"category\":\"object\"}" ) ), "Q5 select with a category and no name is -32602" );
-		Check( !C.IsFreeFlyActive( 0 ) && C.ListAgentActivity( 0 ).empty(), "Q5 nothing changed and nothing is in the activity list" );
+		Check( !freeFly( 0 ) && C.ListAgentActivity( 0 ).empty(), "Q5 nothing changed and nothing is in the activity list" );
 	}
 
 	// --- free_fly: from what the pane shows, then at a pose.
 	{
 		const JsonValue f = call( sid, "view", "{\"action\":\"free_fly\"}" );
-		Check( ok( f ) && C.IsFreeFlyActive( 0 ) && f.get( "viewportCamera" ).get( "source" ).asString() == "free_fly" &&
+		Check( ok( f ) && freeFly( 0 ) && f.get( "viewportCamera" ).get( "source" ).asString() == "free_fly" &&
 		       f.get( "viewport" ).get( "panes" ).at( 0 ).get( "camera" ).asString() == "free_fly" && f.get( "pane" ).asNumber( -1 ) == 0,
 		       "Q5 free_fly: the pane is free-flying; the answer carries the pane's camera and app_state's viewport: " + msg( f ) );
 		Check( near3( f.get( "viewportCamera" ).get( "location" ), seed[0], seed[1], seed[2] ), "Q5 ... seeded from the scene camera's pose" );
@@ -4816,7 +4832,7 @@ static void TestQ5View( const std::string& scenePath )
 		Check( ok( g ) && pose( 0, s ) && s.location[0] == home.location[0] && s.location[1] == home.location[1] &&
 		       s.location[2] == home.location[2], "Q5 home goes back to it: " + msg( g ) );
 		const JsonValue sc = call( sid, "view", "{\"action\":\"scene_camera\"}" );
-		Check( ok( sc ) && !C.IsFreeFlyActive( 0 ) && sc.get( "viewportCamera" ).get( "source" ).asString() == "scene_camera" &&
+		Check( ok( sc ) && !freeFly( 0 ) && sc.get( "viewportCamera" ).get( "source" ).asString() == "scene_camera" &&
 		       near3( sc.get( "viewportCamera" ).get( "location" ), seed[0], seed[1], seed[2] ), "Q5 scene_camera returns pane 0 to the scene camera: " + msg( sc ) );
 	}
 
@@ -4940,7 +4956,7 @@ static void TestQ5View( const std::string& scenePath )
 		call( sid, "view", "{\"action\":\"scene_camera\"}" );
 		const auto refused = [&]( const char* reason, const std::string& what ) {
 			const JsonValue v = call( sid, "view", "{\"action\":\"free_fly\"}" );
-			Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool() && !C.IsFreeFlyActive( 0 ),
+			Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool() && ( std::string( reason ) == "render_owns_scene" || !freeFly( 0 ) ),   // behind the render the scene lock is the render's
 			       "Q5 " + what + ": refused (" + reason + "), nothing changed: " + msg( v ) );
 		};
 		C.SetTool( SceneEditController::Tool::OrbitCamera );
@@ -4974,7 +4990,7 @@ static void TestQ5View( const std::string& scenePath )
 		const JsonValue d = call( sid, "view", "{\"action\":\"free_fly\"}" );
 		W.refusal.clear();
 		Check( !ok( d ) && d.get( "reason" ).asString() == "window_busy" && d.get( "message" ).asString().find( "dialog" ) != std::string::npos &&
-		       !C.IsFreeFlyActive( 0 ), "Q5 the window's own refusal reaches the harness: " + msg( d ) );
+		       !freeFly( 0 ), "Q5 the window's own refusal reaches the harness: " + msg( d ) );
 	}
 
 	// --- the main-thread request: a busy window, a request not taken in time, a late run that does nothing.
@@ -4984,13 +5000,13 @@ static void TestQ5View( const std::string& scenePath )
 		const auto t0 = std::chrono::steady_clock::now();
 		const JsonValue v = call( sid, "view", "{\"action\":\"free_fly\"}" );
 		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
-		Check( !ok( v ) && v.get( "reason" ).asString() == "window_busy" && v.get( "retriable" ).asBool() && ms < 3000 && !C.IsFreeFlyActive( 0 ),
+		Check( !ok( v ) && v.get( "reason" ).asString() == "window_busy" && v.get( "retriable" ).asBool() && ms < 3000 && !freeFly( 0 ),
 		       "Q5 MONEY: a window that does not take the request in time: window_busy, bounded (" + std::to_string( (int)ms ) +
 		       " ms), and NOTHING changed (the endpoint never applies it itself): " + msg( v ) );
 		const int late0 = W.late.load();
 		W.Drain();
 		W.Pause( false );
-		Check( W.late.load() == late0 + 1 && !C.IsFreeFlyActive( 0 ), "Q5 MONEY: the window's late run of an abandoned request does nothing" );
+		Check( W.late.load() == late0 + 1 && !freeFly( 0 ), "Q5 MONEY: the window's late run of an abandoned request does nothing" );
 		ep.ForTest_SetViewRequestWaitMs( 20000 );
 		const auto cancelledBy = [&]( const std::string& how, const std::function<void()>& act ) {
 			const std::string s2 = connect();
@@ -5014,7 +5030,7 @@ static void TestQ5View( const std::string& scenePath )
 			const int lateBefore = W.late.load();
 			W.Drain();
 			W.Pause( false );
-			Check( !ok( answer ) && answer.get( "reason" ).asString() == "window_busy" && took < 5000 && !C.IsFreeFlyActive( 0 ) &&
+			Check( !ok( answer ) && answer.get( "reason" ).asString() == "window_busy" && took < 5000 && !freeFly( 0 ) &&
 			       W.late.load() == lateBefore + 1,
 			       "Q5 MONEY: " + how + " abandons a waiting view request at once (" + std::to_string( (int)took ) +
 			       " ms, not the 20 s wait); its late run does nothing: " + msg( answer ) );
@@ -5031,7 +5047,7 @@ static void TestQ5View( const std::string& scenePath )
 		ep.SetAccess( HarnessAccess::Review );
 		const std::string rs = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 		const HttpResp h = Post( ep.Port(), ep.Token(), rs, Call( ++id, "view", "{\"action\":\"free_fly\"}" ) );
-		Check( HasMethodNotFound( h.body ) && !C.IsFreeFlyActive( 0 ), "Q5 a Review session cannot call view (-32601)" );
+		Check( HasMethodNotFound( h.body ) && !freeFly( 0 ), "Q5 a Review session cannot call view (-32601)" );
 		sid = connect();
 	}
 
@@ -5039,7 +5055,7 @@ static void TestQ5View( const std::string& scenePath )
 	poll();   // the sessions above ended: any view they borrowed is given back now
 	{
 		// The user's view: the scene camera on pane 0 (the active one), no home view.  A fresh controller state.
-		Check( !C.IsFreeFlyActive( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 (premise) no lease; pane 0 on the scene camera (free-fly " + std::to_string( C.IsFreeFlyActive( 0 ) ) + ", lease " + std::to_string( C.ForTest_HarnessViewLeaseHeld() ) + ", pending " + std::to_string( C.ForTest_HarnessViewRestorePending() ) + ")" );
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 (premise) no lease; pane 0 on the scene camera (free-fly " + std::to_string( freeFly( 0 ) ) + ", lease " + std::to_string( C.ForTest_HarnessViewLeaseHeld() ) + ", pending " + std::to_string( C.ForTest_HarnessViewRestorePending() ) + ")" );
 		const std::string userCam = S.job->GetActiveCameraName();
 		const bool userHome = C.HasHomeView();
 		// 1. A session changes the view, then ends (DELETE): the window's next poll gives the user's view back.
@@ -5047,13 +5063,13 @@ static void TestQ5View( const std::string& scenePath )
 		call( s1, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"7 1 1\",\"lookat\":\"0 0 0\"}}" );
 		call( s1, "view", "{\"action\":\"set_home\"}" );
 		call( s1, "select", "{\"category\":\"camera\",\"name\":\"" + std::string( userCam == otherCam ? sceneCam : otherCam ) + "\"}" );
-		Check( C.IsFreeFlyActive( 0 ) && C.HasHomeView() && S.job->GetActiveCameraName() != userCam && C.ForTest_HarnessViewLeaseHeld(),
+		Check( freeFly( 0 ) && C.HasHomeView() && S.job->GetActiveCameraName() != userCam && C.ForTest_HarnessViewLeaseHeld(),
 		       "Q5 (premise) the harness changed the view: free-fly, a home view, another active camera; the lease is held" );
 		drop( s1 );
-		Check( C.ForTest_HarnessViewRestorePending() && C.IsFreeFlyActive( 0 ), "Q5 the session's end asks for the restore; the window has not polled yet" );
+		Check( C.ForTest_HarnessViewRestorePending() && freeFly( 0 ), "Q5 the session's end asks for the restore; the window has not polled yet" );
 		const std::uint64_t serial = C.HarnessViewSerial();
 		poll();
-		Check( !C.IsFreeFlyActive( 0 ) && C.HasHomeView() == userHome && S.job->GetActiveCameraName() == userCam &&
+		Check( !freeFly( 0 ) && C.HasHomeView() == userHome && S.job->GetActiveCameraName() == userCam &&
 		       !C.ForTest_HarnessViewLeaseHeld() && C.HarnessViewSerial() > serial,
 		       "Q5 MONEY: at the window's next poll the user's view is back (pane 0 on the scene camera, the home view as it was, the user's "
 		       "active camera), and the window is told to re-read it" );
@@ -5092,17 +5108,77 @@ static void TestQ5View( const std::string& scenePath )
 		call( s4, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"2 2 2\",\"lookat\":\"0 0 0\"}}" );
 		ep.Stop();
 		poll();
-		Check( !C.IsFreeFlyActive( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 MONEY: Revoke gives the user's view back at the next poll" );
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 MONEY: Revoke gives the user's view back at the next poll" );
 		// 5. Two sessions hold it: the first one's end gives nothing back; the last one's does.
 		const std::string a1 = connect(), a2 = connect();
 		call( a1, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"3 0 3\",\"lookat\":\"0 0 0\"}}" );
 		call( a2, "view", "{\"action\":\"axis\",\"axis\":\"-z\"}" );
 		drop( a1 );
 		poll();
-		Check( C.IsFreeFlyActive( 0 ) && C.ForTest_HarnessViewLeaseHeld(), "Q5 another session still holds the view: nothing is put back yet" );
+		Check( freeFly( 0 ) && C.ForTest_HarnessViewLeaseHeld(), "Q5 another session still holds the view: nothing is put back yet" );
 		drop( a2 );
 		poll();
-		Check( !C.IsFreeFlyActive( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 the last holder's end gives the view back" );
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 the last holder's end gives the view back" );
+		// 7. Review P1: a pane the user set up after a layout switch is theirs, not "given back".
+		{
+			const std::string s7 = connect();
+			call( s7, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"4 4 4\",\"lookat\":\"0 0 0\"}}" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Quad ), "Q5 (premise) the user switches to four panes" );
+			CameraSnapshot mine;
+			Check( C.PaneEnterFreeFly( 2 ) && pose( 2, mine ), "Q5 (premise) the user puts pane 2 into free-fly" );
+			mine.location[0] = 11; mine.location[1] = 12; mine.location[2] = 13;
+			Check( C.SetViewportPose( mine, 2 ), "Q5 (premise) ... at (11, 12, 13)" );
+			drop( s7 );
+			poll();
+			CameraSnapshot p2;
+			Check( pose( 2, p2 ) && p2.location[0] == 11 && p2.location[1] == 12 && p2.location[2] == 13,
+			       "Q5 MONEY (review P1): ending the session leaves the pane the user set up after a layout switch as they set it" );
+			Check( !freeFly( 0 ), "Q5 ... while pane 0, which the harness changed, is given back" );
+			Check( C.PaneExitFreeFly( 2 ) && C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) back to one pane" );
+		}
+		// 8. Review P2: a hidden pane the harness changed is given back too (the user hid it, did not change it).
+		{
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ), "Q5 (premise) two panes" );
+			const int kind0 = paneKind( 1 );
+			const std::string mode0 = paneMode( 1 );
+			const std::string s8 = connect();
+			call( s8, "view", "{\"action\":\"mode\",\"pane\":1,\"mode\":\"wireframe\"}" );
+			const JsonValue f = call( s8, "view", "{\"action\":\"free_fly\",\"pane\":1,\"camera\":{\"location\":\"0 6 0.1\",\"lookat\":\"0 0 0\"}}" );
+			Check( ok( f ) && paneMode( 1 ) == "wireframe" && freeFly( 1 ), "Q5 (premise) the harness set pane 1: wireframe, free-fly" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) the user hides pane 1" );
+			drop( s8 );
+			poll();
+			Check( paneKind( 1 ) == kind0 && paneMode( 1 ) == mode0 && !freeFly( 1 ),
+			       "Q5 MONEY (review P2): a hidden pane the harness changed is given back (mode " + paneMode( 1 ) + ", was " + mode0 + ")" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ) && paneMode( 1 ) == mode0 && !freeFly( 1 ),
+			       "Q5 ... and shows the user's view when the user shows it again" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) back to one pane" );
+		}
+		// 9. Review P2: a harness may overwrite or remove only the views its own session captured, and not one the
+		//    user updated since.
+		{
+			const std::string sa = connect(), sb = connect();
+			const JsonValue cap = call( sa, "view", "{\"action\":\"named_capture\",\"name\":\"q5_a\"}" );
+			const JsonValue ub = call( sb, "view", "{\"action\":\"named_update\",\"name\":\"q5_a\"}" );
+			const JsonValue db = call( sb, "view", "{\"action\":\"named_delete\",\"name\":\"q5_a\"}" );
+			CameraSnapshot va;
+			Check( ok( cap ) && !ok( ub ) && ub.get( "reason" ).asString() == "not_yours" && !ok( db ) &&
+			       db.get( "reason" ).asString() == "not_yours" && C.FindNamedViewPose( String( "q5_a" ), va ),
+			       "Q5 MONEY (review P2): another session's capture is not yours to update or delete: " + msg( db ) );
+			const JsonValue ua = call( sa, "view", "{\"action\":\"named_update\",\"name\":\"q5_a\"}" );
+			Check( ok( ua ), "Q5 the capturing session updates its own view: " + msg( ua ) );
+			unsigned int idx = 0;
+			for( unsigned int i = 0; i < C.NamedViewCount(); ++i ) {
+				char n[256];
+				if( C.NamedViewName( i, n, sizeof( n ) ) && std::string( n ) == "q5_a" ) idx = i;
+			}
+			Check( C.UpdateNamedView( idx ), "Q5 (premise) the user updates q5_a in the Named Views panel" );
+			const JsonValue da = call( sa, "view", "{\"action\":\"named_delete\",\"name\":\"q5_a\"}" );
+			Check( !ok( da ) && da.get( "reason" ).asString() == "user_view" && C.FindNamedViewPose( String( "q5_a" ), va ),
+			       "Q5 MONEY (review P2): a view the user updated is theirs now: " + msg( da ) );
+			drop( sa ); drop( sb );
+			poll();
+		}
 		// 6. Named views and the selection are not the lease's: a harness's captured view stays.
 		const std::string s6 = connect();
 		call( s6, "view", "{\"action\":\"named_capture\",\"name\":\"q5_kept\"}" );

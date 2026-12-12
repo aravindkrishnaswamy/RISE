@@ -2149,6 +2149,9 @@ namespace RISE
 		//! Test seams: a lease is held; a restore waits for the next poll.
 		bool ForTest_HarnessViewLeaseHeld() const;
 		bool ForTest_HarnessViewRestorePending() const;
+		//! Test seam: a pane as the lease sees it, read under the scene lock (blocking; the UI getters try-lock):
+		//! its vantage kind (PaneVantageKind), whether a free-fly pose is held and that pose, and its mode's name.
+		bool ForTest_HarnessViewPane( unsigned int pane, int& kind, bool& posed, CameraSnapshot& pose, std::string& mode ) const;
 
 		//! Panes a layout makes visible: Single=1, TwoH=2, OnePlusTwo=3, Quad=4.
 		static unsigned int PaneCountForLayout( ViewportLayout layout );
@@ -3059,8 +3062,7 @@ namespace RISE
 				CameraSnapshot pose {};
 				std::string    ref;               //!< the named view or the named scene camera
 				int            mode = 0;          //!< ViewportRenderMode
-			} panes[kViewportPaneCount];
-			unsigned int   visible = 1;           //!< the panes the layout shows (only they are compared)
+			} panes[kViewportPaneCount];       //!< all four, shown or hidden (a hidden pane keeps its view)
 			bool           xray = false;
 			bool           hasHome = false;
 			CameraSnapshot home {};
@@ -3073,6 +3075,8 @@ namespace RISE
 		//! camera) is copied into `dst`: someone other than the harness changed it since.
 		static void MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last );
 		bool RestoreHarnessViewState_( const HarnessViewState_& s );			//!< the main thread; the user's own setters
+		//! A pane the layout hides: its config written as its setters would (they refuse a hidden pane).
+		bool RestoreHiddenPane_( unsigned int pane, const HarnessViewState_::Pane& want, const HarnessViewState_::Pane& have );
 		void ProcessHarnessViewLease_();										//!< the window's poll
 		HarnessViewResult HarnessApplyViewInner_( const HarnessViewRequest& r, const AgentEditAttribution& who );
 		mutable std::mutex                   mHarnessViewMutex;		//!< leaf; guards the lease below
