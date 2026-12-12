@@ -1457,6 +1457,10 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
 		if (a.size() != b.size() || groups != ignored) return Fail(error, "delivered dose layout changed");
 		d.assign(a.size(), 0);
 		if (l->carryDose.layout && !RemapDose(l->accept, l->carryDose, *fresh, d, error)) return false;
+		// A receiver can reach its last output partway through this interval.
+		// Debit only what it integrated and keep any remainder in the ledger.
+		const auto receiver = members_[l->to]->solver->Position();
+		const double receivedDt = receiver.finished ? std::clamp(receiver.time - stepStart_, 0.0, dt) : dt;
 		const auto oldDose = d;
 		for (std::size_t q = 0; q < d.size(); ++q) {
 			if (!l->accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose) {
@@ -1464,7 +1468,8 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
 				continue;
 			}
 			const double produced = stale ? 0 : a[q], delivered = l->served ? b[q] : 0;
-			d[q] += sourceDt == dt ? dt * (produced - delivered) : produced * sourceDt - delivered * dt;
+			d[q] += sourceDt == receivedDt ? sourceDt * (produced - delivered)
+			                              : produced * sourceDt - delivered * receivedDt;
 			if (!std::isfinite(d[q])) return Fail(error, "nonfinite integral dose ledger");
 			if (std::fabs(d[q]) <= 1e-30) d[q] = 0;
 		}

@@ -442,6 +442,33 @@ void StateOnlyVeto() {
 // Equal lifetimes leave one full pulse in flight with no way to consume it.
 void StrandedCarry()
 {
+	{
+		SimulationGroup group;
+		std::string detail;
+		auto producer = std::make_unique<PulseSolver>(true, 1.0/32, 0.25, true);
+		auto consumer = std::make_unique<PulseSolver>(false, 1.0/64, 0.25);
+		auto* receiver = consumer.get();
+		producer->FinishAtFirstOutput();
+		consumer->FinishAtFirstOutput();
+		GroupPolicy policy;
+		policy.macroStep = 1.0/32;
+		policy.order = ExchangeOrder::GaussSeidel;
+		const bool started = group.AddMember("source", std::move(producer), V::MapValue({}), detail) &&
+			group.AddMember("sink", std::move(consumer), V::MapValue({}), detail) &&
+			group.Connect({"source","dose","sink","dose"}, detail) &&
+			group.Configure(policy, EmptySceneInputs(), detail) && group.Start(detail);
+		Check(started, "configure a receiver ending inside a fresh dose step", detail);
+		if (started) {
+			const bool completed = group.Run(detail);
+			Check(receiver->Dose() == 0.25/64, "terminal receiver consumed precisely half the pulse");
+			Check(!completed && !group.Finished() && detail.find("undelivered") != std::string::npos,
+				"short terminal receiver cannot silently discard a half dose", detail);
+			Bytes state;
+			Check(group.Checkpoint(state, detail) && Format(state) == "rise.simulation.group.state.v2",
+				"unserved fraction survives in the checkpoint", detail);
+		}
+	}
+
 	std::string error;
 	auto p = Make(32, 0.25, false, false, true);
 	bool ok = true;
