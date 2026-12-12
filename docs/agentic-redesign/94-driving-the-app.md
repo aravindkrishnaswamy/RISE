@@ -1548,3 +1548,44 @@ frames+region and partial-region refusals, a range past the animation, and `sim_
 - The chat transcript is lost on a harness switch, as on a user Open.
 - `check` (the legality pre-check of a rewire) is advisory: the commit re-checks.
 - Pipes are refused for scene loads (`open_scene`, `new_scene`).
+
+## 6. Root approval (follow-up, 2026-12-12)
+
+**Owner ruling (2026-12-12): "Harness asks, I approve."** Before this, the project root a Full-control harness
+works under (`AgentHarnessEndpoint::mGrantedRoot`) was set only when the USER opened or saved-as a scene, so a
+freshly launched RISE with no scene open refused `open_scene` / `new_scene` outright. The harness must still never
+pick its own root (RISE runs outside the harness's sandbox: a harness-chosen root would make RISE a write-anywhere
+deputy), so the harness ASKS and the user approves in the window.
+
+**As built.**
+- **Request.** `open_scene` / `new_scene` (an empty window's session-less adapter, and a session over an open
+  scene) with an ABSOLUTE `path`: inside the session's root, or inside the granted root, it goes on as before
+  (rebased to a root-relative path). Otherwise RISE records ONE root request for the scene's folder (its directory
+  resolved; the leaf is never resolved, the jail still walks it without following links), or for the optional
+  `root` argument (absolute, existing, containing the scene), and answers at once `{ok:false, retriable:true,
+  status:"awaiting_approval", path?, message}`; the message names the folder and says to call again with the same
+  arguments (or poll `app_state`) after the user answers. Nothing is opened and the call never waits for a human.
+  A relative path with no root keeps the old refusal. A name that cannot be a scene (not `.RISEscene`) is refused
+  before anyone is asked. `root` is listed for GuiFull only (hidden from Headless `new_scene`, whose root is fixed;
+  the dispatcher refuses it there too).
+- **Prompt.** `AgentHarnessEndpoint::SetRootRequestHook` tells the window (serve thread, non-blocking; the GUI posts
+  to its main queue); `PendingRootRequest` reads it. The window shows an in-window banner under the top bar
+  (`HarnessRootRequestBanner`), not an app-modal alert: the session's label in quotes, the full folder path, and
+  that RISE will open and create files and write in that folder for that harness. Only `AnswerRootRequest` (host
+  thread) answers it; no MCP verb reaches it. `/`, the home folder and any folder above it are refused outright.
+- **Answer.** Allow sets `mGrantedRoot` to the pin taken when the request was recorded (`ProjectRootJail::PinRoot`,
+  by identity: a folder moved or replaced since is refused by every jail Open). The harness's next identical call
+  then goes through the Q2 flow unchanged (unsaved work, busy window, load wait). Deny: the next call from the same
+  session for the same folder answers `{ok:false, retriable:false, status:"declined"}` once, then the request is
+  gone. One request at a time (a different one while it waits: refused, retriable, "another folder request is
+  waiting for the user"); it expires after 5 minutes (`kRootRequestExpiryMs`); Stop (Revoke, quit) and leaving
+  Full clear it.
+- **app_state** carries `rootRequest: {folder, label, state:"waiting"|"declined"}` while there is one (an empty
+  window and a session over a scene alike); an empty window's `canOpen` still means "a granted root exists".
+- **Tests.** `AgentHarnessEndpointTest` section 14e (`TestQ2RootApproval`): the schema, a relative path with no
+  root, awaiting with nothing opened, the repeat that asks no second time, one at a time, `/` / home / a `root` of
+  `/`, a bad `root`, Allow then open, an absolute path under the root with no request, a request from a session
+  over a scene, Deny then declined once, expiry, Revoke, `new_scene` with a broader `root` making the missing
+  folders, and leaving Full.
+- **tools/list bytes.** `root` on `open_scene` / `new_scene` and the absolute-path note on `open_scene`: GuiFull/Commit
+  74,046 (gate 80,000); the Headless rows are unchanged (`root` is hidden there).

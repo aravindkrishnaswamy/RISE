@@ -16,6 +16,23 @@
 #include <memory>
 #include <string>
 
+@interface RISEHarnessRootRequest ()
+- (instancetype)initWithId:(uint64_t)requestId folder:(NSString *)folder label:(NSString *)label creates:(BOOL)creates;
+@end
+
+@implementation RISEHarnessRootRequest
+- (instancetype)initWithId:(uint64_t)requestId folder:(NSString *)folder label:(NSString *)label creates:(BOOL)creates {
+    self = [super init];
+    if (self) {
+        _requestId = requestId;
+        _folder = [folder copy];
+        _label = [label copy];
+        _creates = creates;
+    }
+    return self;
+}
+@end
+
 @implementation RISEHarnessEndpointBridge {
     std::unique_ptr<RISE::Agent::AgentHarnessEndpoint> _endpoint;
     NSString* _lastError;
@@ -168,6 +185,35 @@
 
 - (void)sceneLoadFailed {
     if (_endpoint) _endpoint->SceneLoadFailed();
+}
+
+- (void)setRootRequestHandler:(void (^ _Nullable)(void))handler {
+    if (!_endpoint) return;
+    if (!handler) {
+        _endpoint->SetRootRequestHook(RISE::Agent::AgentHarnessEndpoint::RootRequestHook());
+        return;
+    }
+    void (^copied)(void) = [handler copy];
+    // The hook runs on the endpoint's serve thread and must not block: post to the main queue.
+    _endpoint->SetRootRequestHook([copied]() {
+        dispatch_async(dispatch_get_main_queue(), ^{ copied(); });
+    });
+}
+
+- (nullable RISEHarnessRootRequest *)pendingRootRequest {
+    if (!_endpoint) return nil;
+    RISE::Agent::AgentHarnessEndpoint::RootRequestInfo info;
+    if (!_endpoint->PendingRootRequest(info)) return nil;
+    NSString* folder = [NSString stringWithUTF8String:info.folder.c_str()];
+    if (!folder) return nil;   // never show a folder the window cannot spell
+    NSString* label = [NSString stringWithUTF8String:info.label.c_str()] ?: @"(unnamed harness)";
+    return [[RISEHarnessRootRequest alloc] initWithId:info.id folder:folder label:label
+                                              creates:info.kind == RISE::Agent::AgentHarnessEndpoint::SceneRequestKind::New];
+}
+
+- (BOOL)answerRootRequest:(uint64_t)requestId allow:(BOOL)allow {
+    if (!_endpoint) return NO;
+    return _endpoint->AnswerRootRequest(requestId, allow ? true : false) ? YES : NO;
 }
 
 - (void)setViewRequestHandler:(void (^ _Nullable)(uint64_t requestId))handler {

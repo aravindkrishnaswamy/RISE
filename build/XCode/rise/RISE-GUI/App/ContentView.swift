@@ -108,6 +108,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar()
+            HarnessRootRequestBanner(chat: viewModel.chat)   // doc 94 root approval: the user answers here
             mainArea
         }
         .navigationTitle(windowTitle)
