@@ -1943,6 +1943,10 @@ static double HarnessStateNumber(NSDictionary<NSString *, id> *d, NSString *key,
     return [v isKindOfClass:[NSNumber class]] ? [(NSNumber *)v doubleValue] : fallback;
 }
 
+- (uint64_t)harnessViewSerial {
+    return _controller ? _controller->HarnessViewSerial() : 0;
+}
+
 - (void)publishHarnessWindowState:(NSDictionary<NSString *, id> *)state {
     if (!_controller) return;
     RISE::SceneEditController::HostWindowState s;

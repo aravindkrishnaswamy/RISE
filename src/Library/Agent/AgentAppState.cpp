@@ -17,13 +17,17 @@
 #include "../Interfaces/ILog.h"
 #include "../Interfaces/ILogPriv.h"
 #include "../Interfaces/ILogPrinter.h"
+#include "../Rendering/InteractivePelRasterizer.h"   // doc 94 Q5: the render-mode registry
 #include "../SceneEditor/FileIdentity.h"
 #include "../SceneEditor/SceneEditController.h"
 #include "../Utilities/Reference.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -137,7 +141,7 @@ namespace RISE
 
 		bool IsAgentAppStateVerb( const std::string& m )
 		{
-			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo";
+			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo" || m == "view" || m == "select";
 		}
 
 		namespace
@@ -258,6 +262,40 @@ namespace RISE
 				return o;
 			}
 
+			//! app_state's viewport block (doc 94 Q1); every view answer carries it too (Q5).
+			JsonValue ViewportJson( const SEC::HarnessAppStateRead& st )
+			{
+				JsonValue v = JsonValue::MakeObject();
+				if( st.sceneRead ) {
+					v.set( "renderMode", Str( st.paneModes[st.panes.primary < SEC::kViewportPaneCount ? st.panes.primary : 0] ) );   // the primary pane's
+					v.set( "xray", Bool( st.xray ) );
+					v.set( "layout", Str( LayoutName( st.panes.layout ) ) );
+					v.set( "primaryPane", Num( st.panes.primary ) );
+					JsonValue panes = JsonValue::MakeArray();
+					for( unsigned int i = 0; i < SEC::kViewportPaneCount; ++i ) {
+						const SEC::PaneSetSnapshot::Pane& p = st.panes.panes[i];
+						if( !p.visible ) continue;
+						JsonValue pane = JsonValue::MakeObject();
+						pane.set( "pane", Num( i ) );
+						pane.set( "mode", Str( st.paneModes[i] ) );
+						pane.set( "content", Str( p.contentSource == SEC::PaneContentSource::LastRender ? "last_render" : "interactive" ) );
+						const char* camera = "scene_camera";
+						if( p.vantageKind == SEC::PaneVantageKind::FreeFly ) camera = "free_fly";
+						else if( p.vantageKind == SEC::PaneVantageKind::NamedView ) camera = "named_view";
+						pane.set( "camera", Str( camera ) );
+						const std::string name( p.namedView.c_str() );
+						if( !name.empty() && p.vantageKind != SEC::PaneVantageKind::FreeFly ) pane.set( "cameraName", Str( Clean( name, 128 ) ) );
+						panes.push_back( pane );
+					}
+					v.set( "panes", panes );
+				}
+				if( st.hostPublished ) v.set( "tool", Str( ToolName( st.tool ) ) );
+				JsonValue views = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < st.namedViews.size() && i < 64; ++i ) views.push_back( Str( Clean( st.namedViews[i], 128 ) ) );
+				v.set( "namedViews", views );
+				return v;
+			}
+
 			//! Headless has no dirty tracker: the document against the file, as new_scene decides.
 			bool HeadlessUnsaved( IJobPriv& job, const std::string& path )
 			{
@@ -371,38 +409,7 @@ namespace RISE
 					result.set( "timeline", t );
 				}
 
-				// viewport
-				{
-					JsonValue v = JsonValue::MakeObject();
-					if( st.sceneRead ) {
-						v.set( "renderMode", Str( st.paneModes[st.panes.primary < SEC::kViewportPaneCount ? st.panes.primary : 0] ) );   // the primary pane's
-						v.set( "xray", Bool( st.xray ) );
-						v.set( "layout", Str( LayoutName( st.panes.layout ) ) );
-						v.set( "primaryPane", Num( st.panes.primary ) );
-						JsonValue panes = JsonValue::MakeArray();
-						for( unsigned int i = 0; i < SEC::kViewportPaneCount; ++i ) {
-							const SEC::PaneSetSnapshot::Pane& p = st.panes.panes[i];
-							if( !p.visible ) continue;
-							JsonValue pane = JsonValue::MakeObject();
-							pane.set( "pane", Num( i ) );
-							pane.set( "mode", Str( st.paneModes[i] ) );
-							pane.set( "content", Str( p.contentSource == SEC::PaneContentSource::LastRender ? "last_render" : "interactive" ) );
-							const char* camera = "scene_camera";
-							if( p.vantageKind == SEC::PaneVantageKind::FreeFly ) camera = "free_fly";
-							else if( p.vantageKind == SEC::PaneVantageKind::NamedView ) camera = "named_view";
-							pane.set( "camera", Str( camera ) );
-							const std::string name( p.namedView.c_str() );
-							if( !name.empty() && p.vantageKind != SEC::PaneVantageKind::FreeFly ) pane.set( "cameraName", Str( Clean( name, 128 ) ) );
-							panes.push_back( pane );
-						}
-						v.set( "panes", panes );
-					}
-					if( st.hostPublished ) v.set( "tool", Str( ToolName( st.tool ) ) );
-					JsonValue views = JsonValue::MakeArray();
-					for( std::size_t i = 0; i < st.namedViews.size() && i < 64; ++i ) views.push_back( Str( Clean( st.namedViews[i], 128 ) ) );
-					v.set( "namedViews", views );
-					result.set( "viewport", v );
-				}
+				result.set( "viewport", ViewportJson( st ) );
 
 				// render: the scene's owner from the library; the window's own render as it shows it.
 				{
@@ -531,6 +538,275 @@ namespace RISE
 				return true;
 			}
 
+			//////////////////////////////////////////////////////////////
+			// Doc 94 Q5: view {action, ...} and select {category?, name?}
+			//////////////////////////////////////////////////////////////
+
+			bool BadParams( int& errorCode, std::string& errorMessage, const std::string& why )
+			{
+				errorCode = -32602;
+				errorMessage = "Invalid params: " + why;
+				return false;
+			}
+
+			//! "x y z": exactly three finite numbers (render{camera}'s rule).
+			bool ParseVec3Text( const JsonValue& v, double out[3] )
+			{
+				if( !v.isString() ) return false;
+				const std::string t = v.asString();
+				std::size_t i = 0, k = 0;
+				while( true ) {
+					while( i < t.size() && std::isspace( static_cast<unsigned char>( t[i] ) ) ) ++i;
+					if( i >= t.size() ) break;
+					std::size_t j = i;
+					while( j < t.size() && !std::isspace( static_cast<unsigned char>( t[j] ) ) ) ++j;
+					const std::string tok = t.substr( i, j - i );
+					if( k >= 3 || tok.find_first_of( "nNiI" ) != std::string::npos ) return false;
+					char* end = nullptr;
+					errno = 0;
+					const double d = std::strtod( tok.c_str(), &end );
+					if( end != tok.c_str() + tok.size() || errno == ERANGE || !std::isfinite( d ) ) return false;
+					out[k++] = d;
+					i = j;
+				}
+				return k == 3;
+			}
+
+			//! The actions, and the arguments each takes besides `action`.
+			struct ViewAction { const char* name; const char* args; };
+			const ViewAction kViewActions[] = {
+				{ "free_fly",      "pane camera" },
+				{ "scene_camera",  "pane name" },
+				{ "named_restore", "pane name" },
+				{ "home",          "pane" },
+				{ "set_home",      "pane" },
+				{ "axis",          "pane axis" },
+				{ "mode",          "pane mode xray" },
+				{ "named_capture", "name" },
+				{ "named_update",  "name" },
+				{ "named_delete",  "name" },
+				{ "named_promote", "name cameraName" },
+			};
+
+			bool TakesArg( const char* args, const std::string& key )
+			{
+				const std::string list = std::string( " " ) + args + " ";
+				return list.find( " " + key + " " ) != std::string::npos;
+			}
+
+			//! The checks every view / select call shares: a window, Full control, a harness session.  "" = fine.
+			std::string WhyNoWindowView( AgentSession& s, const std::string& verb )
+			{
+				if( !s.SimulationController() ) return verb + " needs a RISE window (GUI Full control): headless has no viewport";
+				if( !s.OutputPathContainmentArmed() || !s.IsHarnessLabelled() )
+					return verb + " is a harness verb (GUI Full control); the window's own controls are the user's";
+				if( s.Authority() != AgentAuthority::Owner ) return verb + " needs Full control";
+				if( !s.GetWindowViewHost() ) return verb + " is not available: this session has no route to the window";
+				return std::string();
+			}
+
+			bool Unsupported( JsonValue& result, const std::string& message )
+			{
+				result = JsonValue::MakeObject();
+				result.set( "ok", Bool( false ) );
+				result.set( "retriable", Bool( false ) );
+				result.set( "reason", Str( "unsupported" ) );
+				result.set( "message", Str( message ) );
+				return true;
+			}
+
+			//! The window's answer, and what it shows now.
+			void ViewAnswer( AgentSession& s, const WindowViewCall& call, bool paned, JsonValue& result )
+			{
+				const SEC::HarnessViewResult& r = call.result;
+				result = JsonValue::MakeObject();
+				result.set( "ok", Bool( r.ok ) );
+				if( !r.ok ) {
+					result.set( "retriable", Bool( r.retriable ) );
+					result.set( "reason", Str( r.reason ) );
+					result.set( "message", Str( Clean( r.message, 1000 ) ) );
+					return;
+				}
+				if( !r.summary.empty() ) result.set( "changed", Str( Clean( r.summary, 256 ) ) );
+				SEC* controller = s.SimulationController();
+				if( !r.camera.empty() ) {
+					result.set( "camera", Str( Clean( r.camera, 256 ) ) );
+					result.set( "headVersion", HeadJson( r.head ) );
+				}
+				// What read_viewport and app_state would say now: the pane's camera, and the viewport block.
+				if( paned ) result.set( "viewportCamera", AgentRpcPaneCameraJson( s, r.pane ) );
+				SEC::HarnessAppStateRead st;
+				controller->ReadHarnessAppState( st, kSceneWaitMs );
+				result.set( "viewport", ViewportJson( st ) );
+				if( !r.camera.empty() && st.sceneRead ) result.set( "undo", StepJson( st.undoDepth > 0, st.undoLabel ) );
+				if( !st.sceneRead ) {
+					JsonValue u = JsonValue::MakeArray();
+					u.push_back( Str( "viewport panes, mode and x-ray: " + st.sceneReason ) );
+					result.set( "unavailable", u );
+				}
+			}
+
+			bool View( const JsonValue& params, AgentSession& s, JsonValue& result, int& errorCode, std::string& errorMessage )
+			{
+				const std::string why = WhyNoWindowView( s, "view" );
+				if( !why.empty() ) return Unsupported( result, why );
+				const JsonValue* av = params.find( "action" );
+				if( !av || !av->isString() ) return BadParams( errorCode, errorMessage, "'action' is required (free_fly, scene_camera, "
+					"named_restore, home, set_home, axis, mode, named_capture, named_update, named_delete, named_promote)" );
+				const std::string action = av->asString();
+				const ViewAction* va = nullptr;
+				for( const ViewAction& x : kViewActions ) if( action == x.name ) va = &x;
+				if( !va ) return BadParams( errorCode, errorMessage, "unknown action '" + action + "' (free_fly, scene_camera, "
+					"named_restore, home, set_home, axis, mode, named_capture, named_update, named_delete, named_promote)" );
+				// Strict: an argument the action does not take is refused, naming the ones it does.
+				if( params.isObject() )
+					for( const auto& member : params.members() ) {
+						const std::string& key = member.first;
+						if( key == "action" || key == "_meta" ) continue;
+						if( !TakesArg( va->args, key ) )
+							return BadParams( errorCode, errorMessage, "'" + key + "' does not belong to view{action:\"" + action +
+								"\"}, which takes: " + va->args + ". Nothing was changed." );
+					}
+
+				WindowViewCall call;
+				SEC::HarnessViewRequest& q = call.request;
+				q.action = action;
+				call.label = s.SessionLabel();
+				if( const JsonValue* pv = params.find( "pane" ) ) {
+					const double d = pv->isNumber() ? pv->asNumber() : -1;
+					if( !( d >= 0 && d < SEC::kViewportPaneCount ) || d != std::floor( d ) )
+						return BadParams( errorCode, errorMessage, "'pane' must be an integer from 0 to 3 (app_state's viewport.panes)" );
+					q.pane = static_cast<int>( d );
+				}
+				if( const JsonValue* nv = params.find( "name" ) ) {
+					if( !nv->isString() || nv->asString().empty() || nv->asString().size() > 128 ||
+					    Clean( nv->asString(), 128 ) != nv->asString() )
+						return BadParams( errorCode, errorMessage, "'name' must be a non-empty string of at most 128 bytes, without "
+							"control or bidi characters" );
+					q.name = nv->asString();
+				}
+				const bool needsName = action == "named_restore" || action == "named_capture" || action == "named_update" ||
+				                       action == "named_delete" || action == "named_promote";
+				if( needsName && q.name.empty() ) return BadParams( errorCode, errorMessage, "view{action:\"" + action + "\"} needs 'name'" );
+				if( const JsonValue* cv = params.find( "cameraName" ) ) {
+					if( !cv->isString() || cv->asString().empty() || cv->asString().size() > 128 || Clean( cv->asString(), 128 ) != cv->asString() )
+						return BadParams( errorCode, errorMessage, "'cameraName' must be a non-empty string of at most 128 bytes" );
+					q.camera = cv->asString();
+				}
+				if( const JsonValue* cam = params.find( "camera" ) ) {
+					if( !cam->isObject() ) return BadParams( errorCode, errorMessage, "'camera' must be an object {location?,lookat?,up?,fov?}" );
+					for( const auto& member : cam->members() ) {
+						const std::string& key = member.first;
+						if( key != "location" && key != "lookat" && key != "up" && key != "fov" )
+							return BadParams( errorCode, errorMessage, "unknown argument 'camera." + key + "' (location, lookat, up, fov)" );
+					}
+					if( const JsonValue* v = cam->find( "location" ) ) {
+						if( !ParseVec3Text( *v, q.location ) ) return BadParams( errorCode, errorMessage, "'camera.location' must be a string of 3 numbers \"x y z\"" );
+						q.hasLocation = true;
+					}
+					if( const JsonValue* v = cam->find( "lookat" ) ) {
+						if( !ParseVec3Text( *v, q.lookat ) ) return BadParams( errorCode, errorMessage, "'camera.lookat' must be a string of 3 numbers \"x y z\"" );
+						q.hasLookAt = true;
+					}
+					if( const JsonValue* v = cam->find( "up" ) ) {
+						if( !ParseVec3Text( *v, q.up ) ) return BadParams( errorCode, errorMessage, "'camera.up' must be a string of 3 numbers \"x y z\"" );
+						q.hasUp = true;
+					}
+					if( const JsonValue* v = cam->find( "fov" ) ) {
+						const double d = v->isNumber() ? v->asNumber() : -1;
+						if( !( d > 0 && d < 180 ) ) return BadParams( errorCode, errorMessage, "'camera.fov' must be a number of degrees inside (0, 180)" );
+						q.hasFov = true;
+						q.fovDegrees = d;
+					}
+				}
+				if( const JsonValue* xv = params.find( "axis" ) ) {
+					static const char* const kAxes[] = { "+x", "-x", "+y", "-y", "+z", "-z" };
+					int found = -1;
+					if( xv->isString() ) for( int i = 0; i < 6; ++i ) if( xv->asString() == kAxes[i] ) found = i;
+					if( found < 0 ) return BadParams( errorCode, errorMessage, "'axis' must be one of +x, -x, +y, -y, +z, -z" );
+					q.axis = found / 2;
+					q.negative = ( found % 2 ) == 1;
+				}
+				else if( action == "axis" ) return BadParams( errorCode, errorMessage, "view{action:\"axis\"} needs 'axis' (+x, -x, +y, -y, +z, -z)" );
+				if( const JsonValue* mv = params.find( "mode" ) ) {
+					const Implementation::ViewportRenderModeInfo* info =
+						mv->isString() ? Implementation::FindViewportRenderModeByName( mv->asString().c_str() ) : nullptr;
+					if( !info || !info->viewportSelectable ) {
+						std::string names;
+						unsigned int n = 0;
+						const Implementation::ViewportRenderModeInfo* all = Implementation::GetViewportRenderModes( n );
+						for( unsigned int i = 0; i < n; ++i )
+							if( all[i].viewportSelectable ) names += std::string( names.empty() ? "" : ", " ) + all[i].name;
+						return BadParams( errorCode, errorMessage, "'mode' must be one of: " + names );
+					}
+					q.mode = info->name;
+				}
+				if( const JsonValue* xr = params.find( "xray" ) ) {
+					if( !xr->isBool() ) return BadParams( errorCode, errorMessage, "'xray' must be true or false" );
+					q.xray = xr->asBool() ? 1 : 0;
+				}
+				if( action == "mode" && q.mode.empty() && q.xray < 0 )
+					return BadParams( errorCode, errorMessage, "view{action:\"mode\"} needs 'mode', 'xray' or both" );
+
+				s.GetWindowViewHost()( call );
+				const bool paned = TakesArg( va->args, "pane" ) || action == "named_promote";
+				if( action == "named_promote" ) call.result.pane = 0;
+				ViewAnswer( s, call, paned, result );
+				if( call.result.ok && paned && action != "named_promote" ) result.set( "pane", Num( call.result.pane ) );
+				return true;
+			}
+
+			bool Select( const JsonValue& params, AgentSession& s, JsonValue& result, int& errorCode, std::string& errorMessage )
+			{
+				const std::string why = WhyNoWindowView( s, "select" );
+				if( !why.empty() ) return Unsupported( result, why );
+				// The categories whose pick is a selection.  A rasterizer, film preset, animation or scene variant
+				// pick activates it in the scene, which is a scene change, not a view: edit the document instead.
+				static const SEC::Category kSelectable[] = { SEC::Category::Camera, SEC::Category::Object, SEC::Category::Light,
+					SEC::Category::Material, SEC::Category::Medium, SEC::Category::Painter, SEC::Category::Geometry,
+					SEC::Category::Simulation };
+				const JsonValue* cv = params.find( "category" );
+				const JsonValue* nv = params.find( "name" );
+				WindowViewCall call;
+				SEC::HarnessViewRequest& q = call.request;
+				q.action = "select";
+				call.label = s.SessionLabel();
+				if( cv || nv ) {
+					if( !cv || !nv ) return BadParams( errorCode, errorMessage, "select takes 'category' and 'name' together ({} clears the selection)" );
+					bool found = false;
+					if( cv->isString() )
+						for( SEC::Category c : kSelectable ) if( cv->asString() == CategoryName( c ) ) { q.category = c; found = true; }
+					if( !found ) return BadParams( errorCode, errorMessage, "'category' must be one of camera, object, light, material, "
+						"medium, painter, geometry, simulation" );
+					if( !nv->isString() || nv->asString().empty() || nv->asString().size() > 256 )
+						return BadParams( errorCode, errorMessage, "'name' must be a non-empty string" );
+					q.name = nv->asString();
+				}
+				s.GetWindowViewHost()( call );
+				const SEC::HarnessViewResult& r = call.result;
+				result = JsonValue::MakeObject();
+				result.set( "ok", Bool( r.ok ) );
+				if( !r.ok ) {
+					result.set( "retriable", Bool( r.retriable ) );
+					result.set( "reason", Str( r.reason ) );
+					result.set( "message", Str( Clean( r.message, 1000 ) ) );
+					return true;
+				}
+				JsonValue sel = JsonValue::MakeObject();
+				sel.set( "category", Str( CategoryName( q.category ) ) );
+				sel.set( "name", Str( Clean( q.name, 256 ) ) );
+				result.set( "selection", sel );
+				if( q.category == SEC::Category::Camera ) {
+					// A camera pick makes it the active camera: the pane on the scene camera now shows it.
+					SEC::HarnessAppStateRead st;
+					s.SimulationController()->ReadHarnessAppState( st, kSceneWaitMs );
+					const unsigned int primary = st.sceneRead ? st.panes.primary : 0;
+					result.set( "viewportCamera", AgentRpcPaneCameraJson( s, primary ) );
+					result.set( "viewport", ViewportJson( st ) );
+				}
+				return true;
+			}
+
 			bool UndoRedo( const std::string& m, AgentSession& s, JsonValue& result )
 			{
 				result = JsonValue::MakeObject();
@@ -632,6 +908,8 @@ namespace RISE
 				return ReadLog( params.find( "since" ), params.find( "limit" ), result, errorCode, errorMessage );
 			}
 			if( m == "undo" || m == "redo" ) return UndoRedo( m, s, result );
+			if( m == "view" ) return View( params, s, result, errorCode, errorMessage );
+			if( m == "select" ) return Select( params, s, result, errorCode, errorMessage );
 			errorCode = -32601;
 			errorMessage = "Method not found: " + m;
 			return false;

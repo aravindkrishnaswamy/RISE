@@ -770,6 +770,14 @@ final class RenderViewModel: ObservableObject {
     /// this counter.
     @Published var entityListEpoch: Int = 0
 
+    /// Doc 94 Q5: bumped when a Full-control harness changed the view (a
+    /// pane's camera or mode, x-ray, named views, the selection, the active
+    /// camera), or the view it borrowed was given back.  The panels and the
+    /// pane chrome re-read what they show of the view when it moves.
+    @Published var harnessViewEpoch: Int = 0
+    /// The controller's harness-view serial this window last showed.
+    private var shownHarnessViewSerial: UInt64 = 0
+
     /// Reverse source traceability (text -> UI select): bumped when a
     /// right-click "Select in Inspector" in the scene-file editor resolves
     /// to an entity and selects it on the bridge.  ContentView observes this
@@ -1123,6 +1131,13 @@ final class RenderViewModel: ObservableObject {
                 self?.handleHarnessSceneRequest(requestId)
             }
         }
+        // Doc 94 Q5: a Full-control harness's view / select calls arrive here
+        // (main queue) and are carried out at once with the user's own setters.
+        RISEHarnessEndpointBridge.shared.setViewRequestHandler { [weak self] requestId in
+            MainActor.assumeIsolated {
+                self?.handleHarnessViewRequest(requestId)
+            }
+        }
     }
 
     // MARK: - Doc 94 Q2: the harness opens, creates and closes the scene
@@ -1187,6 +1202,31 @@ final class RenderViewModel: ObservableObject {
             } else {
                 loadScene(at: p)
             }
+        }
+    }
+
+    // MARK: - Doc 94 Q5: the harness changes the view
+
+    /// Carry out a harness's view / select call on this (the main) thread, as
+    /// the user's own view controls would, and show the result.  The library
+    /// refuses a render owning the scene and the user's gestures; the window
+    /// adds what only it knows.  Never a prompt.
+    private func handleHarnessViewRequest(_ requestId: UInt64) {
+        var refusal = ""
+        var retriable = true
+        if NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            refusal = "the user is answering a dialog in the RISE window"
+        } else if viewportBridge == nil {
+            refusal = "the RISE window shows no scene"
+            retriable = false
+        } else if !canUseSceneTransport {
+            refusal = "the RISE window's viewport is busy (a render owns the scene)"
+        }
+        let changed = RISEHarnessEndpointBridge.shared.runViewRequest(
+            requestId, refusal: refusal, retriable: retriable)
+        if changed, let vb = viewportBridge {
+            refreshHarnessViewIfMoved(vb)
+            chat.refreshHarnessActivity()
         }
     }
 
@@ -2451,6 +2491,22 @@ final class RenderViewModel: ObservableObject {
         // Doc 94 Q1: what only this window knows, pushed for a Full-control
         // harness's `app_state` (the endpoint never calls back into the app).
         publishHarnessWindowState(vb)
+        // Doc 94 Q5: the push above may have given back a view a harness
+        // borrowed (its session ended); show what the controller now shows.
+        refreshHarnessViewIfMoved(vb)
+    }
+
+    /// Doc 94 Q5: re-read what the window shows of the view after a harness
+    /// changed it (or the controller gave a borrowed view back).
+    private func refreshHarnessViewIfMoved(_ vb: RISEViewportBridge) {
+        let serial = vb.harnessViewSerial()
+        guard serial != shownHarnessViewSerial else { return }
+        shownHarnessViewSerial = serial
+        let engineMode = vb.viewportRenderMode
+        if viewportRenderMode != engineMode { viewportRenderMode = engineMode }
+        let engineXray = vb.viewportXray()
+        if viewportXray != engineXray { viewportXray = engineXray }
+        harnessViewEpoch &+= 1
     }
 
     /// Doc 94 Q1: push the window's own state -- its production render as the

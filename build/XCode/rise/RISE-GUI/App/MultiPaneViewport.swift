@@ -299,6 +299,12 @@ struct MultiPaneViewportView: View {
             primaryPane = Int(bridge.primaryPane)
             applyMultiViewModePreset()
         }
+        .onChange(of: viewModel.harnessViewEpoch) { _, _ in
+            // Doc 94 Q5: a harness changed a pane's camera or mode (or the view it
+            // borrowed was given back): the pane strips re-read theirs.
+            chromeRefresh &+= 1
+            gizmoRefreshTrigger &+= 1
+        }
         .onChange(of: isProductionRendering) { _, rendering in
             // user-review P2-2: a preset that was refused because a render owned
             // the scene left its pane unmarked; retry now that the render is

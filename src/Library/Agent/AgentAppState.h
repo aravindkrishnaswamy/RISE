@@ -17,6 +17,14 @@
 //                                  (owner ruling 3): any step, the user's or a
 //                                  harness's, keeps its label; each accepted call
 //                                  is an entry in the Harness activity list.
+//      view {action, ...}          doc 94 Q5, Owner, Commit, a window only: a
+//                                  pane's camera (free-fly pose, scene camera,
+//                                  home, axis), named views, render mode and
+//                                  x-ray, as the user's own controls; carried
+//                                  out on the window's main thread.
+//      select {category?, name?}   doc 94 Q5: what the inspector shows (a camera
+//                                  pick makes it the active camera, as the
+//                                  outliner's does); {} clears it.
 //
 //    Where each field comes from, and what is refused when, is in
 //    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built").
@@ -32,6 +40,7 @@
 #define RISE_AGENT_AGENTAPPSTATE_
 
 #include "Json.h"
+#include "../SceneEditor/SceneEditController.h"   // doc 94 Q5: HarnessViewRequest / HarnessViewResult
 
 #include <cstddef>
 #include <cstdint>
@@ -93,7 +102,20 @@ namespace RISE
 			std::uint64_t      mClearedThrough = 0;
 		};
 
-		//! app_state, read_log, undo, redo.
+		//! Doc 94 Q5: one view or select call on its way to the window's main thread (AgentSession::
+		//! WindowViewHost; AgentHarnessEndpoint carries it out).  `result` is the answer: the window's, or why
+		//! the window never carried it out (refused before it was asked, abandoned, not taken in time).
+		struct WindowViewCall
+		{
+			SceneEditController::HarnessViewRequest request;
+			std::string                             label;     //!< the asking session
+			SceneEditController::HarnessViewResult  result;
+		};
+
+		//! Doc 94 Q5: the camera `pane` shows, as read_viewport's viewportCamera says it (AgentRpc.cpp).
+		JsonValue AgentRpcPaneCameraJson( const AgentSession& session, unsigned int pane );
+
+		//! app_state, read_log, undo, redo, view, select.
 		bool IsAgentAppStateVerb( const std::string& method );
 
 		//! Doc 94 Q2: read_log in a window with no scene open (the log ring is the process's).

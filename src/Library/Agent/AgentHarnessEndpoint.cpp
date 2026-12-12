@@ -44,6 +44,19 @@ namespace RISE
 			std::uint64_t    dev = 0, ino = 0;      //!< review P1-1: the checked leaf (open / new)
 		};
 
+		//! Doc 94 Q5: one view request, from the serve thread's post to the host's run.
+		struct AgentHarnessEndpoint::ViewRequestState_
+		{
+			enum State { Pending, Running, Done, Abandoned };
+			std::uint64_t                           id = 0;
+			SceneEditController::HarnessViewRequest request;
+			std::string                             label;
+			SceneEditController*                    controller = nullptr;   //!< the scene it was asked of
+			State                                   state = Pending;
+			std::string                             abandonWhy;
+			SceneEditController::HarnessViewResult  result;
+		};
+
 		//! Doc 94 Q2 follow-up: see the header.
 		struct AgentHarnessEndpoint::SceneLoadWait_
 		{
@@ -490,6 +503,7 @@ namespace RISE
 				mSceneRequestBlockWhy = why;
 			}
 			AbandonSceneRequest_( why );
+			AbandonViewRequest_( why );   // doc 94 Q5: a view request not yet taken goes the same way
 		}
 
 		void AgentHarnessEndpoint::UnblockSceneRequests_()
@@ -687,6 +701,129 @@ namespace RISE
 			return true;
 		}
 
+		//==================================================================
+		// Doc 94 Q5: the window's view, changed by a Full-control harness
+		//==================================================================
+
+		void AgentHarnessEndpoint::SetViewRequestHook( ViewRequestHook hook )
+		{
+			std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+			mViewRequestHook = std::move( hook );
+		}
+
+		void AgentHarnessEndpoint::AbandonViewRequest_( const std::string& why )
+		{
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				if( !mViewRequest || mViewRequest->state != ViewRequestState_::Pending ) return;
+				mViewRequest->state = ViewRequestState_::Abandoned;
+				mViewRequest->abandonWhy = why;
+			}
+			mSceneRequestCv.notify_all();
+		}
+
+		void AgentHarnessEndpoint::SubmitViewRequest_( WindowViewCall& call )
+		{
+			// Serve thread, the server's session lock held (by the dispatch): it never waits for the host thread
+			// longer than mViewRequestWaitMs for the request to be TAKEN, and the host abandons it before taking
+			// that lock (the scene-request block).
+			SceneEditController::HarnessViewResult& r = call.result;
+			r = SceneEditController::HarnessViewResult();
+			const auto refuse = [&]( bool retriable, const char* reason, const std::string& message ) {
+				r.ok = false;
+				r.retriable = retriable;
+				r.reason = reason;
+				r.message = message;
+			};
+			ViewRequestHook hook;
+			std::shared_ptr<ViewRequestState_> st = std::make_shared<ViewRequestState_>();
+			st->request = call.request;
+			st->label = call.label;
+			{
+				std::lock_guard<std::mutex> sk( mSceneMutex );
+				st->controller = mScene.controller;
+			}
+			if( !st->controller ) { refuse( false, "refused", "no scene is open in the RISE window" ); return; }
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				hook = mViewRequestHook;
+				if( !hook ) { refuse( false, "refused", "this RISE window takes no view requests" ); return; }
+				if( mSceneRequestBlocks > 0 ) {
+					refuse( true, "window_busy", "refused for now: " + mSceneRequestBlockWhy + "; nothing changed -- retry" );
+					return;
+				}
+				st->id = ++mNextViewRequestId;
+				mViewRequest = st;
+			}
+			hook( st->id );
+			std::unique_lock<std::mutex> lk( mSceneRequestMutex );
+			const bool taken = mSceneRequestCv.wait_for( lk, std::chrono::milliseconds( mViewRequestWaitMs ), [&st]() {
+				return st->state != ViewRequestState_::Pending;
+			} );
+			if( !taken ) {
+				st->state = ViewRequestState_::Abandoned;   // the host's run, if it ever comes, does nothing
+				st->abandonWhy = "the RISE window did not take the request within " +
+					std::to_string( mViewRequestWaitMs / 1000.0 ).substr( 0, 3 ) +
+					" s (it may be busy, or showing the user a dialog)";
+			}
+			if( st->state == ViewRequestState_::Running ) {
+				// Taken: the user's own setters run now (a pass cancel each).  Wait for them, bounded.
+				mSceneRequestCv.wait_for( lk, std::chrono::milliseconds( kViewRunWaitMs ), [&st]() {
+					return st->state == ViewRequestState_::Done;
+				} );
+			}
+			if( mViewRequest == st ) mViewRequest.reset();
+			if( st->state == ViewRequestState_::Done ) { r = st->result; return; }
+			if( st->state == ViewRequestState_::Running ) {
+				refuse( false, "unknown_outcome", "the RISE window took the request but has not finished it within " +
+					std::to_string( kViewRunWaitMs / 1000 ) + " s; read app_state to see the view" );
+				return;
+			}
+			refuse( true, "window_busy", st->abandonWhy + "; nothing changed -- retry" );
+		}
+
+		bool AgentHarnessEndpoint::RunViewRequest( std::uint64_t requestId, const std::string& hostRefusal, bool hostRetriable )
+		{
+			std::shared_ptr<ViewRequestState_> st;
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				if( !mViewRequest || mViewRequest->id != requestId || mViewRequest->state != ViewRequestState_::Pending )
+					return false;   // abandoned (timed out, revoked, scene changed) or unknown
+				st = mViewRequest;
+				st->state = ViewRequestState_::Running;
+			}
+			mSceneRequestCv.notify_all();
+			SceneEditController* controller = nullptr;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				controller = mScene.controller;
+			}
+			SceneEditController::HarnessViewResult result;
+			bool ran = false;
+			if( !hostRefusal.empty() ) {
+				result.retriable = hostRetriable;
+				result.reason = "window_busy";
+				result.message = "the RISE window refused: " + hostRefusal;
+			}
+			else if( !controller || controller != st->controller ) {
+				result.reason = "refused";
+				result.message = "the RISE window's scene changed before the request ran; nothing changed";
+			}
+			else {
+				// The window's main thread: the same thread as every user view action.
+				result = controller->HarnessApplyView( st->request,
+					SceneEditController::AgentEditAttribution( String( st->label.c_str() ), String( "view" ) ) );
+				ran = true;
+			}
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				st->result = result;
+				st->state = ViewRequestState_::Done;
+			}
+			mSceneRequestCv.notify_all();
+			return ran && result.ok;
+		}
+
 		void AgentHarnessEndpoint::FinishSceneLoadWait_( int state, const std::string& message,
 		                                                const RISE::Cst::CstHeadVersion& head )
 		{
@@ -879,6 +1016,8 @@ namespace RISE
 				}
 				// Doc 94 Q2: Full control may open, create and close the window's scene through this endpoint.
 				if( session && full ) session->SetWindowSceneHost( windowHost );
+				// Doc 94 Q5: ... and change the window's view and selection, on its main thread.
+				if( session && full ) session->SetWindowViewHost( [this]( WindowViewCall& call ) { SubmitViewRequest_( call ); } );
 				if( session && mSessionHook ) mSessionHook( *session );
 			}
 			const bool haveScene = session != nullptr;
@@ -966,6 +1105,8 @@ namespace RISE
 			if( controller ) {
 				controller->EndHarnessPlayback( label );
 				controller->TakeHarnessNotice( label );   // nobody is left to tell
+				// Doc 94 Q5: the view it changed is given back (the window's next poll does it, on its thread).
+				controller->ReleaseHarnessViewLease( label );
 			}
 		}
 

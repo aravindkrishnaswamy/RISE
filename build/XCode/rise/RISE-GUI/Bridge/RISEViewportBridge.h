@@ -968,6 +968,11 @@ typedef NS_ENUM(NSInteger, RISEViewportPaneContentSource) {
 - (void)setHarnessEditorTextDirty:(BOOL)dirty
     NS_SWIFT_NAME(setHarnessEditorTextDirty(_:));
 
+/// Doc 94 Q5: bumped whenever a harness changed the view, or the view a harness
+/// lent was given back.  The window re-reads what it shows of the view when it
+/// moves.  Any thread; never waits.
+- (uint64_t)harnessViewSerial;
+
 /// Human-readable label of the next undo/redo step ("Translate",
 /// "Agent Edit", ...) for the Edit-menu items.  Empty string when the
 /// corresponding stack is empty.

@@ -41423,6 +41423,30 @@ namespace RISE
 			return true;
 		}
 
+		bool AgentSession::ReadPaneCameraFacts( unsigned int pane, ViewportCameraFacts& out ) const
+		{
+			out = ViewportCameraFacts();
+			if( !mController ) {
+				out.reason = "no_controller";
+				return false;
+			}
+			SceneEditController::ViewportCameraSnapshot snap;
+			bool read = false;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			const bool parked = mController->RunPreviewRenderParked( [&]() {
+				mController->SnapshotViewportCameraForParkedRead( pane, snap );
+				read = true;
+			}, SceneEditController::RenderClass::AgentPreview, String(), /*outJobId=*/nullptr, &refusal );
+			if( !parked || !read ) {
+				out.reason = ( refusal == SceneEditController::RenderRefusal::CoordinatedRenderBusy ||
+				               refusal == SceneEditController::RenderRefusal::PinnedRenderBusy )
+					? "render_in_progress" : "editor_busy";
+				return false;
+			}
+			CameraFactsFromController( snap, pane, out );
+			return true;
+		}
+
 		std::vector<unsigned char> AgentSession::ReadViewport(
 			unsigned int maxEdge, unsigned int& outWidth, unsigned int& outHeight,
 			bool& outAvailable, std::string& outReason,

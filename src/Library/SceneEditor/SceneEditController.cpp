@@ -8516,7 +8516,9 @@ void SceneEditController::RecordAgentActivity( AgentActivityEntry entry, const b
 		for( auto it = mAgentActivity.rbegin(); it != mAgentActivity.rend(); ++it ) {
 			if( it->label != entry.label ) continue;
 			if( !it->playback ) break;
-			if( it->verb != entry.verb || ( entry.verb != "sim_seek" && it->subject != entry.subject ) ) continue;
+			// Doc 94 Q5: a run of view (or select) calls is one row too, whatever each one changed.
+			const bool anySubject = entry.verb == "sim_seek" || entry.verb == "view" || entry.verb == "select";
+			if( it->verb != entry.verb || ( !anySubject && it->subject != entry.subject ) ) continue;
 			entry.group = it->group;
 			entry.count = it->count + 1;
 			entry.summary += " (" + std::to_string( entry.count ) + " calls)";
@@ -16924,6 +16926,9 @@ bool SceneEditController::PromoteNamedViewToCamera(
 	edit.objectName     = finalName;
 	edit.cameraSnapshot = snapshot;
 	if( !mEditor.Apply( edit ) ) return false;
+	// Doc 94 Q5: a harness's promote (view{action:"named_promote"}) runs under its attribution: the step is
+	// labelled with the client's name and listed in the Harness activity.  The user's own promote has none.
+	NoteAttributedAgentCommitLocked_( "named_promote " + std::string( finalName.c_str() ), true );
 
 	{
 		const char* s = finalName.c_str();
@@ -23306,6 +23311,9 @@ void SceneEditController::PublishHostWindowState( const HostWindowState& state )
 			ResyncObjectBoundSections_();
 		}
 	}
+	// Doc 94 Q5: a view lease the last harness session gave up is ended here, on the thread that writes the
+	// view.  Putting the user's view back parks the pass, as the user's own view change does (once per lease).
+	ProcessHarnessViewLease_();
 	const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::system_clock::now().time_since_epoch() ).count();
 	const Category category = mSelectionCategory;
@@ -23546,6 +23554,518 @@ SceneEditController::HarnessHistoryResult SceneEditController::HarnessUndoRedo( 
 		}
 	}
 	FollowHarnessEdit_( who );
+	return r;
+}
+
+// ===================== Doc 94 Q5: a harness drives the view =====================
+
+namespace
+{
+	bool SameCameraSnapshot_( const CameraSnapshot& a, const CameraSnapshot& b )
+	{
+		if( a.type != b.type || a.apertureBlades != b.apertureBlades ) return false;
+		for( int i = 0; i < 3; ++i )
+			if( a.location[i] != b.location[i] || a.lookat[i] != b.lookat[i] || a.up[i] != b.up[i] ||
+			    a.orientation[i] != b.orientation[i] ) return false;
+		for( int i = 0; i < 2; ++i )
+			if( a.target_orientation[i] != b.target_orientation[i] || a.viewportScale[i] != b.viewportScale[i] ) return false;
+		const double av[] = { a.exposure, a.scanningRate, a.pixelRate, a.pixelAR, a.nearClip, a.iso, a.fov, a.sensorSize,
+			a.focalLength, a.fstop, a.focusDistance, a.sceneUnitMeters, a.apertureRotation, a.anamorphicSqueeze, a.tiltX,
+			a.tiltY, a.shiftX, a.shiftY, a.fisheyeScale };
+		const double bv[] = { b.exposure, b.scanningRate, b.pixelRate, b.pixelAR, b.nearClip, b.iso, b.fov, b.sensorSize,
+			b.focalLength, b.fstop, b.focusDistance, b.sceneUnitMeters, b.apertureRotation, b.anamorphicSqueeze, b.tiltX,
+			b.tiltY, b.shiftX, b.shiftY, b.fisheyeScale };
+		for( std::size_t i = 0; i < sizeof( av ) / sizeof( av[0] ); ++i ) if( av[i] != bv[i] ) return false;
+		return true;
+	}
+
+	const char* ViewModeName_( int mode )
+	{
+		const Implementation::ViewportRenderModeInfo* info =
+			Implementation::FindViewportRenderModeInfo( static_cast<Implementation::ViewportRenderMode>( mode ) );
+		return info ? info->name : "preview";
+	}
+
+	const char* AxisName_( int axis, bool negative )
+	{
+		static const char* const kNames[] = { "+x", "-x", "+y", "-y", "+z", "-z" };
+		return kNames[( axis < 0 || axis > 2 ? 0 : axis ) * 2 + ( negative ? 1 : 0 )];
+	}
+}
+
+void SceneEditController::CaptureHarnessViewStateLocked_( HarnessViewState_& out ) const
+{
+	out = HarnessViewState_();
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		HarnessViewState_::Pane& p = out.panes[i];
+		// The pose lives in the registers while the pane is scheduled, in its slot otherwise (GetViewportPose).
+		const bool active = ( mCurrentPane == i ) ? mViewportPoseActive : mPaneRender[i].poseActive;
+		const CameraSnapshot& live = ( mCurrentPane == i ) ? mViewportPose : mPaneRender[i].poseSaved;
+		if( i == 0 ) {
+			p.kind  = static_cast<int>( active ? PaneVantageKind::FreeFly : PaneVantageKind::SceneCamera );
+			p.posed = active;
+			if( active ) p.pose = live;
+			p.mode  = static_cast<int>( mViewportRenderMode );
+			continue;
+		}
+		const PaneConfig& pc = mPaneConfigs[i];
+		p.kind = static_cast<int>( pc.vantageKind );
+		p.mode = static_cast<int>( pc.mode );
+		if( pc.vantageKind == PaneVantageKind::FreeFly ) {
+			p.posed = true;
+			p.pose  = active ? live : pc.pose;
+		}
+		else if( pc.vantageKind == PaneVantageKind::NamedView ) p.ref = pc.namedViewRef.c_str();
+		else if( pc.vantageKind == PaneVantageKind::SceneCameraNamed ) p.ref = pc.sceneCameraRef.c_str();
+	}
+	out.visible = PaneCountForLayout( mViewportLayout );
+	out.xray    = mViewportXray;
+	out.hasHome = mHasHomeView;
+	if( mHasHomeView ) out.home = mHomeView;
+	out.activeCamera = mJob.GetActiveCameraName();
+}
+
+bool SceneEditController::CaptureHarnessViewState_( HarnessViewState_& out ) const
+{
+	std::lock_guard<std::mutex> lk( mMutex );
+	if( !mJob.GetScene() ) return false;
+	CaptureHarnessViewStateLocked_( out );
+	return true;
+}
+
+bool SceneEditController::SameHarnessViewState_( const HarnessViewState_& a, const HarnessViewState_& b )
+{
+	// The panes both layouts show: a pane the layout hides is not on screen, and the user's layout switch
+	// alone (Single <-> Quad) moves no view.
+	const unsigned int shown = std::min( a.visible, b.visible );
+	for( unsigned int i = 0; i < shown && i < kViewportPaneCount; ++i ) {
+		const HarnessViewState_::Pane& p = a.panes[i];
+		const HarnessViewState_::Pane& q = b.panes[i];
+		if( p.kind != q.kind || p.posed != q.posed || p.ref != q.ref || p.mode != q.mode ) return false;
+		if( p.posed && !SameCameraSnapshot_( p.pose, q.pose ) ) return false;
+	}
+	if( a.xray != b.xray || a.hasHome != b.hasHome || a.activeCamera != b.activeCamera ) return false;
+	return !a.hasHome || SameCameraSnapshot_( a.home, b.home );
+}
+
+void SceneEditController::MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last )
+{
+	const unsigned int shown = std::min( now.visible, last.visible );
+	for( unsigned int i = 0; i < shown && i < kViewportPaneCount; ++i ) {
+		const HarnessViewState_::Pane& p = now.panes[i];
+		const HarnessViewState_::Pane& q = last.panes[i];
+		const bool sameBinding = p.kind == q.kind && p.ref == q.ref && p.posed == q.posed && ( !p.posed || SameCameraSnapshot_( p.pose, q.pose ) );
+		if( !sameBinding ) {
+			dst.panes[i].kind  = p.kind;
+			dst.panes[i].ref   = p.ref;
+			dst.panes[i].posed = p.posed;
+			dst.panes[i].pose  = p.pose;
+		}
+		if( p.mode != q.mode ) dst.panes[i].mode = p.mode;
+	}
+	dst.visible = now.visible;
+	if( now.xray != last.xray ) dst.xray = now.xray;
+	if( now.hasHome != last.hasHome || ( now.hasHome && !SameCameraSnapshot_( now.home, last.home ) ) ) {
+		dst.hasHome = now.hasHome;
+		dst.home    = now.home;
+	}
+	if( now.activeCamera != last.activeCamera ) dst.activeCamera = now.activeCamera;
+}
+
+bool SceneEditController::RestoreHarnessViewState_( const HarnessViewState_& s )
+{
+	// The user's own setters, in the order the user would use them: the active camera first (a pane on the
+	// scene camera follows it), then each visible pane, then x-ray and the home slot.
+	HarnessViewState_ now;
+	if( !CaptureHarnessViewState_( now ) ) return false;
+	bool all = true;
+	if( !s.activeCamera.empty() && s.activeCamera != now.activeCamera ) {
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
+		std::unique_lock<std::mutex> lk( mMutex );
+		CancelAndParkRender_( lk );
+		IScenePriv* sp = mJob.GetScene();
+		if( sp && sp->SetActiveCamera( s.activeCamera.c_str() ) ) {
+			mEditPending.store( true, std::memory_order_release );
+			lk.unlock();
+			mCV.notify_one();
+		}
+		else all = false;   // the camera is gone (an edit since): the scene's own stays
+	}
+	unsigned int visible = 1;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		visible = PaneCountForLayout( mViewportLayout );
+	}
+	for( unsigned int i = 0; i < visible; ++i ) {
+		const HarnessViewState_::Pane& want = s.panes[i];
+		const HarnessViewState_::Pane& have = now.panes[i];
+		if( want.mode != have.mode && !SetPaneRenderMode( i, ViewModeName_( want.mode ) ) ) all = false;
+		const bool sameBinding = want.kind == have.kind && want.ref == have.ref && want.posed == have.posed &&
+		                         ( !want.posed || SameCameraSnapshot_( want.pose, have.pose ) );
+		if( sameBinding ) continue;
+		bool ok = false;
+		switch( static_cast<PaneVantageKind>( want.kind ) ) {
+			case PaneVantageKind::FreeFly:          ok = SetViewportPose( want.pose, i ); break;
+			case PaneVantageKind::NamedView:        ok = SetPaneVantageNamedView( i, want.ref.c_str() ); break;
+			case PaneVantageKind::SceneCameraNamed: ok = SetPaneVantageSceneCameraNamed( i, want.ref.c_str() ); break;
+			case PaneVantageKind::SceneCamera:      ok = SetPaneVantageSceneCamera( i ); break;
+		}
+		// A named view or camera deleted since: the pane goes back to the scene camera.
+		if( !ok ) { all = false; SetPaneVantageSceneCamera( i ); }
+	}
+	if( s.xray != now.xray && !SetViewportXray( s.xray ) ) all = false;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		mHasHomeView = s.hasHome;
+		mHomeView    = s.hasHome ? s.home : CameraSnapshot();
+	}
+	return all;
+}
+
+void SceneEditController::ProcessHarnessViewLease_()
+{
+	{
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewRestorePending ) return;
+	}
+	// Not now: the next poll.  A gesture in progress is the user moving the view; it ends the lease below.
+	if( SceneClosingNow() || RenderOwnsSceneNow() || mPointerDown.load( std::memory_order_acquire ) ||
+	    mScrubInProgress.load( std::memory_order_acquire ) ) return;
+	HarnessViewState_ now;
+	if( !CaptureHarnessViewState_( now ) ) return;
+	HarnessViewState_ target;
+	{
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewRestorePending ) return;   // a harness took the view again
+		// Part by part: what is still as the harnesses left it goes back to the user's; a part the user (or an
+		// edit) changed since is theirs now and stays.
+		target = mHarnessViewUser;
+		MergeChangedViewParts_( target, now, mHarnessViewLast );
+		mHarnessViewLeased = false;
+		mHarnessViewRestorePending = false;
+		mHarnessViewHolders.clear();
+	}
+	if( SameHarnessViewState_( now, target ) ) return;
+	if( !RestoreHarnessViewState_( target ) )
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: a harness's view lease ended; part of the view it "
+			"replaced could not be put back (a named view or camera was removed since, or the window refused)" );
+	mHarnessViewSerial.fetch_add( 1, std::memory_order_acq_rel );
+}
+
+void SceneEditController::ReleaseHarnessViewLease( const std::string& who )
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );   // leaf
+	if( !mHarnessViewLeased ) return;
+	mHarnessViewHolders.erase( std::remove( mHarnessViewHolders.begin(), mHarnessViewHolders.end(), who ),
+	                           mHarnessViewHolders.end() );
+	if( mHarnessViewHolders.empty() ) mHarnessViewRestorePending = true;
+}
+
+bool SceneEditController::ForTest_HarnessViewLeaseHeld() const
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+	return mHarnessViewLeased;
+}
+
+bool SceneEditController::ForTest_HarnessViewRestorePending() const
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+	return mHarnessViewRestorePending;
+}
+
+SceneEditController::HarnessViewResult SceneEditController::HarnessApplyView( const HarnessViewRequest& request,
+	const AgentEditAttribution& who )
+{
+	HarnessViewResult r = HarnessApplyViewInner_( request, who );
+	if( !r.ok ) return r;
+	mHarnessViewSerial.fetch_add( 1, std::memory_order_acq_rel );
+	{
+		// This is the main thread, as the poll is: the board shows the selection at once.
+		const Category category = mSelectionCategory;
+		const std::string name( mSelectionName.c_str() );
+		std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+		mHostSelectionCategory = category;
+		mHostSelectionName = name;
+	}
+	if( request.action != "named_promote" ) {
+		// The Harness activity list, grouped: a run of view (or select) calls by one session is one row.  A
+		// promote is an attributed commit and has its own row, with its undo label.
+		AgentActivityEntry entry;
+		entry.label   = who.who.c_str();
+		entry.verb    = request.action == "select" ? "select" : "view";
+		entry.summary = SanitizeAgentLabelText( r.summary, 96 );
+		entry.timeMs  = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch() ).count();
+		RecordAgentActivity( entry, /*playback=*/true );
+	}
+	return r;
+}
+
+SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInner_( const HarnessViewRequest& q,
+	const AgentEditAttribution& who )
+{
+	HarnessViewResult r;
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.reason = reason;
+		r.message = message;
+		return r;
+	};
+	const char* const renderBusy = "a production or agent render owns the scene; retry when it ends";
+	const std::string& a = q.action;
+	if( SceneClosingNow() ) return refuse( false, "scene_closing", "the scene is closing; the view did not change" );
+	if( RenderOwnsSceneNow() ) return refuse( true, "render_owns_scene", renderBusy );
+	unsigned int pane = 0, visible = 1;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		if( !mJob.GetScene() ) return refuse( false, "refused", "no scene is loaded" );
+		// The user is in the middle of something; a drag held still is still a drag (the gizmo's included).
+		if( mPointerDown.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user is dragging in the viewport; retry when they let go" );
+		if( mScrubInProgress.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user is scrubbing a value in the properties panel; retry shortly" );
+		if( mTimelineScrubWatchdogRecovered || ( mScrubOpenedComposite && !mScrubWithoutHistory ) )
+			return refuse( true, "user_gesture", "the user is scrubbing the timeline; retry when they let go" );
+		if( mEditor.IsCompositeOpen() )
+			return refuse( true, "user_gesture", "an edit is still open in the window (a gesture in progress); retry shortly" );
+		if( mTxnOpen.load( std::memory_order_acquire ) )
+			return refuse( true, "transaction_open", "an editing transaction is open in the window; retry shortly" );
+		visible = PaneCountForLayout( mViewportLayout );
+		pane = q.pane < 0 ? mPrimaryPane : static_cast<unsigned int>( q.pane );
+	}
+	r.pane = pane;
+	const bool paned = a != "named_capture" && a != "named_update" && a != "named_delete" && a != "named_promote" && a != "select";
+	if( paned && pane >= visible )
+		return refuse( false, "no_such_pane", "the layout shows " + std::to_string( visible ) + " pane" + ( visible == 1 ? "" : "s" ) +
+			" (0" + ( visible > 1 ? ".." + std::to_string( visible - 1 ) : std::string() ) + "); app_state's viewport.panes lists them" );
+	const std::string paneText = "pane " + std::to_string( pane );
+
+	// Named views by name (they need not be unique: the user's panel allows twins).
+	const auto findView = [&]( const std::string& name, unsigned int& idx, std::string& owner ) {
+		std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+		int found = 0;
+		for( std::size_t i = 0; i < mNamedViews.size(); ++i ) {
+			if( !( mNamedViews[i].name == name.c_str() ) ) continue;
+			if( found++ == 0 ) { idx = static_cast<unsigned int>( i ); owner = mNamedViews[i].harnessOwner; }
+		}
+		return found;
+	};
+	const auto inCategory = [&]( Category cat, const std::string& name ) {
+		const unsigned int n = CategoryEntityCount( cat );
+		for( unsigned int i = 0; i < n; ++i ) if( std::string( CategoryEntityName( cat, i ).c_str() ) == name ) return true;
+		return false;
+	};
+	const auto refused = [&]( const std::string& what ) {
+		// The user's own setter said no.  Ask again why, in the words the user would be told.
+		if( RenderOwnsSceneNow() ) return refuse( true, "render_owns_scene", renderBusy );
+		if( mPointerDown.load( std::memory_order_acquire ) || mScrubInProgress.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user started a gesture; retry when they let go" );
+		return refuse( false, "refused", "the window refused " + what );
+	};
+
+	// The lease: the user's view is kept before the first change a harness makes to it.
+	const bool leased = !( a == "named_capture" || a == "named_update" || a == "named_delete" ||
+	                       ( a == "select" && q.category != Category::Camera ) );
+	if( leased ) {
+		HarnessViewState_ now;
+		if( !CaptureHarnessViewState_( now ) ) return refuse( false, "refused", "no scene is loaded" );
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewLeased ) {
+			mHarnessViewUser = now;
+			mHarnessViewLast = now;
+			mHarnessViewLeased = true;
+		}
+		// A part changed since the harness's last change (the user's hand, or an edit or undo that re-derived the
+		// scene) is the one to give back for that part; the rest stays what the user had before the lease.
+		else MergeChangedViewParts_( mHarnessViewUser, now, mHarnessViewLast );
+		const std::string label( who.who.c_str() );
+		if( std::find( mHarnessViewHolders.begin(), mHarnessViewHolders.end(), label ) == mHarnessViewHolders.end() )
+			mHarnessViewHolders.push_back( label );
+		mHarnessViewRestorePending = false;
+	}
+
+	bool ok = false;
+	if( a == "free_fly" ) {
+		const bool posed = q.hasLocation || q.hasLookAt || q.hasUp || q.hasFov;
+		if( !posed ) {
+			ok = PaneEnterFreeFly( pane );
+			r.summary = "free_fly " + paneText;
+		}
+		else {
+			// From what the pane shows now (its effective pose: an orbit or roll included, as cameraArgument
+			// reports it), with the given parts replaced.  The orientation fields are zeroed so the pose IS
+			// location / lookat / up, as an external render{camera} is.
+			ViewportCameraSnapshot vs;
+			{
+				std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+				if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+					return refuse( true, "render_owns_scene", renderBusy );
+				std::unique_lock<std::mutex> lk( mMutex );
+				CancelAndParkRender_( lk );
+				SnapshotViewportCameraForParkedRead( pane, vs );
+				mEditPending.store( true, std::memory_order_release );   // the parked pass runs again
+				lk.unlock();
+				mCV.notify_one();
+			}
+			if( !vs.haveViewport ) return refuse( false, "refused", "the pane's camera cannot be read (an unsupported camera kind)" );
+			CameraSnapshot pose = vs.viewport;
+			if( vs.viewportPose.valid )
+				for( int i = 0; i < 3; ++i ) {
+					pose.location[i] = vs.viewportPose.location[i];
+					pose.lookat[i]   = vs.viewportPose.lookat[i];
+					pose.up[i]       = vs.viewportPose.up[i];
+				}
+			pose.orientation[0] = pose.orientation[1] = pose.orientation[2] = 0.0;
+			pose.target_orientation[0] = pose.target_orientation[1] = 0.0;
+			if( q.hasFov && pose.type != CameraSnapshot::Pinhole )
+				return refuse( false, "refused", "fov applies to a pinhole camera; this pane's camera is not one (leave fov out)" );
+			for( int i = 0; i < 3; ++i ) {
+				if( q.hasLocation ) pose.location[i] = q.location[i];
+				if( q.hasLookAt )   pose.lookat[i]   = q.lookat[i];
+				if( q.hasUp )       pose.up[i]       = q.up[i];
+			}
+			if( q.hasFov ) pose.fov = q.fovDegrees * ( 3.14159265358979323846 / 180.0 );
+			const double d[3] = { pose.lookat[0] - pose.location[0], pose.lookat[1] - pose.location[1], pose.lookat[2] - pose.location[2] };
+			const double dl = std::sqrt( d[0]*d[0] + d[1]*d[1] + d[2]*d[2] );
+			const double ul = std::sqrt( pose.up[0]*pose.up[0] + pose.up[1]*pose.up[1] + pose.up[2]*pose.up[2] );
+			const double cross[3] = { d[1]*pose.up[2] - d[2]*pose.up[1], d[2]*pose.up[0] - d[0]*pose.up[2], d[0]*pose.up[1] - d[1]*pose.up[0] };
+			const double cl = std::sqrt( cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2] );
+			if( !( dl > 1e-9 ) ) return refuse( false, "refused", "location and lookat are the same point: no viewing direction" );
+			if( !( ul > 1e-9 ) || !( cl > 1e-6 * dl * ul ) ) return refuse( false, "refused", "up is zero or parallel to the viewing direction" );
+			ok = SetViewportPose( pose, pane );
+			r.summary = "free_fly " + paneText + " (posed)";
+		}
+		if( !ok ) return refused( "the free-fly view" );
+	}
+	else if( a == "scene_camera" ) {
+		if( q.name.empty() ) {
+			ok = SetPaneVantageSceneCamera( pane );
+			r.summary = "scene_camera " + paneText;
+		}
+		else {
+			if( pane == 0 )
+				return refuse( false, "refused", "pane 0 shows the ACTIVE scene camera; select{category:\"camera\",name} makes another one "
+					"active (as the user's outliner pick does)" );
+			if( !inCategory( Category::Camera, q.name ) ) return refuse( false, "not_found", "no scene camera is named '" + q.name + "'" );
+			ok = SetPaneVantageSceneCameraNamed( pane, q.name.c_str() );
+			r.summary = "scene_camera " + paneText + " " + q.name;
+		}
+		if( !ok ) return refused( "the scene camera" );
+	}
+	else if( a == "named_restore" ) {
+		unsigned int idx = 0; std::string owner;
+		if( findView( q.name, idx, owner ) == 0 ) return refuse( false, "not_found", "no named view is called '" + q.name + "'" );
+		ok = SetPaneVantageNamedView( pane, q.name.c_str() );
+		r.summary = "named_restore " + q.name + " " + paneText;
+		if( !ok ) return refused( "the named view" );
+	}
+	else if( a == "home" ) {
+		bool has = false;
+		{
+			std::lock_guard<std::mutex> lk( mMutex );
+			has = mHasHomeView;
+		}
+		if( !has ) return refuse( false, "no_home", "no home view is set (view{action:\"set_home\"} sets one)" );
+		ok = GoToHomeView( pane );
+		r.summary = "home " + paneText;
+		if( !ok ) return refused( "the home view" );
+	}
+	else if( a == "set_home" ) {
+		ok = SetHomeView( pane );
+		r.summary = "set_home " + paneText;
+		if( !ok ) return refused( "setting the home view" );
+	}
+	else if( a == "axis" ) {
+		ok = SnapViewToAxis( q.axis, q.negative, pane );
+		r.summary = std::string( "axis " ) + AxisName_( q.axis, q.negative ) + " " + paneText;
+		if( !ok ) return refused( "the axis view" );
+	}
+	else if( a == "mode" ) {
+		r.summary = "mode";
+		if( !q.mode.empty() ) {
+			if( !SetPaneRenderMode( pane, q.mode.c_str() ) ) return refused( "the render mode (a viewport with no interactive renderer has none)" );
+			r.summary += " " + q.mode + " " + paneText;
+		}
+		if( q.xray >= 0 ) {
+			if( !SetViewportXray( q.xray == 1 ) ) return refused( "x-ray (a viewport with no interactive renderer has none)" );
+			r.summary += q.xray == 1 ? " x-ray on" : " x-ray off";
+		}
+		ok = true;
+	}
+	else if( a == "named_capture" ) {
+		unsigned int idx = 0; std::string owner;
+		if( findView( q.name, idx, owner ) > 0 )
+			return refuse( false, "name_taken", "a named view is already called '" + q.name + "' (named_update replaces one a harness captured)" );
+		if( !CaptureNamedView( String( q.name.c_str() ) ) ) return refused( "the capture" );
+		{
+			// This thread (the window's) is the list's one writer, so the view just added is the last.
+			std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+			if( !mNamedViews.empty() ) mNamedViews.back().harnessOwner = who.who.c_str();
+		}
+		r.pane = 0;
+		r.summary = "named_capture " + q.name;
+	}
+	else if( a == "named_update" || a == "named_delete" || a == "named_promote" ) {
+		unsigned int idx = 0; std::string owner;
+		const int n = findView( q.name, idx, owner );
+		if( n == 0 ) return refuse( false, "not_found", "no named view is called '" + q.name + "'" );
+		if( n > 1 ) return refuse( false, "ambiguous", std::to_string( n ) + " named views are called '" + q.name + "'; the user's panel tells them apart" );
+		if( a != "named_promote" && owner.empty() )
+			return refuse( false, "user_view", "'" + q.name + "' is the user's own named view, which a harness may restore or promote "
+				"but not " + ( a == "named_update" ? "overwrite" : "delete" ) + " (named views are not saved and have no undo); "
+				"capture one of your own" );
+		r.pane = 0;
+		if( a == "named_update" ) {
+			if( !UpdateNamedView( idx ) ) return refused( "the update" );
+			r.summary = "named_update " + q.name;
+		}
+		else if( a == "named_delete" ) {
+			if( !DeleteNamedView( idx ) ) return refused( "the delete" );
+			r.summary = "named_delete " + q.name;
+		}
+		else {
+			// A document edit: one undo step labelled with the client's name, and an attributed activity row.
+			char made[256] = { 0 };
+			bool promoted = false;
+			{
+				const AgentAttributionScope_ scope( who );
+				promoted = PromoteNamedViewToCamera( idx, String( ( q.camera.empty() ? q.name : q.camera ).c_str() ), made, sizeof( made ) );
+			}
+			mEditor.DrainDirtyNotification();
+			if( !promoted ) return refused( "the promotion" );
+			r.camera = made;
+			{
+				std::lock_guard<std::mutex> lk( mMutex );
+				r.head = mJob.GetCstHeadVersion();
+			}
+			r.summary = "named_promote " + q.name + " -> " + r.camera;
+		}
+	}
+	else if( a == "select" ) {
+		if( q.category == Category::None ) {
+			ok = SetSelection( Category::None, String() );
+			r.summary = "select (none)";
+		}
+		else {
+			if( !inCategory( q.category, q.name ) )
+				return refuse( false, "not_found", "nothing of that category is named '" + q.name + "'" );
+			ok = SetSelection( q.category, String( q.name.c_str() ) );
+			r.summary = "select " + q.name;
+		}
+		if( !ok ) return refused( "the selection" );
+	}
+	else return refuse( false, "refused", "unknown view action '" + a + "'" );
+
+	if( leased ) {
+		HarnessViewState_ after;
+		if( CaptureHarnessViewState_( after ) ) {
+			std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+			mHarnessViewLast = after;
+		}
+	}
+	r.ok = true;
 	return r;
 }
 

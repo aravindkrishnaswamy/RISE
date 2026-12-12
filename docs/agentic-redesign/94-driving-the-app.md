@@ -714,3 +714,115 @@ missing file is refused, and a file written while it is read is refused.
 7,552, `CliOverridesTest` 77, `SceneVariantTest` 32, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68;
 `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development
 build.
+
+### Q5 as built (2026-12-11, branch `q5-view`, pending review)
+
+`view{action, ...}` and `select{category?, name?}`: GuiFull at Commit only. Library: `SceneEditController::
+HarnessApplyView` (the actions, the gates, the activity rows), the view lease (`ReleaseHarnessViewLease`,
+`ProcessHarnessViewLease_` from `PublishHostWindowState`), `NamedView::harnessOwner`; `AgentHarnessEndpoint`
+(`SetViewRequestHook`, `RunViewRequest`, `SubmitViewRequest_`, the release in `OnSessionClosed`);
+`AgentAppState` (the two verbs, `WindowViewCall`, the viewport block shared with `app_state`); `AgentSession::
+SetWindowViewHost`, `ReadPaneCameraFacts`; `AgentRpcPaneCameraJson`; `AgentMcpAdapter` (schemas, routing). App:
+`RISEHarnessEndpointBridge` (`setViewRequestHandler`, `runViewRequest`), `RISEViewportBridge.harnessViewSerial`,
+`RenderViewModel` (`handleHarnessViewRequest`, `harnessViewEpoch`, the poll's re-read), `ContentView` and
+`MultiPaneViewport` (re-read on the epoch). Guides `skills/tools/{view,select}.md`.
+
+**The verb shape (decision).** Two verbs, not eleven: `view` with an `action` enum (`free_fly`, `scene_camera`,
+`named_restore`, `home`, `set_home`, `axis`, `mode`, `named_capture`, `named_update`, `named_delete`,
+`named_promote`) and `select`. One schema costs 1,856 bytes where eleven near-identical tools would cost several
+times that, and a harness reads one guide. Each action takes only its own arguments: the handler refuses any other
+key with `-32602` naming the ones the action takes (the adapter's strict check already refuses a key no action
+takes, nested `camera.*` included). `select` is apart because it is not a view: it is what the inspector shows.
+
+| action | arguments | the user's control it is | writes the document |
+|---|---|---|---|
+| `free_fly` | `pane`, `camera` | Enter Free-Fly; at a pose: the free-fly pose (`SetViewportPose`) | no |
+| `scene_camera` | `pane`, `name` | the pane's vantage menu: Scene Camera / a named scene camera (pane 0 refuses `name`: it shows the active camera, which `select` changes, as the menu has no camera list for pane 0) | no |
+| `named_restore` | `pane`, `name` | the Named Views panel's restore (pane 0: free-fly at the view's pose); another pane follows the view | no |
+| `home` / `set_home` | `pane` | the navigation ball's Home / Set Home | no |
+| `axis` | `pane`, `axis` | the navigation ball's axis nubs | no |
+| `mode` | `pane`, `mode`, `xray` | the render-mode menu (per pane) and the X-ray toggle | no |
+| `named_capture` / `named_update` / `named_delete` | `name` | the Named Views panel (capture is pane 0's view, as the panel's) | no |
+| `named_promote` | `name`, `cameraName` | the panel's Promote: a camera chunk, made active | **yes**: one undo step, attributed |
+| `select{category, name}` | | an outliner pick; a camera pick makes it the active camera | no (the active camera is live state, not the document: the user's own pick is not undoable either) |
+
+- **`camera` is `render{camera}`'s form**, so a `viewportCamera.cameraArgument` from `render` or `read_viewport`
+  passes straight in. Parts left out keep the pane's current EFFECTIVE pose (the user's orbit and roll included,
+  as P6 reports it), and the orientation fields are zeroed, so the pose set IS location / lookat / up. `fov` is
+  for a pinhole camera only; a degenerate pose (eye on the look-at point, up along the view) is refused.
+- **Named views by name.** The panel allows twins; `named_update`, `named_delete` and `named_promote` refuse an
+  ambiguous name (`ambiguous`), `named_capture` a taken one (`name_taken`). `named_restore` and `render{view}`
+  take the same names; `render{view}` takes the first of twins (`FindNamedViewPose`), as before.
+- **The user's named views are the user's.** Named views are session state with no undo and are never saved, so a
+  harness may restore or promote any, but update or delete only one a harness captured (`user_view` otherwise),
+  in the spirit of owner ruling 2. `NamedView::harnessOwner` records who captured it; the user's own panel
+  actions are unchanged.
+- **Rasterizer, film, animation and scene-variant picks are not offered by `select`**: picking one ACTIVATES it
+  (a film preset even writes the document, without an undo step; a variant re-derives the scene). They are
+  scene changes; the edit verbs are the way. The schema's `category` enum leaves them out (`-32602`).
+- **Every answer is the resulting view**: `viewportCamera` of the pane (one parked read, as `read_viewport`'s, so
+  `read_viewport` straight after agrees) and `app_state`'s `viewport` block (`ViewportJson`, now shared); a
+  promote adds `camera`, `headVersion` and the Edit menu's `undo`; a camera `select` adds the primary pane's
+  `viewportCamera`. `app_state`'s `selection` shows a harness's `select` at once (the board is updated on the
+  main thread that the poll writes it from).
+
+**The main-thread route (decision).** View state is the window's main thread's (the user's view controls run
+there; the named-view list has a single writer, which `UpdateNamedView`'s identity check relies on; the selection
+is main-thread state, Q3). So the change runs there, the way Q2's scene requests are decided there, and nothing
+of it runs on the endpoint's thread:
+- The serve thread posts the request through the view-request hook (the GUI posts to its main queue and returns)
+  and waits at most `kViewRequestWaitMs` (5 s) for the window to TAKE it, holding the server's session lock and no
+  other. Every host-thread entry that takes that lock (Stop, SetAccess, AttachScene, DetachScene, SceneLoadFailed)
+  holds Q2's scene-request block, which now abandons a waiting view request too and refuses new ones at once, so
+  the main thread never waits behind one. A request not taken in time is abandoned; the window's late run of it
+  does nothing (`window_busy`, retriable, nothing changed).
+- Once taken (`RunViewRequest`, main thread) it runs `HarnessApplyView` against the controller the request was made
+  of (another scene: refused), with the user's own setters; the serve thread waits for it at most
+  `kViewRunWaitMs` (10 s; the setters park one pass each), past which it answers `unknown_outcome`.
+- Because the user's gestures and a harness's view change run on the same thread, no gesture can begin while one
+  runs; the gate (`user_gesture`, `transaction_open`) only has to look before it starts. Revoke runs on that thread
+  too, so nothing of a view request lands after Revoke returns (a request queued behind it finds itself abandoned).
+- The window refuses on its own while a dialog or sheet is up, while it shows no scene, and while a render owns the
+  scene (`window_busy`, the reason in the message); the library refuses `render_owns_scene`, `user_gesture`
+  (pointer down, a gizmo drag, a property or timeline scrub, an open edit), `transaction_open`, `scene_closing`.
+- The window re-reads what it shows of the view after a run that changed it (`harnessViewSerial`): the mode and
+  x-ray mirrors, the inspector, outliner and Named Views panel (`propertyRefresh`), the pane strips
+  (`chromeRefresh`).
+
+**Production renders and refinement.** A view change restarts the viewport's progressive refinement, as the user's
+own orbit does (the setters cancel and park the pass). While a production or agent render owns the scene every
+action is refused, retriable; the render is never parked or cancelled for a view change.
+
+**The view lease (decision: yes, as Q4's playhead lease, for everything that is view state).** What a harness
+changes of the view is the user's, lent: each visible pane's binding and pose, each pane's mode, x-ray, the home
+view and the active scene camera. Before a harness's first change the controller keeps the user's view; each
+session that changes it holds the lease. When the last holder ends (every way a session ends reaches
+`OnSessionClosed`: disconnect, expiry, Revoke, an access change, a scene switch), the window's next poll (its main
+thread) gives the view back, PART BY PART: a part that is still as the harnesses left it goes back to the user's; a
+part changed since (by the user's hand, or by an edit or undo that re-derived the scene and reset the active camera)
+is theirs now and stays. A part changed that way between two harness changes becomes the value given back for it.
+A layout switch alone moves no view (only the panes both layouts show are compared). Not leased: the selection,
+named views a harness captured (they stay, useful to the user), and a promoted camera (a document edit: Cmd-Z).
+Before this round the lease compared the whole view at once; the gate's first run showed why that is wrong: the
+harness's own `undo` of a promote reset the active camera, the whole-view rule then took the harness's free-fly view
+for the user's, and "gave it back" at the end.
+
+**Activity.** Every accepted view or select call is a row in the Harness activity list (`verb` `view` or `select`,
+`summary` what changed, e.g. "free_fly pane 0 (posed)"), recorded as P5's seeks are: a run of them by one session is
+one row with a count (`RecordAgentActivity` now groups `view` and `select` whatever each changed, as `sim_seek`).
+A promote's row is its attributed commit's: "claude-code: view named_promote cam_x" in the Edit menu and the list.
+
+**`render{view}` and `view` agree.** The names are the same store (`FindNamedViewPose`). The gate found that
+`render{view:X}` beside a viewport showing X answered `sameView:false` whenever the view's stored up was not
+perpendicular to its viewing direction (a view captured from any camera that looks down or up: the stored up stays
+"0 1 0", the viewport reports the frame's up). `SameCameraPose` (P6) now compares up as the frame uses it (its part
+across the viewing direction, normalized), which is the same frame; a roll still differs.
+
+**Headless** has no viewport: both verbs are hidden (Headless, GuiReview and InProcess), as Q2/Q3's window verbs are.
+They are not in `kToolDefs` (frozen), so the P6 parity pin is untouched (external-only verbs, like `undo`). The
+working guide does not name them: it must name only verbs both classes can call, and it is at 8,187 bytes.
+
+**Only a real window can show:** the main-queue hop and the panels' refresh (the inspector, outliner, Named Views
+panel and pane strips re-reading on `harnessViewEpoch`), the dialog refusal, the Edit menu relabelling after a
+promote, and the lease's restore at the real poll. The library half of each is tested with a thread playing the
+window.

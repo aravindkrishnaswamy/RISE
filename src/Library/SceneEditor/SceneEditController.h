@@ -1671,6 +1671,7 @@ namespace RISE
 		{
 			String         name;
 			CameraSnapshot pose;
+			std::string    harnessOwner;   //!< doc 94 Q5: the harness session that captured it ("" = the user)
 		};
 
 		//! Capture current view as a new named view (false if no camera or `name` > 255 bytes).
@@ -2088,6 +2089,66 @@ namespace RISE
 		{
 			return mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire );
 		}
+
+		//==============================================================
+		// Doc 94 Q5: a Full-control harness sets what the viewport shows (a pane's camera, named views,
+		// the home view, render mode, x-ray) and what is selected, through the same functions the
+		// user's own controls call.  HarnessApplyView runs on the WINDOW'S MAIN THREAD only
+		// (AgentHarnessEndpoint::RunViewRequest, from the window's request handler), the thread every
+		// user view action runs on, so no gesture can begin while it runs and the named-view list keeps
+		// its single writer.  Refused, changing nothing, while it could not be the user's: the scene is
+		// closing, a render owns the scene, the user is mid-gesture or has an edit open.
+		//
+		// THE VIEW LEASE.  What a harness changes of the view (each pane's camera and mode, x-ray, the
+		// home view, the active scene camera) is the user's, lent.  Before a harness's first change the
+		// controller keeps the user's view; when every harness session that changed it has ended
+		// (ReleaseHarnessViewLease: session end, Revoke, access change), the window's next poll puts the
+		// user's view back, PART BY PART (a pane's binding and pose, a pane's mode, x-ray, the home view,
+		// the active camera): a part that is no longer what the harnesses left was changed since by the
+		// user (or by an edit or undo that re-derived the scene), is theirs now and stays.  A part changed
+		// that way between two harness changes is the value given back for it.  Named views a harness
+		// captured stay (the user's own cannot be updated or deleted by a harness); a promoted camera is a
+		// document edit, undone by Cmd-Z, not by the lease.
+		//==============================================================
+		struct HarnessViewRequest
+		{
+			//! free_fly, scene_camera, named_restore, home, set_home, axis, mode, named_capture,
+			//! named_update, named_delete, named_promote, select
+			std::string  action;
+			int          pane = -1;             //!< -1: the primary pane
+			std::string  name;                  //!< the named view; scene_camera: a scene camera; select: the entity
+			std::string  camera;                //!< named_promote: the new camera's name ("" = the view's)
+			bool         hasLocation = false, hasLookAt = false, hasUp = false, hasFov = false;
+			double       location[3] = { 0, 0, 0 }, lookat[3] = { 0, 0, 0 }, up[3] = { 0, 1, 0 };
+			double       fovDegrees = 0;
+			int          axis = 0;              //!< 0=X 1=Y 2=Z
+			bool         negative = false;
+			std::string  mode;                  //!< mode: the render mode ("" = unchanged)
+			int          xray = -1;             //!< mode: -1 unchanged, 0 off, 1 on
+			Category     category = Category::None;   //!< select (None = clear)
+		};
+		struct HarnessViewResult
+		{
+			bool          ok = false;
+			bool          retriable = false;
+			//! "" | scene_closing | render_owns_scene | user_gesture | transaction_open | no_such_pane |
+			//! not_found | ambiguous | name_taken | user_view | no_home | refused
+			std::string   reason;
+			std::string   message;
+			unsigned int  pane = 0;             //!< the pane acted on
+			std::string   summary;              //!< what changed, as the activity row says it
+			std::string   camera;               //!< named_promote: the camera made
+			RISE::Cst::CstHeadVersion head;     //!< named_promote: the head after it
+		};
+		HarnessViewResult HarnessApplyView( const HarnessViewRequest& request, const AgentEditAttribution& who );
+		//! A harness session ended (any thread; leaf lock only).  When it was the last one holding the
+		//! view lease, the window's next poll (PublishHostWindowState) puts the user's view back.
+		void ReleaseHarnessViewLease( const std::string& who );
+		//! Bumped on every harness view change and lease restore: the window re-reads what it shows.
+		std::uint64_t HarnessViewSerial() const { return mHarnessViewSerial.load( std::memory_order_acquire ); }
+		//! Test seams: a lease is held; a restore waits for the next poll.
+		bool ForTest_HarnessViewLeaseHeld() const;
+		bool ForTest_HarnessViewRestorePending() const;
 
 		//! Panes a layout makes visible: Single=1, TwoH=2, OnePlusTwo=3, Quad=4.
 		static unsigned int PaneCountForLayout( ViewportLayout layout );
@@ -2987,6 +3048,40 @@ namespace RISE
 		Tool                                 mHostTool = Tool::Select;
 		//! A harness's undo or redo changed the scene: the window's next poll re-validates the selection.
 		std::atomic<bool>                    mSelectionRevalidatePending{ false };
+		// Doc 94 Q5: the view lease (HarnessApplyView).  The view state a lease restores: each pane's
+		// camera binding, pose and mode, x-ray, the home view and the active scene camera.
+		struct HarnessViewState_
+		{
+			struct Pane
+			{
+				int            kind = 0;          //!< PaneVantageKind
+				bool           posed = false;     //!< a free-fly pose is held (`pose`)
+				CameraSnapshot pose {};
+				std::string    ref;               //!< the named view or the named scene camera
+				int            mode = 0;          //!< ViewportRenderMode
+			} panes[kViewportPaneCount];
+			unsigned int   visible = 1;           //!< the panes the layout shows (only they are compared)
+			bool           xray = false;
+			bool           hasHome = false;
+			CameraSnapshot home {};
+			std::string    activeCamera;
+		};
+		void CaptureHarnessViewStateLocked_( HarnessViewState_& out ) const;	//!< mMutex held
+		bool CaptureHarnessViewState_( HarnessViewState_& out ) const;		//!< takes mMutex
+		static bool SameHarnessViewState_( const HarnessViewState_& a, const HarnessViewState_& b );
+		//! Every part of `now` that differs from `last` (a pane's binding or mode, x-ray, the home view, the active
+		//! camera) is copied into `dst`: someone other than the harness changed it since.
+		static void MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last );
+		bool RestoreHarnessViewState_( const HarnessViewState_& s );			//!< the main thread; the user's own setters
+		void ProcessHarnessViewLease_();										//!< the window's poll
+		HarnessViewResult HarnessApplyViewInner_( const HarnessViewRequest& r, const AgentEditAttribution& who );
+		mutable std::mutex                   mHarnessViewMutex;		//!< leaf; guards the lease below
+		bool                                 mHarnessViewLeased = false;
+		std::vector<std::string>             mHarnessViewHolders;	//!< the sessions that changed the view
+		bool                                 mHarnessViewRestorePending = false;
+		HarnessViewState_                    mHarnessViewUser;		//!< the user's view, put back at the end
+		HarnessViewState_                    mHarnessViewLast;		//!< the view the harnesses left
+		std::atomic<std::uint64_t>           mHarnessViewSerial{ 0 };
 		std::atomic<std::uint64_t>           mHarnessStoreBytes{ kHarnessRunBytes };
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();
