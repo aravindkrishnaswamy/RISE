@@ -75,6 +75,7 @@ FireWindowMetadataTest	pool	18
 GeometryPanelJumpTest	exclusive	1	timing windows (30 ms negative windows)
 GradedIndexInteriorFactorTest	pool	13
 HairBSDFTest	pool	24
+HairBuildParallelTest	exclusive	5	saturates every core (times a 649k-strand groom build on the whole thread pool)
 HyLIoSAdjointAndSourceSuiteTest	pool	8	Scheduling estimate; P6b radiometric preflight and calibrated spectral radiance
 HyLIoSAngularLineageTest	pool	3
 HyLIoSComplexLayoutTest	pool	30
