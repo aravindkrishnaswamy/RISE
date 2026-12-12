@@ -140,6 +140,14 @@ public:
 		std::vector<std::pair<std::string,double>> connectionResiduals;
 	};
 	const StepReport& LastStep() const { return report_; }
+	//! Integral dose still in flight to a receiver that has finished.  The producer outlived the
+	//! receiver, so the group drops it rather than failing the run, and records it here.
+	struct DroppedDose {
+		std::string connection;   // "from.port -> to.port"
+		double total = 0;         // sum of the dropped dose values
+		std::size_t values = 0;   // nonzero values dropped
+	};
+	const std::vector<DroppedDose>& DroppedDoses() const { return dropped_; }
 	//! A diagnostic hook: called for every accepted (sub)step after the macro step's frames are published.
 	void SetStepObserver(std::function<void(double, const SimulationGroup&)> observer) { observer_ = std::move(observer); }
 	//! The value a connection served in the last accepted iterate (decoded by the caller), for diagnostics.
@@ -184,6 +192,7 @@ private:
 	double stepStart_ = 0, stepEnd_ = 0;
 	unsigned iteration_ = 0;
 	StepReport report_;
+	std::vector<DroppedDose> dropped_;
  struct StepObservation {
   double time=0;
   StepReport report;

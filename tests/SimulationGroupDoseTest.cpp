@@ -461,11 +461,11 @@ void StrandedCarry()
 		if (started) {
 			const bool completed = group.Run(detail);
 			Check(receiver->Dose() == 0.25/64, "terminal receiver consumed precisely half the pulse");
-			Check(!completed && !group.Finished() && detail.find("undelivered") != std::string::npos,
-				"short terminal receiver cannot silently discard a half dose", detail);
-			Bytes state;
-			Check(group.Checkpoint(state, detail) && Format(state) == "rise.simulation.group.state.v2",
-				"unserved fraction survives in the checkpoint", detail);
+			const auto& dropped = group.DroppedDoses();
+			Check(completed && group.Finished() && dropped.size() == 1 &&
+				dropped.front().connection == "source.dose -> sink.dose" &&
+				std::fabs(dropped.front().total - 0.25/64) <= 1e-15,
+				"a producer outliving its receiver drops and reports the unserved half dose", detail);
 		}
 	}
 
@@ -489,15 +489,15 @@ void StrandedCarry()
 	Check(ok, "restore both terminal carry formats", error);
 	if (!ok) return;
 	for (auto* group : {p.group.get(), resumed.group.get(), streamed.group.get()}) {
-		Check(!group->Finished(), "undelivered carry prevents successful completion");
+		Check(!group->Finished(), "carry still in flight keeps the group unfinished");
 		error.clear();
-		Check(!group->StepMacro(error) && error.find("undelivered") != std::string::npos
-			&& error.find("sink.dose") != std::string::npos, "step diagnoses finished receiver", error);
-		error.clear();
-		Check(!group->Run(error) && error.find("undelivered") != std::string::npos,
-			"Run reports undelivered dose", error);
+		Check(group->Run(error) && group->Finished(), "Run finishes once the in-flight pulse is dropped", error);
+		const auto& dropped = group->DroppedDoses();
+		Check(dropped.size() == 1 && dropped.front().connection == "source.dose -> sink.dose" &&
+			std::fabs(dropped.front().total - 0.25/32) <= 1e-15 && dropped.front().values > 0,
+			"the dropped pulse is reported", error);
 		Bytes after;
-		Check(group->Checkpoint(after, error) && after == state, "failure preserves the last accepted checkpoint", error);
+		Check(group->Checkpoint(after, error) && after != state, "the checkpoint after the drop carries no dose", error);
 	}
 	error.clear();
 	auto lagged = Make(32, 0.25, false, false, true, true, true, false, true);

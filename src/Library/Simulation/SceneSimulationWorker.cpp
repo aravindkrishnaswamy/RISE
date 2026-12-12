@@ -172,6 +172,9 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	status("finished", "");
 	// M7g: each member's last progress detail (solver diagnostics, e.g. the liquid's through-sheet counts).
 	for (const auto& m : members) { const std::string d = group.MemberDetail(m); if (!d.empty()) out << "rise-sim: " << spec.name << ": " << m << ": " << d << "\n"; }
+	for (const auto& d : group.DroppedDoses())
+		out << "rise-sim: " << spec.name << ": dropped integral dose " << d.total << " (" << d.values
+			<< " values) from " << d.connection << ": the receiver finished first\n";
 	out << "rise-sim: " << spec.name << ": finished, every member sealed\n";
 	return WorkerFinished;
 }

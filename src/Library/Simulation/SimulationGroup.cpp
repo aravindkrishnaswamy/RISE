@@ -1856,15 +1856,20 @@ bool SimulationGroup::StepMacro(std::string& error)
 {
 	if (!started_) return Fail(error, "start or restore the group first");
 	if (Finished()) return true;
-	// A finished receiver cannot accept another step. Keep the last
-	// checkpoint intact and fail rather than advancing an empty group.
+	// A finished receiver cannot accept another step.  Dose its producer
+	// delivered after that is dropped and recorded, not an error: a producer
+	// may legitimately outlive the simulation it feeds.
 	if (quantized_) {
-		for (const auto& l : links_) {
-			if (l->carryDose.layout && members_[l->to]->Finished())
-				return Fail(error, "undelivered integral dose from " + l->c.fromMember + "." + l->c.fromPort +
-				                       " to finished receiver " + l->c.toMember + "." + l->c.toPort +
-				                       ". Extend the receiver's run.");
+		for (auto& l : links_) {
+			if (!l->carryDose.layout || !members_[l->to]->Finished()) continue;
+			DroppedDose d;
+			d.connection = l->c.fromMember + "." + l->c.fromPort + " -> " + l->c.toMember + "." + l->c.toPort;
+			for (double x : l->carryDose.values)
+				if (x != 0) { d.total += x; ++d.values; }
+			dropped_.push_back(std::move(d));
+			l->carryDose = {};
 		}
+		if (Finished()) return true;
 	}
 	const double a = time_;
 	double b = members_[order_.front()]->description.cache.startTime + static_cast<double>(steps_ + 1)*macroStep_;

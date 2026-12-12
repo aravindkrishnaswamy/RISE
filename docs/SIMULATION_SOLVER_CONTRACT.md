@@ -219,8 +219,9 @@ See [the grid format](SIMULATION_GRID_FORMAT.md) for sparse alignment. For `fiel
 topology digest and element count must remain stable across relaxation and carry.
 
 `Finished()` requires all live members to have finished and all carry to have drained. Allow extra steps
-for a lagged receiver. Advancing with outstanding carry for a finished receiver fails explicitly and
-preserves the outstanding dose for inspection.
+for a lagged receiver. When the receiver has finished and its producer still has dose in flight, the
+group drops that carry and records it in `DroppedDoses()` (connection, total, nonzero values) instead of
+failing the run; `rise-sim` prints each drop when the bake finishes.
 
 ## 9. Stepping
 
