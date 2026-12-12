@@ -1409,3 +1409,33 @@ bound for an expensive liquid (P5's limits apply; such a simulation is better ba
   `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test build.
 - **`tools/list` (merged).** GuiFull/Commit 65 tools, 71,719 bytes (gate 80,000); Headless/Commit 58, 66,051;
   Headless/Read 58, 67,008 (gate 68,000); Headless/Propose 41, 47,616; GuiReview/Propose 22, 29,141.
+
+### Q6 review fix (P1, one P2)
+
+**P1: a refused or abandoned record wiped the cache.** A harness's record set its run up through
+`InProcessHost::Record`, and `CacheWriter::Begin` (a new generation) published an empty manifest at once; the
+setup's first step added a frame. Everything after the setup can still refuse (the user's takeover, the setup
+deadline, a revoke, an attach or clock failure), and none restored the old manifest: the reviewer's repro turned a
+complete 121-frame cache into `partial frames=1` with a scrub. Now a harness's recording writer DEFERS publication
+(`CacheWriter::DeferPublication`): every manifest it would write is kept in memory, and its payloads are
+content-addressed files that do not touch the generation on disk. `HarnessLiveStart` releases it
+(`LiveSimulation::CommitRecording` -> `InProcessHost::CommitRecording` -> `CacheWriter::ReleasePublication`) only
+once the run is attached, owned and playing, still under the playback-control lock, so no takeover can come in
+between; a run dropped before that leaves the previous cache byte for byte (a few unreferenced payload files
+aside). A run that seals before the release keeps its writer until then. `Append`, `AppendStatic`, `Seal` and the
+release share a writer mutex (the solver's thread and the endpoint's). The window's own Record is unchanged (it never
+defers).
+
+**P2 (taken): an open `frames` range** is held to `kRenderJobMaxFrames` by the worker, which alone can count it.
+**P2 (not taken): the user's Record or Bake of a simulation a harness is recording** still meets "cache writer lock
+busy" until the harness's run ends. Ending the harness's writer at the takeover needs the host to drop its recorder
+in step with the solver's thread (it is used inside a step), which is more than a few lines; the window's own Record
+of its own recording run meets the same lock today.
+
+**Tests.** `AgentHarnessEndpointTest` 13d: the reviewer's repro (a complete `flag` recording, then a record refused
+by the user's scrub during its setup: the cache stays `complete frames=121`, its manifest byte for byte) and a record
+abandoned at a lowered setup deadline (`ForTest_SetHarnessBuildWaitMs`; a 4-frame cloth at 400 ms a step).
+`SimulationCacheTest` `DeferredPublication`. `RenderJobManagerTest`: an open range of 10,005 frames fails before
+rendering any. **Red-proofs:** the harness writer not deferring fails both 13d MONEY checks (`partial frames=1`);
+`Publish` ignoring the deferral fails "MONEY: neither its begin nor its frames touch the manifest on disk"; no
+worker frame maximum fails the open-range check.
