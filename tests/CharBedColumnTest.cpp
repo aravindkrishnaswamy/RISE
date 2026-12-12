@@ -44,6 +44,62 @@ void Columns(){
  bad.cells[0].sprayAbsorptionPerM=0;bad.nx=std::numeric_limits<std::size_t>::max();bad.ny=2;
  Check(!SweepFloorIrradiance(bad,out,e)&&out==std::vector<double>{123},"overflowing grid dimensions refuse before indexing");
 }
+void MixedDeposition()
+{
+    Materials materials;
+    std::string error;
+    if (!DefaultMaterials(materials,error)) {
+        Check(false,"mixed deposition materials load");
+        return;
+    }
+    constexpr double dt = .5;
+    for (double t : {300.,317.25,350.,371.58}) {
+        CellState bed;
+        bed.temperatureK = t;
+        CellForcing forcing;
+        forcing.gasTemperatureK = t;
+        forcing.incidentRadiationWPerM2 = Black(t);
+        const double waterH = materials.water.LiquidEnthalpy(t);
+        const double fuelH = materials.fuel.LiquidEnthalpy(t);
+        unsigned refusals = 0, drifts = 0;
+        for (double water : {1e-9,1e-6,.0001,.00037,.001,.002,.007,.01,.03,.1,.2,.37,.7,1.,10.}) {
+            for (double fuel : {1e-8,.0001,.001,.013,.05,.1,.3,1.,10.}) {
+                forcing.waterDepositionKGPerM2S = water;
+                forcing.fuelDepositionKGPerM2S = fuel;
+                // Fused products, or separate rounding in an upstream flux reduction.
+                const double flux = std::fma(water,waterH,fuel*fuelH);
+                for (double input : {flux,std::nextafter(flux,0.),std::nextafter(flux,-INFINITY)}) {
+                    forcing.depositionEnthalpyWPerM2 = input;
+                    StepResult result;
+                    const bool ok = AdvanceCell(materials,bed,forcing,{},dt,result,error);
+                    if (!ok || result.state.temperatureK != t) {
+                        if (!ok) ++refusals;
+                        else ++drifts;
+                        if (water == .00037 && fuel == .013)
+                            std::cerr << "mixed water=0.00037 fuel=0.013 T=" << t
+                                      << " K: " << (ok ? "temperature drift" : error) << '\n';
+                    }
+                    Check(ok && result.state.temperatureK == t &&
+                          result.state.waterMassKGPerM2 == dt*water &&
+                          result.state.fuelMassKGPerM2 == dt*fuel,
+                          "mixed isothermal deposition preserves exact temperature and masses");
+                    if (ok) Conservation(result,forcing,dt);
+                }
+            }
+        }
+        std::cout << "Mixed deposition T=" << t << " K: " << refusals
+                  << " refusals, " << drifts << " drifts (135 rate pairs, 3 roundings)\n";
+        if (t == 300. || t == 371.58) {
+            // A real energy deficit at the floor (or surplus at the ceiling) still fails.
+            forcing.depositionEnthalpyWPerM2 += t == 300. ? -.001 : .001;
+            StepResult untouched;
+            untouched.state.temperatureK = 4321;
+            Check(!AdvanceCell(materials,bed,forcing,{},dt,untouched,error) &&
+                  untouched.state.temperatureK == 4321,
+                  "thermal boundary snap cannot mask an inadmissible energy input");
+        }
+    }
+}
 void BedCells(){
  Materials m;std::string e;const bool materials=DefaultMaterials(m,e);Check(materials,"default JANAF bed materials load");if(!materials)return;
  const auto& ref=RISE::FireSimulationMethaneRecord::PhysicalV1();
@@ -134,4 +190,4 @@ void BedCells(){
 
 }
 }
-int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
+int main(){Columns();BedCells();MixedDeposition();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
