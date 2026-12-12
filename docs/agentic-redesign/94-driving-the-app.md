@@ -263,15 +263,20 @@ derive) only made that worse. T2c passed because its chunk was the document's la
 reviewer (300 seeds x 30 operations) found 103 inexact steps, all Delete-undo misplacements.
 
 **Now.** A remove records an anchor (`SceneEdit::agentRemoveAnchor`, `SceneEditor::EncodeRemovalAnchor`): the chunk
-before and the chunk after the removal point (keyword, name path, and which of the chunks with that identity), and
-the exact text between each of them and the point. The text of a CST document is the concatenation of its items', so
+before and the chunk after the removal point (keyword, name path, which of the chunks with that identity, how many
+there were, and a hash of its bytes), and the exact text between each of them and the point. A neighbour is found again
+as the one chunk of its identity with those bytes; else, only while as many chunks share its identity as at the remove,
+by its ordinal; else it does not stand (so two unnamed rasterizers, one removed out of band, never let "the first" mean
+the other one). The text of a CST document is the concatenation of its items', so
 the anchor is a statement about TEXT, which no regrouping of trivia changes. It is taken only when the document after
 the remove is exactly the one before with the captured bytes cut out at the captured item's offset (else the record
 keeps the positional route, and the log says so).
 - **Undo** finds the chunk before (with the exact text after it), else the chunk after (with the exact text before
   it), and puts the bytes back at that point; comments and blank lines that belonged around the chunk stay where they
   were. The document then equals the one before the Delete, byte for byte.
-- **Redo** takes exactly those bytes out at that point (the by-name erase only when they are not there).
+- **Redo** takes exactly those bytes out at that point, resolved from either side: from the chunk after, the point is
+  the trail text's start less the bytes' length, since the restored bytes sit between them (the by-name erase only
+  when they are not there).
 - **Out of band.** When something outside the history changed the text on one side of the point (the anchor holds on
   the other), the bytes still go at that point, with `ApplyCstRestoreChunkAt`'s glue rule (a newline only where a
   non-space would touch the chunk). "Exact" means the text on both sides and the next chunk (or the document's end)
@@ -306,7 +311,7 @@ checks a refused step's message is the user's notice with its reason.
 | Light undo writes the live value again | T2g (both MONEY checks, and the redo-undo one) |
 | No glue rule when one side changed out of band | `AgentLiveCommitTest` (last-chunk out-of-band append): "`obj`'s text is back in the Document after Undo", "the derived scene resolves `obj` again", "the reload resolves `obj`" |
 | The harness's refused message not the notice | section 14 "a step the window refuses answers with the user's notice and its reason" |
-| Redo erases by name again | none: the by-name erase gave the same bytes in every probe sequence; the anchored redo is kept as the same exact-bytes rule as the undo, without a discriminating test |
+| Redo erases by name again | none at the time (corrected in the leftovers round below: the redo anchored only from the chunk before, and T2j now discriminates) |
 
 **Suites (final tree of the follow-up).** `AgentHarnessEndpointTest` 695 (section 14: 108), `EntityTemplatesTest` 550 (the
 probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 385, `AgentLiveCommitTest` 897,
@@ -316,3 +321,44 @@ probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 3
 `DeleteDuplicateGraphNodeTest` 181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `ViewportConfigAndPoseSuiteTest`
 (3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
 `tools/list` unchanged (GuiFull 59 tools, 66,627 bytes). No Swift or Objective-C changed in the follow-up.
+
+### Q3 leftovers (branch `undo-leftovers`)
+
+- **Light edits keep their own spacing.** The light-edit undo above wrote back the token-joined value, so
+  `position   0  -3  0` came back as `position 0 -3 0`, and an earlier Duplicate of that light could then not undo (the
+  copy no longer had the recorded bytes). A light edit now records the light chunk's whole text before and after, and
+  Undo / Redo swap it verbatim through `Job::ApplyCstParamEditOwnerRestore` (the harness patch path's route,
+  `SceneEditor::RouteLightOwnerRestore_`) when the chunk still holds the expected text; otherwise the value routes as
+  before.
+- **Neighbours by bytes.** See the anchor paragraph above: a neighbour whose identity count changed is matched by its
+  bytes or not at all.
+- **Redo from the chunk after.** See the Redo bullet above.
+- **Environment edits undo.** Pre-existing: the `radiance_*` edits (intensity, rotation, background, and the bind and
+  unbind inside Add and Remove) mirrored into the Document with no history record, so an undo left the rasterizer's
+  text changed, and Add / Set file were two or more records. Each Environment panel action now runs inside
+  `SceneEditController::EnvironmentStep_`, which snapshots the document and the history marker under the admission
+  lock and afterwards folds what the action recorded and what it did not into ONE whole-document swap
+  (`SceneEditor::FoldIntoDocumentSwap`, the `AgentReplaceGeometry` route), labelled Add Environment, Set Environment
+  Intensity, Rotate Environment, Show / Hide Environment Background, Set Environment, or Remove Environment. An action
+  that changes nothing records nothing; a legacy scene with no Document is unchanged. After a Remove the live
+  `radiance_scale` / `radiance_background` keep their values while the document drops them (they act on no map); a redo,
+  a re-derive, reads the document's defaults.
+
+**Tests (`EntityTemplatesTest`).** T2h: the first of two unnamed rasterizers removed out of band, the painter between
+them comes back before the remaining one, byte for byte. T2i: the same shape's redo takes out exactly the Delete's
+bytes. T2j: an unnamed `timeline` removed and undone, then a second timeline put out of band right after the chunk
+before it; the redo must anchor on the chunk after (the by-name erase refuses as ambiguous). T2k: a duplicated and the
+original light with `position   0  -3  0`, moved and undone (and redo-undo), and the Duplicate still undoing. T2l: each
+of the six Environment actions is one labelled step, undo and redo byte for byte with the live environment following.
+T2f: the probe now mixes the six Environment actions in: **426 steps checked, 426 exact** (147 of them with an
+Environment step).
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| A neighbour by ordinal only (the old rule) | T2h MONEY, "byte for byte where it was" |
+| Redo from the chunk after points past the bytes (the old rule) | T2j MONEY (the by-name fallback refuses: two unnamed timelines) |
+| Light undo / redo without the owner swap | T2k: all four checks |
+| `EnvironmentStep_` folds nothing | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed |
+

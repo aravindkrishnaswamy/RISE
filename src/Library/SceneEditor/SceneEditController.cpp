@@ -18988,7 +18988,6 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 bool SceneEditController::SetEnvironmentFileInner_( const String& absPath )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
-	const UserActionLabelScope_ userAction( std::string( "Set Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
 	// Resolve the currently-bound painter, then edit its `file` via the Painter
@@ -19018,7 +19017,6 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( cons
 SceneEditController::AgentCommitResult SceneEditController::AddEnvironmentInner_( const String& hdriPath, String* outPainterName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
-	const UserActionLabelScope_ userAction( std::string( "Add Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
