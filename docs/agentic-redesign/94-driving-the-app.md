@@ -506,3 +506,49 @@ P2 (the chat refusal) lives in `RenderViewModel` and has no test seam without a 
 `AgentLiveCommitTest` 888, `AgentSkillsTest` 626, `AgentCliStdioSuiteTest` (13 + 40), `AbiAndCodeInvariantsTest`
 428, `BuildParityTest` 36, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 68
 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
+
+### Q2 merged with Q1/Q3 and origin's multi-simulation Phase 0 (2026-12-11)
+
+`q2-documents` merges master `b493f91d4` (Q1/Q3) as `27cbb8dfd` and master `e56b7a6fb` (origin's multi-simulation
+Phase 0, no conflicts) as `c9ce7c7c7`.
+- **Conflicts and their resolutions.** The destructive-hint and known-tool lists, the controller (Q2's
+  `HarnessSceneSwapRefusal` beside Q1/Q3's functions), the S3 roster (67 names) and class rows, the skills test
+  lists, `AgentHarnessEndpointTest` (Q2 is section 14, Q1/Q3 section 15; both `--q2` and `--q`), and this doc:
+  everything from both slices was kept.
+- **One definition of unsaved work.** `SceneEditController::UnsavedReasons` ("edits" plus the scene editor's
+  unapplied text the window pushes) is what app_state reports as `scene.unsavedReasons` AND what
+  open_scene / new_scene / close_scene refuse on. The window's own `isEditorDirty` check in `RenderViewModel` is
+  gone (it pushes the state instead). An editor the window has not reported yet refuses, retriable.
+- **app_state across Q2.** After an open or new it reports the new path and headVersion, with the window's part
+  `unavailable` until the window's first poll for the new controller (tested). In an empty window (or over a
+  scene no harness session works on) the session-less adapter answers app_state itself: `scene.open`, path,
+  unsaved reasons, `projectRoot`, `canOpen` and `window.reason`; `read_log` answers too. A harness-opened scene
+  with no root keeps its path in app_state (`SetNoProjectRoot` instead of an empty declared path).
+- **Undo / redo across an open.** The old scene's history goes with it: `undo` on the new scene answers
+  `ok:false, reason:"nothing_to_undo"` and changes nothing; in an emptied window it answers the no-scene message.
+- **Opening guidance.** A load longer than the wait says to poll app_state until `scene.path` is the file.
+- **Json.** The wire scan now also runs over section 15 (Q1/Q3) and found no repeated key. The merge gate found
+  one regression of the review round's replacing `set`: it also de-duplicated PARSED input, so
+  `HyLIoSResolvedExperiment` (which must refuse a repeated key) accepted `{"x":1,"x":2}`. `JsonParse` now keeps a
+  repeated key as written (`AppendParsedMember`); `find`, `get` and `set` act on its last occurrence; what RISE
+  builds still never holds a key twice (`25e256425`).
+- **Red-proofs.** The refusal on `HasUnsavedChanges` alone: "Q1+Q2 unapplied editor text ... open_scene is
+  refused for it" fails. The unknown-editor refusal removed: "an editor the window has not reported yet refuses"
+  fails. No session-less app_state: "app_state in the emptied window ..." fails. The parser using `set` again:
+  `HyLIoSResolvedExperimentTest` fails ("unexpected rejection ... duplicate JSON key"; it did at the merge gate).
+- **`tools/list` (combined).** GuiFull/Commit 62 tools, 67,199 bytes (gate 80,000); Headless/Commit 58, 65,396;
+  Headless/Read 58, 66,353 (gate 68,000); Headless/Propose 41, 46,961; GuiReview 22, 29,141.
+- **Gate (one run over both merges and the Json fix).** `AgentHarnessEndpointTest` 803, `AgentMcpAdapterTest`
+  7,552, `AgentLiveReadTest` 392, `AgentLiveCommitTest` 897, `AgentSkillsTest` 630, `AgentCliStdioSuiteTest`
+  (13 + 41), `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231, `SceneEditTransactionTest` 275,
+  `EntityTemplatesTest` 531, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68; the JsonValue users
+  `AgentAutonomyPolicyTest` 404, `AgentChatLoopTest` 2,002, `AgentChunkCrudTest` 4,550,
+  `AgentCompletionHandoffTest` 649, `AgentEndToEndAuthoringJourneyTest`, `AgentEvalCheckTest` 1,767,
+  `AgentExternalEvalTest` 62, `AgentEvalLiveTransportTest` 450, `AgentEvalReplayTest` 270, `AgentFirstSliceTest`
+  380, `AgentJsonLifetimeTest`, `AgentJsonLocaleTest`, `AgentObjectMapTest` 254, `AgentGeometryVerbsSuiteTest`,
+  `AgentRenderAsyncTest` 850, `AgentRenderAnchorTest` 262, `AgentMaterialVerbsSuiteTest`,
+  `AgentProposeRenderTest` 555, `AgentStagedBuildTest` 744, `AgentViewportReadTest` 463,
+  `AgentRevertRevisionTest` 187, `AgentReadValidateTest` 436, `AgentTrajectoryTest` 206,
+  `AgentViewModeRenderTest` 833, `HyLIoSLocalBakeTest`, `HyperspectralOutputTest`, `HyLIoSResolvedExperimentTest`,
+  `RenderJobManagerTest` 227 (needs `RISE_MEDIA_PATH`), `SimulationBakeManagerTest` 418; `tools/harness_stress.py`
+  72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
