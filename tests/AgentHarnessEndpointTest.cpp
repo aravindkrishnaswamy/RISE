@@ -3550,6 +3550,17 @@ static void TestQ1Q3( const std::string& scenePath )
 		Check( ok( r ) && DocText( S.job ).find( "q_out" ) == std::string::npos, "Q3 the harness's redo (which removes it) is allowed: " + msg( r ) );
 	}
 
+	// --- a step the window itself refuses: the harness gets the user's notice, with its reason (not "see log").
+	{
+		C.Editor().PushAgentChunkCrudEdit( /*isInsert*/ false, String( "q_ghost" ), String( "lambertian_material" ),
+			String( "lambertian_material\n{\nname q_ghost\nreflectance no_such_painter\n}\n" ), 0, false );
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( !ok( u ) && u.get( "reason" ).asString() == "refused" && !u.get( "retriable" ).asBool( true ) &&
+		       u.get( "message" ).asString().find( "was refused and nothing changed" ) != std::string::npos &&
+		       u.get( "message" ).asString().find( "would not derive" ) != std::string::npos,
+		       "Q3 a step the window refuses answers with the user's notice and its reason: " + msg( u ) );
+	}
+
 	// --- GuiReview sees none of the four; GuiFull lists all four.
 	{
 		HttpResp tl = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
