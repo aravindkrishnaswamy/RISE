@@ -2487,7 +2487,7 @@ static void TestConflictGateAfterUndo()
 //////////////////////////////////////////////////////////////////////
 static void TestUndoToCleanDirtyState()
 {
-	std::cout << "Test 16: HasUnsavedChanges across an agent-edit undo-to-clean round trip..." << std::endl;
+	std::cout << "Test 16: HasUnsavedChanges across undo/redo to the save point..." << std::endl;
 
 	const char* tmp = "agentlive_undoclean.RISEscene";
 	Job* pJob = LoadScene( kBaseScene, tmp );
@@ -2507,16 +2507,35 @@ static void TestUndoToCleanDirtyState()
 		Check( c.HasUnsavedChanges(), "dirty after the agent edit" );
 
 		c.Undo();
-		// Observed behaviour (matches the existing GUI undo path): Undo
-		// re-marks the SAME entity dirty via MarkEditEntityDirty inside
-		// SceneEditor::Undo, so HasUnsavedChanges() stays true rather than
-		// clearing -- the per-entity channel is a SET (Material,"lum"), not a
-		// counter, so undoing the edit that dirtied it does not remove it.
-		// This test PINS that observed behaviour rather than asserting an
-		// idealized "undo fully un-dirties" contract this codebase doesn't
-		// implement anywhere (GUI undo has the identical property).
-		Check( c.HasUnsavedChanges(), "still reports dirty after Undo (matches existing GUI undo-to-clean behaviour: "
-		                              "the per-entity dirty SET is not cleared by an Undo re-mark)" );
+		// Standard document behaviour: undoing back to the state that was loaded clears "edits" (the history's
+		// save point), though the per-entity dirty SET still holds (Material,"lum") until the reconcile clears it.
+		Check( !c.HasUnsavedChanges(), "Undo back to the loaded state reports CLEAN (the save point)" );
+		Check( c.Editor().Dirty().EntityCount() == 0, "the dirty channels were cleared with it" );
+		c.Redo();
+		Check( c.HasUnsavedChanges(), "Redo away from the loaded state is dirty again" );
+		c.Undo();
+		Check( !c.HasUnsavedChanges(), "and Undo back is clean again" );
+
+		// A save moves the save point: undo past it is dirty, redo back onto it is clean.
+		c.Redo();
+		const char* saveAs = "agentlive_undoclean_save.RISEscene";
+		std::remove( saveAs );
+		Check( Succeeded( c.RequestSave( std::string( saveAs ) ).status ), "Save As at the edited state" );
+		Check( !c.HasUnsavedChanges(), "clean after the save" );
+		c.Undo();
+		Check( c.HasUnsavedChanges(), "undo past the save point is dirty" );
+		c.Redo();
+		Check( !c.HasUnsavedChanges(), "redo back onto the save point is clean" );
+
+		// An edit after undoing past the save point discards the redo branch: the save point is unreachable.
+		c.Undo();
+		const SceneEditController::AgentCommitResult other =
+			c.ApplyAgentParamEdit( String( "lum" ), String( "lambertian_luminaire_material" ),
+			                       String( "scale" ), String( "9.0" ), nullptr );
+		Check( other.applied && c.HasUnsavedChanges(), "a new edit after undoing past the save point is dirty" );
+		c.Undo();
+		Check( c.HasUnsavedChanges(), "its undo lands on the pre-edit state, which is NOT the saved one: still dirty" );
+		std::remove( saveAs );
 
 		c.Stop();
 	}

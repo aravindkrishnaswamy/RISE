@@ -1891,8 +1891,36 @@ void SceneEditor::CaptureSavedHeadVersion_()
 		mSavedHeadVersion = priv->GetCstHeadVersion();
 	else
 		mSavedHeadVersion = RISE::Cst::CstHeadVersion();
+	// The history save point (see ReconcileSavePoint): a load, a save and a Save As all arrive here.
+	mSavePointEmptyHistory = !mHistory.PeekUndoSeq( mSavePointSeq );
+	mSavePointHashed = CurrentDocumentHash_( mSavePointHash );
 	RecomputeHeadDiffers_();   // round-5 P1: the cache must track the new baseline
 	RecomputeHasUnsavedChangesCached_();
+}
+
+bool SceneEditor::CurrentDocumentHash_( std::uint64_t& outHash ) const
+{
+	const IJobPriv* priv = dynamic_cast<const IJobPriv*>( mJob );
+	if( !priv || !priv->HasRetainedCstDocument() ) return false;
+	const RISE::Cst::Document* doc = priv->GetCstDocument();
+	if( !doc ) return false;
+	const std::string bytes = RISE::Cst::SerializeCst( *doc );
+	std::uint64_t h = 1469598103934665603ull;
+	for( const char ch : bytes ) { h ^= static_cast<unsigned char>( ch ); h *= 1099511628211ull; }
+	outHash = h;
+	return true;
+}
+
+bool SceneEditor::ReconcileSavePoint()
+{
+	if( !mSavePointHashed || !HasUnsavedChanges() ) return false;
+	unsigned long long seq = 0;
+	const bool empty = !mHistory.PeekUndoSeq( seq );
+	if( empty != mSavePointEmptyHistory || ( !empty && seq != mSavePointSeq ) ) return false;
+	std::uint64_t hash = 0;
+	if( !CurrentDocumentHash_( hash ) || hash != mSavePointHash ) return false;
+	ClearDirtyState();   // the Document is the saved one: clean, with the baseline re-pointed at this head
+	return true;
 }
 
 void SceneEditor::RecomputeHeadDiffers_()

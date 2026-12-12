@@ -3547,6 +3547,8 @@ bool SceneEditController::UndoInner_( HarnessHistoryResult* step, const std::fun
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
 	// P1: re-validate the selection UNCONDITIONALLY -- a stale selection (selected
 	// entity gone, e.g. removed externally) must clear on ANY undo attempt, incl. an
 	// atomic no-op composite undo (didWork == false -> the gated refresh is skipped).
@@ -3627,6 +3629,8 @@ bool SceneEditController::RedoInner_( HarnessHistoryResult* step, const std::fun
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
 	// P1: see Undo -- re-validate selection on any redo attempt (a harness's: at the window's next poll).
 	if( step ) mSelectionRevalidatePending.store( true, std::memory_order_release );
 	else DropStaleSelection_();
