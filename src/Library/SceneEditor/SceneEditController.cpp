@@ -23255,10 +23255,18 @@ void SceneEditController::PublishHostWindowState( const HostWindowState& state )
 	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
 	mHostState = state;
 	mHostPublished = true;
+	mHostEditorTextKnown = true;
 	mHostPublishedMs = now;
 	mHostSelectionCategory = category;
 	mHostSelectionName = name;
 	mHostTool = tool;
+}
+
+void SceneEditController::SetHostEditorTextDirty( const bool dirty )
+{
+	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+	mHostState.editorTextDirty = dirty;
+	mHostEditorTextKnown = true;
 }
 
 void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const unsigned int waitMs ) const
@@ -23272,6 +23280,8 @@ void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const u
 		out.hostPublished = mHostPublished;
 		out.hostPublishedMs = mHostPublishedMs;
 		out.host = mHostState;
+		out.editorTextKnown = mHostEditorTextKnown;
+		out.editorTextDirty = mHostState.editorTextDirty;
 		out.selectionCategory = mHostSelectionCategory;
 		out.selectionName = mHostSelectionName;
 		out.tool = mHostTool;
@@ -23307,7 +23317,12 @@ void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const u
 				out.liveRuns.push_back( live->SimulationName().empty() ? live->GeometryName() : live->SimulationName() );
 		}
 	}
-	// The parts the scene lock guards.  A render that owns the scene answers at once.
+	// The parts the scene lock guards.  A closing scene, and a render that owns it, answer at once.
+	if( SceneClosingNow() ) {
+		out.sceneClosing = true;
+		out.sceneReason = "the scene is closing";
+		return;
+	}
 	out.renderOwnsScene = mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire );
 	if( out.renderOwnsScene ) {
@@ -23404,6 +23419,7 @@ SceneEditController::HarnessHistoryResult SceneEditController::HarnessUndoRedo( 
 		return r;
 	};
 	const char* const renderBusy = "a production or agent render owns the scene; retry when it ends";
+	if( SceneClosingNow() ) return refuse( false, "scene_closing", "the scene is closing; nothing was undone or redone" );
 	if( accessEnded && accessEnded() )
 		return refuse( false, "revoked", "harness access was revoked (or changed) in the RISE window; nothing was undone or redone" );
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
@@ -23429,7 +23445,12 @@ SceneEditController::HarnessHistoryResult SceneEditController::HarnessUndoRedo( 
 			if( r.stepLabel.empty() ) {
 				// Refused before the gate ran (UndoInner_'s own early checks).
 				r.retriable = true;
-				if( mRenderOwnsScene.load( std::memory_order_acquire ) ) { r.reason = "render_owns_scene"; r.message = renderBusy; }
+				if( SceneClosingNow() ) {
+					r.retriable = false;
+					r.reason = "scene_closing";
+					r.message = "the scene is closing; nothing was undone or redone";
+				}
+				else if( mRenderOwnsScene.load( std::memory_order_acquire ) ) { r.reason = "render_owns_scene"; r.message = renderBusy; }
 				else if( mTxnOpen.load( std::memory_order_acquire ) ) {
 					r.reason = "transaction_open";
 					r.message = "an editing transaction is open in the window; retry shortly";

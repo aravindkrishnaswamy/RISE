@@ -2811,6 +2811,9 @@ namespace RISE
 			//! Doc 94 Q3: record the head a shared undo or redo starts from, as every mutating verb does,
 			//! so revert_to_revision can come back to it.
 			void CaptureHeadForRevert() { CaptureHeadRevisionSnapshot_(); }
+			//! Doc 94 Q3 fix round: the commit-time output-path check (null when containment is not armed), for a
+			//! shared undo or redo to install around its step on the calling thread (ScopedCstCommitVeto).
+			const ICstCommitVeto* OutputPathCommitCheck() const { return mOutputPathArmed ? mOutputPathVeto.get() : nullptr; }
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }

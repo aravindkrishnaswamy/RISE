@@ -1992,6 +1992,7 @@ namespace RISE
 			bool        renderRegion = false;   //!< a region render
 			std::vector<std::string> recentFiles;	//!< newest first
 			std::string historyNotice;          //!< the "Undo/Redo refused" alert on screen ("" = none)
+			bool        editorTextDirty = false;	//!< the scene editor holds text not applied to the scene (isEditorDirty)
 			std::string simulationsMessage;     //!< the Simulations panel's message line ("" = none)
 			struct SimulationIssue { std::string name, state, error, liveNotice; };
 			std::vector<SimulationIssue> simulationIssues;	//!< rows that show an error or a live notice
@@ -2001,6 +2002,9 @@ namespace RISE
 		//! selection is the main thread's to write; HarnessUndoRedo only asks for it).  Never waits for the
 		//! scene: a busy controller leaves that for the next poll.
 		void PublishHostWindowState( const HostWindowState& state );
+		//! The window's scene editor gained or lost unapplied text: pushed the moment it changes, on the main
+		//! thread, so app_state's unsaved flag never lags the poll.  Leaf lock only.
+		void SetHostEditorTextDirty( bool dirty );
 
 		//! One read of everything the library knows.  `sceneRead` false: the parts guarded by the scene lock
 		//! (head, history, timeline, panes, x-ray) are absent, and `sceneReason` says why -- a render owns
@@ -2008,7 +2012,10 @@ namespace RISE
 		struct HarnessAppStateRead
 		{
 			std::string scenePath;              //!< the load identity ("" = untitled)
-			bool        unsavedChanges = false;
+			bool        unsavedChanges = false;	//!< the scene's own edits (SceneEditor::HasUnsavedChanges)
+			bool        editorTextKnown = false;	//!< the window has reported its scene editor's text
+			bool        editorTextDirty = false;	//!< ... and it holds text not applied to the scene
+			bool        sceneClosing = false;		//!< the controller is being torn down
 			bool        renderOwnsScene = false;	//!< a production or agent render has the scene now
 			bool        sceneRead = false;
 			std::string sceneReason;
@@ -2047,7 +2054,7 @@ namespace RISE
 		{
 			bool        ok = false;
 			bool        retriable = false;
-			std::string reason;     //!< "" | nothing_to_undo | nothing_to_redo | render_owns_scene | user_gesture | playing | transaction_open | live_call | revoked | refused
+			std::string reason;     //!< "" | nothing_to_undo | nothing_to_redo | render_owns_scene | scene_closing | user_gesture | playing | transaction_open | live_call | revoked | refused
 			std::string message;
 			bool        changed = false;	//!< the scene changed (also a step that was refused part of the way)
 			std::string stepLabel;  //!< the step undone or redone (its label before the call)
@@ -2057,6 +2064,12 @@ namespace RISE
 		};
 		HarnessHistoryResult HarnessUndoRedo( bool redo, const AgentEditAttribution& who,
 			const std::function<bool()>& accessEnded );
+		//! The controller is being torn down: nothing will be admitted again (no lock).
+		bool SceneClosingNow() const
+		{
+			return mInDestructorTeardown.load( std::memory_order_acquire ) ||
+			       mDestructionState.load( std::memory_order_acquire ) != DestructionOpen;
+		}
 		//! A production or agent render has the scene now (no lock: a harness asks before it reads the head).
 		bool RenderOwnsSceneNow() const
 		{
@@ -2954,6 +2967,7 @@ namespace RISE
 		mutable std::mutex                   mHostStateMutex;
 		HostWindowState                      mHostState;
 		bool                                 mHostPublished = false;
+		bool                                 mHostEditorTextKnown = false;	//!< SetHostEditorTextDirty or a publish has said
 		std::int64_t                         mHostPublishedMs = 0;
 		Category                             mHostSelectionCategory = Category::None;
 		std::string                          mHostSelectionName;

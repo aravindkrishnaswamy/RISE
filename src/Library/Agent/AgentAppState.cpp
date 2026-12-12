@@ -115,12 +115,13 @@ namespace RISE
 			if( n == 0 ) return r;
 			const auto at = [&]( std::size_t i ) -> const Line& { return mLines[( mHead + i ) % n]; };
 			r.oldest = at( 0 ).seq;
-			const std::uint64_t after = hasSince ? since : mClearedThrough;
+			// Never before the drawer's last clear, cursor or not: the harness sees what the drawer could show.
+			const std::uint64_t after = ( hasSince && since > mClearedThrough ) ? since : mClearedThrough;
 			// The first held line after `after` (seqs are consecutive in the ring).
 			std::size_t first = n;
 			if( after < r.oldest ) first = 0;
 			else if( after < r.newest ) first = static_cast<std::size_t>( after + 1 - r.oldest );
-			if( hasSince && since + 1 < r.oldest ) r.missed = r.oldest - since - 1;
+			if( after + 1 < r.oldest ) r.missed = r.oldest - after - 1;
 			if( first >= n || limit == 0 ) { r.more = first < n; return r; }
 			std::size_t from = first;
 			if( !hasSince && n - first > limit ) from = n - limit;   // the drawer's last lines
@@ -289,7 +290,11 @@ namespace RISE
 					const std::string path = job ? job->GetCstLoadFileIdentity().filePath : std::string();
 					scene.set( "path", Str( path ) );
 					scene.set( "untitled", Bool( path.empty() ) );
-					scene.set( "unsavedChanges", Bool( job && HeadlessUnsaved( *job, path ) ) );
+					const bool unsaved = job && HeadlessUnsaved( *job, path );
+					scene.set( "unsavedChanges", Bool( unsaved ) );
+					JsonValue reasons = JsonValue::MakeArray();
+					if( unsaved ) reasons.push_back( Str( "edits" ) );
+					scene.set( "unsavedReasons", reasons );
 					if( job ) scene.set( "headVersion", HeadJson( job->GetCstHeadVersion() ) );
 					result.set( "scene", scene );
 					JsonValue render = JsonValue::MakeObject();
@@ -310,7 +315,17 @@ namespace RISE
 				const std::string path = s.HasDeclaredScenePath() ? s.DeclaredScenePath() : st.scenePath;
 				scene.set( "path", Str( path ) );
 				scene.set( "untitled", Bool( path.empty() ) );
-				scene.set( "unsavedChanges", Bool( st.unsavedChanges ) );
+				// What the window's own close prompt asks about: the scene's edits, and the scene editor's text not
+				// yet applied (RenderViewModel.promptToSaveUnsavedWork: sceneEditsDirty || isEditorDirty).
+				{
+					JsonValue reasons = JsonValue::MakeArray();
+					if( st.unsavedChanges ) reasons.push_back( Str( "edits" ) );
+					if( st.editorTextDirty ) reasons.push_back( Str( "editorText" ) );
+					scene.set( "unsavedChanges", Bool( reasons.size() > 0 ) );
+					scene.set( "unsavedReasons", reasons );
+					if( !st.editorTextKnown )
+						unavailable.push_back( Str( "scene.unsavedChanges does not include the scene editor's text yet: the window has not reported it" ) );
+				}
 				if( st.sceneRead ) scene.set( "headVersion", HeadJson( st.head ) );
 				result.set( "scene", scene );
 
@@ -359,7 +374,7 @@ namespace RISE
 				{
 					JsonValue v = JsonValue::MakeObject();
 					if( st.sceneRead ) {
-						v.set( "renderMode", Str( st.paneModes[0] ) );
+						v.set( "renderMode", Str( st.paneModes[st.panes.primary < SEC::kViewportPaneCount ? st.panes.primary : 0] ) );   // the primary pane's
 						v.set( "xray", Bool( st.xray ) );
 						v.set( "layout", Str( LayoutName( st.panes.layout ) ) );
 						v.set( "primaryPane", Num( st.panes.primary ) );
@@ -477,12 +492,12 @@ namespace RISE
 				if( const JsonValue* v = limitArg ) {
 					if( !v->isNull() ) {
 						const double d = v->isNumber() ? v->asNumber() : -1;
-						if( !( d >= 1 ) || d != std::floor( d ) ) {
+						if( !( d >= 1 ) || d > 200 || d != std::floor( d ) ) {
 							errorCode = -32602;
 							errorMessage = "Invalid params: 'limit' must be an integer from 1 to 200";
 							return false;
 						}
-						limit = static_cast<std::size_t>( std::min( d, 200.0 ) );
+						limit = static_cast<std::size_t>( d );
 					}
 				}
 				const AgentLogRing::ReadResult r = AgentLogRing::Instance().Read( hasSince, since, limit );
@@ -508,7 +523,7 @@ namespace RISE
 				result.set( "lines", lines );
 				// `next` is the cursor: pass it as `since` for what follows.
 				std::uint64_t next = last;
-				if( !last ) next = hasSince ? std::min( since, r.newest ) : r.newest;
+				if( !last ) next = std::min( std::max( hasSince ? since : 0, r.clearedThrough ), r.newest );
 				result.set( "next", Num( static_cast<double>( next ) ) );
 				result.set( "more", Bool( r.more || cut ) );
 				if( r.missed ) result.set( "missed", Num( static_cast<double>( r.missed ) ) );
@@ -532,6 +547,13 @@ namespace RISE
 					return refuse( m + " is a harness verb (GUI Full control); the window's own Edit menu is the user's" );
 				if( s.Authority() != AgentAuthority::Owner ) return refuse( m + " needs Full control" );
 
+				if( controller->SceneClosingNow() ) {
+					result.set( "ok", Bool( false ) );
+					result.set( "retriable", Bool( false ) );
+					result.set( "reason", Str( "scene_closing" ) );
+					result.set( "message", Str( "the scene is closing; nothing was undone or redone" ) );
+					return true;
+				}
 				// A render that owns the scene refuses at once (reading the head would wait for it).
 				if( controller->RenderOwnsSceneNow() ) {
 					result.set( "ok", Bool( false ) );
@@ -546,11 +568,28 @@ namespace RISE
 				// carries the reason instead of "see log" (doc 93 P4).
 				ScopedLogCapture capture;
 				const std::size_t mark = ScopedLogCapture::Mark();
-				SEC::HarnessHistoryResult h = controller->HarnessUndoRedo( redo,
-					SEC::AgentEditAttribution( String( s.SessionLabel().c_str() ), String( m.c_str() ) ),
-					[session]() { return session->HostCommitsEnded(); } );
+				// The commit-time output-path check, as on every edit this session makes: a step that would bring
+				// back an output location outside the project root (one the user or the in-app agent added after
+				// this session armed, and later removed) is refused at the commit, and the step stays where it was.
+				const unsigned long vetoesBefore = CstCommitVetoRefusalCount();
+				( void )TakeLastCstCommitVetoMessage();
+				SEC::HarnessHistoryResult h;
+				{
+					const ScopedCstCommitVeto outputPaths( s.OutputPathCommitCheck() );
+					h = controller->HarnessUndoRedo( redo,
+						SEC::AgentEditAttribution( String( s.SessionLabel().c_str() ), String( m.c_str() ) ),
+						[session]() { return session->HostCommitsEnded(); } );
+				}
+				if( !h.ok && CstCommitVetoRefusalCount() != vetoesBefore ) {
+					const std::string why = TakeLastCstCommitVetoMessage();
+					h.reason = "output_path";
+					h.retriable = false;
+					h.message = std::string( redo ? "the redo" : "the undo" ) + " would bring back an output location this "
+						"session may not write" + ( why.empty() ? std::string() : ": " + why ) + "; nothing changed (the user's own " +
+						( redo ? "Shift-Cmd-Z" : "Cmd-Z" ) + " can still take this step)";
+				}
 
-				if( !h.ok && h.reason == "refused" ) {
+				else if( !h.ok && h.reason == "refused" ) {
 					const std::string why = ScopedLogCapture::ReasonSince( mark );
 					if( !why.empty() && h.message.find( why ) == std::string::npos ) h.message += ": " + why;
 				}

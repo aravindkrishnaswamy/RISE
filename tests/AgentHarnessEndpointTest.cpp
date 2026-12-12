@@ -3209,6 +3209,9 @@ static void TestQ1Q3( const std::string& scenePath )
 		Check( !a.has( "selection" ) && !a.has( "recentFiles" ) && !a.get( "viewport" ).has( "tool" ) &&
 		       JsonSerialize( a.get( "unavailable" ) ).find( "has not published" ) != std::string::npos,
 		       "Q1 the window's own parts are absent until it publishes, and `unavailable` says so" );
+		Check( sc.get( "unsavedReasons" ).size() == 0 &&
+		       JsonSerialize( a.get( "unavailable" ) ).find( "scene editor's text" ) != std::string::npos,
+		       "Q1 before the window reports its scene editor, unsavedChanges says it cannot include that text" );
 		Check( !a.get( "render" ).get( "sceneOwnedByRender" ).asBool( true ) && a.get( "render" ).get( "yourJobs" ).isObject(),
 		       "Q1 render: no render owns the scene; yourJobs is a count" );
 	}
@@ -3250,6 +3253,34 @@ static void TestQ1Q3( const std::string& scenePath )
 	}
 	C.SetTool( SceneEditController::Tool::Select );
 
+	// --- review P2-1: the scene editor's unapplied text is unsaved work too, as the window's own prompt says.
+	{
+		C.SetHostEditorTextDirty( true );   // the window's main thread, the moment the editor's text changes
+		const JsonValue a = call( sid, "app_state", "{}" );
+		const JsonValue& sc = a.get( "scene" );
+		Check( sc.get( "unsavedChanges" ).asBool() && sc.get( "unsavedReasons" ).size() == 1 &&
+		       sc.get( "unsavedReasons" ).at( 0 ).asString() == "editorText",
+		       "Q1 MONEY: unapplied scene-editor text makes the scene unsaved, and says which: " + msg( sc ) );
+		C.SetHostEditorTextDirty( false );
+		const JsonValue b = call( sid, "app_state", "{}" );
+		Check( !b.get( "scene" ).get( "unsavedChanges" ).asBool( true ) && b.get( "scene" ).get( "unsavedReasons" ).size() == 0,
+		       "Q1 ... and clean again when the editor is" );
+	}
+
+	// --- review P3: viewport.renderMode is the PRIMARY pane's.
+	{
+		const bool laid = C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ) && C.SetPaneRenderMode( 1, "normals" ) &&
+		                  C.SetPrimaryPane( 1 );
+		Check( laid, "Q1 (premise) two panes, the second showing normals and primary" );
+		const JsonValue v = call( sid, "app_state", "{}" ).get( "viewport" );
+		Check( v.get( "renderMode" ).asString() == "normals" && v.get( "primaryPane" ).asNumber() == 1 && v.get( "layout" ).asString() == "two" &&
+		       v.get( "panes" ).size() == 2 && v.get( "panes" ).at( 0 ).get( "mode" ).asString() == "preview" &&
+		       v.get( "panes" ).at( 1 ).get( "mode" ).asString() == "normals",
+		       "Q1 viewport.renderMode is the primary pane's mode, not pane 0's: " + msg( v ) );
+		C.SetPrimaryPane( 0 );
+		C.SetViewportLayout( SceneEditController::ViewportLayout::Single );
+	}
+
 	// --- read_log: the drawer's lines, with a cursor.
 	{
 		GlobalLog()->PrintEx( eLog_Warning, "q-log warning one" );
@@ -3277,6 +3308,14 @@ static void TestQ1Q3( const std::string& scenePath )
 		Check( cleared.get( "lines" ).size() == 0, "Q1 read_log after the user cleared the drawer: empty, as the drawer is" );
 		GlobalLog()->PrintEx( eLog_Warning, "q-log after the clear" );
 		Check( call( sid, "read_log", "{}" ).get( "lines" ).size() == 1, "Q1 ... and new lines show" );
+		// Review P2-2: a cursor older than the clear starts at the clear -- never a line the drawer no longer shows.
+		const JsonValue zero = call( sid, "read_log", "{\"since\":0,\"limit\":200}" );
+		Check( zero.get( "lines" ).size() == 1 && zero.get( "lines" ).at( 0 ).get( "text" ).asString() == "q-log after the clear" &&
+		       JsonSerialize( zero ).find( "q-log warning one" ) == std::string::npos && !zero.has( "missed" ),
+		       "Q1 MONEY: read_log{since:0} after a clear returns only what the drawer shows: " + msg( zero ) );
+		const JsonValue overLimit = call( sid, "read_log", "{\"limit\":201}" );
+		Check( overLimit.has( "rpcError" ) && overLimit.get( "rpcError" ).get( "code" ).asNumber() == -32602,
+		       "Q1 read_log{limit:201} is -32602, as the schema's 1-200 says" );
 		const JsonValue bad = call( sid, "read_log", "{\"since\":-1}" );
 		Check( bad.has( "rpcError" ) && bad.get( "rpcError" ).get( "code" ).asNumber() == -32602, "Q1 read_log{since:-1} is -32602" );
 		const JsonValue badLimit = call( sid, "read_log", "{\"limit\":0}" );
@@ -3304,7 +3343,8 @@ static void TestQ1Q3( const std::string& scenePath )
 		Check( DocText( S.job ).find( "q_ball" ) != std::string::npos, "Q3 (premise) the harness inserts q_ball: " + msg( ins ) );
 		const JsonValue a = call( sid, "app_state", "{}" );
 		Check( a.get( "history" ).get( "undo" ).get( "label" ).asString() == label && a.get( "history" ).get( "undo" ).get( "available" ).asBool() &&
-		       a.get( "scene" ).get( "unsavedChanges" ).asBool(), "Q1 history.undo is the Edit menu's label, and the scene is unsaved: " + msg( a.get( "history" ) ) );
+		       a.get( "scene" ).get( "unsavedChanges" ).asBool() && a.get( "scene" ).get( "unsavedReasons" ).size() == 1 &&
+		       a.get( "scene" ).get( "unsavedReasons" ).at( 0 ).asString() == "edits", "Q1 history.undo is the Edit menu's label, and the scene is unsaved: " + msg( a.get( "history" ) ) );
 		const std::uint64_t before = rev();
 		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
 		const JsonValue u = call( sid, "undo", "{}" );
@@ -3493,6 +3533,23 @@ static void TestQ1Q3( const std::string& scenePath )
 		sid = connect();
 	}
 
+	// --- review P3: the output-path jail holds for a shared undo.  The user adds a simulation that caches outside
+	// the project root after this session armed, then removes it; the harness's undo would bring it back.
+	{
+		const std::string outside = "/tmp/q_outside_" + std::to_string( (long)getpid() ) + "/q_out";
+		const std::string chunk = "cloth_simulation\n{\n\tname q_out\n\tvertices_u 5\n\tvertices_v 5\n\tframes 3\n\tsubsteps 2\n"
+			"\torigin 0 1 0\n\tcache " + outside + "\n\tpin u0v0\n}\n";
+		const SceneEditController::AgentCommitResult ins = C.ApplyAgentInsertChunk( String( chunk.c_str() ), nullptr );
+		Check( ins.applied, "Q3 (premise) the user adds a simulation caching outside the project root: " + std::string( ins.message.c_str() ) );
+		const SceneEditController::AgentCommitResult rem = C.ApplyAgentRemoveChunk( String( "q_out" ), String(), nullptr );
+		Check( rem.applied && DocText( S.job ).find( "q_out" ) == std::string::npos, "Q3 (premise) ... and removes it" );
+		refused( "undo", "output_path", false, "MONEY: an undo that would bring back an output path outside the root" );
+		Check( UndoOnce( S.controller ) && DocText( S.job ).find( outside ) != std::string::npos,
+		       "Q3 the user's own Cmd-Z is not jailed: it brings the simulation back" );
+		const JsonValue r = call( sid, "redo", "{}" );
+		Check( ok( r ) && DocText( S.job ).find( "q_out" ) == std::string::npos, "Q3 the harness's redo (which removes it) is allowed: " + msg( r ) );
+	}
+
 	// --- GuiReview sees none of the four; GuiFull lists all four.
 	{
 		HttpResp tl = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
@@ -3509,6 +3566,22 @@ static void TestQ1Q3( const std::string& scenePath )
 	}
 	ep.Stop();
 	S.Close();
+
+	// --- review P3: a closing scene says so (not retriable), instead of "render owns the scene".
+	{
+		LiveScene T;
+		Check( T.Open( scenePath ), "Q (premise) another window opens" );
+		if( T.controller ) {
+			T.controller->PrepareForDestruction();
+			SceneEditController::HarnessAppStateRead st;
+			T.controller->ReadHarnessAppState( st, 50 );
+			Check( st.sceneClosing && !st.sceneRead && st.sceneReason == "the scene is closing", "Q1 app_state of a closing scene: " + st.sceneReason );
+			const SceneEditController::HarnessHistoryResult h = T.controller->HarnessUndoRedo( false,
+				SceneEditController::AgentEditAttribution( String( "harness:t#1" ), String( "undo" ) ), std::function<bool()>() );
+			Check( !h.ok && h.reason == "scene_closing" && !h.retriable, "Q3 undo of a closing scene: scene_closing, not retriable: " + h.reason );
+			T.Close();
+		}
+	}
 
 	// --- headless: the scene part only.
 	{
@@ -3527,7 +3600,9 @@ static void TestQ1Q3( const std::string& scenePath )
 		       "Q1 headless app_state: the scene part, and no window: " + msg( a ) );
 		hcall( "insert_chunk", InsertArgs( "q_headless" ) );
 		a = hcall( "app_state", "{}" );
-		Check( a.get( "scene" ).get( "unsavedChanges" ).asBool(), "Q1 headless: an edit makes it unsaved (the document against its file)" );
+		Check( a.get( "scene" ).get( "unsavedChanges" ).asBool() && a.get( "scene" ).get( "unsavedReasons" ).size() == 1 &&
+		       a.get( "scene" ).get( "unsavedReasons" ).at( 0 ).asString() == "edits",
+		       "Q1 headless: an edit makes it unsaved (the document against its file), reason edits" );
 		Check( ok( hcall( "read_log", "{}" ) ), "Q1 headless read_log answers" );
 		for( const char* v : { "undo", "redo" } ) {
 			const JsonValue r = hcall( v, "{}" );
