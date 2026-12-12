@@ -6067,6 +6067,46 @@ static void TestQ7Graph( const std::string& scenePath )
 		C.EndTransaction();
 	}
 
+	// --- review P1: a harness's delete, connect and duplicate against the user's playhead scrub.  The documented
+	// lock order is mLiveMutex before mRenderAdmissionMutex; a delete that measured live runs under admission
+	// deadlocked with a scrub for good.  Bounded: a watchdog fails the run (and exits) rather than hanging.
+	for( const char* args : { "{\"action\":\"delete\",\"target\":\"pnt_late\"}",
+	                          "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}",
+	                          "{\"action\":\"duplicate\",\"target\":\"pnt_blue\"}" } ) {
+		std::atomic<bool> stop( false );
+		std::atomic<long> ops( 0 ), scrubs( 0 ), landed( 0 );
+		std::thread scrubber( [&]() {
+			double t = 0;
+			while( !stop.load() ) { C.OnTimeScrub( t ); t += 0.01; if( t > 1 ) t = 0; ++scrubs; }
+		} );
+		std::thread watchdog( [&]() {
+			long last = -1; int still = 0;
+			while( !stop.load() ) {
+				std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
+				const long now = ops.load() + scrubs.load();
+				if( now == last ) {
+					if( ++still >= 15 ) {
+						std::printf( "  FAIL: Q7 DEADLOCK: graph %s against a playhead scrub, no progress for 15 s\n", args );
+						std::fflush( stdout );
+						_exit( 3 );
+					}
+				}
+				else still = 0;
+				last = now;
+			}
+		} );
+		const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		while( std::chrono::steady_clock::now() - t0 < std::chrono::seconds( 2 ) ) {
+			const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, "graph", args ) );
+			if( h.body.find( "\\\"ok\\\":true" ) != std::string::npos ) ++landed;   // (the scrub's own "Set Time" steps sit above: no undo here)
+			++ops;
+		}
+		stop = true;
+		scrubber.join(); watchdog.join();
+		Check( landed.load() > 0 && ops.load() > 0 && scrubs.load() > 0, std::string( "Q7 MONEY: graph against a scrub made progress (" ) + std::to_string( ops.load() ) +
+		       " calls, " + std::to_string( landed.load() ) + " landed): " + args );
+	}
+
 	// --- Review access and headless do not have it.
 	{
 		ep.SetAccess( HarnessAccess::Review );

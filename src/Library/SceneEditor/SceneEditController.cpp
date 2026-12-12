@@ -17918,7 +17918,7 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 		std::lock_guard<std::mutex> hlk( mMutex );
 		out.commit.applied    = false;
 		out.commit.status     = String( "checked" );
-		out.commit.message    = String( "the connection is legal; nothing was changed" );
+		out.commit.message    = String( "the canvas's checks accept this connection (advisory: the derive, an open edit or a newer head can still refuse the commit); nothing was changed" );
 		out.commit.headVersion = mJob.GetCstHeadVersion();
 		return out;
 	}
@@ -18419,10 +18419,23 @@ SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	// one erase pass against one pre-erase Document, ONE re-derive, ONE undo
 	// step.  See the header for why this and not BeginTransaction/EndTransaction.
 	// -----------------------------------------------------------------
-	if( removeTargets.size() == 1 )
-		out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull, attribution );
-	else
-		out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull, attribution );
+	if( attribution.Empty() ) {
+		if( removeTargets.size() == 1 )
+			out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull );
+		else
+			out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull );
+	}
+	else {
+		// Doc 94 Q7 review P1: a harness's delete commits through the Crud bodies under the admission lock held
+		// here, with its attribution installed.  The public ApplyAgentRemoveChunk(s) measure the user's live runs
+		// (RunsToMeasure_ takes mLiveMutex), which would invert the documented order (mLiveMutex before
+		// mRenderAdmissionMutex) against a scrub; HarnessGraphEdit measures before it takes this lock instead.
+		AgentAttributionScope_ attributionScope( attribution );
+		if( removeTargets.size() == 1 )
+			out.commit = ApplyAgentChunkCrud_( /*isInsert*/ false, removeTargets[0], removeKinds[0], baseVersionOrNull );
+		else
+			out.commit = ApplyAgentRemoveChunksCrud_( removeTargets, removeKinds, baseVersionOrNull );
+	}
 
 	// The same APPLIED GUARD RewireResult carries: this call, not `reject`
 	// above, is what can still refuse -- mid-transaction, a stale baseVersion
@@ -18875,7 +18888,8 @@ SceneEditController::HarnessGraphResult SceneEditController::HarnessGraphEdit(
 	}
 
 	// delete
-	DeleteResult r = DeleteGraphNode( targetCat, target, q.cascade ? GraphDeleteMode::Cascade : GraphDeleteMode::TargetOnly, base, who );
+	DeleteResult r;
+	attributed( [&]() { r = DeleteGraphNode( targetCat, target, q.cascade ? GraphDeleteMode::Cascade : GraphDeleteMode::TargetOnly, base, who ); } );
 	const std::string status = r.commit.status.c_str();
 	out.head = r.commit.headVersion;
 	out.message = r.commit.message.c_str();
