@@ -69,22 +69,40 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  const auto wall=[&](double t){return std::max(f.convectionWPerM2K*(t-f.gasTemperatureK),-coolingLimit);};
  const auto radiation=[&](double t){return o.emissivity*(f.incidentRadiationWPerM2-Black(t));};
  const double initialCharH=m.charcoal.CondensedEnthalpy(s.temperatureK);
- const auto residual=[&](double t){
-  // Liquid differences use Cp*dT directly, avoiding latent-anchor cancellation.
-  const double storage=s.charMassKGPerM2*(m.charcoal.CondensedEnthalpy(t)-initialCharH)+(s.waterMassKGPerM2*m.water.liquidCp+s.fuelMassKGPerM2*m.fuel.liquidCp)*(t-s.temperatureK);
-  // Sum the liquid burden before subtracting it from the combined incoming
-  // flux, so isothermal mixed deposition cancels exactly at a thermal bound.
-  const double depositionBurden=f.waterDepositionKGPerM2S*m.water.LiquidEnthalpy(t)+f.fuelDepositionKGPerM2S*m.fuel.LiquidEnthalpy(t);
-  const double depositionNet=f.depositionEnthalpyWPerM2-depositionBurden;
-  const double net=radiation(t)-wall(t)+depositionNet-waterRate*m.water.LatentHeat(t)-fuelRate*(m.fuel.LatentHeat(t)+f.pyrolysisExcessJPerKG);
-  return storage-dt*net;
+ const auto residual = [&](double t, bool checkEndpoint = false) {
+    // Use Cp*dT to avoid subtracting two large latent anchors.
+    const double storage = s.charMassKGPerM2*(m.charcoal.CondensedEnthalpy(t)-initialCharH)
+        + (s.waterMassKGPerM2*m.water.liquidCp+s.fuelMassKGPerM2*m.fuel.liquidCp)*(t-s.temperatureK);
+    const double waterIn = f.waterDepositionKGPerM2S*m.water.LiquidEnthalpy(t);
+    const double fuelIn = f.fuelDepositionKGPerM2S*m.fuel.LiquidEnthalpy(t);
+    const double waterOut = waterRate*m.water.LatentHeat(t);
+    const double fuelOut = fuelRate*(m.fuel.LatentHeat(t)+f.pyrolysisExcessJPerKG);
+    const double rad = radiation(t), conv = wall(t);
+    const double net = rad-conv+f.depositionEnthalpyWPerM2-waterIn-fuelIn-waterOut-fuelOut;
+    const double value = storage-dt*net;
+    if (checkEndpoint) {
+        // At a bound or the frozen temperature, compare against the roundoff
+        // of the input energies before cancellation. A caller may use fused
+        // multiply-adds or reduce the incoming flux in a different order.
+        const double scale = std::max(std::abs(storage),dt*std::max({
+            std::abs(rad),std::abs(conv),std::abs(f.depositionEnthalpyWPerM2),
+            std::abs(waterIn),std::abs(fuelIn),std::abs(waterOut),std::abs(fuelOut)}));
+        if (std::isfinite(scale) && std::abs(value) <= 8*std::numeric_limits<double>::epsilon()*scale)
+            return 0.0;
+    }
+    return value;
  };
- double lowValue=residual(lo),highValue=residual(hi);
- if(!std::isfinite(lowValue)||!std::isfinite(highValue)||lowValue>0||highValue<0)return Fail(error,"requested bed rates have no admissible thermal root");
+ double lowValue=residual(lo,true),highValue=residual(hi,true);
+ // Prefer a balanced frozen state even one ULP inside a bound. The
+ // independently evaluated graphite primitive can round in either direction.
+ const bool balanced = s.temperatureK>=lo && s.temperatureK<=hi && residual(s.temperatureK,true)==0;
+ if (!std::isfinite(lowValue) || !std::isfinite(highValue) ||
+     (!balanced && (lowValue>0 || highValue<0)))
+    return Fail(error,"requested bed rates have no admissible thermal root");
  double temperature=lo;
- if(lowValue==0)temperature=lo;
+ if (balanced) temperature=s.temperatureK;
+ else if(lowValue==0)temperature=lo;
  else if(highValue==0)temperature=hi;
- else if(s.temperatureK>=lo&&s.temperatureK<=hi&&residual(s.temperatureK)==0)temperature=s.temperatureK;
  else {
   // Inventory bounds give positive retained-liquid/emitted-vapor heat capacities.
   for(unsigned iteration=0;iteration<128;++iteration){const double mid=lo+(hi-lo)*.5;if(mid==lo||mid==hi)break;
