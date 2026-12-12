@@ -152,7 +152,8 @@ private:
 	class Exchange;
 	class Sink;
 	bool StepInterval(double a, double b, int depth, std::string& error);
- bool StepIntervalAttempt(double a,double b,int depth,std::string& error);
+	struct IntervalState;
+	bool StepIntervalAttempt(double a, double b, int depth, const IntervalState& initial, std::string& error);
 	bool AdvanceAll(double b, bool buffered, std::string& error);
 	bool Serve(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);
  bool ServeRawAdapted(Link& link, std::shared_ptr<const Bytes>& value, std::string& error, bool producerEndOfStep = false);

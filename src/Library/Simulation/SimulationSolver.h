@@ -72,6 +72,9 @@ struct Capabilities {
 	// evidence (which must cover that joint solve) is predictive. Empty = not
 	// claimed (every solver before).
 	std::vector<std::string> ownedImplicitPorts;
+	// Set at Configure if this member can reject a coupling attempt through
+	// HasCouplingVeto. All live members must then support rollback.
+	bool couplingVeto = false;
 };
 
 // One validation case. The solver computes error from an actual check; the
@@ -401,7 +404,8 @@ public:
 	// buffer for Restore), so every existing solver streams unchanged.
 	virtual bool CheckpointTo(ICheckpointSink& sink, std::string& error);
 	virtual bool RestoreFrom(ICheckpointSource& source, std::string& error);
-	// A rejected coupling attempt must be rolled back before retry.
+	// A rejected coupling attempt must be rolled back before retry. Declare
+	// Capabilities::couplingVeto even when the first step need not veto.
 	virtual bool HasCouplingVeto() const { return false; }
 };
 

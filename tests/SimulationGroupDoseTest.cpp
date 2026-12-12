@@ -32,7 +32,8 @@ public:
   d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
   d.cache.count=terminal_?2:16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
   PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
-  d.capabilities.externalMacroStep=true;d.capabilities.rollback=true;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
+  d.capabilities.couplingVeto = veto_ || rejectFrom_ >= 0;
+  d.capabilities.externalMacroStep=true;d.capabilities.rollback=rollback_;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
  bool Advance(const AdvanceRequest& r,IFrameSink& sink,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
@@ -55,7 +56,15 @@ public:
  bool Restore(const Bytes& in,std::string& e)override {V v;if(!RISECBOR64::DecodeCanonical(in,v,&e)||v.GetType()!=V::Array||v.GetArray().size()!=5)return false;const auto&a=v.GetArray();state_.t=a[0].GetFloat();state_.dose=a[1].GetFloat();state_.lastRate=a[2].GetFloat();state_.next=static_cast<std::int64_t>(a[3].GetIntegerArgument());state_.momentum=a[4].GetFloat();return true;}
  SolverPosition Position()const override{return {state_.t,state_.next,state_.t>=(terminal_?interval_:15*interval_)};}
  void RequestStop()override{}
- bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string&)override {token=std::make_shared<Token>(state_);return true;}
+ bool SaveState(std::shared_ptr<const SolverStateToken>& token, std::string&) override {
+  ++saves_;
+  token = std::make_shared<Token>(state_);
+  lastSave_ = token;
+  return true;
+ }
+ int Saves() const { return saves_; }
+ bool SaveReleased() const { return lastSave_.expired(); }
+ void DisableRollback() { rollback_ = false; }
  bool RestoreState(const SolverStateToken& token,std::string&)override {state_=dynamic_cast<const Token&>(token);return true;}
  void StartOfStep(){startOfStep_=true;}
  void PublishFrames(){publishFrames_=true;}
@@ -69,6 +78,9 @@ public:
  double Time()const{return state_.t;}
  int Calls()const{return calls_;}
 private:
+ int saves_ = 0;
+ bool rollback_ = true;
+ std::weak_ptr<const SolverStateToken> lastSave_;
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
  bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false,terminal_=false;
  bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
@@ -221,7 +233,34 @@ void StartOfStepDose() {
  Check(consumer->Dose()==0.25/32,"start-of-step source pulse is banked and drained",std::to_string(consumer->Dose())+" expected "+std::to_string(0.25/32));
 }
 
+void SnapshotLifetime()
+{
+ for (bool dose : {false, true}) for (bool implicit : {false, true}) {
+  const std::string label = std::string(dose ? "dose" : "state") + (implicit ? " implicit" : " staggered");
+  auto p = Make(32, 0.25, implicit, false, false, true, dose);
+  std::string error;
+  Check(p.group->StepMacro(error), label + " steps", error);
+  const int expected = (implicit || dose) ? 1 : 0;
+  Check(p.sink->Saves() == expected, label + " takes " + std::to_string(expected) +
+   " solver snapshot(s) per interval", std::to_string(p.sink->Saves()));
+  Check(p.sink->SaveReleased(), label + " drops its snapshot when the interval commits");
+ }
+
+ SimulationGroup g;
+ std::string error;
+ auto source = std::make_unique<PulseSolver>(true, 1.0/32, 0.25, false, false);
+ auto sink = std::make_unique<PulseSolver>(false, 1.0/32, 0.25, false, false);
+ source->VetoAfter(0.01);
+ sink->DisableRollback();
+ Check(g.AddMember("source", std::move(source), V::MapValue({}), error) &&
+  g.AddMember("sink", std::move(sink), V::MapValue({}), error) &&
+  g.Connect({"source", "dose", "sink", "dose"}, error) &&
+  !g.Configure(GroupPolicy{}, EmptySceneInputs(), error) && error.find("rollback") != std::string::npos,
+  "a state-only veto requires rollback from every live member", error);
+}
+
 void StateOnlyVeto() {
+ SnapshotLifetime();
  SimulationGroup g;std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,false,false);
  auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,false,false);

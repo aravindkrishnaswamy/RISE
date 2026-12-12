@@ -406,7 +406,7 @@ std::future<void> PrefetchCouplingEvidence(const std::string& kind)
 // ------------------------------------------------------------------ members and links
 
 // Per-member runtime state: live solver or cached feed, port offers/statics,
-// optional disk recorder, rollback token, and buffered frames during sub-iteration.
+// optional disk recorder and buffered frames during sub-iteration.
 struct SimulationGroup::Member {
 	std::string name;
 	bool cached = false, foreign = false;
@@ -424,7 +424,6 @@ struct SimulationGroup::Member {
 	std::map<std::string, std::vector<std::pair<double, std::shared_ptr<const Bytes>>>> offers;
 	std::map<std::string, std::shared_ptr<const Bytes>> statics;   // by digest
 	std::unique_ptr<Exchange> exchange;
-	std::shared_ptr<const SolverStateToken> saved;
 	struct HeldFrame { std::int64_t index; std::string output; double time; std::shared_ptr<const Bytes> payload; Bytes receipt; };
 	std::vector<HeldFrame> heldFrames;
 	std::vector<std::pair<std::string, std::shared_ptr<const Bytes>>> heldStatics;
@@ -650,11 +649,6 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		end_ = std::max(end_, s + static_cast<double>(m->description.cache.count ? m->description.cache.count - 1 : 0)*h);
 	}
 	if (first) return Fail(error, "a group needs at least one live member");
- // Single-pass state coupling can veto too. Buffer it whenever every live
- // member can roll back, so rejection uses the same halving transaction.
- transactional_ = std::all_of(members_.begin(), members_.end(), [](const auto& m) {
-  return m->cached || m->description.capabilities.rollback;
- });
 	macroStep_ = policy.macroStep > 0 ? policy.macroStep : smallest;
 	if (!(macroStep_ > 0) || !std::isfinite(macroStep_)) return Fail(error, "invalid macro step");
 	time_ = start;
@@ -773,8 +767,18 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
    quantized_=true;
   }
 	}
- if(quantized_)for(std::size_t i:order_)if(!members_[i]->description.capabilities.rollback)
-  return Fail(error,"integral dose groups need rollback on every live member");
+	// Rollback support alone is common in legacy groups. Only dose and veto
+	// retries need an atomic macro step spanning both halves of a split.
+	transactional_ = quantized_ || std::any_of(order_.begin(), order_.end(), [&](std::size_t i) {
+		return members_[i]->description.capabilities.couplingVeto;
+	});
+	if (transactional_) {
+		for (std::size_t i : order_) {
+			if (!members_[i]->description.capabilities.rollback)
+				return Fail(error, quantized_ ? "integral dose groups need rollback on every live member" :
+					"coupling vetoes need rollback on every live member");
+		}
+	}
 	// M7 prerequisites: owned implicit exchanges.
 	if (!policy.ownedExchanges.empty()) {
 		if (policy.order != ExchangeOrder::GaussSeidel) return Fail(error, "an owned exchange needs Gauss-Seidel order");
@@ -1268,65 +1272,24 @@ void SimulationGroup::Prune(double t)
 		}
 }
 
-// Advances all members over [a, b]: single pass for explicit/owned coupling, or
-// rollback-based Aitken-relaxed fixed-point sub-iteration with optional halving.
-bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& error)
-{
- if(!transactional_)return StepIntervalAttempt(a,b,depth,error);
- const auto observationCount=observations_.size();
- std::vector<std::shared_ptr<const SolverStateToken>> states(members_.size());
- std::vector<decltype(Member::offers)> offers;
- std::vector<std::vector<Member::HeldFrame>> held;
- std::vector<std::shared_ptr<const Bytes>> accepted;
- std::vector<GridDose> doses;
- for(const auto& m:members_){offers.push_back(m->offers);held.push_back(m->heldFrames);}
- for(const auto& l:links_){doses.push_back(l->carryDose);accepted.push_back(l->accepted);}
- for(std::size_t i:order_)if(!members_[i]->Finished() && !members_[i]->solver->SaveState(states[i],error))return false;
- if(StepIntervalAttempt(a,b,depth,error)) {
-  if(depth==0) {
-   for(std::size_t i:order_)if(!Sink::Flush(*members_[i],error)){observations_.resize(observationCount);return false;}
-   // Publish only once the complete macro step is accepted. Replay diagnostics
-   // after publication, retaining each accepted substep's report and inputs.
-   auto observations=std::move(observations_);observations_.clear();
-   const auto finalReport=report_;std::vector<std::shared_ptr<const Bytes>> finalAccepted;
-   for(const auto& l:links_)finalAccepted.push_back(l->accepted);
-   for(const auto& observation:observations) {
-    report_=observation.report;
-    for(std::size_t i=0;i<links_.size();++i)links_[i]->accepted=observation.accepted[i];
-    if(observer_)observer_(observation.time,*this);
-   }
-   report_=finalReport;for(std::size_t i=0;i<links_.size();++i)links_[i]->accepted=finalAccepted[i];
-  }
-  return true;
- }
- const std::string reason=error;observations_.resize(observationCount);
- for(std::size_t i:order_)if(states[i] && !members_[i]->solver->RestoreState(*states[i],error))return false;
- for(std::size_t i=0;i<members_.size();++i){members_[i]->offers=std::move(offers[i]);members_[i]->heldFrames=std::move(held[i]);}
- for(std::size_t i=0;i<links_.size();++i){links_[i]->carryDose=std::move(doses[i]);links_[i]->accepted=accepted[i];links_[i]->served.reset();links_[i]->relaxed.reset();}
- stepStart_=a;stepEnd_=b;error=reason;return false;
-}
+// One token per live solver for the interval. Repeated passes and a failed
+// split both restore from it. Recursive halves have their own starting state.
+struct SimulationGroup::IntervalState {
+	std::vector<std::shared_ptr<const SolverStateToken>> states;
+	std::vector<std::vector<Member::HeldFrame>> held;
+};
 
-void SimulationGroup::ObserveAcceptedStep(double time)
-{
- if(!observer_)return;
- if(!transactional_){observer_(time,*this);return;}
- StepObservation observation;observation.time=time;observation.report=report_;
- for(const auto& l:links_)observation.accepted.push_back(l->accepted);
- observations_.push_back(std::move(observation));
-}
-
-bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::string& error)
+bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& error)
 {
 	stepStart_ = a;
 	stepEnd_ = b;
 	for (auto& l : links_) { l->served.reset(); l->relaxed.reset(); }
-	// M7 prerequisites: with owned exchanges (every member belongs to one when
-	// sub-iterating, Configure) the step is one exchange.
- const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
- if (!transactional_) {
-		iteration_ = 0;couplingVeto_=false;
+	// An owned exchange is solved inside its owner, in one pass.
+	const bool multiPass = policy_.subIterations > 1 && policy_.ownedExchanges.empty();
+	if (!transactional_ && !multiPass) {
+		iteration_ = 0;
+		couplingVeto_ = false;
 		if (!AdvanceAll(b, false, error)) return false;
-		if(!CommitCarryDose(error))return false;
 		for (auto& l : links_) l->accepted = l->served;
 		report_.iterations = 1;
 		++report_.totalIterations;
@@ -1334,19 +1297,94 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::st
 		ObserveAcceptedStep(b);
 		return true;
 	}
+
+	IntervalState initial;
+	initial.states.resize(members_.size());
+	for (const auto& m : members_) initial.held.push_back(m->heldFrames);
 	for (std::size_t i : order_) {
 		Member& m = *members_[i];
-		m.saved.reset();
-		if (!m.Finished() && !m.solver->SaveState(m.saved, error)) return Fail(error, "member " + m.name + ": " + error);
+		if (!m.Finished() && !m.solver->SaveState(initial.states[i], error))
+			return Fail(error, "member " + m.name + ": " + error);
 	}
- std::vector<std::vector<Member::HeldFrame>> heldAtStart;for(const auto& m:members_)heldAtStart.push_back(m->heldFrames);
- auto restore = [&]() {
+	if (!transactional_) return StepIntervalAttempt(a, b, depth, initial, error);
+
+	const auto observationCount = observations_.size();
+	std::vector<decltype(Member::offers)> offers;
+	std::vector<std::shared_ptr<const Bytes>> accepted;
+	std::vector<GridDose> doses;
+	for (const auto& m : members_) offers.push_back(m->offers);
+	for (const auto& l : links_) {
+		doses.push_back(l->carryDose);
+		accepted.push_back(l->accepted);
+	}
+	if (!StepIntervalAttempt(a, b, depth, initial, error)) {
+		const std::string reason = error;
+		observations_.resize(observationCount);
+		for (std::size_t i : order_) {
+			if (initial.states[i] && !members_[i]->solver->RestoreState(*initial.states[i], error)) return false;
+		}
+		for (std::size_t i = 0; i < members_.size(); ++i) {
+			members_[i]->offers = std::move(offers[i]);
+			members_[i]->heldFrames = std::move(initial.held[i]);
+		}
+		for (std::size_t i = 0; i < links_.size(); ++i) {
+			links_[i]->carryDose = std::move(doses[i]);
+			links_[i]->accepted = accepted[i];
+			links_[i]->served.reset();
+			links_[i]->relaxed.reset();
+		}
+		stepStart_ = a;
+		stepEnd_ = b;
+		error = reason;
+		return false;
+	}
+	if (depth != 0) return true;
+
+	// Publish only once the complete macro step is accepted. Replay diagnostics
+	// after publication, retaining each accepted substep's report and inputs.
+	for (std::size_t i : order_) {
+		if (!Sink::Flush(*members_[i], error)) {
+			observations_.resize(observationCount);
+			return false;
+		}
+	}
+	auto observations = std::move(observations_);
+	observations_.clear();
+	const auto finalReport = report_;
+	std::vector<std::shared_ptr<const Bytes>> finalAccepted;
+	for (const auto& l : links_) finalAccepted.push_back(l->accepted);
+	for (const auto& observation : observations) {
+		report_ = observation.report;
+		for (std::size_t i = 0; i < links_.size(); ++i) links_[i]->accepted = observation.accepted[i];
+		if (observer_) observer_(observation.time, *this);
+	}
+	report_ = finalReport;
+	for (std::size_t i = 0; i < links_.size(); ++i) links_[i]->accepted = finalAccepted[i];
+	return true;
+}
+
+void SimulationGroup::ObserveAcceptedStep(double time)
+{
+	if (!observer_) return;
+	if (!transactional_) { observer_(time, *this); return; }
+	StepObservation observation;
+	observation.time = time;
+	observation.report = report_;
+	for (const auto& l : links_) observation.accepted.push_back(l->accepted);
+	observations_.push_back(std::move(observation));
+}
+
+bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const IntervalState& initial, std::string& error)
+{
+	const bool multiPass = policy_.subIterations > 1 && policy_.ownedExchanges.empty();
+	auto restore = [&]() {
 		for (std::size_t i : order_) {
 			Member& m = *members_[i];
 			// Statics stay: they are immutable, and a solver that published one in a
 			// repeated pass need not publish it again after RestoreState.
-   m.heldFrames=heldAtStart[i];
-			if (m.saved && !m.solver->RestoreState(*m.saved, error)) return Fail(error, "member " + m.name + ": " + error);
+			m.heldFrames = initial.held[i];
+			if (initial.states[i] && !m.solver->RestoreState(*initial.states[i], error))
+				return Fail(error, "member " + m.name + ": " + error);
 		}
 		return true;
 	};
@@ -1473,7 +1511,10 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::st
 		pending.clear();
 		if (policy_.convergenceTolerance == 0 && k + 1 == policy_.subIterations) converged = true;
 		if (converged) {
-			if(!CommitCarryDose(error))return false;
+			if (quantized_ && !CommitCarryDose(error)) return false;
+			if (!transactional_) {
+				for (std::size_t i : order_) if (!Sink::Flush(*members_[i], error)) return false;
+			}
 			for (auto& l : links_) { l->accepted = l->served; l->relaxed.reset(); }
 			report_.iterations = k + 1;
 			report_.residual = worst;
