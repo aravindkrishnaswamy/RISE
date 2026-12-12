@@ -1181,6 +1181,52 @@ void TestWorldEmitter( const fs::path& scratch, const std::string& common, const
 	dark->release();
 }
 
+void TestTinyHotEmitter( const fs::path& scratch )
+{
+	// Appending the small sphere to the large one rounds away its
+	// entire area in binary64. Both exposed surfaces must be reachable.
+	Fixture fx;
+	fx.n = 2;
+	fx.count = 1;
+	fx.velocities = false;
+	auto frame = fx.Frame(0);
+	const double tiny = std::ldexp(1.,-28);
+	frame.positions = {Bits(0),Bits(0),Bits(0), Bits(4),Bits(0),Bits(0)};
+	frame.radii = {Bits(1),Bits(tiny)};
+	frame.attributes[0].values = {Bits(1800),Bits(1800)};
+	const auto root = scratch / "tiny-ember";
+	Check( WriteCache(root,fx,121,1,"preview",{{0,frame}}), "tiny ember cache" );
+	SimulatedPointsGeometry::Options options;
+	options.allowAreaLight = true;
+	options.source.colorAttribute = "temperature";
+	std::string error;
+	auto* cloud = Bind( root, options, error );
+	Check( cloud != nullptr, "tiny exposed particle binds", error );
+	if( !cloud ) return;
+	const bool supported = cloud->AreaLightSupportsPoint(Point3(4,0,tiny));
+	SimulatedPointsGeometry::AreaLightSample small, large;
+	cloud->SampleAreaLightPoint(Point3(.25,.75,.5*tiny*tiny),small);
+	cloud->SampleAreaLightPoint(Point3(.25,.75,2*tiny*tiny),large);
+	std::printf("  tiny pole support %d, particle indices below/above its CDF edge %u/%u\n",
+		int(supported),small.primitive,large.primitive);
+	Check( supported && small.valid && small.primitive==1 && !cloud->AreaLightPointBuried(small) &&
+		small.point.x>3 && small.hasColor && small.color.r==1800 && large.valid && large.primitive==0,
+		"R1 tiny supported emitter retains a nonzero CDF interval and correct particle identity" );
+	cloud->release();
+}
+
+class CountedSphereObject : public Object
+{
+public:
+	using Object::Object;
+	mutable unsigned draws = 0;
+	void UniformRandomPoint( Point3* point, Vector3* normal, Point2* uv, const Point3& random ) const override
+	{
+		++draws;
+		Object::UniformRandomPoint( point, normal, uv, random );
+	}
+};
+
 class ParticlePelTracer : public PhotonTracer<GlobalPelPhotonMap>
 {
 public:
@@ -1250,6 +1296,44 @@ void TestPhotonProposal( const fs::path& scratch )
 	SMSPhotonMap map;
 	map.Build( *scene, 128 );
 	Check( object->draws == 2*4096+128, "SMS photon proposal keeps the rare exposed emitter" );
+	// Competing source power is 255. Truncating 128/256 leaves a positive
+	// particle proposal with no SMS attempts, even with ample budget.
+	auto* sphere = new SphereGeometry( 1 );
+	auto* rival = new CountedSphereObject( sphere );
+	rival->SetPosition( Point3(20,0,0) );
+	rival->FinalizeTransformations();
+	auto* white = new UniformColorPainter( RISEPel(1) );
+	auto* bright = new LambertianLuminaireMaterial( *white, 255/FOUR_PI, *base );
+	rival->AssignMaterial( *bright );
+	objects->AddItem( rival, "bright" );
+	object->draws = rival->draws = 0;
+	map.Build( *scene, 128 );
+	const int rareShots = int(object->draws)-2*4096;
+	const int otherShots = int(rival->draws)-2*100;
+	std::printf("  SMS competing source attempts %d + %d of 128\n",rareShots,otherShots);
+	Check( rareShots>0 && otherShots>0 && rareShots+otherShots==128,
+		"R1 SMS gives the rare emitter support under competition without exceeding the budget" );
+	const auto checkCompetition = [&]( IPhotonTracer* tracer, const char* mode ) {
+		tracer->AttachScene( scene );
+		object->draws = rival->draws = 0;
+		const bool traced = tracer->TracePhotons( 16384, 0, false, nullptr );
+		const int rare = int(object->draws)-4096;
+		const int other = int(rival->draws)-100;
+		std::printf("  %s competing source attempts %d + %d of 16384\n",mode,rare,other);
+		Check( traced && rare>0 && other>0 && rare+other==16384,
+			std::string(mode) + " keeps both competing photon sources selectable" );
+		tracer->release();
+	};
+	checkCompetition( new ParticlePelTracer, "Pel" );
+	checkCompetition( new ParticleNMTracer, "NM" );
+	object->draws = rival->draws = 0;
+	map.Build( *scene, 1 );
+	Check( object->draws+rival->draws==2*(4096+100)+1,
+		"R1 SMS honors a photon budget smaller than the number of eligible sources" );
+	bright->release();
+	white->release();
+	rival->release();
+	sphere->release();
 	scene->release();
 	lights->release();
 	objects->release();
@@ -1303,6 +1387,7 @@ void TestV2EmberRender(const fs::path& scratch) {
   safe_release(job);
  }
  TestWorldEmitter( scratch, common, spheres );
+ TestTinyHotEmitter( scratch );
  TestPhotonProposal( scratch );
  struct Mode { const char* name; const char* settings; };
  const Mode modes[]={
