@@ -2588,11 +2588,27 @@ bool SceneEditor::OccurrenceEditStillAddressable_( const SceneEdit& edit, const 
 // Doc 94 Q3 follow-up: the removal anchor (SceneEdit::agentRemoveAnchor).
 namespace
 {
-	struct ChunkSpan_ { std::size_t start = 0, end = 0; std::string role, namePath; int ordinal = 0; };
+	struct ChunkSpan_
+	{
+		std::size_t start = 0, end = 0;
+		std::string role, namePath;
+		int         ordinal = 0;       //!< among the chunks of the same (keyword, name path) before it
+		int         identityCount = 0; //!< how many chunks share its (keyword, name path)
+		std::string hash;              //!< of its bytes (FNV-1a 64)
+	};
 
-	//! Every top-level chunk of `doc` with its byte span in SerializeCst( doc ) and its ordinal among the
-	//! chunks of the same (keyword, name path) before it.  The text of a CST document is the concatenation of
-	//! its top-level items', so the spans need no search.
+	std::string BytesHash_( const std::string& s )
+	{
+		std::uint64_t h = 1469598103934665603ULL;
+		for( const unsigned char c : s ) { h ^= c; h *= 1099511628211ULL; }
+		char buf[24];
+		std::snprintf( buf, sizeof( buf ), "%016llx", static_cast<unsigned long long>( h ) );
+		return buf;
+	}
+
+	//! Every top-level chunk of `doc` with its byte span in SerializeCst( doc ), its identity ordinal and count,
+	//! and the hash of its bytes.  The text of a CST document is the concatenation of its top-level items', so
+	//! the spans need no search.
 	std::vector<ChunkSpan_> ChunkSpans_( const RISE::Cst::Document& doc )
 	{
 		std::vector<ChunkSpan_> out;
@@ -2602,18 +2618,20 @@ namespace
 		for( int i = 0; i < n; ++i ) {
 			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
 			if( !it ) continue;
-			const std::size_t len = RISE::Cst::SerializeNode( it ).size();
+			const std::string bytes = RISE::Cst::SerializeNode( it );
 			if( it->kind == RISE::Cst::NodeKind::Chunk ) {
 				ChunkSpan_ c;
 				c.start = at;
-				c.end = at + len;
+				c.end = at + bytes.size();
 				c.role = it->role;
 				c.namePath = RISE::Cst::ChunkNamePath( it );
 				c.ordinal = seen[ std::make_pair( c.role, c.namePath ) ]++;
+				c.hash = BytesHash_( bytes );
 				out.push_back( c );
 			}
-			at += len;
+			at += bytes.size();
 		}
+		for( ChunkSpan_& c : out ) c.identityCount = seen[ std::make_pair( c.role, c.namePath ) ];
 		return out;
 	}
 
@@ -2637,11 +2655,49 @@ namespace
 		return true;
 	}
 
-	const ChunkSpan_* FindSpan_( const std::vector<ChunkSpan_>& spans, const std::string& role, const std::string& path, int ordinal )
+	//! One neighbour as the anchor recorded it.
+	struct AnchorSide_ { bool has = false; std::string role, path, hash; int ordinal = 0, count = 0; };
+
+	void PutSide_( std::string& out, const ChunkSpan_* c )
 	{
-		for( const ChunkSpan_& c : spans )
-			if( c.role == role && c.namePath == path && c.ordinal == ordinal ) return &c;
-		return nullptr;
+		PutAnchorField_( out, c ? "1" : "0" );
+		PutAnchorField_( out, c ? c->role : std::string() );
+		PutAnchorField_( out, c ? c->namePath : std::string() );
+		PutAnchorField_( out, std::to_string( c ? c->ordinal : 0 ) );
+		PutAnchorField_( out, std::to_string( c ? c->identityCount : 0 ) );
+		PutAnchorField_( out, c ? c->hash : std::string() );
+	}
+
+	bool GetSide_( const std::string& in, std::size_t& pos, AnchorSide_& side )
+	{
+		std::string has, ord, count;
+		if( !GetAnchorField_( in, pos, has ) || !GetAnchorField_( in, pos, side.role ) || !GetAnchorField_( in, pos, side.path ) ||
+		    !GetAnchorField_( in, pos, ord ) || !GetAnchorField_( in, pos, count ) || !GetAnchorField_( in, pos, side.hash ) )
+			return false;
+		side.has = ( has == "1" );
+		side.ordinal = std::atoi( ord.c_str() );
+		side.count = std::atoi( count.c_str() );
+		return true;
+	}
+
+	//! The neighbour now: the one chunk of its identity that still has its exact bytes; else, only while as many
+	//! chunks share its identity as when the anchor was taken, the one at its ordinal.  Otherwise none: a chunk
+	//! of the same identity removed or added beside it makes "the n-th" mean another chunk (a second unnamed
+	//! rasterizer, removed out of band, made a painter's undo land after the remaining one).
+	const ChunkSpan_* FindSide_( const std::vector<ChunkSpan_>& spans, const AnchorSide_& side )
+	{
+		if( !side.has ) return nullptr;
+		const ChunkSpan_* byBytes = nullptr;
+		int bytesMatches = 0, count = 0;
+		const ChunkSpan_* byOrdinal = nullptr;
+		for( const ChunkSpan_& c : spans ) {
+			if( c.role != side.role || c.namePath != side.path ) continue;
+			++count;
+			if( c.hash == side.hash ) { byBytes = &c; ++bytesMatches; }
+			if( c.ordinal == side.ordinal ) byOrdinal = &c;
+		}
+		if( bytesMatches == 1 ) return byBytes;
+		return count == side.count ? byOrdinal : nullptr;
 	}
 }
 
@@ -2657,66 +2713,54 @@ std::string SceneEditor::EncodeRemovalAnchor( const RISE::Cst::Document& post, s
 		else if( c.start >= removedAt && !next ) next = &c;
 		else if( c.start < removedAt && c.end > removedAt ) return std::string();   // inside a chunk: not a removal point
 	}
-	std::string out = "a1";
-	PutAnchorField_( out, prev ? "1" : "0" );
-	PutAnchorField_( out, prev ? prev->role : std::string() );
-	PutAnchorField_( out, prev ? prev->namePath : std::string() );
-	PutAnchorField_( out, prev ? std::to_string( prev->ordinal ) : std::string( "0" ) );
+	std::string out = "a2";
+	PutSide_( out, prev );
 	PutAnchorField_( out, text.substr( prev ? prev->end : 0, removedAt - ( prev ? prev->end : 0 ) ) );
-	PutAnchorField_( out, next ? "1" : "0" );
-	PutAnchorField_( out, next ? next->role : std::string() );
-	PutAnchorField_( out, next ? next->namePath : std::string() );
-	PutAnchorField_( out, next ? std::to_string( next->ordinal ) : std::string( "0" ) );
+	PutSide_( out, next );
 	PutAnchorField_( out, text.substr( removedAt, ( next ? next->start : text.size() ) - removedAt ) );
 	return out;
 }
 
 long SceneEditor::ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
-                                        const std::string& anchor, std::string& why, bool* outExact )
+                                        const std::string& anchor, std::string& why, bool* outExact,
+                                        std::size_t present )
 {
 	if( outExact ) *outExact = false;
 	std::size_t pos = 2;
-	std::string hasPrev, prevRole, prevPath, prevOrd, lead, hasNext, nextRole, nextPath, nextOrd, trail;
-	if( anchor.compare( 0, 2, "a1" ) != 0 ||
-	    !GetAnchorField_( anchor, pos, hasPrev ) || !GetAnchorField_( anchor, pos, prevRole ) ||
-	    !GetAnchorField_( anchor, pos, prevPath ) || !GetAnchorField_( anchor, pos, prevOrd ) ||
-	    !GetAnchorField_( anchor, pos, lead ) || !GetAnchorField_( anchor, pos, hasNext ) ||
-	    !GetAnchorField_( anchor, pos, nextRole ) || !GetAnchorField_( anchor, pos, nextPath ) ||
-	    !GetAnchorField_( anchor, pos, nextOrd ) || !GetAnchorField_( anchor, pos, trail ) ) {
+	AnchorSide_ prev, next;
+	std::string lead, trail;
+	if( anchor.compare( 0, 2, "a2" ) != 0 || !GetSide_( anchor, pos, prev ) || !GetAnchorField_( anchor, pos, lead ) ||
+	    !GetSide_( anchor, pos, next ) || !GetAnchorField_( anchor, pos, trail ) ) {
 		why = "the history record is unreadable";
 		return -1;
 	}
 	const std::vector<ChunkSpan_> spans = ChunkSpans_( doc );
-	const auto ordinal = []( const std::string& s ) { return s.empty() ? 0 : std::atoi( s.c_str() ); };
-	// The chunk before, then the exact text the removal left after it.
-	std::size_t afterPrev = 0;
-	bool prevStands = ( hasPrev == "0" );
-	if( hasPrev == "1" ) {
-		const ChunkSpan_* p = FindSpan_( spans, prevRole, prevPath, ordinal( prevOrd ) );
-		if( p ) { afterPrev = p->end; prevStands = true; }
-	}
-	// Exact: the text the removal left is on both sides, and right after the trail comes the chunk after (or
-	// the document's end when there was none) -- nothing has been put next to the point since.
-	const ChunkSpan_* nextSpan = hasNext == "1" ? FindSpan_( spans, nextRole, nextPath, ordinal( nextOrd ) ) : nullptr;
+	const ChunkSpan_* p = FindSide_( spans, prev );
+	const ChunkSpan_* n = FindSide_( spans, next );
+	// `present`: the removed bytes are in the document at the point (a Redo); 0 for an Undo.  Exact: the text
+	// the removal left is on both sides, and right after the trail comes the chunk after (or the document's end
+	// when there was none) -- nothing has been put next to the point since.
 	const auto exactAround = [&]( std::size_t at ) {
 		if( outExact ) {
-			const std::size_t after = at + trail.size();
+			const std::size_t after = at + present + trail.size();
 			*outExact = at >= lead.size() && text.compare( at - lead.size(), lead.size(), lead ) == 0 &&
-			            text.compare( at, trail.size(), trail ) == 0 &&
-			            ( hasNext == "1" ? ( nextSpan && nextSpan->start == after ) : after == text.size() );
+			            after <= text.size() && text.compare( at + present, trail.size(), trail ) == 0 &&
+			            ( next.has ? ( n && n->start == after ) : after == text.size() );
 		}
 		return static_cast<long>( at );
 	};
+	// The chunk before (or the document's start when there was none), then the exact text the removal left.
+	const bool prevStands = prev.has ? ( p != nullptr ) : true;
+	const std::size_t afterPrev = p ? p->end : 0;
 	if( prevStands && text.compare( afterPrev, lead.size(), lead ) == 0 )
 		return exactAround( afterPrev + lead.size() );
-	// Else the chunk after, and the exact text the removal left before it.
-	if( hasNext == "1" ) {
-		const ChunkSpan_* n = nextSpan;
-		if( n && n->start >= trail.size() && text.compare( n->start - trail.size(), trail.size(), trail ) == 0 )
-			return exactAround( n->start - trail.size() );
-	}
-	else if( text.size() >= trail.size() && text.compare( text.size() - trail.size(), trail.size(), trail ) == 0 )
-		return exactAround( text.size() - trail.size() );
+	// Else the chunk after (or the document's end), and the exact text the removal left before it.  On a Redo the
+	// removed bytes sit between the point and that text, so the point is that much earlier.
+	const bool nextStands = next.has ? ( n != nullptr ) : true;
+	const std::size_t beforeNext = n ? n->start : text.size();
+	if( nextStands && beforeNext >= trail.size() + present &&
+	    text.compare( beforeNext - trail.size(), trail.size(), trail ) == 0 )
+		return exactAround( beforeNext - trail.size() - present );
 	why = "neither the chunk before it nor the chunk after it stands where it did, with the same text in between";
 	return -1;
 }
@@ -2828,7 +2872,7 @@ bool SceneEditor::RouteAgentChunkCrud_( const SceneEdit& edit, bool forInsertOp,
 			const std::string text = RISE::Cst::SerializeCst( *cur );
 			const std::string bytes( edit.propertyValue.c_str() );
 			std::string why;
-			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why );
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why, nullptr, bytes.size() );
 			if( at >= 0 && text.compare( static_cast<std::size_t>( at ), bytes.size(), bytes ) == 0 ) {
 				const std::string removed = text.substr( 0, static_cast<std::size_t>( at ) ) + text.substr( static_cast<std::size_t>( at ) + bytes.size() );
 				r = mJob->ApplyCstReplaceDocumentText( removed.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,

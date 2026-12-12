@@ -970,6 +970,87 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2h / T2i (doc 94 Q3 leftovers): two unnamed rasterizers with a painter
+	// between them.  Out of band (a direct Job call, no history) the FIRST
+	// rasterizer goes: "the first pathtracing_pel_rasterizer" now names the
+	// other one.  The painter's Delete-undo (T2h) and its Redo (T2i) must
+	// anchor on the chunk after it, by its exact bytes, not on "the first".
+	//------------------------------------------------------------------
+	const char* const kTwoRasterizerScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 4\npixel_filter box\noidn_denoise false\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_mid\ncolor 0.3 0.3 0.3\n}\n"
+		"# kept with the painter's neighbour\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n";
+	const char* const kFirstRasterizer = "pathtracing_pel_rasterizer\n{\nsamples 4\npixel_filter box\noidn_denoise false\n}\n\n";
+
+	//! Out of band: remove the first rasterizer's text from the Document (no history), and rebind the editor.
+	bool RemoveFirstRasterizerOutOfBand( SceneEditController& ctrl, Job* pJob )
+	{
+		std::string text = DocText( pJob );
+		const std::size_t at = text.find( kFirstRasterizer );
+		if( at == std::string::npos ) return false;
+		text.erase( at, std::strlen( kFirstRasterizer ) );
+		char diag[256];
+		const int code = pJob->ApplyCstReplaceDocumentText( text.c_str(), /*restoreActiveRasterizer*/ false, diag, sizeof( diag ) );
+		ctrl.Editor().RebindScene( *pJob->GetScene() );
+		ctrl.Editor().SetMaterialManager( pJob->GetMaterials() );
+		ctrl.Editor().SetShaderManager( pJob->GetShaders() );
+		ctrl.Editor().SetPainterManager( pJob->GetPainters() );
+		ctrl.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+		ctrl.Editor().SetJob( pJob );
+		return code == 2 || code == 3;
+	}
+
+	void TestDeleteUndoAmbiguousNeighbour()
+	{
+		std::printf( "T2h/T2i: a Delete's undo and redo next to a twin-identity neighbour removed out of band...\n" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2h.RISEscene" );
+			Job* pJob = LoadScene( kTwoRasterizerScene, tmp );
+			Check( pJob != nullptr, "T2h fixture loads" );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			std::string expect = DocText( pJob );
+			expect.erase( expect.find( kFirstRasterizer ), std::strlen( kFirstRasterizer ) );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_mid" ) ).applied, "T2h the user deletes pnt_mid" );
+			Check( RemoveFirstRasterizerOutOfBand( ctrl, pJob ), "T2h (premise) the first rasterizer goes, out of band" );
+			const bool undone = ctrl.Undo();
+			const std::string notice = ctrl.ConsumeHistoryNotice();
+			const std::string now = DocText( pJob );
+			Check( undone && now.find( "name pnt_mid" ) < now.find( "samples 8" ),
+			       "T2h MONEY: pnt_mid comes back BEFORE the remaining rasterizer (" + notice + ")" );
+			Check( now == expect, "T2h ... byte for byte where it was" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2i.RISEscene" );
+			Job* pJob = LoadScene( kTwoRasterizerScene, tmp );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_mid" ) ).applied, "T2i the user deletes pnt_mid" );
+			const std::string afterDelete = DocText( pJob );
+			Check( ctrl.Undo(), "T2i Cmd-Z puts it back" );
+			Check( RemoveFirstRasterizerOutOfBand( ctrl, pJob ), "T2i (premise) the first rasterizer goes, out of band" );
+			std::string expect = afterDelete;
+			expect.erase( expect.find( kFirstRasterizer ), std::strlen( kFirstRasterizer ) );
+			Check( ctrl.Redo(), "T2i Shift-Cmd-Z" );
+			Check( DocText( pJob ) == expect,
+			       "T2i MONEY: the redo takes out exactly the bytes the Delete took, anchored on the chunk after" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -2012,6 +2093,7 @@ static int RunTests()
 	TestDeleteUndoAnchored();
 	TestMixedSequenceProbe();
 	TestLightEditUndoExact();
+	TestDeleteUndoAmbiguousNeighbour();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

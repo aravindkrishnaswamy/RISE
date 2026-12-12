@@ -227,8 +227,10 @@ namespace RISE
 		//! The byte offset in `text` that `anchor` names, or -1 with `why` when neither neighbour still stands
 		//! where the anchor says (the step then refuses: a chunk is never put back somewhere else).
 		//! `outExact`: the text on BOTH sides of the point is what the removal left (no out-of-band change).
+		//! `present`: the removed bytes are in `text` at the point (a Redo resolving from either side); 0 for Undo.
 		static long ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
-		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr );
+		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr,
+		                                  std::size_t present = 0 );
 
 		//! Record an already-applied atomic batch chunk remove as one EditHistory entry
 		//! (clears redo; caller marks dirty). `priorDocText` is the Undo payload;
