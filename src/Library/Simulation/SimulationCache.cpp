@@ -1423,10 +1423,10 @@ struct CacheWriter::Lock {
 	}
 #else
 	Descriptor dir{-1},file{-1};
-	bool Acquire(const fs::path& root,bool wait,std::string& error) {
+	bool Acquire(const fs::path& root,bool wait,std::string& error,const fs::path& mustBe=fs::path()) {
 		dir.fd=::open(root.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
 		if (dir.fd<0) return Fail(error,"cannot open cache directory");
-		if (!WritableDescriptor(dir.fd,root,fs::path(),error)) return false;
+		if (!WritableDescriptor(dir.fd,root,mustBe,error)) return false;
 		file.fd=::openat(dir.fd,"writer.lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
 		struct stat info{};
 		if (file.fd<0 || ::fstat(file.fd,&info)!=0 || !S_ISREG(info.st_mode))
@@ -1510,7 +1510,13 @@ bool CacheWriter::Open(const fs::path& root,const CacheDescription& d,const std:
 	if (!fs::is_directory(fs::symlink_status(absolute,ec)) || ec)
 		return Fail(error,"invalid cache root directory");
 	auto lock=std::make_unique<Lock>();
+#if defined(_WIN32)
 	if (!lock->Acquire(absolute,mode==OpenMode::ExtendCurrent,error)) return false;
+#else
+	// Doc 94 Q6: a writer told which directory it must be (RequireDirectory) writes nothing anywhere else,
+	// whatever the path resolves to by now: every write below goes through this descriptor.
+	if (!lock->Acquire(absolute,mode==OpenMode::ExtendCurrent,error,required_)) return false;
+#endif
 	const auto state=fs::symlink_status(absolute/manifestName,ec);
 	if (ec && ec!=std::errc::no_such_file_or_directory) return Fail(error,"cannot inspect previous cache generation");
 	CacheSnapshot old;
@@ -1556,6 +1562,10 @@ bool CacheWriter::Publish(CacheSnapshot& next,std::string& error)
 	if (!EncodeManifest(next,wire,error) || !WireFits(wire,std::min<std::uint64_t>(budget_,maximumBytes)))
 		return Fail(error,"manifest exceeds budget or cannot be encoded");
 	next.digest_=RISECBOR64::SHA256Hex(wire);
+	if (deferred_) {   // doc 94 Q6: held in memory until ReleasePublication
+		snapshot_=std::move(next);
+		return true;
+	}
 	if (!lock_->Write(next.root_,manifestName,wire,true,error)) {
 		// A post-rename durability failure has an uncertain commit point.
 		// Refuse further appends until the caller reopens and validates disk.
@@ -1568,9 +1578,28 @@ bool CacheWriter::Publish(CacheSnapshot& next,std::string& error)
 
 // Publishes a content-addressed "<sha256>.frame" payload (deduplicating/verifying existing
 // files and enforcing declared static references) then atomically advances manifest.cbor.
+bool CacheWriter::Deferred() const
+{
+	std::lock_guard<std::mutex> hold(guard_);
+	return deferred_;
+}
+
+bool CacheWriter::ReleasePublication(std::string& error)
+{
+	std::lock_guard<std::mutex> hold(guard_);
+	if (!deferred_) return true;
+	deferred_=false;
+	if (!lock_) return Fail(error,"cache writer unavailable");
+	CacheSnapshot current=snapshot_;
+	if (!Publish(current,error)) return false;
+	if (snapshot_.complete_) lock_.reset();   // sealed while deferred: nothing more is written
+	return true;
+}
+
 bool CacheWriter::Append(std::int64_t index,const std::string& output,double time,
 	const Bytes& frame,std::string& error,const Bytes& receipt)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_ || !InRange(snapshot_.description_,index) || !KnownOutput(snapshot_.description_,output) ||
 		!std::isfinite(time) || frame.size()>budget_ || frame.size()>maximumBytes ||
 		receipt.size()>budget_ || receipt.size()>maximumBytes)
@@ -1616,6 +1645,7 @@ bool CacheWriter::Append(std::int64_t index,const std::string& output,double tim
 // and commits it to manifest.cbor so subsequent frames may reference it.
 bool CacheWriter::AppendStatic(const std::string& type,const Bytes& payload,std::string& digest,std::string& error)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_ || !TextValid(type) || payload.size()>budget_ || payload.size()>maximumBytes)
 		return Fail(error,"invalid static payload append or byte budget exceeded");
 	AllocationBudget appendBudget(budget_);
@@ -1648,6 +1678,7 @@ bool CacheWriter::AppendStatic(const std::string& type,const Bytes& payload,std:
 
 bool CacheWriter::Seal(std::string& error)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_) return Fail(error,"cache writer unavailable");
 	if (snapshot_.complete_) return true;
 	if (!Full(snapshot_.description_,snapshot_.entries_)) return Fail(error,"cannot seal incomplete output coverage");

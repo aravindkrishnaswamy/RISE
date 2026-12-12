@@ -1,5 +1,5 @@
 # sim_live_start
-> hook: Run an interactive simulation live in the app viewport (no cache is written).
+> hook: Run an interactive simulation live in the app viewport; record:true also writes its cache, replacing it (a user bake too), as the window's Record and sim_bake{force} do.
 
 Full reference for the `sim_live_start` tool. The short description in tools/list carries the gotchas; this is the long form.
 
@@ -27,6 +27,15 @@ It becomes the USER'S as soon as they press play, pause or stop, scrub the timel
 
 A run also stops by itself when the frames it keeps reach 1 GiB, whatever was estimated. Your next result carries `liveSimulation: "live run of `pool` stopped: it reached the 1 GiB live limit; use sim_bake"`. The frames it has can still be played (`sim_seek`) until you `sim_live_stop` it.
 
+## Reset and Record (`reset`, `record`)
+
+The Simulations panel's Reset and Record, for your own run (full control only; headless has neither, and a call with them is -32602).
+
+- `reset:true` sets your attached run of `simulation` up again from its first frame and plays it once; its published frames are dropped. Refused when you have no run of it. It stays your run: the same ownership, limits and end.
+- `record:true` also writes every frame the run makes to the simulation's cache, as a new cache generation that replaces the one there (also a bake the user made), sealed when the run reaches its end. The cache must lie inside `<root>/caches/`, judged as `sim_bake` judges it (set `cache caches/<name>` otherwise); the writer is held to that directory, and the call is refused if the scene's `cache` resolves elsewhere by the time the run is set up. Without a run it starts one; with your run attached it restarts it, recording. Refused while your run already records (`sim_live_stop` it first; what it recorded stays). Returns `recording:true` and `cache` (root-relative).
+- The 1 GiB live limit holds for a recording run: it stops there, and its cache stays partial (bake it to finish it). Recording runs the solver's validation cases at setup, so it may take longer to start than a plain run.
+- Once the user takes the run over (play, pause, stop, scrub, Live, Reset, Record), you can neither reset nor record it; a recording it was making goes on as theirs.
+
 ## Editing while it runs
 
 An edit that does not change the simulation's setup leaves the run playing. One that does (its parameters, its colliders, its consumer), yours or the user's, stops it: the result of your edit, or of your next call, carries `liveSimulation: "live run of `flag` stopped: its setup changed; call sim_live_start again"`. Finish the edits, then start it again. An edit after which the scene does not take the run at all (its consumer is gone, or it became coupled) says why instead, and a new start is refused for the same reason.
@@ -35,6 +44,8 @@ An edit that does not change the simulation's setup leaves the run playing. One 
 
 - `simulation` (string): The simulation to run live in the viewport.
 - `fps` (number): OPTIONAL playback rate, at most 1000; 0 or omitted: the timeline's frame spacing.
+- `reset` (boolean): OPTIONAL (full control). Restart your own run of it from its first frame.
+- `record` (boolean): OPTIONAL (full control). Also write its frames to its cache inside `<root>/caches/`; restarts your run if attached.
 
 ## Example
 

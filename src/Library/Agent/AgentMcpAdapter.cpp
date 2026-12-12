@@ -593,7 +593,7 @@ namespace RISE
 				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
 				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
 				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). Only bakes this session started. Returns {cancelled,found,job}." },
-				{ "sim_live_start", "Run an interactive simulation live in the user's viewport and play it once; no cache, no undo step. Refused while the user plays, scrubs or has a live run; one live run at a time. Ends with your session or a revoke. Returns {ok,time,playing,message?}; supported:false headless." },
+				{ "sim_live_start", "Run an interactive simulation live in the user's viewport and play it once; no undo step, no cache unless record. Refused while the user plays, scrubs or has a live run; one live run at a time. Ends with your session or a revoke. Returns {ok,time,playing,message?}; supported:false headless." },
 				{ "sim_live_stop", "Stop the live run you started; the baked cache shows again. Refused once the user took it over (play, pause, stop, scrub). supported:false headless." },
 				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
 				{ "sim_param_get", "Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders). set:false means the default applies. ok:false for a group or cache chunk. Read-only." },
@@ -751,11 +751,35 @@ namespace RISE
 			//! String properties only the EXTERNAL classes advertise: the in-app
 			//! form of the same verb does not take them (its schema and text are
 			//! frozen, doc 92 S13).  All optional.
-			struct ExternalPropDoc { const char* tool; const char* prop; const char* text; };
+			//! `kind`: "" a string, "b" a boolean, or "{a,b,...}" an object of those integer members.
+			struct ExternalPropDoc { const char* tool; const char* prop; const char* text; const char* kind; };
 			const ExternalPropDoc kExternalOnlyProps[] = {
 				// Doc 93 P3: the in-app path asks the provider for the picture.
-				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one." },
+				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one.", "" },
+				// Doc 94 Q6: the window's Render Animation, Render Region, Resume, Reset and Record.
+				{ "render_job_start", "frames", "OPTIONAL: animation frames start..end (default: the last) every step, a file each (<name>NNNN.<ext>). Not with region.", "{start,end,step}" },
+				{ "render_job_start", "region", "OPTIONAL film pixels {x,y,w,h} of one frame, the rest left empty, as Render Region.", "{x,y,w,h}" },
+				{ "sim_bake", "resume", "OPTIONAL, with simulation: only continue its partial cache of the current key (never rebake); else refused.", "b" },
+				{ "sim_live_start", "reset", "OPTIONAL: restart your own run of it from its first frame.", "b" },
+				{ "sim_live_start", "record", "OPTIONAL: also write its frames to its cache (inside <root>/caches/), replacing it; restarts your run if attached.", "b" },
 			};
+
+			JsonValue ExternalOnlyProp( const ExternalPropDoc& x )
+			{
+				const std::string kind = x.kind;
+				if( kind == "b" ) return BoolProp( x.text );
+				if( kind.empty() || kind[0] != '{' ) return StringProp( x.text );
+				JsonValue members = JsonValue::MakeObject();
+				std::string name;
+				for( char c : kind.substr( 1 ) ) {
+					if( c != ',' && c != '}' ) { name += c; continue; }
+					JsonValue n = JsonValue::MakeObject();
+					n.set( "type", JsonValue::MakeString( "integer" ) );
+					members.set( name, n );
+					name.clear();
+				}
+				return ObjectProp( x.text, members, std::vector<std::string>() );
+			}
 
 			//! Doc 93 P4: the staged build -- offered to the classes that commit, and
 			//! listed under Headless/Read as the other mutators are (the in-app agent
@@ -776,6 +800,8 @@ namespace RISE
 				// Doc 94 Q2 (owner ruling 2): a window never discards the user's unsaved work for a harness.
 				// (`template` too: "empty" is the only one, and the window's budget is tight.)
 				if( tool == "new_scene" && ( path == "discardUnsaved" || path == "template" ) && cls == McpSessionClass::GuiFull ) return true;
+				// Doc 94 Q6: a live run's Reset and Record need the window (headless answers supported:false).
+				if( tool == "sim_live_start" && ( path == "reset" || path == "record" ) && cls == McpSessionClass::Headless ) return true;
 				return false;
 			}
 
@@ -3470,7 +3496,8 @@ namespace RISE
 						}
 						if( path.empty() )
 							for( const ExternalPropDoc& x : kExternalOnlyProps )
-								if( tool == x.tool ) props.set( x.prop, StringProp( x.text ) );
+								if( tool == x.tool && !IsHiddenExternalProp( cls, autonomy, tool, x.prop ) )
+									props.set( x.prop, ExternalOnlyProp( x ) );
 						out.set( "properties", props );
 					} else if( m.first == "items" && m.second.isObject() ) {
 						out.set( "items", CompactSchema( m.second, cls, autonomy, tool, path + "[]" ) );

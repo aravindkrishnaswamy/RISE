@@ -100,6 +100,9 @@ namespace RISE
 		static const unsigned long long kRenderJobDefaultMaxBytes = 8ull << 30;
 		//! The preview the result carries: long edge, and an encoded-size
 		//! budget the worker steps down to (never the full image inline).
+		//! Doc 94 Q6: frames an animation job may render (the window's
+		//! Render Animation renders the active animation's frames).
+		static const unsigned int kRenderJobMaxFrames = 10000;
 		static const unsigned int kRenderJobPreviewEdge     = 512;
 		static const unsigned int kRenderJobPreviewMaxBytes = 256 * 1024;
 
@@ -134,6 +137,18 @@ namespace RISE
 			unsigned long long budget = 0;         //!< pixel-sample budget; 0 = kRenderJobDefaultPixelSamples
 			unsigned int  timeLimitSeconds = 0;    //!< 0 = kRenderJobDefaultSeconds
 			std::uint64_t snapshotUuid = 0, snapshotRevision = 0;
+			//! Doc 94 Q6: an animation job renders frames [frameStart, frameEnd]
+			//! every frameStep of the scene's active animation (the window's Render
+			//! Animation; frameEnd -1 = its last frame), one file per frame,
+			//! `<stem>NNNN.<ext>`.  The budget covers every frame.
+			bool          animation = false;
+			int           frameStart = 0, frameEnd = -1, frameStep = 1;
+			//! Doc 94 Q6: a region job renders film pixels [x, x+w) x [y, y+h) of
+			//! the job's film (the window's Render Region; RasterizeRegion), the
+			//! rest of the image left empty.  Only for a rasterizer that honours
+			//! regions.  Not with `animation`.
+			bool          region = false;
+			unsigned int  regionX = 0, regionY = 0, regionW = 0, regionH = 0;
 			//! Doc 94 Q4: the scene time to render (a window's playhead); false = the animation's start.
 			bool          hasSceneTime = false;
 			double        sceneTime = 0;
@@ -169,6 +184,13 @@ namespace RISE
 			unsigned long long pixelSamples = 0;  //!< the budgeted cost (width x height x effective spp)
 			unsigned int   timeLimitSeconds = 0;  //!< the wall-clock limit
 			std::vector<std::string> clamped;     //!< cost knobs the snapshot clamped
+			//! Doc 94 Q6 (RenderJobRequest): the frame range asked for, and the
+			//! worker's count (framesTotal 0 until it has read the animation).
+			bool           animation = false;
+			int            frameStart = 0, frameEnd = -1, frameStep = 1;
+			unsigned int   framesDone = 0, framesTotal = 0;
+			bool           region = false;
+			unsigned int   regionX = 0, regionY = 0, regionW = 0, regionH = 0;
 		};
 
 		struct RenderJobManagerSettings
@@ -193,6 +215,14 @@ namespace RISE
 			std::string  format;           //!< png, exr, hdr, tif
 			unsigned int width = 0, height = 0, samples = 0;
 			unsigned long long budget = 0;   //!< 0 = kRenderJobDefaultPixelSamples
+			//! Doc 94 Q6: one file per frame (`multiple TRUE`), and the frame count
+			//! the budget is multiplied by (0 = not known yet: per frame here, the
+			//! worker checks the total).
+			bool         multiple = false;
+			unsigned long long frames = 0;
+			//! Doc 94 Q6: a region inside the film (w 0 = the whole film); the
+			//! budget counts its pixels only.
+			unsigned int regionX = 0, regionY = 0, regionW = 0, regionH = 0;
 		};
 		struct RenderJobRewriteReport
 		{
@@ -205,6 +235,8 @@ namespace RISE
 			unsigned long long estimatedBytes = 0;     //!< output size estimate
 			std::vector<std::string> clamped;          //!< "keyword.param->max" per clamped knob
 			std::vector<std::string> rewritten;   //!< "keyword.param" per rewritten value
+			std::string  activeRasterizer;             //!< the last rasterizer chunk that renders (the derive's last wins)
+			unsigned long long framePixelSamples = 0;  //!< one frame's (or the region's) pixel-samples
 		};
 		//! Rewrite `text` for a job (see the file header).  False with `error`
 		//! when it cannot be contained or bounded.

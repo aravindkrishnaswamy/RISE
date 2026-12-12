@@ -1994,6 +1994,57 @@ int main()
 		Check( noPath.has( "error" ) || noPath.get( "result" ).get( "isError" ).asBool( false ), "Q2 open_scene without a path is refused" );
 	}
 
+	std::printf( "[Q6] doc 94: frames/region on render_job_start, resume on sim_bake, reset/record on sim_live_start\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool jobs; bool bake; bool live; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  true,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  true,  true,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    true,  true,  false, "Headless/Read" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, false, false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9070, "tools/list", JsonValue::MakeObject() ) ), 9070 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			JsonValue job, bake, live;
+			std::size_t q6Bytes = 0;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				if( n == "render_job_start" ) job = p;
+				if( n == "sim_bake" ) bake = p;
+				if( n == "sim_live_start" ) live = p;
+				if( n == "render_job_start" || n == "sim_bake" || n == "sim_live_start" ) q6Bytes += JsonSerialize( tools.at( i ) ).size();
+			}
+			std::printf( "    %-16s render_job_start + sim_bake + sim_live_start: %zu bytes\n", w.label, q6Bytes );
+			Check( job.has( "frames" ) == w.jobs && job.has( "region" ) == w.jobs, std::string( "Q6 " ) + w.label +
+			       ( w.jobs ? " lists render_job_start.frames and .region" : " has no frames/region (the in-app schema)" ) );
+			if( w.jobs )
+				Check( job.get( "frames" ).get( "properties" ).get( "step" ).get( "type" ).asString() == "integer" &&
+				       job.get( "region" ).get( "properties" ).members().size() == 4, std::string( "Q6 " ) + w.label + " frames/region members are integers" );
+			Check( bake.has( "resume" ) == w.bake, std::string( "Q6 " ) + w.label + ( w.bake ? " lists sim_bake.resume" : " has no sim_bake.resume" ) );
+			Check( live.has( "reset" ) == w.live && live.has( "record" ) == w.live, std::string( "Q6 " ) + w.label +
+			       ( w.live ? " lists sim_live_start.reset and .record" : " has no sim_live_start.reset/.record (live Reset and Record need the window)" ) );
+		}
+		// Strict arguments: headless has no live Reset or Record, and a frames member it does not declare is refused.
+		AgentMcpAdapter h( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+		for( const char* k : { "reset", "record" } ) {
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "simulation", JsonValue::MakeString( "flag" ) );
+			args.set( k, JsonValue::MakeBool( true ) );
+			JsonValue r = ParseResponse( h.HandleLine( ReqToolCall( 9071, "sim_live_start", args ) ), 9071 );
+			Check( r.get( "error" ).get( "code" ).asNumber() == -32602 && r.get( "error" ).get( "message" ).asString().find( k ) != std::string::npos,
+			       std::string( "Q6 Headless sim_live_start{" ) + k + "} is -32602" );
+		}
+		JsonValue frames = JsonValue::MakeObject();
+		frames.set( "first", JsonValue::MakeNumber( 0 ) );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "frames", frames );
+		JsonValue r = ParseResponse( h.HandleLine( ReqToolCall( 9072, "render_job_start", args ) ), 9072 );
+		Check( r.get( "error" ).get( "code" ).asNumber() == -32602 && r.get( "error" ).get( "message" ).asString().find( "first" ) != std::string::npos,
+		       "Q6 render_job_start{frames:{first}} is -32602 (nested strict arguments)" );
+	}
+
 	std::printf( "[S3] tools/list diet: advertised <=> routable, byte budgets, caps\n" );
 	{
 		static const char* const kAllTools[] = {

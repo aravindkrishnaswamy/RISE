@@ -148,7 +148,7 @@ struct LiveSimulation::Hub
 // Starts an interactive transform.v1 solver run, steps the initial frame
 // synchronously, and wires up its Feed so TransformProvider can read snapshots.
 bool LiveSimulation::StartTransformRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-	const std::filesystem::path* record, Run& run, std::string& error )
+	const std::filesystem::path* record, Run& run, std::string& error, const bool recordExact )
 {
 	RISECBOR64::Value value;
 	if( !Simulation::ParseSolverParameters( parameters, kParameterBudget, value, error ) ) return false;
@@ -164,7 +164,7 @@ bool LiveSimulation::StartTransformRun( const std::string& solverId, const std::
 	for( const auto& o : host->Description().cache.outputs )
 		if( o.type == Simulation::TransformCodec ) { run.output = o.name; break; }
 	if( run.output.empty() ) return Fail( error, "solver `" + solverId + "` publishes no transform.v1 output" );
-	if( record && !host->Record( *record, kRecordBudget, error ) ) return false;
+	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path(), /*deferPublication=*/recordExact ) ) return false;
 	if( !host->Start( error ) ) return false;
 	Simulation::AdvanceResult result;
 	if( !host->Step( Simulation::AdvanceRequest{}, result, error ) ) return false;
@@ -178,7 +178,8 @@ bool LiveSimulation::StartTransformRun( const std::string& solverId, const std::
 
 std::unique_ptr<LiveSimulation> LiveSimulation::CreateForTransformSimulation( const std::string& simulation,
 	const std::string& consumerName, const std::string& solverId, const std::vector<unsigned char>& parameters,
-	std::shared_ptr<const Simulation::ISceneInputs> inputs, const std::string& fingerprint, std::string& error )
+	std::shared_ptr<const Simulation::ISceneInputs> inputs, const std::string& fingerprint, std::string& error,
+	const std::filesystem::path* record )
 {
 	std::unique_ptr<LiveSimulation> live( new LiveSimulation() );
 	live->m_name = consumerName;
@@ -189,7 +190,7 @@ std::unique_ptr<LiveSimulation> LiveSimulation::CreateForTransformSimulation( co
 	live->m_transform = true;
 	std::unique_ptr<Run> run( new Run() );
 	run->sceneInputs = live->m_inputs;
-	if( !StartTransformRun( solverId, parameters, nullptr, *run, error ) ) return nullptr;
+	if( !StartTransformRun( solverId, parameters, record, *run, error, /*recordExact=*/true ) ) return nullptr;
 	live->m_hub = std::make_shared<Hub>();
 	live->m_hub->feed = run->feed;
 	live->m_run = std::move( run );
@@ -224,7 +225,7 @@ double LiveSimulation::FirstSceneTime() const
 // opens live monitor/bind MeshCacheSources, and verifies topology matches any bound mesh.
 bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
 	const Simulation::MeshSourceOptions& options, const BoundMeshTopology* topology,
-	const std::filesystem::path* record, Run& run, std::string& error )
+	const std::filesystem::path* record, Run& run, std::string& error, const bool recordExact )
 {
 	RISECBOR64::Value value;
 	if( !Simulation::ParseSolverParameters( parameters, kParameterBudget, value, error ) ) return false;
@@ -237,7 +238,7 @@ bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<un
 		error ) ) return false;
 	if( !host->Description().capabilities.interactive )
 		return Fail( error, "solver `" + solverId + "` is not interactive; bake it with rise-sim instead" );
-	if( record && !host->Record( *record, kRecordBudget, error ) ) return false;
+	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path(), /*deferPublication=*/recordExact ) ) return false;
 	if( !host->Start( error ) ) return false;
 	// The first frame, on this thread: the live source binds to it.
 	Simulation::AdvanceResult result;
@@ -291,7 +292,7 @@ std::unique_ptr<LiveSimulation> LiveSimulation::CreateForSimulation( const std::
 	const std::string& geometryName, SimulatedMeshGeometry& geometry, const std::string& solverId,
 	const std::vector<unsigned char>& parameters, std::shared_ptr<const Simulation::ISceneInputs> inputs,
 	const Simulation::MeshSourceOptions& options, const BoundMeshTopology* bound, const std::string& fingerprint,
-	std::string& error )
+	std::string& error, const std::filesystem::path* record )
 {
 	std::unique_ptr<LiveSimulation> live( new LiveSimulation() );
 	live->m_name = geometryName;
@@ -305,7 +306,7 @@ std::unique_ptr<LiveSimulation> LiveSimulation::CreateForSimulation( const std::
 	live->m_options.predictive = false;
 	std::unique_ptr<Run> run( new Run() );
 	run->sceneInputs = live->m_inputs;
-	if( !StartRun( solverId, parameters, live->m_options, bound, nullptr, *run, error ) ) return nullptr;
+	if( !StartRun( solverId, parameters, live->m_options, bound, record, *run, error, /*recordExact=*/true ) ) return nullptr;
 	geometry.addref();
 	live->m_geometry = &geometry;
 	live->m_run = std::move( run );
@@ -316,6 +317,12 @@ LiveSimulation::LiveSimulation()
 {
 	static std::atomic<std::uint64_t> next( 1 );
 	m_id = next.fetch_add( 1 );
+}
+
+bool LiveSimulation::CommitRecording( std::string& error )
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	return !m_run || !m_run->host || m_run->host->CommitRecording( error );
 }
 
 void LiveSimulation::SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit )

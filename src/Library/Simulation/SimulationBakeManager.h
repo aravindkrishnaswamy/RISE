@@ -220,6 +220,16 @@ public:
 	//! Continues a stopped, interrupted or failed bake of the current key
 	//! (`rise-sim resume`).
 	bool Resume(const BakeSceneSnapshot& scene, const std::string& simulation, std::uint64_t& job, std::string& error);
+	//! Doc 94 Q6: the same for a requester.  `policy.requester`, `admit` and `root`
+	//! (nothing else of it is read) hold a resume to RequestBake's rules for a
+	//! labelled bake: the cache must be admitted and is pinned as a literal
+	//! (--expect-cache, --expect-upstream, --expect-root, with --expect-key or
+	//! --expect-configuration), the shared labelled limit counts it, and a
+	//! simulation that bakes only in a coupled run is refused (bake the run).  The
+	//! confined worker then refuses, writing nothing, a cache that is not a
+	//! partial one of the key the file plans.
+	bool Resume(const BakeSceneSnapshot& scene, const std::string& simulation, const BakeRequest& policy, std::uint64_t& job,
+		std::string& error);
 	//! A queued job is cancelled; a running one is asked to stop at its next
 	//! safe point (stop file, and SIGINT on POSIX): it checkpoints and ends
 	//! Stopped, resumable.  `kill` ends the process at once (no checkpoint:

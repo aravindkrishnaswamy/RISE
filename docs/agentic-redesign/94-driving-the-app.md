@@ -1334,3 +1334,178 @@ times clean before the merge), `AgentMcpAdapterTest` 7,765, `AgentLiveReadTest` 
 `AgentRenderAsyncTest` 1,702, `AbiAndCodeInvariantsTest` 430 (without `.dd`), `BuildParityTest` 68;
 `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or RISE sources in the Xcode
 `RISE-GUI` Development build.
+
+### Q6 as built (2026-12-11, branch `q6-render-sim`, pending review)
+
+The window's Render Animation, Render Region, the Simulations panel's Resume, Reset and Record, for a harness. No new
+verb: four optional arguments on three existing ones. Library: `RenderJobManager` (request, rewrite, worker,
+delivery), `AgentRpc` (`render_job_start`, activity), `AgentSimulation` (`sim_bake`, `sim_live_start`),
+`SimulationBakeManager::Resume` (a policy overload), `SceneSimulationWorker` (a confined resume), `CacheWriter::
+RequireDirectory`, `InProcessHost::Record`, `LiveSimulation::CreateFor*Simulation` (a recording from the first frame),
+`SceneEditController::HarnessLiveStart` (`HarnessLiveOptions`), `AgentMcpAdapter` (external-only properties). No
+Swift or Objective-C changed. Guides: `skills/tools/{render_job_start,sim_bake,sim_live_start}.md`.
+
+**Animation jobs: `render_job_start{frames:{start?, end?, step?}}`.** The worker loads the snapshot as before, reads
+the active animation as the window's Render Animation does (`GetAnimationOptions`), and renders frame indices `start`
+to `end` (default: the last) every `step` (default 1) with `RasterizeAnimationUsingOptions(frame)`, each at its own
+scene time, into one `file_rasterizeroutput` with `multiple TRUE`: one file per frame, `<stem>NNNN.<ext>` (and
+`<stem>_denoisedNNNN`). The default stem is a folder per job, `rendered/<scene>-<jobId>/frame`; `output:"walk.png"`
+gives `rendered/walk0000.png`. Progress is frames done of total (`job.frames {start,end,step,done,total}`; `progress`
+counts within the frame), written by the worker to its status file. The same machinery throughout: the out-of-process
+worker, the private job directory, the output jail, status/wait/cancel, the wall-clock limit and the disk cap.
+- **The budget covers every frame.** With `end` given, Start multiplies the frame's pixel-samples by the count and
+  refuses over the budget (and over 10,000 frames, `kRenderJobMaxFrames`). With `end` open the count is the scene's,
+  known only after the load: the worker gets the budget and the per-frame cost in `job.json` and fails, before
+  rendering any frame, when the total is over it. A range past the animation fails with its frame count.
+- **Delivery checks every target first.** A frame file that exists (or a link planted at one) refuses the whole
+  delivery before anything is copied; with `end` given, Start refuses an existing frame file at once.
+- **No movie.** The window's movie writer (`MovieRasterizerOutput`, AVFoundation) lives in the GUI bridge, not in
+  `rise`; an out-of-process job writes frames only, and the guide says so.
+
+**Region jobs: `render_job_start{region:{x,y,w,h}}`.** Film pixels of the job's film (its `width`/`height` if given),
+as `setInteractiveRegion*` / `rasterizeRegion...` take them; the worker calls `RasterizeRegion` with the inclusive
+rectangle and the rest of the image stays empty. The rewrite refuses a rectangle not inside the film and a region for
+an active (last) rasterizer that ignores regions (`mlt_rasterizer`, `mlt_spectral_rasterizer`: `HonorsRegion` false,
+the window's `productionRasterizerHonorsRegion`); the worker checks `HonorsRegion()` again (an `auto_rasterizer`'s
+delegate). The budget counts the region's pixels. `frames` and `region` together are refused.
+
+**Bake resume: `sim_bake{simulation, resume:true}`.** The panel's Resume (`rise-sim resume`), held to P1's rules for a
+harness bake by `SimulationBakeManager::Resume(scene, simulation, policy, ...)`: the same request checks as
+`sim_bake` (a project root, the root by identity, the saved file, no change on disk), then, under the manager's lock,
+the cache is judged by the session's `admit` on the directory it RESOLVES to and pinned as a literal
+(`--expect-cache`, `--expect-upstream`, `--expect-root`, with `--expect-key` / `--expect-configuration`), the label
+and its limits go on the worker (`--requester`, `--wall-limit`, `--disk-limit`), and it counts against the four
+shared harness bakes. It never rebakes or replaces: refused when there is nothing to resume (missing, complete or
+stale), for a simulation that bakes only in a coupled run (a `simulation_group` member or `port_source`: bake the
+run, which continues its own checkpoint), and for a labelled resume with no cache policy. The confined worker then
+checks again before it appends: a cache that is by then not a partial one of the key the file plans (or a failed
+bake's partial cache of it) ends the job `failed`, "nothing to resume ... nothing was written", where an unconfined
+resume still answers "nothing to resume" and finishes (the user's Resume is unchanged). `all`, `staleOnly` and
+`force` with `resume` are -32602. The in-app `sim_bake` is unchanged (its schema has no `resume`).
+
+**Live Reset and Record: `sim_live_start{simulation, reset?, record?}`** (GuiFull; hidden for Headless, so -32602).
+Both go through `HarnessLiveStart` with `HarnessLiveOptions`, so every P5 rule holds: `HarnessMayDrive_` before and
+after the setup, the setup on its own thread (abandoned on a revoke or a takeover), the size estimate, the epoch.
+- `reset:true` replaces the caller's own attached run of that simulation: a fresh run is set up off every lock, then,
+  under the playback-control lock, the old run is ended (`EndHarnessRunLocked_`) and the new one attached and played.
+  The playhead the user had before the FIRST run is kept, so whenever the run ends the playhead goes back there.
+  Refused without a run of the caller's own; a run the user took over is the user's (refused as P5 refuses).
+- `record:true` also writes every frame to a new cache generation, sealed at the run's end (the window's Record,
+  which replaces the cache there). The agent judges the cache as `sim_bake` does (`WhyExternalBakeRefused` on the
+  resolved directory: strictly inside `<root>/caches/`, the root opened by its pin) and passes the canonical path
+  down; the setup thread refuses when the scene's `cache` no longer resolves to it, and the writer is bound to it:
+  `CacheWriter::RequireDirectory` makes the directory it opens (and writes through) be exactly that path, so a
+  component swapped for a link after the judgement is refused instead of followed. With the caller's run attached it
+  restarts it, recording; while that run already records it is refused (its writer holds the cache's lock). The run
+  carries the harness store limit, so it stops at 1 GiB of stored frames and the cache stays partial. The result
+  adds `recording:true, cache:"caches/<name>"`; a reset adds `reset:true`. The activity entry reads `flag (reset)`
+  or `flag (recording)`.
+- Recording runs the solver's validation cases at Configure (a labelled cache needs them), so a record can take
+  longer to set up than a plain run; the 20 s setup bound and the abandonment rules are P5's.
+
+**`tools/list`** (gates: GuiFull 80,000, Headless 68,000): GuiFull/Commit 62 tools, 68,115 bytes (+916 against
+the last recorded 67,199); Headless/Commit 58, 66,051 (+655); Headless/Read 58, 67,008 (+655, 992 under its gate);
+Headless/Propose 41, 47,616 (+655); GuiReview/Propose unchanged, 22, 29,141. The new properties are external-only
+(`kExternalOnlyProps`, now with boolean and integer-object kinds), so the InProcess schema is the in-app one.
+
+**Red-proofs** (temporary edits, several disjoint ones per build, restored with `git restore`; `git status` clean after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The worker renders `frameFirst` for every frame | `RenderJobManagerTest` [11] "MONEY: frames 0 and 2 (step 2) are delivered, frame 1 is not", "MONEY: each frame renders its own scene time", "the open range renders frames 1 and 2" |
+| No budget check in the worker | "MONEY: the worker refuses the third frame's budget before rendering any" |
+| A region job calls `Rasterize()` | "MONEY: only the region is rendered (the rest of the frame is empty)" (equal means) |
+| No MLT refusal in the rewrite | "MONEY: a region for MLT (no region support) is refused", "a region of an MLT scene is refused at the start" |
+| No delivery pre-pass | "a planted frame file refuses the whole delivery: nothing is copied" (frame 1 was copied) |
+| `Resume` with a policy does not call `admit` | `SimulationBakeManagerTest` Q6 "MONEY: a partial cache outside <root>/caches/ is refused" (the confined worker started on the outside cache), "no job was queued" |
+| No labelled limit in `Resume` | "a resume counts against the harness bake limit" (and the checks after it, the bake already running) |
+| No confined-resume refusal in the worker | "MONEY: a confined resume of a complete cache fails and says so", "MONEY: ... of a cache of another key fails" |
+| `CacheWriter` ignores `RequireDirectory` | `SimulationCacheTest` "a writer bound to one directory refuses another" (the suite stops at its first failure; the swap check after it has its own premise check that an unbound writer follows the link) |
+| `sim_live_start{record}` not judged by `WhyExternalBakeRefused` | `AgentHarnessEndpointTest` 13d "Q6 MONEY: record into a cache outside <root>/caches/ is refused and creates nothing" |
+| The setup thread does not compare the literal with the scene's cache | "Q6 MONEY: a record directory the scene's cache does not resolve to is refused, nothing created" |
+| A recording run gets no store limit | "Q6 MONEY: a harness's recording run stops at the store limit", "and records no further" |
+| `replacing` always false | "Q6 MONEY: reset restarts the caller's run ...", "record restarts the caller's run ...", "MONEY: the recorded frames land in <root>/caches/flag" and four more |
+| Headless lists `reset` / `record` | `AgentMcpAdapterTest` [Q6] "Headless/Commit (and Read) has no sim_live_start.reset/.record", "Headless sim_live_start{reset} (and {record}) is -32602" |
+
+An equivalent mutant: taking the replaced run's playhead from the scene time instead of the saved `mHarnessTimeBefore`
+changes nothing tested, because `EndHarnessRunLocked_` has just put the playhead back there; the saved value only
+differs when that end clamped it into a shortened timeline.
+
+**Suites (final tree).** `AgentHarnessEndpointTest` 842 (13d: Q6 live), `AgentMcpAdapterTest` 7,660,
+`AgentLiveReadTest` 392, `AgentSkillsTest` 630, `AgentCliStdioSuiteTest` (2), `RenderJobManagerTest` 273,
+`SimulationBakeManagerTest` 439, `SimulationCacheTest`, `SimulationHostTest`, `SimulationSceneSuiteTest` (2),
+`SimulationViewportTest` 104, `SimulationWorkerTest`, `SimulationGroupSuiteTest` (5), `SimulationToRenderJourneyTest`
+22, `ClothSuiteTest` (4), `LiquidCoreSuiteTest` (4), `RigidSolverTest`, `FireCPUBackendTest`, `FireSequenceTest`,
+`FireSolverTest`, `FireCachePlaybackTest`, `SimulationPlumeBannerTest`, `SimulatedPointsGeometryTest` 65,
+`SimulationGoldenCacheTest`, `SimulatedMeshSuiteTest` (4), `SimulationCodecSuiteTest` (6), `AbiAndCodeInvariantsTest`
+430, `BuildParityTest` 68, all passing; `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test
+build. (`FireSolverTest` must run without `RISE_MEDIA_PATH`: with it set, its relative output patterns resolve
+against the media path and its provenance checks read the wrong folder; that is how the suite is, not this slice.)
+
+**Only a real window can show:** the transport and the Simulations row following a harness's reset (a new run
+attached under the same owner) and a recording run (the row's "recording" state), and the activity rows
+"flag (reset)" / "flag (recording)". The controller and endpoint halves are tested with the test thread as the window.
+
+**For the merge with Q4** (`render` / `render_job_start` at the playhead, `job.sceneTime`): a region job renders at
+the same scene time as a still job (the worker's `RasterizeRegion` follows whatever Q4 does for `Rasterize`); an
+animation job's frames carry their own times and should not take `sceneTime`.
+
+**Open.** No movie output for animation jobs (above). Recording replaces the simulation's cache with a new
+generation, also one the user baked, as the window's Record does and as `sim_bake{force}` may (doc 93 P1's
+residual). A harness's record first sets the run up with its validation cases, which can approach the 20 s setup
+bound for an expensive liquid (P5's limits apply; such a simulation is better baked).
+
+### Q6 merged with Q4 and Q5 (master `d313e0fd2`), coordinator rulings
+
+- **Rulings.** Region jobs render at the scene time Q4 gives still jobs; animation frames keep their own times. No
+  movie output (frames only). A record replacing a user's cache is accepted, as the window's Record and
+  `sim_bake{force}` do; `sim_live_start`'s guide hook says so.
+- **Render jobs.** `RenderJobManager` conflicts resolved so the worker renders a region at `job.sceneTime` (the scene
+  posed there, as `rasterizeRegion...:atSceneTime:` does: `SetSceneTimeForPreview` + `SetSceneTime`, then
+  `RasterizeRegion`), a still with Q4's `RasterizeAtSceneTime`, and an animation's frames with their own times: an
+  animation job records no `sceneTime` (not in `job.json`, `job.hasSceneTime` false).
+- **Live reset and record under Q4's timeline rules.** `HarnessLiveStart` keeps Q4's additions: the caller's own
+  `timeline` playback gives way to the run, `HarnessMayDrive_` refuses another session's timeline playback, and the
+  attach takes the playhead lease (`TakeLeaseLocked_`). A replacing run (reset, or record of an attached run) ends the
+  old one through `EndHarnessRunLocked_`, which leaves the lease's `mHarnessLeftTime` where the old run put the
+  playhead back, then attaches under the same lease owner, so the session's end still puts the playhead back where
+  the user had it.
+- **Tests added at the merge.** `RenderJobManagerTest` [11]: region jobs at scene times 0 and 1 of the moving box
+  differ ("MONEY: a region renders at its job's scene time"); an animation job records no scene time.
+- **Gate (merged tree, one run).** `AgentHarnessEndpointTest` 1,091 (`--q4` 137, `--q5` 109), `AgentMcpAdapterTest`
+  7,873, `AgentLiveReadTest` 437, `AgentSkillsTest` 633, `AgentCliStdioSuiteTest` (2), `AgentRenderAsyncTest` 1,702,
+  `RenderJobManagerTest` 276, `SimulationBakeManagerTest` 439, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68,
+  and the simulation and fire suites of the first gate (`FireSolverTest` without `RISE_MEDIA_PATH`), all passing;
+  `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test build.
+- **`tools/list` (merged).** GuiFull/Commit 65 tools, 71,719 bytes (gate 80,000); Headless/Commit 58, 66,051;
+  Headless/Read 58, 67,008 (gate 68,000); Headless/Propose 41, 47,616; GuiReview/Propose 22, 29,141.
+
+### Q6 review fix (P1, one P2)
+
+**P1: a refused or abandoned record wiped the cache.** A harness's record set its run up through
+`InProcessHost::Record`, and `CacheWriter::Begin` (a new generation) published an empty manifest at once; the
+setup's first step added a frame. Everything after the setup can still refuse (the user's takeover, the setup
+deadline, a revoke, an attach or clock failure), and none restored the old manifest: the reviewer's repro turned a
+complete 121-frame cache into `partial frames=1` with a scrub. Now a harness's recording writer DEFERS publication
+(`CacheWriter::DeferPublication`): every manifest it would write is kept in memory, and its payloads are
+content-addressed files that do not touch the generation on disk. `HarnessLiveStart` releases it
+(`LiveSimulation::CommitRecording` -> `InProcessHost::CommitRecording` -> `CacheWriter::ReleasePublication`) only
+once the run is attached, owned and playing, still under the playback-control lock, so no takeover can come in
+between; a run dropped before that leaves the previous cache byte for byte (a few unreferenced payload files
+aside). A run that seals before the release keeps its writer until then. `Append`, `AppendStatic`, `Seal` and the
+release share a writer mutex (the solver's thread and the endpoint's). The window's own Record is unchanged (it never
+defers).
+
+**P2 (taken): an open `frames` range** is held to `kRenderJobMaxFrames` by the worker, which alone can count it.
+**P2 (not taken): the user's Record or Bake of a simulation a harness is recording** still meets "cache writer lock
+busy" until the harness's run ends. Ending the harness's writer at the takeover needs the host to drop its recorder
+in step with the solver's thread (it is used inside a step), which is more than a few lines; the window's own Record
+of its own recording run meets the same lock today.
+
+**Tests.** `AgentHarnessEndpointTest` 13d: the reviewer's repro (a complete `flag` recording, then a record refused
+by the user's scrub during its setup: the cache stays `complete frames=121`, its manifest byte for byte) and a record
+abandoned at a lowered setup deadline (`ForTest_SetHarnessBuildWaitMs`; a 4-frame cloth at 400 ms a step).
+`SimulationCacheTest` `DeferredPublication`. `RenderJobManagerTest`: an open range of 10,005 frames fails before
+rendering any. **Red-proofs:** the harness writer not deferring fails both 13d MONEY checks (`partial frames=1`);
+`Publish` ignoring the deferral fails "MONEY: neither its begin nor its frames touch the manifest on disk"; no
+worker frame maximum fails the open-range check.

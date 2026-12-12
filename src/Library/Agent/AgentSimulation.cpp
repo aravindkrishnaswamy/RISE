@@ -588,6 +588,14 @@ namespace RISE
 					errorMessage = "Invalid params: give exactly one of 'simulation' (a name) or 'all':true";
 					return false;
 				}
+				// Doc 94 Q6: the Simulations panel's Resume, for an external session (the in-app schema has no
+				// `resume`; its sim_bake is unchanged).
+				bool resume = false;
+				if( caller.external && ParseBool( params, "resume", resume, errorMessage ) < 0 ) return false;
+				if( resume && ( all || staleOnly || force ) ) {
+					errorMessage = "Invalid params: 'resume' continues one named simulation; it takes no 'all', 'staleOnly' or 'force'";
+					return false;
+				}
 				Simulation::BakeSceneSnapshot snapshot;
 				std::string error;
 				if( caller.external && caller.projectRoot.empty() )
@@ -618,7 +626,11 @@ namespace RISE
 				request.force = force;
 				if( !all ) request.simulations.push_back( simulation );
 				std::vector<std::uint64_t> ids;
-				if( !Bakes().RequestBake( snapshot, request, ids, error ) ) return Refuse( result, error );
+				if( resume ) {
+					std::uint64_t id = 0;
+					if( !Bakes().Resume( snapshot, simulation, request, id, error ) ) return Refuse( result, error );
+					ids.push_back( id );
+				} else if( !Bakes().RequestBake( snapshot, request, ids, error ) ) return Refuse( result, error );
 				const std::string key = SimulationBakeManager::SceneKey( snapshot.scene );
 				std::uint64_t primary = ids.empty() ? 0 : ids.back();
 				BakeJob named;
@@ -733,10 +745,45 @@ namespace RISE
 				if( simulation.empty() ) { errorMessage = "Invalid params: 'simulation' (string) is required"; return false; }
 				double fps = 0;
 				if( ParseNumber( params, "fps", fps, errorMessage ) < 0 ) return false;
+				// Doc 94 Q6: the panel's Reset and Record, for an external session (GuiFull lists them).
+				bool reset = false, record = false;
+				if( caller.external && m == "sim_live_start" &&
+					( ParseBool( params, "reset", reset, errorMessage ) < 0 || ParseBool( params, "record", record, errorMessage ) < 0 ) )
+					return false;
 				if( !controller ) return Unsupported( result, m );
 				if( caller.external ) {
-					HarnessResult( result, m == "sim_live_start" ? controller->HarnessLiveStart( caller.requester, simulation, fps ) :
-						controller->HarnessLiveStop( caller.requester, simulation ) );
+					if( m == "sim_live_stop" ) {
+						HarnessResult( result, controller->HarnessLiveStop( caller.requester, simulation ) );
+						return true;
+					}
+					SceneEditController::HarnessLiveOptions options;
+					options.restart = reset;
+					std::string cacheRel;
+					if( record ) {
+						// The cache lands only inside <root>/caches/, judged as sim_bake judges it (doc 93 P1), and
+						// is handed down as the canonical literal the writer must open.
+						std::string error;
+						if( caller.projectRoot.empty() )
+							return Refuse( result, "this scene has no project root (it was never saved), and an external session records "
+								"only inside <project root>/" + std::string( kOutputPathCachesSubdir ) + "/: ask the user to save the scene in RISE first" );
+						if( !ProjectRootJail::Open( caller.rootPin, error ) ) return Refuse( result, error );
+						Simulation::BakeSceneSnapshot snapshot;
+						if( !AgentSimulationSnapshot( job, controller, snapshot, error ) ) return Refuse( result, error );
+						const Simulation::SceneSimulationStatus* sim = FindSimulation( snapshot, simulation, error );
+						if( !sim ) return Refuse( result, error );
+						Simulation::SceneSimulationStatus seen = *sim;
+						seen.cacheDir = Simulation::ResolveCacheDirectory( sim->cacheDir );
+						if( seen.cacheDir.empty() ) return Refuse( result, "cannot resolve the cache directory " + sim->cacheDir.string() );
+						const std::string why = WhyExternalBakeRefused( seen, caller.projectRoot, snapshot.scene );
+						if( !why.empty() ) return Refuse( result, why );
+						options.record = seen.cacheDir;
+						cacheRel = seen.cacheDir.lexically_relative( Simulation::ResolveCacheDirectory( caller.projectRoot ) ).generic_string();
+					}
+					HarnessResult( result, controller->HarnessLiveStart( caller.requester, simulation, fps, options ) );
+					if( record && result.get( "ok" ).asBool( false ) ) {
+						result.set( "recording", Bool( true ) );
+						result.set( "cache", Str( cacheRel ) );
+					} else if( reset && result.get( "ok" ).asBool( false ) ) result.set( "reset", Bool( true ) );
 					return true;
 				}
 				std::string error;

@@ -46,6 +46,7 @@
 #include <sstream>
 #include "TestTempDir.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -1035,6 +1036,258 @@ static void TestBudget()
 }
 
 //------------------------------------------------------------------
+// 11. Doc 94 Q6: animation and region jobs (the window's Render
+//     Animation and Render Region).
+//------------------------------------------------------------------
+//! shapes with a 3-frame animation that moves box0000 across the frame.
+static std::string AnimatedShapes( unsigned frames = 3 )
+{
+	return g_shapes + "\nanimation_options\n{\n\ttime_start 0\n\ttime_end 1\n\tnum_frames " + std::to_string( frames ) + "\n}\n"
+		"timeline\n{\n\telement_type object\n\telement box0000\n\tparam position\n\ttime 0\n\tvalue -4 4 0\n\ttime 1\n\tvalue 4 -4 0\n}\n";
+}
+
+static bool Has( const std::vector<std::string>& v, const std::string& s ) { return std::find( v.begin(), v.end(), s ) != v.end(); }
+
+static void TestAnimationAndRegion()
+{
+	std::printf( "[11] doc 94 Q6: animation and region jobs\n" );
+	std::string out, error;
+	RenderJobRewriteReport r;
+	// The rewrite: one file per frame, the budget over every frame, a region's own pixels.
+	{
+		const std::string pt = SceneWith( "pathtracing_pel_rasterizer\n{\n\tsamples 4\n}\n" );
+		RenderJobRewrite rw = BudgetRewrite( 64, 64, 4 );
+		rw.multiple = true;
+		rw.frames = 3;
+		Check( RewriteRenderJobSnapshot( pt, rw, out, r, error ) && out.find( "multiple TRUE" ) != std::string::npos &&
+		       out.find( "multiple FALSE" ) == std::string::npos, "an animation job's output writes one file per frame", error );
+		Check( r.framePixelSamples == 64ull * 64 * 4 && r.pixelSamples == 3ull * 64 * 64 * 4,
+		       "the budget counts every frame", std::to_string( r.pixelSamples ) );
+		rw.budget = 2ull * 64 * 64 * 4;
+		Check( !RewriteRenderJobSnapshot( pt, rw, out, r, error ) && error.find( "for 3 frames" ) != std::string::npos &&
+		       error.find( "fewer frames" ) != std::string::npos, "three frames over a two-frame budget are refused", error );
+		RenderJobRewrite rg = BudgetRewrite( 64, 64, 4 );
+		rg.regionX = 8; rg.regionY = 4; rg.regionW = 16; rg.regionH = 8;
+		Check( RewriteRenderJobSnapshot( pt, rg, out, r, error ) && r.pixelSamples == 16ull * 8 * 4 &&
+		       out.find( "multiple FALSE" ) != std::string::npos, "a region counts its own pixels", std::to_string( r.pixelSamples ) );
+		rg.budget = 16ull * 8 * 4;   // the whole film would be over it
+		Check( RewriteRenderJobSnapshot( pt, rg, out, r, error ), "a region fits a budget the whole film would not", error );
+		for( const auto& bad : std::vector<std::vector<unsigned>>{ { 60, 0, 8, 8 }, { 0, 60, 8, 8 }, { 64, 0, 1, 1 }, { 0, 0, 0, 8 } } ) {
+			RenderJobRewrite b = BudgetRewrite( 64, 64, 4 );
+			b.regionX = bad[0]; b.regionY = bad[1]; b.regionW = bad[2]; b.regionH = bad[3];
+			Check( !RewriteRenderJobSnapshot( pt, b, out, r, error ) && error.find( "not inside the 64x64 film" ) != std::string::npos,
+			       "a region not inside the film is refused (" + std::to_string( bad[0] ) + "," + std::to_string( bad[1] ) + "," +
+			       std::to_string( bad[2] ) + "," + std::to_string( bad[3] ) + ")", error );
+		}
+		rg = BudgetRewrite( 64, 64, 4 );
+		rg.regionW = rg.regionH = 8;
+		Check( !RewriteRenderJobSnapshot( SceneWith( "mlt_rasterizer\n{\n\tmutations_per_pixel 4\n}\n" ), rg, out, r, error ) &&
+		       error.find( "does not honour a render region" ) != std::string::npos, "MONEY: a region for MLT (no region support) is refused", error );
+		// The last rasterizer chunk is the one that renders.
+		Check( RewriteRenderJobSnapshot( SceneWith( "mlt_rasterizer\n{\n\tmutations_per_pixel 4\n}\npathtracing_pel_rasterizer\n{\n\tsamples 4\n}\n" ),
+		                                 rg, out, r, error ) && r.activeRasterizer == "pathtracing_pel_rasterizer",
+		       "a region is judged by the active (last) rasterizer", error );
+	}
+
+	RenderJobManager m( Settings() );
+	const fs::path proj = MakeProject( "anim", AnimatedShapes() );
+	RenderJobRequest req = MakeRequest( proj, 32, 32, 1 );
+	req.animation = true;
+	req.frameStart = 0;
+	req.frameEnd = 2;
+	req.frameStep = 2;
+	std::string id;
+	RenderJobInfo j;
+	Check( m.Start( req, id, error ), "an animation job starts", error );
+	Check( m.Job( id, j ) && j.animation && j.framesTotal == 2 && j.plannedOutput == "rendered/shapes-" + id + "/frame####.png",
+	       "it reports its frames and the frame-numbered output", j.plannedOutput );
+	Check( m.Wait( id, 60000, j ) && j.state == RenderJobState::Finished, "the animation job finishes",
+	       RenderJobStateName( j.state ) + std::string( " " ) + j.error + " " + j.log );
+	const std::string f0 = "rendered/shapes-" + id + "/frame0000.png", f1 = "rendered/shapes-" + id + "/frame0001.png",
+		f2 = "rendered/shapes-" + id + "/frame0002.png";
+	Check( Has( j.outputs, f0 ) && Has( j.outputs, f2 ) && !Has( j.outputs, f1 ), "MONEY: frames 0 and 2 (step 2) are delivered, frame 1 is not",
+	       [&] { std::string s; for( const auto& o : j.outputs ) s += o + " "; return s; }() );
+	Check( j.framesDone == 2 && j.framesTotal == 2 && j.progress == 1, "progress reports 2 of 2 frames",
+	       std::to_string( j.framesDone ) + "/" + std::to_string( j.framesTotal ) );
+	Check( fs::is_regular_file( proj / f0 ) && fs::is_regular_file( proj / f2 ) && Slurp( proj / f0 ) != Slurp( proj / f2 ),
+	       "MONEY: each frame renders its own scene time (the box moved between frame 0 and 2)" );
+	// An open range: the job counts the animation's frames itself.
+	req.frameStart = 1;
+	req.frameEnd = -1;
+	req.frameStep = 1;
+	req.output = "walk.png";
+	Check( m.Start( req, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Finished,
+	       "frames from 1 to the end, named by output, finish", error + j.error );
+	Check( Has( j.outputs, "rendered/walk0001.png" ) && Has( j.outputs, "rendered/walk0002.png" ) && !Has( j.outputs, "rendered/walk0000.png" ) &&
+	       j.framesTotal == 2 && j.framesDone == 2, "the open range renders frames 1 and 2 as <output>NNNN", std::to_string( j.framesTotal ) );
+	// The same output again: every frame file exists, so the start refuses.
+	req.frameEnd = 2;
+	Check( !m.Start( req, id, error ) && error.find( "walk0001.png" ) != std::string::npos, "an existing frame file refuses the start", error );
+	// An open range whose files exist is caught at delivery, which copies none of them.
+	req.output = "walk2.png";
+	req.frameEnd = -1;
+	Spit( proj / "rendered" / "walk20002.png", "planted" );
+	Check( m.Start( req, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed &&
+	       j.error.find( "walk20002.png" ) != std::string::npos && !fs::exists( proj / "rendered" / "walk20001.png" ) &&
+	       Slurp( proj / "rendered" / "walk20002.png" ) == "planted",
+	       "a planted frame file refuses the whole delivery: nothing is copied, nothing overwritten", j.error );
+	// The worker checks the range against the scene's animation.
+	req.output.clear();
+	req.frameStart = 0;
+	req.frameEnd = 5;
+	Check( m.Start( req, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed &&
+	       j.error.find( "has 3 frames" ) != std::string::npos, "a range past the animation fails and says how many frames it has", j.error );
+	// ... and an open range against the budget, once it knows the count.
+	req.frameEnd = -1;
+	req.budget = 32ull * 32 * 1 * 2;   // two of the three frames
+	Check( m.Start( req, id, error ), "an open range under a two-frame budget starts (the count is not known here)", error );
+	Check( m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed && j.error.find( "exceed the job's budget" ) != std::string::npos &&
+	       j.outputs.empty(), "MONEY: the worker refuses the third frame's budget before rendering any", j.error );
+	req.budget = kRenderJobMaxPixelSamples;
+	// Review P2: an open range is held to the frame maximum by the worker, which alone can count it.
+	{
+		const fs::path longAnim = MakeProject( "longanim", AnimatedShapes( kRenderJobMaxFrames + 5 ) );
+		RenderJobRequest lr = MakeRequest( longAnim, 16, 16, 1 );
+		lr.animation = true;
+		Check( m.Start( lr, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed &&
+		       j.error.find( "at most " + std::to_string( kRenderJobMaxFrames ) ) != std::string::npos && j.outputs.empty(),
+		       "an open range of more frames than the job maximum fails before rendering any", j.error );
+	}
+	// Refusals at the start.
+	{
+		RenderJobRequest bad = req;
+		bad.region = true; bad.regionW = bad.regionH = 8;
+		Check( !m.Start( bad, id, error ) && error.find( "not both" ) != std::string::npos, "frames and region together are refused", error );
+		bad = req; bad.frameStep = 0;
+		Check( !m.Start( bad, id, error ) && error.find( "step >= 1" ) != std::string::npos, "step 0 is refused", error );
+		bad = req; bad.frameStart = 3; bad.frameEnd = 1;
+		Check( !m.Start( bad, id, error ), "end before start is refused", error );
+		bad = req; bad.frameStart = 0; bad.frameEnd = static_cast<int>( kRenderJobMaxFrames );
+		Check( !m.Start( bad, id, error ) && error.find( "at most" ) != std::string::npos, "more than the frame maximum is refused", error );
+	}
+	// A region of one frame.
+	{
+		RenderJobRequest full = MakeRequest( proj, 32, 32, 2 ), part = full;
+		part.region = true;
+		part.regionX = 8; part.regionY = 8; part.regionW = 16; part.regionH = 16;
+		RenderJobInfo jf, jp;
+		std::string idf, idp;
+		Check( m.Start( full, idf, error ) && m.Wait( idf, 60000, jf ) && jf.state == RenderJobState::Finished, "the full frame renders", error + jf.error );
+		Check( m.Start( part, idp, error ) && m.Wait( idp, 60000, jp ) && jp.state == RenderJobState::Finished && !jp.outputs.empty(),
+		       "a region job finishes", error + jp.error );
+		Check( jp.region && jp.regionW == 16 && jp.pixelSamples == 16ull * 16 * 2, "it reports its region and counts its pixels",
+		       std::to_string( jp.pixelSamples ) );
+		const double lf = jf.meanLinear[0] + jf.meanLinear[1] + jf.meanLinear[2], lp = jp.meanLinear[0] + jp.meanLinear[1] + jp.meanLinear[2];
+		Check( jf.haveMean && jp.haveMean && lp > 0 && lp < 0.75 * lf,
+		       "MONEY: only the region is rendered (the rest of the frame is empty)", std::to_string( lp ) + " vs " + std::to_string( lf ) );
+		// Doc 94 Q4 x Q6: a region renders at the job's scene time (the box crosses the frame between 0 and 1 s).
+		{
+			RenderJobRequest at0 = part, at1 = part;
+			at0.regionX = at0.regionY = 0; at0.regionW = at0.regionH = 16;   // the top-left quarter: the box at t=0
+			at1 = at0;
+			at0.hasSceneTime = at1.hasSceneTime = true;
+			at0.sceneTime = 0;
+			at1.sceneTime = 1;
+			RenderJobInfo j0, j1;
+			std::string id0, id1;
+			Check( m.Start( at0, id0, error ) && m.Wait( id0, 60000, j0 ) && j0.state == RenderJobState::Finished &&
+			       m.Start( at1, id1, error ) && m.Wait( id1, 60000, j1 ) && j1.state == RenderJobState::Finished &&
+			       j0.hasSceneTime && j1.hasSceneTime && j1.sceneTime == 1, "region jobs at scene times 0 and 1 finish", error + j0.error + j1.error );
+			Check( j0.meanLinear[0] != j1.meanLinear[0] || j0.meanLinear[1] != j1.meanLinear[1],
+			       "MONEY: a region renders at its job's scene time (the box left the region by t=1)",
+			       std::to_string( j0.meanLinear[1] ) + " vs " + std::to_string( j1.meanLinear[1] ) );
+			RenderJobRequest anim = MakeRequest( proj, 32, 32, 1 );
+			anim.animation = true; anim.frameEnd = 0;
+			anim.hasSceneTime = true; anim.sceneTime = 1;
+			RenderJobInfo ja;
+			std::string ida;
+			Check( m.Start( anim, ida, error ) && m.Job( ida, ja ) && !ja.hasSceneTime, "an animation job takes no scene time (its frames have their own)", error );
+			m.Wait( ida, 60000, ja );
+		}
+		part.regionX = 30;
+		Check( !m.Start( part, idp, error ) && error.find( "not inside" ) != std::string::npos, "a region off the film is refused at the start", error );
+		const fs::path mlt = MakeProject( "mltregion", Replace( g_shapes, "pathtracing_pel_rasterizer", "mlt_rasterizer" ) );
+		RenderJobRequest mr = MakeRequest( mlt, 32, 32, 1 );
+		mr.region = true; mr.regionW = mr.regionH = 8;
+		Check( !m.Start( mr, idp, error ) && error.find( "does not honour a render region" ) != std::string::npos,
+		       "a region of an MLT scene is refused at the start", error );
+	}
+}
+
+static void TestAnimationThroughAdapter()
+{
+	std::printf( "[12] doc 94 Q6: frames and region through AgentMcpAdapter\n" );
+	// The schema: both classes that list render jobs take frames and region, with integer members.
+	for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+		AgentMcpAdapter l( nullptr, AgentAutonomy::Commit, cls );
+		JsonValue r = JsonValue::MakeObject();
+		r.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
+		r.set( "id", JsonValue::MakeNumber( ++g_id ) );
+		r.set( "method", JsonValue::MakeString( "tools/list" ) );
+		JsonValue env;
+		std::string err;
+		JsonParse( l.HandleLine( JsonSerialize( r ) ), env, err );
+		const JsonValue& tools = env.get( "result" ).get( "tools" );
+		JsonValue props;
+		for( std::size_t i = 0; i < tools.size(); ++i )
+			if( tools.at( i ).get( "name" ).asString() == "render_job_start" ) props = tools.at( i ).get( "inputSchema" ).get( "properties" );
+		const std::string c = cls == McpSessionClass::Headless ? "Headless" : "GuiFull";
+		Check( props.get( "frames" ).get( "properties" ).get( "end" ).get( "type" ).asString() == "integer" &&
+		       props.get( "region" ).get( "properties" ).get( "h" ).get( "type" ).asString() == "integer",
+		       c + " lists render_job_start.frames{start,end,step} and .region{x,y,w,h}" );
+	}
+	const fs::path proj = MakeProject( "mcpanim", AnimatedShapes() );
+	std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( ( proj / "shapes.RISEscene" ).string() );
+	Check( s != nullptr, "loaded the animated scene" );
+	if( !s ) return;
+	AgentMcpAdapter a( std::move( s ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	const auto args = []( const JsonValue& extra ) {
+		JsonValue o = Obj();
+		o.set( "width", JsonValue::MakeNumber( 32 ) );
+		o.set( "height", JsonValue::MakeNumber( 32 ) );
+		o.set( "samples", JsonValue::MakeNumber( 1 ) );
+		for( const auto& m : extra.members() ) o.set( m.first, m.second );
+		return o;
+	};
+	const auto parse = []( const std::string& t ) { JsonValue v; std::string e; JsonParse( t, v, e ); return v; };
+	// Strict members: unknown, missing and non-integer ones are -32602.
+	for( const char* bad : { "{\"frames\":{\"start\":0,\"last\":1}}", "{\"region\":{\"x\":0,\"y\":0,\"w\":8}}",
+	                         "{\"region\":{\"x\":0,\"y\":0,\"w\":8.5,\"h\":8}}", "{\"frames\":[0,1]}", "{\"frames\":{\"start\":-1}}" } ) {
+		// The schema's strict walk answers in the envelope; the verb's own checks in an isError result.
+		const JsonValue env = Call( a, "render_job_start", args( parse( bad ) ) );
+		const double code = env.has( "error" ) ? env.get( "error" ).get( "code" ).asNumber() :
+			env.get( "result" ).get( "isError" ).asBool( false ) ? TextResult( env ).get( "code" ).asNumber() : 0;
+		Check( code == -32602, std::string( "render_job_start" ) + bad + " is -32602", JsonSerialize( env ) );
+	}
+	const JsonValue st = TextResult( Call( a, "render_job_start", args( parse( "{\"frames\":{\"start\":0,\"end\":1}}" ) ) ) );
+	Check( st.get( "ok" ).asBool( false ) && st.get( "job" ).get( "frames" ).get( "total" ).asNumber() == 2 &&
+	       st.get( "job" ).get( "frames" ).get( "step" ).asNumber() == 1, "render_job_start{frames} reports the frames it will render",
+	       JsonSerialize( st ) );
+	JsonValue res;
+	for( int i = 0; i < 8 && !res.get( "completed" ).asBool( false ); ++i ) {
+		JsonValue w = Obj();
+		w.set( "jobId", st.get( "jobId" ) );
+		w.set( "timeoutMs", JsonValue::MakeNumber( 25000 ) );
+		res = TextResult( Call( a, "render_job_wait", w ) );
+	}
+	const JsonValue& job = res.get( "job" );
+	Check( job.get( "state" ).asString() == "finished" && job.get( "frames" ).get( "done" ).asNumber() == 2 &&
+	       job.get( "outputs" ).size() >= 2, "MONEY: the harness's animation job renders 2 of 2 frames and delivers them", JsonSerialize( res ) );
+	const JsonValue rs = TextResult( Call( a, "render_job_start", args( parse( "{\"region\":{\"x\":4,\"y\":4,\"w\":8,\"h\":8}}" ) ) ) );
+	Check( rs.get( "ok" ).asBool( false ) && rs.get( "job" ).get( "region" ).get( "w" ).asNumber() == 8 &&
+	       rs.get( "job" ).get( "pixelSamples" ).asNumber() == 64, "render_job_start{region} is accepted and counts the region's pixels",
+	       JsonSerialize( rs ) );
+	const JsonValue both = TextResult( Call( a, "render_job_start",
+		args( parse( "{\"frames\":{},\"region\":{\"x\":0,\"y\":0,\"w\":8,\"h\":8}}" ) ) ) );
+	Check( !both.get( "ok" ).asBool( true ) && both.get( "message" ).asString().find( "not both" ) != std::string::npos,
+	       "frames with region is refused (ok:false)", JsonSerialize( both ) );
+	JsonValue w = Obj();
+	w.set( "jobId", rs.get( "jobId" ) );
+	w.set( "timeoutMs", JsonValue::MakeNumber( 25000 ) );
+	res = TextResult( Call( a, "render_job_wait", w ) );
+}
+
+//------------------------------------------------------------------
 // 8. Wall-clock limit, disk cap, process groups (P2-1, P3-1).
 //------------------------------------------------------------------
 static void TestLimitsAndProcessGroup()
@@ -1224,6 +1477,8 @@ int main( int argc, char** argv )
 	TestBudget();
 	TestLimitsAndProcessGroup();
 	TestScoping();
+	TestAnimationAndRegion();
+	TestAnimationThroughAdapter();
 
 	RenderJobManager::Instance().CancelAll();
 	std::printf( "=== RenderJobManagerTest: %d passed, %d failed ===\n", passCount, failCount );

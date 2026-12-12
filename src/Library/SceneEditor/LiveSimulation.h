@@ -108,7 +108,8 @@ namespace RISE
 				const std::string& simulation, const std::string& geometryName, SimulatedMeshGeometry& geometry,
 				const std::string& solverId, const std::vector<unsigned char>& parameters,
 				std::shared_ptr<const Simulation::ISceneInputs> inputs, const Simulation::MeshSourceOptions& options,
-				const BoundMeshTopology* bound, const std::string& fingerprint, std::string& error );
+				const BoundMeshTopology* bound, const std::string& fingerprint, std::string& error,
+				const std::filesystem::path* record = nullptr );
 			//! A live run of a scene simulation that publishes transforms (a
 			//! transform.v1 output, e.g. rigid.bodies) and has no mesh: it drives
 			//! the transform_source objects that follow its bodies
@@ -119,7 +120,12 @@ namespace RISE
 				const std::string& simulation, const std::string& consumerName,
 				const std::string& solverId, const std::vector<unsigned char>& parameters,
 				std::shared_ptr<const Simulation::ISceneInputs> inputs,
-				const std::string& fingerprint, std::string& error );
+				const std::string& fingerprint, std::string& error, const std::filesystem::path* record = nullptr );
+			//! (Doc 94 Q6: `record` -- a harness's Record -- records the run from its first frame to that
+			//! cache directory, which must open as exactly that canonical path: CacheWriter::RequireDirectory.
+			//! Its manifest is held back until CommitRecording, so a run that is never attached and owned
+			//! leaves the cache there untouched.)
+			bool CommitRecording( std::string& error );
 			~LiveSimulation();	//!< stops and joins the solver thread
 
 			//! True for a transform run (no mesh: Geometry() must not be called).
@@ -181,10 +187,10 @@ namespace RISE
 			struct Run;
 			LiveSimulation();
 			static bool StartTransformRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-				const std::filesystem::path* record, Run& run, std::string& error );
+				const std::filesystem::path* record, Run& run, std::string& error, bool recordExact = false );
 			static bool StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
 				const Simulation::MeshSourceOptions& options, const BoundMeshTopology* topology,
-				const std::filesystem::path* record, Run& run, std::string& error );
+				const std::filesystem::path* record, Run& run, std::string& error, bool recordExact = false );
 
 			std::string						m_name, m_solverId;
 			SimulatedMeshGeometry*			m_geometry = nullptr;	//!< counted reference

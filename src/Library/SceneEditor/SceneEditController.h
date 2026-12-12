@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
@@ -1232,6 +1233,20 @@ namespace RISE
 		};
 		//! Attach scene simulation `simulation` live and play it once.  `who`: the session label.
 		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps );
+		//! Doc 94 Q6: the Simulations panel's Reset and Record for a harness.  `restart`: `who`'s own run of
+		//! `simulation` is set up again from its first frame and replaces it (refused when it has none).
+		//! `record`: the run also writes every frame to a new epoch of that cache directory, which the caller
+		//! has judged (inside the project's caches/) and passes as a canonical literal; the simulation's `cache`
+		//! must still resolve to it, and the writer opens nothing else (CacheWriter::RequireDirectory).  Setup,
+		//! ownership, the size limits, the 1 GiB store cap and the revoke rules are HarnessLiveStart's; the
+		//! playhead goes back to where the user had it before the first run, whenever the run ends.
+		struct HarnessLiveOptions
+		{
+			bool                  restart = false;
+			std::filesystem::path record;
+		};
+		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps,
+			const HarnessLiveOptions& options );
 		//! Pause and detach the run `who` started; the baked cache is shown again.
 		HarnessPlaybackResult HarnessLiveStop( const std::string& who, const std::string& simulation );
 		//! Move the playhead: `who`'s own run, or the viewport's while nothing plays.
@@ -1249,6 +1264,8 @@ namespace RISE
 		std::string LiveNotice( const std::string& simulation ) const;
 		//! For tests: what a harness's run may store instead of kHarnessRunBytes.
 		void ForTest_SetHarnessStoreBytes( std::uint64_t bytes ) { mHarnessStoreBytes.store( bytes ); }
+		//! For tests: how long a harness's live start waits for its setup (0 = the 20 s default).
+		void ForTest_SetHarnessBuildWaitMs( int ms ) { mHarnessBuildWaitMs.store( ms ); }
 		//! The label whose live run is attached ("" = none, or the user's).
 		std::string HarnessPlaybackOwner() const;
 		//! Doc 94 Q2: why harness `who` may not replace this scene now ("" = it may), all passing states: a
@@ -3134,7 +3151,7 @@ namespace RISE
 		struct SceneLiveConfig_;
 		bool CaptureSceneLive_( const std::string& simulation, bool harness, SceneLiveConfig_& config, std::string& error );
 		static bool BuildSceneLive_( const SceneLiveConfig_& config, std::unique_ptr<Implementation::LiveSimulation>& live,
-			std::string& error );
+			std::string& error, const std::filesystem::path* record = nullptr );
 		//! Whether `live` is what `config` would build: nothing to restart.
 		static bool SameSceneLive_( const Implementation::LiveSimulation& live, const SceneLiveConfig_& config );
 		bool AttachPrepared_( std::unique_ptr<Implementation::LiveSimulation> live, std::string& error );
@@ -3238,6 +3255,7 @@ namespace RISE
 		HarnessViewState_                    mHarnessViewLast;		//!< the view the harnesses left
 		std::atomic<std::uint64_t>           mHarnessViewSerial{ 0 };
 		std::atomic<std::uint64_t>           mHarnessStoreBytes{ kHarnessRunBytes };
+		std::atomic<int>                     mHarnessBuildWaitMs{ 0 };
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();
 		struct UserLiveCall_;	//!< a live call of the user's: takes playback over now and when it returns, pending between

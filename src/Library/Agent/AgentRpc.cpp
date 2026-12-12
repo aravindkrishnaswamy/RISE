@@ -7140,6 +7140,11 @@ namespace RISE
 								for( std::size_t i = 0; i < jobs.size(); ++i )
 									what += ( i ? ", " : "" ) + jobs.at( i ).get( "simulation" ).asString();
 							}
+							// Doc 94 Q6: the panel's Resume, Reset and Record say which they were.
+							if( m == "sim_bake" && simResult.get( "jobs" ).size() == 1 && simResult.get( "jobs" ).at( 0 ).get( "resume" ).asBool( false ) )
+								what += " (resume)";
+							if( m == "sim_live_start" && simResult.get( "recording" ).asBool( false ) ) what += " (recording)";
+							else if( m == "sim_live_start" && simResult.get( "reset" ).asBool( false ) ) what += " (reset)";
 							SceneEditController::AgentActivityEntry entry;
 							entry.label        = s->SessionLabel();
 							entry.verb         = m;
@@ -7230,6 +7235,23 @@ namespace RISE
 							o.set( "previewWidth", JsonValue::MakeNumber( j.previewWidth ) );
 							o.set( "previewHeight", JsonValue::MakeNumber( j.previewHeight ) );
 						}
+						if( j.animation ) {   // doc 94 Q6: total is 0 until the worker has counted an open range
+							JsonValue fr = JsonValue::MakeObject();
+							fr.set( "start", JsonValue::MakeNumber( j.frameStart ) );
+							fr.set( "end", j.frameEnd < 0 ? JsonValue::MakeNull() : JsonValue::MakeNumber( j.frameEnd ) );
+							fr.set( "step", JsonValue::MakeNumber( j.frameStep ) );
+							fr.set( "done", JsonValue::MakeNumber( j.framesDone ) );
+							fr.set( "total", JsonValue::MakeNumber( j.framesTotal ) );
+							o.set( "frames", fr );
+						}
+						if( j.region ) {
+							JsonValue rg = JsonValue::MakeObject();
+							rg.set( "x", JsonValue::MakeNumber( j.regionX ) );
+							rg.set( "y", JsonValue::MakeNumber( j.regionY ) );
+							rg.set( "w", JsonValue::MakeNumber( j.regionW ) );
+							rg.set( "h", JsonValue::MakeNumber( j.regionH ) );
+							o.set( "region", rg );
+						}
 						into.set( "job", o );
 						if( withPreview && j.state == RenderJobState::Finished && !j.previewPng.empty() )
 							into.set( "png_base64", JsonValue::MakeString(
@@ -7281,6 +7303,35 @@ namespace RISE
 							if( !v || v->isNull() ) continue;
 							if( !v->isString() ) return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be a string" );
 							( std::string( f ) == "format" ? req.format : req.output ) = v->asString();
+						}
+						// Doc 94 Q6: frames:{start?,end?,step?} (the window's Render Animation) and
+						// region:{x,y,w,h} in film pixels (its Render Region).  Integers; RenderJobManager
+						// checks the rest (one or the other, inside the film, the budget over every frame).
+						for( const char* f : { "frames", "region" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const bool isFrames = std::string( f ) == "frames";
+							if( !v->isObject() )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an object" );
+							for( const char* k : isFrames ? std::vector<const char*>{ "start", "end", "step" } :
+							                                std::vector<const char*>{ "x", "y", "w", "h" } ) {
+								const JsonValue* n = v->find( k );
+								if( !n || n->isNull() ) {
+									if( isFrames ) continue;
+									return MakeError( idValue, kInvalidParams, std::string( "Invalid params: 'region." ) + k + "' is required" );
+								}
+								const double hi = isFrames ? 1e6 : static_cast<double>( kRenderJobMaxEdge );
+								if( !n->isNumber() || !RISE::IsFiniteDouble( n->asNumber() ) || n->asNumber() != std::floor( n->asNumber() ) ||
+								    n->asNumber() < 0 || n->asNumber() > hi )
+									return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "." + k +
+										"' must be an integer in [0," + std::to_string( static_cast<long long>( hi ) ) + "]" );
+								const int x = static_cast<int>( n->asNumber() );
+								const std::string key = k;
+								if( isFrames ) ( key == "start" ? req.frameStart : key == "end" ? req.frameEnd : req.frameStep ) = x;
+								else ( key == "x" ? req.regionX : key == "y" ? req.regionY : key == "w" ? req.regionW : req.regionH ) =
+									static_cast<unsigned int>( x );
+							}
+							( isFrames ? req.animation : req.region ) = true;
 						}
 						req.width = width;
 						req.height = height;

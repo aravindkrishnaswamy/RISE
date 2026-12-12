@@ -507,6 +507,7 @@ namespace RISE
 				}
 				maxEff = std::max( maxEff, eff );
 				if( report.samples == 0 || spp > report.samples ) report.samples = static_cast<unsigned int>( spp );
+				report.activeRasterizer = keyword;   // the derive keeps the last rasterizer chunk
 			}
 			for( const RISE::Cst::NodeId id : photonMaps ) {
 				if( table.at( RISE::Cst::DocResolveNodeId( doc, id )->role ).params.count( "num" ) ) clampKnob( id, "num", kMaxPhotons_ );
@@ -514,19 +515,39 @@ namespace RISE
 			if( maxEff == 0 )
 				return Fail_( error, "the scene has no rasterizer that renders, so the job's cost cannot be bounded" );
 			report.effectiveSamples = maxEff;
-			report.pixelSamples = static_cast<unsigned long long>( filmW ) * filmH * maxEff;
-			if( maxEff != 0 && report.pixelSamples / maxEff != static_cast<unsigned long long>( filmW ) * filmH )
-				report.pixelSamples = ~0ull;
+			// Doc 94 Q6: a region is inside the film and counts its own pixels; the
+			// window renders one only with a rasterizer that honours it.
+			if( rw.regionW != 0 || rw.regionH != 0 ) {
+				if( rw.regionW == 0 || rw.regionH == 0 || rw.regionX >= filmW || rw.regionY >= filmH ||
+				    rw.regionW > filmW - rw.regionX || rw.regionH > filmH - rw.regionY )
+					return Fail_( error, "region {x:" + std::to_string( rw.regionX ) + ",y:" + std::to_string( rw.regionY ) + ",w:" +
+					                     std::to_string( rw.regionW ) + ",h:" + std::to_string( rw.regionH ) + "} is not inside the " +
+					                     std::to_string( filmW ) + "x" + std::to_string( filmH ) + " film (pixels; w and h at least 1)" );
+				if( report.activeRasterizer == "mlt_rasterizer" || report.activeRasterizer == "mlt_spectral_rasterizer" )
+					return Fail_( error, "`" + report.activeRasterizer + "` does not honour a render region (the window offers no "
+					                     "region render for it either); render the whole frame" );
+			}
+			const unsigned long long pixels = rw.regionW ? static_cast<unsigned long long>( rw.regionW ) * rw.regionH :
+				static_cast<unsigned long long>( filmW ) * filmH;
+			report.framePixelSamples = pixels * maxEff;
+			if( report.framePixelSamples / maxEff != pixels ) report.framePixelSamples = ~0ull;
+			const unsigned long long frames = std::max<unsigned long long>( rw.frames, 1 );
+			report.pixelSamples = report.framePixelSamples * frames;
+			if( report.pixelSamples / frames != report.framePixelSamples ) report.pixelSamples = ~0ull;
 			if( report.pixelSamples > budget )
-				return Fail_( error, std::to_string( filmW ) + "x" + std::to_string( filmH ) + " at " + std::to_string( maxEff ) +
-				                     " effective samples per pixel is " + std::to_string( report.pixelSamples ) +
+				return Fail_( error, ( rw.regionW ? "the " + std::to_string( rw.regionW ) + "x" + std::to_string( rw.regionH ) + " region" :
+				                                    std::to_string( filmW ) + "x" + std::to_string( filmH ) ) +
+				                     " at " + std::to_string( maxEff ) + " effective samples per pixel" +
+				                     ( frames > 1 ? " for " + std::to_string( frames ) + " frames" : std::string() ) + " is " +
+				                     std::to_string( report.pixelSamples ) +
 				                     " pixel-samples, over the job's budget of " + std::to_string( budget ) +
 				                     " (pixelSampleBudget, default " + std::to_string( kRenderJobDefaultPixelSamples ) + ", max " +
-				                     std::to_string( kRenderJobMaxPixelSamples ) + "); lower samples or the size" );
+				                     std::to_string( kRenderJobMaxPixelSamples ) + "); lower samples or the size" +
+				                     ( frames > 1 ? ", or render fewer frames" : "" ) );
 			// Disk: the hyperspectral bands are one float image each; the file
-			// output at most two float RGBA images (plain + denoised).
+			// output at most two float RGBA images (plain + denoised), per frame.
 			report.estimatedBytes = static_cast<unsigned long long>( filmW ) * filmH *
-				( report.bands ? report.bands * 4ull : 2ull * 16ull );
+				( report.bands ? report.bands * 4ull : 2ull * 16ull ) * frames;
 
 			// Pass 2: rebuild the text -- every file_rasterizeroutput replaced
 			// by exactly one, a film chunk inserted when the scene has none.
@@ -567,7 +588,7 @@ namespace RISE
 				items.push_back( c ? RISE::Cst::SerializeNode( c ) : std::string() );
 			}
 			std::string chunk = "\nfile_rasterizeroutput\n{\n\tpattern " + rw.outputBase + "\n\ttype " + format->type +
-				"\n\tmultiple FALSE\n";
+				( rw.multiple ? "\n\tmultiple TRUE\n" : "\n\tmultiple FALSE\n" );
 			for( const auto& p : carried ) {
 				if( format->hdr && p.first == "color_space" ) continue;
 				chunk += "\t" + p.first + " " + p.second + "\n";
@@ -639,6 +660,10 @@ namespace RISE
 					}
 					o.set( "state", JsonValue::MakeString( state ) );
 					o.set( "progress", JsonValue::MakeNumber( progress ) );
+					if( framesTotal ) {   // doc 94 Q6: an animation job
+						o.set( "framesDone", JsonValue::MakeNumber( framesDone ) );
+						o.set( "framesTotal", JsonValue::MakeNumber( framesTotal ) );
+					}
 					o.set( "pid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
 					o.set( "wallSeconds", JsonValue::MakeNumber(
 						std::chrono::duration<double>( Clock::now() - mStart ).count() ) );
@@ -646,6 +671,7 @@ namespace RISE
 					std::string ignored;
 					WriteFileAtomic_( mFile, JsonSerialize( o ), ignored );
 				}
+				unsigned int framesDone = 0, framesTotal = 0;   //!< doc 94 Q6 (0 total: not an animation)
 			private:
 				fs::path          mFile;
 				Clock::time_point mStart;
@@ -661,7 +687,9 @@ namespace RISE
 					const Clock::time_point now = Clock::now();
 					if( now - mLast >= std::chrono::milliseconds( 250 ) ) {
 						mLast = now;
-						const double f = total > 0 ? std::min( 1.0, std::max( 0.0, progress / total ) ) : 0.0;
+						double f = total > 0 ? std::min( 1.0, std::max( 0.0, progress / total ) ) : 0.0;
+						// An animation job: the frame's progress within the whole range.
+						if( mStatus.framesTotal ) f = std::min( 1.0, ( mStatus.framesDone + f ) / mStatus.framesTotal );
 						mStatus.Write( "running", f );
 					}
 					return true;
@@ -758,15 +786,74 @@ namespace RISE
 				safe_release( pJob );
 				return 2;
 			}
+			// Doc 94 Q6: what to render -- the whole frame, a region, or frames of the animation.
+			const JsonValue& region = job.get( "region" );
+			const JsonValue& frames = job.get( "frames" );
+			std::string refuse;
+			unsigned int frameFirst = 0, frameLast = 0, frameStep = 1;
+			if( region.isArray() && region.size() == 4 && !rast->HonorsRegion() )
+				refuse = "the scene's rasterizer does not honour a render region; render the whole frame";
+			if( frames.isObject() ) {
+				double ts = 0, te = 1;
+				unsigned int count = 0;
+				bool df = false, inv = false;
+				pJob->GetAnimationOptions( ts, te, count, df, inv );   // what the window's Render Animation renders
+				const double first = frames.get( "start" ).asNumber( 0 ), last = frames.get( "end" ).asNumber( -1 );
+				frameStep = static_cast<unsigned int>( std::max( 1.0, frames.get( "step" ).asNumber( 1 ) ) );
+				frameFirst = static_cast<unsigned int>( std::max( 0.0, first ) );
+				frameLast = last < 0 ? ( count ? count - 1 : 0 ) : static_cast<unsigned int>( last );
+				if( count == 0 || frameFirst > frameLast || frameLast >= count )
+					refuse = "the scene's animation has " + std::to_string( count ) + " frames (0-" + std::to_string( count ? count - 1 : 0 ) +
+						"); frames " + std::to_string( frameFirst ) + "-" + ( last < 0 ? std::string( "end" ) : std::to_string( frameLast ) ) +
+						" is not inside it";
+				else {
+					status.framesTotal = ( frameLast - frameFirst ) / frameStep + 1;
+					// The budget covers every frame; Start could check it only when the range was given.
+					const double perFrame = job.get( "framePixelSamples" ).asNumber( 0 ), budget = job.get( "budget" ).asNumber( 0 );
+					if( status.framesTotal > kRenderJobMaxFrames )   // review P2: an open range is counted only here
+						refuse = "frames " + std::to_string( frameFirst ) + "-" + std::to_string( frameLast ) + " are " +
+							std::to_string( status.framesTotal ) + " frames; a job renders at most " + std::to_string( kRenderJobMaxFrames ) +
+							" (pass frames.end, or a larger step)";
+					else if( perFrame * status.framesTotal > budget )
+						refuse = std::to_string( status.framesTotal ) + " frames at " + std::to_string( static_cast<unsigned long long>( perFrame ) ) +
+							" pixel-samples each exceed the job's budget of " + std::to_string( static_cast<unsigned long long>( budget ) ) +
+							" (pixelSampleBudget); render fewer frames or lower samples";
+				}
+			}
+			if( !refuse.empty() ) {
+				status.Write( "failed", 0, refuse );
+				std::fprintf( stderr, "rise --render-job: %s\n", refuse.c_str() );
+				safe_release( sink );
+				safe_release( pJob );
+				return 2;
+			}
 			rast->AddRasterizerOutput( sink );
 			WorkerProgress_ progress( status );
 			pJob->SetProgress( &progress );
 			// Doc 94 Q4: a window's job renders the moment its playhead showed, as the window's own production
 			// render does: keyframes posed there (the animator), photon maps regenerated there, and simulated
-			// geometry and time-varying media installed there (the prepared path's nominal time).
-			bool ok = false;
+			// geometry and time-varying media installed there (the prepared path's nominal time).  Doc 94 Q6:
+			// a region renders at that moment too (the window's rasterizeRegion...:atSceneTime:); an animation's
+			// frames carry their own times and ignore it.
+			bool ok = true;
 			const JsonValue* sceneTime = job.find( "sceneTime" );
-			if( sceneTime && sceneTime->isNumber() && std::isfinite( sceneTime->asNumber() ) ) {
+			const bool atTime = sceneTime && sceneTime->isNumber() && std::isfinite( sceneTime->asNumber() );
+			if( status.framesTotal ) {
+				for( std::uint64_t f = frameFirst; ok && f <= frameLast; f += frameStep ) {
+					status.Write( "running", static_cast<double>( status.framesDone ) / status.framesTotal );
+					ok = pJob->RasterizeAnimationUsingOptions( static_cast<unsigned int>( f ) );
+					if( ok ) ++status.framesDone;
+				}
+				status.Write( "running", ok ? 1.0 : static_cast<double>( status.framesDone ) / status.framesTotal );
+			} else if( region.isArray() && region.size() == 4 ) {
+				if( atTime )
+					if( const IScene* scene = pJob->GetScene() ) {
+						scene->SetSceneTimeForPreview( sceneTime->asNumber() );
+						scene->SetSceneTime( sceneTime->asNumber() );
+					}
+				ok = pJob->RasterizeRegion( static_cast<unsigned int>( region.at( 0 ).asNumber() ), static_cast<unsigned int>( region.at( 1 ).asNumber() ),
+					static_cast<unsigned int>( region.at( 2 ).asNumber() ), static_cast<unsigned int>( region.at( 3 ).asNumber() ) );
+			} else if( atTime ) {
 				const double t = sceneTime->asNumber();
 				if( const IScene* scene = pJob->GetScene() ) {
 					scene->SetSceneTimeForPreview( t );
@@ -777,7 +864,9 @@ namespace RISE
 			else ok = pJob->Rasterize();
 			pJob->SetProgress( nullptr );
 			if( !ok ) {
-				status.Write( "failed", 0, "the render failed (see the job log)" );
+				status.Write( "failed", status.framesTotal ? static_cast<double>( status.framesDone ) / status.framesTotal : 0,
+					status.framesTotal ? "frame " + std::to_string( frameFirst + status.framesDone * frameStep ) +
+						" failed to render (see the job log)" : std::string( "the render failed (see the job log)" ) );
 				safe_release( sink );
 				safe_release( pJob );
 				return 2;
@@ -912,6 +1001,15 @@ namespace RISE
 					plan.push_back( p );
 				}
 				if( plan.empty() ) { r.error = "the worker finished but wrote no image"; return r; }
+				// Doc 94 Q6: an animation delivers many files; every target is checked before the
+				// first is copied, so a planted or existing one refuses the delivery, not half of it.
+				for( const Plan_& p : plan ) {
+					JailTarget t;
+					if( !jail->OpenForCreate( p.rel, DeliverableExtensions_(), t, error ) ) {
+						r.error = "delivery of " + p.rel + " refused: " + error;
+						return r;
+					}
+				}
 				for( const Plan_& p : plan ) {
 					// Source: a regular, singly linked file in the private job dir.
 					const int in = ::open( p.src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
@@ -1128,6 +1226,20 @@ namespace RISE
 			const unsigned int timeLimit = request.timeLimitSeconds ? request.timeLimitSeconds : kRenderJobDefaultSeconds;
 			if( timeLimit > kRenderJobMaxSeconds )
 				return Fail_( error, "timeLimitSeconds must be at most " + std::to_string( kRenderJobMaxSeconds ) );
+			// Doc 94 Q6: an animation's frames, or a region of one frame (as the window's two renders).
+			unsigned long long frameCount = 0;   // 0: one frame, or up to the animation's last (the worker counts)
+			if( request.animation ) {
+				if( request.region ) return Fail_( error, "give frames or region, not both (a region is of one frame, as in the window)" );
+				if( request.frameStart < 0 || request.frameStep < 1 || request.frameEnd < -1 ||
+				    ( request.frameEnd >= 0 && request.frameEnd < request.frameStart ) )
+					return Fail_( error, "frames: start >= 0, step >= 1, and end (if given) >= start" );
+				if( request.frameEnd >= 0 ) {
+					frameCount = static_cast<unsigned long long>( request.frameEnd - request.frameStart ) / request.frameStep + 1;
+					if( frameCount > kRenderJobMaxFrames )
+						return Fail_( error, "frames asks for " + std::to_string( frameCount ) + " frames; a job renders at most " +
+						                     std::to_string( kRenderJobMaxFrames ) );
+				}
+			}
 
 			// The delivery name: rendered/<stem><ext>, never an existing file.
 			if( outputRel.rfind( "rendered/", 0 ) != 0 ) outputRel = std::string( kOutputPathRenderedSubdir ) + "/" + outputRel;
@@ -1139,6 +1251,7 @@ namespace RISE
 				for( char c : sceneStem ) clean += ( std::isalnum( static_cast<unsigned char>( c ) ) || c == '-' || c == '_' ) ? c : '_';
 				if( clean.empty() ) clean = "scene";
 				stem = std::string( kOutputPathRenderedSubdir ) + "/" + clean + "-" + newId;
+				if( request.animation ) stem += "/frame";   // a folder per animation job: frame0000.png, ...
 			} else {
 				const std::string why = ProjectRootJail::ValidateRelativePath( outputRel );
 				if( !why.empty() ) return Fail_( error, "output: " + why );
@@ -1155,8 +1268,17 @@ namespace RISE
 				? ProjectRootJail::Open( request.projectRootPin, error )
 				: ProjectRootJail::Open( request.projectRoot, error );
 			if( !jail ) return Fail_( error, "the project root cannot be opened: " + error );
-			// Early refusal of an existing target (the O_EXCL copy decides at the end).
-			for( const std::string& rel : { stem + format->ext, stem + "_denoised" + format->ext } ) {
+			// Early refusal of an existing target (the O_EXCL copy decides at the end).  An animation's
+			// files carry the frame number (FileEncoderObserver: <stem>NNNN, <stem>_denoisedNNNN).
+			std::vector<std::string> targets;
+			const auto frameName = []( long long f ) { std::string t = std::to_string( f ); return std::string( t.size() < 4 ? 4 - t.size() : 0, '0' ) + t; };
+			if( !request.animation ) targets = { stem + format->ext, stem + "_denoised" + format->ext };
+			else if( frameCount )
+				for( long long f = request.frameStart; f <= request.frameEnd; f += request.frameStep ) {
+					targets.push_back( stem + frameName( f ) + format->ext );
+					targets.push_back( stem + "_denoised" + frameName( f ) + format->ext );
+				}
+			for( const std::string& rel : targets ) {
 				JailTarget t;
 				std::string why;
 				if( !jail->OpenForCreate( rel, DeliverableExtensions_(), t, why ) && why.find( "does not exist" ) == std::string::npos &&
@@ -1215,6 +1337,16 @@ namespace RISE
 			rw.height  = request.height;
 			rw.samples = request.samples;
 			rw.budget  = request.budget;
+			rw.multiple = request.animation;
+			rw.frames   = frameCount;
+			if( request.region ) {
+				rw.regionX = request.regionX;
+				rw.regionY = request.regionY;
+				rw.regionW = request.regionW;
+				rw.regionH = request.regionH;
+				// Zero would read as "no region".
+				if( !request.regionW || !request.regionH ) { cleanup(); return Fail_( error, "region: w and h must be at least 1" ); }
+			}
 			std::string snapshot;
 			RenderJobRewriteReport report;
 			if( !RewriteRenderJobSnapshot( request.sceneText, rw, snapshot, report, error ) ) { cleanup(); return false; }
@@ -1232,11 +1364,29 @@ namespace RISE
 			jj.set( "scene", JsonValue::MakeString( ( dir / kSceneFile ).string() ) );
 			jj.set( "sceneFile", JsonValue::MakeString( request.sceneFile ) );
 			jj.set( "sceneDirectory", JsonValue::MakeString( request.sceneDirectory ) );
-			if( request.hasSceneTime && std::isfinite( request.sceneTime ) )   // doc 94 Q4: the window's playhead
+			if( !request.animation && request.hasSceneTime && std::isfinite( request.sceneTime ) )   // doc 94 Q4 (not Q6 frames)
 				jj.set( "sceneTime", JsonValue::MakeNumber( request.sceneTime ) );
 			jj.set( "ownerPid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
 			jj.set( "ownerStamp", JsonValue::MakeString( std::to_string(
 				Simulation::ProcessStartStamp( Simulation::CurrentProcessId() ) ) ) );
+			if( request.animation ) {
+				JsonValue fr = JsonValue::MakeObject();
+				fr.set( "start", JsonValue::MakeNumber( request.frameStart ) );
+				fr.set( "end", JsonValue::MakeNumber( request.frameEnd ) );
+				fr.set( "step", JsonValue::MakeNumber( request.frameStep ) );
+				jj.set( "frames", fr );
+				// The worker checks the whole range against the budget once it knows the frame count.
+				jj.set( "framePixelSamples", JsonValue::MakeNumber( static_cast<double>( report.framePixelSamples ) ) );
+				jj.set( "budget", JsonValue::MakeNumber( static_cast<double>( request.budget ? request.budget : kRenderJobDefaultPixelSamples ) ) );
+			}
+			if( request.region ) {   // RasterizeRegion's inclusive rectangle
+				JsonValue rg = JsonValue::MakeArray();
+				rg.push_back( JsonValue::MakeNumber( request.regionX ) );
+				rg.push_back( JsonValue::MakeNumber( request.regionY ) );
+				rg.push_back( JsonValue::MakeNumber( request.regionX + request.regionW - 1 ) );
+				rg.push_back( JsonValue::MakeNumber( request.regionY + request.regionH - 1 ) );
+				jj.set( "region", rg );
+			}
 			if( !WriteFileAtomic_( dir / kJobJson, JsonSerialize( jj ), error ) ) { cleanup(); return false; }
 
 			e->info.id = newId;
@@ -1254,9 +1404,20 @@ namespace RISE
 			e->info.clamped = report.clamped;
 			e->info.snapshotUuid = request.snapshotUuid;
 			e->info.snapshotRevision = request.snapshotRevision;
-			e->info.hasSceneTime = request.hasSceneTime && std::isfinite( request.sceneTime );
+			// Doc 94 Q6: an animation's frames carry their own times; it renders at no one scene time.
+			e->info.hasSceneTime = !request.animation && request.hasSceneTime && std::isfinite( request.sceneTime );
 			e->info.sceneTime = e->info.hasSceneTime ? request.sceneTime : 0;
-			e->info.plannedOutput = stem + format->ext;
+			e->info.plannedOutput = request.animation ? stem + "####" + format->ext : stem + format->ext;
+			e->info.animation = request.animation;
+			e->info.frameStart = request.frameStart;
+			e->info.frameEnd = request.frameEnd;
+			e->info.frameStep = request.frameStep;
+			e->info.framesTotal = static_cast<unsigned int>( frameCount );
+			e->info.region = request.region;
+			e->info.regionX = request.regionX;
+			e->info.regionY = request.regionY;
+			e->info.regionW = request.regionW;
+			e->info.regionH = request.regionH;
 			e->sceneKey = request.sceneFile.empty() ? request.projectRoot : request.sceneFile;
 			e->rootPin = jail->Pin();
 			e->outputStem = stem;
@@ -1318,8 +1479,12 @@ namespace RISE
 			if( !ReadSmallFile_( e.dir / kStatusJson, kJsonBudget, text ) || !JsonParse( text, s, perr ) || !s.isObject() ) return;
 			if( std::strtoull( s.get( "pid" ).asString().c_str(), nullptr, 10 ) != e.info.pid ) return;
 			const double p = s.get( "progress" ).asNumber( e.info.progress );
-			if( p != e.info.progress ) {
+			const unsigned int done = static_cast<unsigned int>( s.get( "framesDone" ).asNumber( e.info.framesDone ) );
+			const unsigned int total = static_cast<unsigned int>( s.get( "framesTotal" ).asNumber( e.info.framesTotal ) );
+			if( p != e.info.progress || done != e.info.framesDone || total != e.info.framesTotal ) {
 				e.info.progress = p;
+				e.info.framesDone = done;
+				e.info.framesTotal = total;
 				Changed_();
 			}
 		}
@@ -1337,6 +1502,7 @@ namespace RISE
 		void RenderJobManager::Finish_( Entry& e, bool haveExit, int exitCode )
 		{
 			SweepGroup_( e.info.pid );   // any helper the worker left behind
+			ReadStatus_( e );            // its last word (doc 94 Q6: frames done)
 			e.info.elapsedSeconds = std::chrono::duration<double>( Clock::now() - e.startedAt ).count();
 			e.info.etaSeconds = -1;
 			if( e.stop != Entry::Stop::None ) {

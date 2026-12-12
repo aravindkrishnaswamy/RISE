@@ -137,6 +137,8 @@ Posture per class (doc 92 section 3.2, as built):
 | `sim_bake` (S7; from the saved scene, only into the root's `caches/`) | shown | hidden | shown |
 | `sim_cancel` (only bakes this session started) | shown | hidden | shown |
 | `sim_live_start` / `sim_live_stop` / `sim_seek` (doc 93 P5; never the user's playback) | shown (answer `supported:false`) | hidden | shown |
+| `sim_live_start{reset, record}` (doc 94 Q6: the panel's Reset and Record) | not listed (-32602) | hidden | shown |
+| `render_job_start{frames, region}`, `sim_bake{resume}` (doc 94 Q6) | yes | hidden | yes |
 | `read_viewport` | `no_controller` | yes | yes |
 | `build_element`, `light_scene`, `populate_scene`, `environment_scene`, `frame_scene` (doc 93 P2) | yes at Commit and at Read (refused there) | hidden | yes |
 | `file_build_plan`, `finish_element`, `reopen_element`, `place_element` (doc 93 P4) | yes at Commit and at Read | hidden | yes |
@@ -591,6 +593,14 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   and nothing is ever overwritten. `pixelSampleBudget` caps width x height x effective samples
   (default 2^30, max 2^34); `timeLimitSeconds` defaults to 7200 (2 h), max 86400. One job runs per
   scene, at most 4 are queued or running, and a job's directory is capped at 8 GiB.
+- **Animation and region jobs (doc 94 Q6).** `frames:{start?, end?, step?}` renders frames of the scene's
+  active animation, as the window's Render Animation: one file per frame, `<name>NNNN.<ext>` (by default
+  in a folder per job, `rendered/<scene>-<jobId>/frameNNNN.png`), each at its own scene time; `job.frames`
+  reports `done` of `total`. The budget and the time limit cover the whole range. No movie file: the
+  window's movie writer is not available out of process, so assemble the frames yourself.
+  `region:{x, y, w, h}` renders film pixels of one frame, as Render Region, the rest left empty; refused
+  for a rasterizer that ignores regions (MLT). Not both in one job. A delivery of many frames checks every
+  target before it copies any.
 - `render_job_status{jobId?}` (omit `jobId` to list), `render_job_wait{jobId, timeoutMs?}`
   (bounded by the session's wait cap: 25 s headless, 5 s GUI) and `render_job_cancel{jobId}`.
   States: queued, running, cancelling, finished, failed, cancelled. A finished job reports its
@@ -611,6 +621,10 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   outside `caches/`.
 - Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
   checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
+- **Resume (doc 94 Q6).** `sim_bake{simulation, resume:true}` is the panel's Resume: it only continues a
+  partial cache of the current key (never rebakes), under the same rules as a harness bake (saved file,
+  `<root>/caches/` only, the limits), and is refused for a simulation that bakes only in a coupled run.
+  The worker checks the cache again before it appends and fails, writing nothing, if it is not that.
 - Live simulation (Full only): one harness live run at a time, interactive simulations only, and only ones
   that set up in about 2 s and stay under 1 GiB (it stops when its frames reach that; what it has can
   still be played). An edit of the simulation, yours or the harness's, stops a
@@ -618,6 +632,11 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   cannot start, stop or seek while you play or scrub the timeline or have a live run of your own. With
   nothing playing, `sim_seek` moves the playhead you see. Starts, stops and seeks are in the Harness
   activity list (a run of seeks is one line) and are not undo steps: there is nothing to undo.
+  `sim_live_start{reset:true}` restarts the harness's own run from its first frame (the panel's Reset);
+  `record:true` also writes its frames to the simulation's cache (the panel's Record), only inside
+  `<root>/caches/` and replacing what is there, within the same 1 GiB limit (it stops there, the cache
+  partial). Neither reaches a run you started or took over, and both keep the timeline's playhead lease:
+  when the run ends the playhead goes back where you had it.
 - Timeline (Full only, doc 94 Q4): a harness can play, pause and seek any animation with `timeline`. Your
   transport shows its playback; pressing play or pause, or dragging the playhead, makes it yours, and the
   harness can then no longer stop or move it. When its session ends, its playback stops and the playhead goes
