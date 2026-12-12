@@ -8,11 +8,13 @@
 #include "../SimulationPortAdapters.h"
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <set>
+#include <tuple>
 
 namespace RISE { namespace Simulation {
 namespace {
@@ -41,6 +43,53 @@ struct Reader {
  double Real(){const auto w=Word();double x=0;std::memcpy(&x,&w,8);if(!std::isfinite(x))valid=false;return x;}
  bool Done()const{return valid && offset==bytes.size();}
 };
+// Interpret each positive rate as its shortest round-trip decimal. Parse
+// once at Configure so 3 * 20.1 and 60.3 agree, yet adjacent rates remain
+// distinct. Scientific to_chars is independent of the process locale.
+struct DecimalRate {
+	std::uint64_t digits = 0;
+	int exponent = 0;
+
+	bool Set(double rate) {
+		char buffer[32];
+		const auto text = std::to_chars(buffer, buffer + sizeof(buffer), rate, std::chars_format::scientific);
+		if (text.ec != std::errc()) return false;
+		const char* p = buffer;
+		digits = 0;
+		int places = 0;
+		for (; p != text.ptr && *p != 'e'; ++p) {
+			if (*p == '.') continue;
+			digits = 10 * digits + static_cast<unsigned>(*p - '0');
+			++places;
+		}
+		if (p == text.ptr || !digits) return false;
+		++p;
+		if (p != text.ptr && *p == '+') ++p;
+		const auto power = std::from_chars(p, text.ptr, exponent);
+		if (power.ec != std::errc() || power.ptr != text.ptr) return false;
+		exponent -= places - 1;
+		return true;
+	}
+
+	// At most 17 digits times a positive index <= 2^32 (including
+	// one-past the last admitted birth). Split at 10^9 so each partial
+	// product fits uint64_t, then normalize to 27 digits for ordering.
+	auto Times(std::uint64_t index) const {
+		constexpr std::uint64_t base = 1000000000;
+		std::uint64_t low = (digits % base) * index;
+		std::uint64_t high = (digits / base) * index + low / base;
+		low %= base;
+		int scale = exponent;
+		while (high < 100000000000000000ULL) {
+			low *= 10;
+			high = high * 10 + low / base;
+			low %= base;
+			--scale;
+		}
+		return std::make_tuple(scale, high, low);
+	}
+};
+
 struct Config {
  V effective;std::string key,emitterName,targetSpecies;
  MeshFrame emitterMesh;std::vector<double> emitterArea;
@@ -48,19 +97,21 @@ struct Config {
  Vec3 position{},velocity{};
  std::uint64_t frames=121,count=1,substeps=8,maximumCount=1;
  double emissionRate=0,frameRate=30;
+ DecimalRate outputHz, emissionHz;
  double BirthTime(std::uint64_t sequence)const {
   if(sequence<count)return 0;
-  const double event=static_cast<double>(sequence-count+1);
-  const double nominal=event/emissionRate;
+  const auto event=sequence-count+1;
+  const double nominal=static_cast<double>(event)/emissionRate;
   const double frame=std::round(nominal/interval);
-  // Match coincident events in rate space. The host stamps output i
-  // with i*(1/fps), potentially one ULP away from division by fps.
-  // A decimal frequency can round off during multiplication (for
-  // example 45*11.2). Also recognize the exact binary64 rate obtained
-  // from the frame and event indices, without a tolerance window.
-  if(frame>0 && frame<static_cast<double>(frames) &&
-     (event*frameRate==frame*emissionRate || (event*frameRate)/frame==emissionRate))
-   return frame*interval;
+  if(!(frame>0 && frame<static_cast<double>(frames)))return nominal;
+  // The host stamps output i with i*(1/fps). Classify n/rate against
+  // i/fps by exact cross products, even when binary timestamps alias.
+  const auto birth=outputHz.Times(event);
+  const auto output=emissionHz.Times(static_cast<std::uint64_t>(frame));
+  const double boundary=frame*interval;
+  if(birth==output)return boundary;
+  if(birth<output && nominal>=boundary)return std::nextafter(boundary,0.);
+  if(birth>output && nominal<=boundary)return std::nextafter(boundary,std::numeric_limits<double>::infinity());
   return nominal;
  }
  bool ValidPopulation(std::uint64_t size,double time)const {
@@ -215,6 +266,8 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  c.frames=count("frames");c.count=count("parcel_count");c.substeps=count("substeps");c.workers=static_cast<unsigned>(count("workers"));c.producerTag=static_cast<std::uint8_t>(count("producer_tag"));
  c.frameRate=real("frame_rate");c.interval=1/c.frameRate;c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
  c.emissionRate=real("emission_rate");
+ if(c.emissionRate>0 && (!c.outputHz.Set(c.frameRate) || !c.emissionHz.Set(c.emissionRate)))
+  return Fail(error,"cannot represent parcel rates as round-trip decimals");
  // Burnt-out entries retain their stable IDs, so budget the entire run.
  const double births=std::ceil(c.OutputTime(c.frames-1)*c.emissionRate);
  if(!(births>=0 && births<=std::numeric_limits<std::uint32_t>::max()-c.count))
