@@ -3101,7 +3101,7 @@ namespace RISE
 						actions.push_back( JsonValue::MakeString( a ) );
 					action.set( "enum", actions );
 					props.set( "action", action );
-					props.set( "pane", NumberProp( "Pane, 0-3 (default: the primary pane). Not for named_*." ) );
+					props.set( "pane", NumberProp( "Pane, 0-3 (default: primary; named_capture/update: 0). Not for named_delete/promote." ) );
 					JsonValue cam = JsonValue::MakeObject();
 					cam.set( "location", StringProp( "\"x y z\"" ) );
 					cam.set( "lookat",   StringProp( "\"x y z\"" ) );

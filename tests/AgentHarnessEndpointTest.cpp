@@ -5608,6 +5608,15 @@ static void TestQ5View( const std::string& scenePath )
 		       "Q5 named_capture saves the view; app_state's namedViews lists it: " + msg( c ) );
 		const JsonValue again = call( sid, "view", "{\"action\":\"named_capture\",\"name\":\"q5_wide\"}" );
 		Check( !ok( again ) && again.get( "reason" ).asString() == "name_taken" && C.NamedViewCount() == 1, "Q5 a taken name is refused" );
+		// Q8: the viewport block names the views THIS session captured; capture takes a pane (default 0).
+		Check( JsonSerialize( c.get( "viewport" ).get( "namedViewsMine" ) ).find( "q5_wide" ) != std::string::npos,
+		       "Q8 namedViewsMine lists the view this session captured: " + msg( c.get( "viewport" ) ) );
+		const JsonValue badPane = call( sid, "view", "{\"action\":\"named_capture\",\"pane\":3,\"name\":\"q8_p3\"}" );
+		Check( !ok( badPane ) && badPane.get( "reason" ).asString() == "no_such_pane" && C.NamedViewCount() == 1,
+		       "Q8 named_capture{pane} past the layout is no_such_pane, nothing captured: " + msg( badPane ) );
+		const JsonValue p0 = call( sid, "view", "{\"action\":\"named_capture\",\"pane\":0,\"name\":\"q8_p0\"}" );
+		Check( ok( p0 ) && C.NamedViewCount() == 2 && p0.get( "pane" ).asNumber() == 0, "Q8 named_capture{pane:0} captures pane 0: " + msg( p0 ) );
+		Check( ok( call( sid, "view", "{\"action\":\"named_delete\",\"name\":\"q8_p0\"}" ) ) && C.NamedViewCount() == 1, "Q8 (cleanup) the extra view is deleted" );
 		call( sid, "view", "{\"action\":\"scene_camera\"}" );
 		const JsonValue r = call( sid, "view", "{\"action\":\"named_restore\",\"name\":\"q5_wide\"}" );
 		CameraSnapshot s;

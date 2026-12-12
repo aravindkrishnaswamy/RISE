@@ -1742,7 +1742,7 @@ namespace RISE
 		};
 
 		//! Capture current view as a new named view (false if no camera or `name` > 255 bytes).
-		bool CaptureNamedView( const String& name );
+		bool CaptureNamedView( const String& name, unsigned int pane = 0 );
 
 		unsigned int NamedViewCount() const;
 		//! Copy view `idx`'s name into `out` (NUL-terminated).  False on a bad
@@ -1754,7 +1754,7 @@ namespace RISE
 
 		//! Re-capture the CURRENT view into slot `idx` (SketchUp "Update
 		//! Scene").  False on a bad index or no capturable camera.
-		bool UpdateNamedView( unsigned int idx );
+		bool UpdateNamedView( unsigned int idx, unsigned int pane = 0 );
 
 		//! Remove view `idx`.  False on a bad index.
 		bool DeleteNamedView( unsigned int idx );
@@ -2124,6 +2124,7 @@ namespace RISE
 			PaneSetSnapshot panes;
 			std::string paneModes[kViewportPaneCount];	//!< registry names of panes[i].mode
 			std::vector<std::string> namedViews;
+			std::vector<std::string> namedViewOwners;	//!< parallel to namedViews: the harness session label that captured it ("" = the user)
 			bool        playing = false, playingLive = false, playingLoop = false;
 			double      time = 0, playbackFps = 0;
 			std::string harnessOwner, harnessSimulation;	//!< the harness whose run is attached ("" = none)
@@ -2440,7 +2441,7 @@ namespace RISE
 		void KickRender();
 
 		//! Capture current view (free-fly pose if active, else active scene camera under park).
-		bool CaptureCurrentView( CameraSnapshot& out );
+		bool CaptureCurrentView( CameraSnapshot& out, unsigned int pane = 0 );
 
 		//! Long-lived single-slot agent/production render worker (started in ctor, joined in Stop()).
 		//! Parks interactive thread under mMutex, runs closure with RAII active-flag guard, captures

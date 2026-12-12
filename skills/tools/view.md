@@ -21,8 +21,8 @@ Each action takes only the arguments listed for it (any other is `-32602`). `pan
 | `home` / `set_home` | `pane` | Go to the home view / make the pane's view the home view. |
 | `axis` | `pane`, `axis` (required: `+x`, `-x`, `+y`, `-y`, `+z`, `-z`) | Look down a world axis at the same distance, as the navigation ball's nubs. |
 | `mode` | `pane`, `mode`, `xray` | Render mode (`preview`, `normals`, `depth`, `facets`, `wireframe`) of the pane, and x-ray (every pane). |
-| `named_capture` | `name` (required) | Save pane 0's current view as a named view, as the panel's capture. A name already taken is refused. |
-| `named_update` / `named_delete` | `name` (required) | Re-capture / remove a named view YOUR session captured. The user's own views, and one the user updated since, are refused (`user_view`): they are not saved anywhere and have no undo. Another session's capture is `not_yours`. |
+| `named_capture` | `pane` (default 0), `name` (required) | Save the pane's current view as a named view, as the panel's capture. A name already taken is refused. `app_state` `viewport.namedViewsMine` lists the ones your session captured. |
+| `named_update` / `named_delete` | `name` (required); `named_update` also `pane` (default 0) | Re-capture (from the pane) / remove a named view YOUR session captured. The user's own views, and one the user updated since, are refused (`user_view`): they are not saved anywhere and have no undo. Another session's capture is `not_yours`. |
 | `named_promote` | `name` (required), `cameraName` | Make a named view a scene camera (the active one). A DOCUMENT edit: one undo step labelled with your name, answering `camera` (its name, deduplicated) and `headVersion`. |
 
 `ok:false` changes nothing, with `reason`, `message` and `retriable`:

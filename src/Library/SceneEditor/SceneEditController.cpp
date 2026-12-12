@@ -14898,7 +14898,7 @@ bool SceneEditController::HasHomeView() const
 // -- that capture happens OUTSIDE mNamedViewsMutex (CaptureCurrentView takes
 // mMutex itself), so no two locks are ever held at once here.
 
-bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
+bool SceneEditController::CaptureCurrentView( CameraSnapshot& out, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -14906,12 +14906,12 @@ bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
 	// locks internally).  Otherwise capture the active scene camera under the
 	// cancel-and-park (its fields tear under a concurrent orbit-drag write —
 	// same reason SetHomeView / CloneActiveCamera park).
-	// user-review (round 2): the named-view CAPTURE surface is global and
-	// predates N-up -- keep it on PANE 0 (the legacy viewport alias), matching
-	// the §7.4 "unindexed = pane 0" contract, rather than silently retargeting
-	// the primary pane.
-	if( IsFreeFlyActive( 0 ) )
-		return GetViewportPose( out, 0 );
+	// user-review (round 2): the named-view CAPTURE surface predates N-up and
+	// defaults to PANE 0 (the legacy viewport alias), matching the §7.4
+	// "unindexed = pane 0" contract, rather than silently retargeting the
+	// primary pane.  doc 94 Q8: a harness may name another pane.
+	if( IsFreeFlyActive( pane ) )
+		return GetViewportPose( out, pane );
 
 	std::unique_lock<std::mutex> lk( mMutex );
 	const IScene* scene = mJob.GetScene();
@@ -14926,7 +14926,7 @@ bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
 	return CameraIntrospection::CaptureCameraSnapshot( *cam, out );
 }
 
-bool SceneEditController::CaptureNamedView( const String& name )
+bool SceneEditController::CaptureNamedView( const String& name, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -14936,7 +14936,7 @@ bool SceneEditController::CaptureNamedView( const String& name )
 	// would target the wrong view.
 	if( name.size() > 256 ) return false;   // RString size() includes the NUL
 	CameraSnapshot snap;
-	if( !CaptureCurrentView( snap ) ) return false;
+	if( !CaptureCurrentView( snap, pane ) ) return false;
 	NamedView v;
 	v.name = name;
 	v.pose = snap;
@@ -15059,7 +15059,7 @@ void SceneEditController::InvalidateAllSceneCameraNamedPanesLocked_()
 	}
 }
 
-bool SceneEditController::UpdateNamedView( unsigned int idx )
+bool SceneEditController::UpdateNamedView( unsigned int idx, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -15076,7 +15076,7 @@ bool SceneEditController::UpdateNamedView( unsigned int idx )
 		targetName = mNamedViews[ idx ].name;
 	}
 	CameraSnapshot snap;
-	if( !CaptureCurrentView( snap ) ) return false;
+	if( !CaptureCurrentView( snap, pane ) ) return false;
 	String updatedName;
 	{
 		std::lock_guard<std::mutex> lk( mNamedViewsMutex );
@@ -24117,7 +24117,7 @@ void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const u
 	}
 	{
 		std::lock_guard<std::mutex> viewsLk( mNamedViewsMutex );
-		for( const NamedView& v : mNamedViews ) out.namedViews.push_back( std::string( v.name.c_str() ) );
+		for( const NamedView& v : mNamedViews ) { out.namedViews.push_back( std::string( v.name.c_str() ) ); out.namedViewOwners.push_back( v.harnessOwner ); }
 	}
 	{
 		const Implementation::PlaybackStatus status = mPlayback->GetStatus();
@@ -24643,10 +24643,10 @@ SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInne
 		if( mTxnOpen.load( std::memory_order_acquire ) )
 			return refuse( true, "transaction_open", "an editing transaction is open in the window; retry shortly" );
 		visible = PaneCountForLayout( mViewportLayout );
-		pane = q.pane < 0 ? mPrimaryPane : static_cast<unsigned int>( q.pane );
+		pane = q.pane >= 0 ? static_cast<unsigned int>( q.pane ) : ( a == "named_capture" || a == "named_update" ? 0u : mPrimaryPane );
 	}
 	r.pane = pane;
-	const bool paned = a != "named_capture" && a != "named_update" && a != "named_delete" && a != "named_promote" && a != "select";
+	const bool paned = a != "named_delete" && a != "named_promote" && a != "select";
 	if( paned && pane >= visible )
 		return refuse( false, "no_such_pane", "the layout shows " + std::to_string( visible ) + " pane" + ( visible == 1 ? "" : "s" ) +
 			" (0" + ( visible > 1 ? ".." + std::to_string( visible - 1 ) : std::string() ) + "); app_state's viewport.panes lists them" );
@@ -24808,13 +24808,12 @@ SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInne
 		unsigned int idx = 0; std::string owner;
 		if( findView( q.name, idx, owner ) > 0 )
 			return refuse( false, "name_taken", "a named view is already called '" + q.name + "' (named_update replaces one a harness captured)" );
-		if( !CaptureNamedView( String( q.name.c_str() ) ) ) return refused( "the capture" );
+		if( !CaptureNamedView( String( q.name.c_str() ), pane ) ) return refused( "the capture" );
 		{
 			// This thread (the window's) is the list's one writer, so the view just added is the last.
 			std::lock_guard<std::mutex> lk( mNamedViewsMutex );
 			if( !mNamedViews.empty() ) mNamedViews.back().harnessOwner = who.who.c_str();
 		}
-		r.pane = 0;
 		r.summary = "named_capture " + q.name;
 	}
 	else if( a == "named_update" || a == "named_delete" || a == "named_promote" ) {
@@ -24831,9 +24830,9 @@ SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInne
 		if( a != "named_promote" && owner != std::string( who.who.c_str() ) )
 			return refuse( false, "not_yours", "'" + q.name + "' was captured by another harness session; you may restore or "
 				"promote it, but update or delete only the views you captured" );
-		r.pane = 0;
+		if( a != "named_update" ) r.pane = 0;
 		if( a == "named_update" ) {
-			if( !UpdateNamedView( idx ) ) return refused( "the update" );
+			if( !UpdateNamedView( idx, pane ) ) return refused( "the update" );
 			{
 				// UpdateNamedView marks the view the user's (it is the panel's action); this update is the harness's.
 				std::lock_guard<std::mutex> lk( mNamedViewsMutex );

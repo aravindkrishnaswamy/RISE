@@ -263,7 +263,7 @@ namespace RISE
 			}
 
 			//! app_state's viewport block (doc 94 Q1); every view answer carries it too (Q5).
-			JsonValue ViewportJson( const SEC::HarnessAppStateRead& st )
+			JsonValue ViewportJson( const SEC::HarnessAppStateRead& st, const std::string& requester )
 			{
 				JsonValue v = JsonValue::MakeObject();
 				if( st.sceneRead ) {
@@ -293,6 +293,11 @@ namespace RISE
 				JsonValue views = JsonValue::MakeArray();
 				for( std::size_t i = 0; i < st.namedViews.size() && i < 64; ++i ) views.push_back( Str( Clean( st.namedViews[i], 128 ) ) );
 				v.set( "namedViews", views );
+				// The ones THIS session captured: what it may update or delete (the user's are restore and promote only).
+				JsonValue mine = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < st.namedViews.size() && i < 64 && i < st.namedViewOwners.size(); ++i )
+					if( !requester.empty() && st.namedViewOwners[i] == requester ) mine.push_back( Str( Clean( st.namedViews[i], 128 ) ) );
+				if( mine.size() > 0 ) v.set( "namedViewsMine", mine );
 				return v;
 			}
 
@@ -409,7 +414,7 @@ namespace RISE
 					result.set( "timeline", t );
 				}
 
-				result.set( "viewport", ViewportJson( st ) );
+				result.set( "viewport", ViewportJson( st, s.SessionLabel() ) );
 
 				// render: the scene's owner from the library; the window's own render as it shows it.
 				{
@@ -582,8 +587,8 @@ namespace RISE
 				{ "set_home",      "pane" },
 				{ "axis",          "pane axis" },
 				{ "mode",          "pane mode xray" },
-				{ "named_capture", "name" },
-				{ "named_update",  "name" },
+				{ "named_capture", "pane name" },
+				{ "named_update",  "pane name" },
 				{ "named_delete",  "name" },
 				{ "named_promote", "name cameraName" },
 			};
@@ -637,7 +642,7 @@ namespace RISE
 				if( paned ) result.set( "viewportCamera", AgentRpcPaneCameraJson( s, r.pane ) );
 				SEC::HarnessAppStateRead st;
 				controller->ReadHarnessAppState( st, kSceneWaitMs );
-				result.set( "viewport", ViewportJson( st ) );
+				result.set( "viewport", ViewportJson( st, s.SessionLabel() ) );
 				if( !r.camera.empty() && st.sceneRead ) result.set( "undo", StepJson( st.undoDepth > 0, st.undoLabel ) );
 				if( !st.sceneRead ) {
 					JsonValue u = JsonValue::MakeArray();
@@ -802,7 +807,7 @@ namespace RISE
 					s.SimulationController()->ReadHarnessAppState( st, kSceneWaitMs );
 					const unsigned int primary = st.sceneRead ? st.panes.primary : 0;
 					result.set( "viewportCamera", AgentRpcPaneCameraJson( s, primary ) );
-					result.set( "viewport", ViewportJson( st ) );
+					result.set( "viewport", ViewportJson( st, s.SessionLabel() ) );
 				}
 				return true;
 			}
