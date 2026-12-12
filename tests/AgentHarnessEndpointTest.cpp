@@ -1032,9 +1032,12 @@ static void TestProxy( const std::string& scenePathA, const std::string& scenePa
 		JsonValue rv, hv; std::string re;
 		const char* const list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
 		const bool refOk = JsonParse( ref.HandleLine( list ), rv, re ) && JsonParse( headless.HandleLine( list ), hv, re );
+		// Doc 94 Q3: GuiFull now lists more tools than Headless (undo, redo), so the two are told apart by
+		// size and by a GuiFull-only name rather than by which is smaller.
 		Check( refOk && out.size() == 1 && JsonParse( out[0], v, e ) &&
 		       v.get( "result" ).get( "tools" ).size() == rv.get( "result" ).get( "tools" ).size() &&
-		       v.get( "result" ).get( "tools" ).size() < hv.get( "result" ).get( "tools" ).size(),
+		       v.get( "result" ).get( "tools" ).size() != hv.get( "result" ).get( "tools" ).size() &&
+		       out[0].find( "\"name\":\"undo\"" ) != std::string::npos,
 		       "waiting: tools/list comes from the null-session GuiFull adapter (the S3 external set)" );
 	}
 	out = proxy.HandleLine( Call( 3, "read_document" ) );
