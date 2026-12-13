@@ -160,3 +160,5 @@ ConnectionLegalityTest	pool	1
 CharBedColumnTest	pool	1
 FireWetCompanionTest	pool	1
 FireCharBedCouplingTest	exclusive	35	Char-bed + wet-companion coupled fire solves (isothermal 300K/373.15K zero-drift and rain dousing)
+Phase2SteamTransportGateTest	pool	25
+Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dousing, scaled ember/bed integrator parity, and heptane/propane spray flare-up

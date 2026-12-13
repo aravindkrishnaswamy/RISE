@@ -109,7 +109,7 @@ $ExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
 $DualModeExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
         'AgentSkillsTest', 'ClothSuiteTest', 'FireSolverTest', 'LightExitanceTest', 'LiquidCoreSuiteTest', 'LiquidPhysicsAndRigidSuiteTest',
-        'SPFPdfConsistencyTest', 'SignalIntegratorConsistencyTest', 'TimeIndexedMotionBlurTest'
+        'Phase2CampfireShowcaseGateTest', 'SPFPdfConsistencyTest', 'SignalIntegratorConsistencyTest', 'TimeIndexedMotionBlurTest'
     ),
     [System.StringComparer]::Ordinal
 )

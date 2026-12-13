@@ -285,6 +285,8 @@ set(RISE_STRICT_FP_TESTS
     CharBedColumnTest
     FireWetCompanionTest
     FireCharBedCouplingTest
+    Phase2SteamTransportGateTest
+    Phase2CampfireShowcaseGateTest
     SubstanceRecordTest
     ParcelKernelTest
     ParcelDepositionTest
