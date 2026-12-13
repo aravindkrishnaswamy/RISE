@@ -182,6 +182,8 @@ struct Config {
 	unsigned workers = 1;
 	std::uint8_t producerTag = 0;
 	bool fireCoupled = false;
+	bool hasBedPlane = false;
+	double bedPlaneZ = 0;
 	double interval = 1.0 / 30, radius = 1e-4, multiplicity = 1, temperature = 300, liquidFraction = 1,
 	       headFloor = 200, carrierCp = 1006;
 	std::size_t Cells() const
@@ -329,6 +331,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 			v = V::Float(std::min(300.0, c.substance.hasVaporPhase ? c.substance.boilingTemperature : 300.0));
 		else if (p.name == "ambient_diffusivity")
 			v = V::Float(c.substance.vaporDiffusivity);
+		else if (p.name == "bed_plane_z")
+			v = V::String("");
 		else if (!SchemaDefaultValue(p, v))
 			return Fail(error, "missing parcel parameter: " + p.name);
 		V canonical;
@@ -351,6 +355,16 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		} else if (p.type == SchemaType::Bool) {
 			if (v.GetType() != V::Boolean) return Fail(error, "invalid parcel bool: " + p.name);
 			canonical = v;
+		} else if (p.type == SchemaType::Text) {
+			if (v.GetType() == V::Text) {
+				canonical = v;
+			} else {
+				double x = 0;
+				if (!Number(v, x)) return Fail(error, "invalid parcel text/number: " + p.name);
+				char buf[40];
+				std::snprintf(buf, sizeof(buf), "%.17g", x);
+				canonical = V::String(buf);
+			}
 		} else {
 			if (v.GetType() != V::Text ||
 			    std::find(p.values.begin(), p.values.end(), v.GetText()) == p.values.end())
@@ -360,7 +374,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		all.emplace_back(p.name, canonical);
 		if (p.keyed && !(p.name == "emission_rate" && canonical.GetFloat() == 0) &&
 		    !(p.name == "target_species" && canonical.GetText() == "native") &&
-		    !(p.name == "fire_coupled" && !canonical.GetBoolean()))
+		    !(p.name == "fire_coupled" && !canonical.GetBoolean()) &&
+		    !(p.name == "bed_plane_z" && canonical.GetText().empty()))
 			effective.emplace_back(p.name, canonical);
 	}
 	if (const auto* emitter = authored.Find("emitter_input")) {
@@ -421,6 +436,14 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	c.ambient.radiationG = real("radiation_G");
 	c.ambient.pressure = real("pressure");
 	c.fireCoupled = values.Find("fire_coupled")->GetBoolean();
+	if (const auto* bedZ = values.Find("bed_plane_z"); bedZ && bedZ->GetType() == V::Text && !bedZ->GetText().empty()) {
+		char* end = nullptr;
+		const double zVal = std::strtod(bedZ->GetText().c_str(), &end);
+		if (!end || *end != '\0' || !std::isfinite(zVal) || std::fabs(zVal) > 1e12)
+			return Fail(error, "invalid bed_plane_z value");
+		c.hasBedPlane = true;
+		c.bedPlaneZ = zVal;
+	}
 	c.headFloor = real("head_floor");
 	if (c.fireCoupled && !authored.Find("head_floor")) {
 		c.headFloor = 300.0;
@@ -453,15 +476,20 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	c.effective = V::MapValue(effective);
 	return MakeCacheKey(ParcelSolverId, "1", c.effective, {}, c.key, error);
 }
+struct BedLedgerCell {
+	double mass = 0, enthalpy = 0;
+	Vec3 momentum{};
+};
 struct State {
 	GridDomain domain;
 	ParcelState parcels;
 	std::vector<CellShadow> cells;
 	std::vector<CellLedger> ledger, outputLedger;
+	std::vector<BedLedgerCell> bedLedger;
 	double time = 0, macroStart = 0, macroEnd = 0, segmentStart = 0, segmentEnd = 0;
 	std::uint64_t next = 0, segmentCount = 0, segmentIndex = 0;
 	bool macroActive = false, finished = false;
-	Bytes lastSources;
+	Bytes lastSources, lastBedDeposition;
 };
 class ParcelSolver final : public ISimulationSolver {
   public:
@@ -492,6 +520,7 @@ class ParcelSolver final : public ISimulationSolver {
 	bool BindMedium(IPortExchange*, GridFrame&, std::string&);
 	bool BeginMacro(double, IPortExchange*, std::string&);
 	bool BuildSources(Bytes&, double, const std::vector<CellLedger>&, const GridDomain&, std::string&) const;
+	bool BuildBedDeposition(Bytes&, double, const std::vector<BedLedgerCell>&, const GridDomain&, std::string&) const;
 	bool Publish(IFrameSink&, AdvanceResult&, std::string&);
 	bool Offer(IPortExchange*, std::string&);
 	bool Done(AdvanceResult& r, AdvanceResult::Status status)
@@ -573,6 +602,14 @@ bool ParcelSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 		d.cache.outputs[0].channels.push_back(
 		    {channel.name, channel.units, channel.components == 3 ? "f32x3" : "f32"});
 	d.ports = {MediumStatePort(), source};
+	if (candidate.hasBedPlane) {
+		auto bed = BedDepositionPort(true);
+		for (unsigned a = 0; a < 3; ++a)
+			if (candidate.ambient.gravity[a] != 0)
+				bed.doseTransfers.push_back({"mass_rate", "momentum_rate", 0, static_cast<std::uint8_t>(a),
+				                             candidate.ambient.gravity[a]});
+		d.ports.push_back(std::move(bed));
+	}
 	if (!candidate.emitterName.empty()) d.inputs = {candidate.emitterName};
 	auto& cap = d.capabilities;
 	cap.backends = {{"cpu", BackendStatus::Experimental, true, "Deterministic Phase 1 parcel solver"}};
@@ -658,8 +695,58 @@ bool ParcelSolver::Start(std::string& error)
 	candidate.outputLedger.resize(c_.Cells());
 	s_ = std::move(candidate);
 	if (!BuildSources(s_.lastSources, 0, s_.ledger, s_.domain, error)) return false;
+	if (c_.hasBedPlane && !BuildBedDeposition(s_.lastBedDeposition, 0, s_.bedLedger, s_.domain, error)) return false;
 	started_ = true;
 	return true;
+}
+
+bool ParcelSolver::BuildBedDeposition(Bytes& bytes, double duration, const std::vector<BedLedgerCell>& ledger,
+                                      const GridDomain& domain, std::string& error) const
+{
+	GridFrame frame;
+	const auto declaration = BedDepositionPort(true);
+	const std::uint32_t nx = domain.dimensions[0], ny = domain.dimensions[1];
+	const std::size_t faces = std::size_t(nx) * ny;
+	for (const auto& pc : declaration.channels) {
+		GridChannel ch;
+		ch.name = pc.name;
+		ch.units = pc.units;
+		ch.components = pc.components;
+		ch.dimensions = {{nx, ny, 1u}};
+		ch.indexToWorld = domain.Transform();
+		ch.origin = {{domain.indexOrigin[0], domain.indexOrigin[1], 0}};
+		if (duration > 0 && ledger.size() == faces) {
+			GridBlock block;
+			block.origin = ch.origin;
+			block.dimensions = ch.dimensions;
+			block.active.assign((faces + 7) / 8, 255);
+			if (faces % 8) block.active.back() = static_cast<std::uint8_t>((1u << (faces % 8)) - 1);
+			block.values.reserve(faces * pc.components);
+			bool nonzero = false;
+			for (const auto& l : ledger) {
+				if (pc.components == 3) {
+					for (unsigned a = 0; a < 3; ++a) {
+						const double v = l.momentum[a] / duration;
+						if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+							return Fail(error, "parcel bed momentum deposition overflows binary32");
+						const auto w = F32(v);
+						block.values.push_back(w);
+						nonzero = nonzero || w != 0;
+					}
+				} else {
+					const double v = (pc.name == "mass_rate" ? l.mass : l.enthalpy) / duration;
+					if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+						return Fail(error, "parcel bed deposition overflows binary32");
+					const auto w = F32(v);
+					block.values.push_back(w);
+					nonzero = nonzero || w != 0;
+				}
+			}
+			if (nonzero) ch.blocks.push_back(std::move(block));
+		}
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeGrid(frame, SimulationGridCodecBudget(), bytes, error);
 }
 
 bool ParcelSolver::BuildSources(Bytes& bytes, double duration, const std::vector<CellLedger>& ledger,
@@ -739,6 +826,7 @@ bool ParcelSolver::BindMedium(IPortExchange* ports, GridFrame& frame, std::strin
 		// the exact inverse's inputs, without changing the checkpoint format.
 		s_.domain = domain;
 		if (!BuildSources(s_.lastSources, 0, {}, s_.domain, error)) return false;
+		if (c_.hasBedPlane && !BuildBedDeposition(s_.lastBedDeposition, 0, {}, s_.domain, error)) return false;
 	}
 	return true;
 }
@@ -750,6 +838,10 @@ bool ParcelSolver::BeginMacro(double end, IPortExchange* ports, std::string& err
 	const auto& domain = s_.domain;
 	s_.cells.assign(domain.Cells(), CellShadow{});
 	s_.ledger.assign(domain.Cells(), CellLedger{});
+	if (c_.hasBedPlane)
+		s_.bedLedger.assign(std::size_t(domain.dimensions[0]) * domain.dimensions[1], BedLedgerCell{});
+	else
+		s_.bedLedger.clear();
 	for (auto& cell : s_.cells)
 		cell.medium = c_.ambient;
 	for (const auto& ch : frame.channels) {
@@ -871,7 +963,17 @@ bool ParcelSolver::Offer(IPortExchange* ports, std::string& error)
 		if (!BuildSources(sources, s_.time - s_.macroStart, s_.ledger, s_.domain, error)) return false;
 	} else
 		sources = s_.lastSources;
-	return ports->Offer("continuum_sources", s_.time, std::make_shared<Bytes>(std::move(sources)), error);
+	if (!ports->Offer("continuum_sources", s_.time, std::make_shared<Bytes>(std::move(sources)), error))
+		return false;
+	if (c_.hasBedPlane) {
+		Bytes bed;
+		if (s_.macroActive) {
+			if (!BuildBedDeposition(bed, s_.time - s_.macroStart, s_.bedLedger, s_.domain, error)) return false;
+		} else
+			bed = s_.lastBedDeposition;
+		if (!ports->Offer("bed_deposition", s_.time, std::make_shared<Bytes>(std::move(bed)), error)) return false;
+	}
+	return true;
 }
 bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPortExchange* ports,
                            IProgress* progress, AdvanceResult& result, std::string& error)
@@ -895,6 +997,9 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 	for (;;) {
 		if (s_.macroActive && s_.time == s_.macroEnd) {
 			if (!BuildSources(s_.lastSources, s_.macroEnd - s_.macroStart, s_.ledger, s_.domain, error))
+				return false;
+			if (c_.hasBedPlane &&
+			    !BuildBedDeposition(s_.lastBedDeposition, s_.macroEnd - s_.macroStart, s_.bedLedger, s_.domain, error))
 				return false;
 			s_.macroActive = false;
 			s_.segmentCount = s_.segmentIndex = 0;
@@ -956,6 +1061,29 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		if (!AdvanceDepositedParcels(c_.substance, s_.domain, s_.parcels, s_.cells, dt, macroDt, increment,
 		                             c_.workers, error, lag, c_.fireCoupled))
 			return false;
+		if (c_.hasBedPlane && !s_.bedLedger.empty()) {
+			const std::size_t nx = s_.domain.dimensions[0], ny = s_.domain.dimensions[1];
+			const double cellH = s_.domain.affineVolume > 0 ? std::cbrt(s_.domain.affineVolume) : s_.domain.cellWidth;
+			const double faceArea = cellH * cellH;
+			for (std::size_t i = 0; i < s_.parcels.Size(); ++i) {
+				if (!(s_.parcels.mass[i] > 0.0) || s_.parcels.position[2][i] > c_.bedPlaneZ) continue;
+				const double fx = (s_.parcels.position[0][i] - s_.domain.origin[0]) / cellH;
+				const double fy = (s_.parcels.position[1][i] - s_.domain.origin[1]) / cellH;
+				const std::size_t ix = static_cast<std::size_t>(
+				    std::clamp(std::floor(fx + 0.5), 0.0, static_cast<double>(nx - 1u)));
+				const std::size_t iy = static_cast<std::size_t>(
+				    std::clamp(std::floor(fy + 0.5), 0.0, static_cast<double>(ny - 1u)));
+				const std::size_t face = iy * nx + ix;
+				const double totalM = s_.parcels.multiplicity[i] * s_.parcels.mass[i];
+				const double invArea = 1.0 / faceArea;
+				s_.bedLedger[face].mass += totalM * invArea;
+				s_.bedLedger[face].enthalpy += totalM * s_.parcels.specificEnthalpy[i] * invArea;
+				for (unsigned a = 0; a < 3; ++a)
+					s_.bedLedger[face].momentum[a] += totalM * s_.parcels.velocity[a][i] * invArea;
+				s_.parcels.mass[i] = 0.0;
+				s_.parcels.specificEnthalpy[i] = 0.0;
+			}
+		}
 		// A birth at the substep end (or within rounding of it) starts at rest there.
 		for (double b = birth(); b <= next; b = birth())
 			if (!Emit(s_.parcels, b - s_.macroStart, error)) return false;
@@ -1170,6 +1298,17 @@ bool ParcelSolver::Checkpoint(Bytes& state, std::string& error)
 		for (const auto& cell : s_.cells) PackDouble(divBytes, cell.macroDivIntegral);
 		fields.emplace_back("macro_div", V::BytesValue(std::move(divBytes)));
 	}
+	if (c_.hasBedPlane) {
+		Bytes bedBytes;
+		PackWord(bedBytes, s_.bedLedger.size());
+		for (const auto& b : s_.bedLedger) {
+			PackDouble(bedBytes, b.mass);
+			PackDouble(bedBytes, b.enthalpy);
+			for (double v : b.momentum) PackDouble(bedBytes, v);
+		}
+		fields.emplace_back("bed_ledger", V::BytesValue(std::move(bedBytes)));
+		fields.emplace_back("last_bed", V::BytesValue(s_.lastBedDeposition));
+	}
 	return RISECBOR64::Encode(V::MapValue(std::move(fields)), state, &error);
 }
 bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
@@ -1177,7 +1316,7 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 	started_ = false;
 	if (!configured_) return Fail(error, "configure parcels before Restore");
 	V value;
-	const std::size_t expectedFields = c_.fireCoupled ? 18u : 17u;
+	const std::size_t expectedFields = 17u + (c_.fireCoupled ? 1u : 0u) + (c_.hasBedPlane ? 2u : 0u);
 	if (!CanDecodeCanonicalRecord(bytes, SimulationGridCodecBudget()) ||
 	    !RISECBOR64::DecodeCanonical(bytes, value, &error) || value.GetType() != V::Map ||
 	    value.GetMap().size() != expectedFields)
@@ -1251,6 +1390,23 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 		if (n != candidate.cells.size()) return Fail(error, "invalid fire_coupled macro_div length");
 		for (std::size_t i = 0; i < candidate.cells.size(); ++i) candidate.cells[i].macroDivIntegral = r.Real();
 		if (!r.Done()) return Fail(error, "malformed fire_coupled macro_div payload");
+	}
+	if (c_.hasBedPlane) {
+		const auto* bedField = field("bed_ledger", V::ByteString);
+		const auto* lastBedField = field("last_bed", V::ByteString);
+		if (!bedField || !lastBedField) return Fail(error, "missing bed_plane_z checkpoint fields");
+		Reader r{bedField->GetBytes()};
+		const auto n = r.Word();
+		const std::size_t faces = std::size_t(candidate.domain.dimensions[0]) * candidate.domain.dimensions[1];
+		if (n != 0 && n != faces) return Fail(error, "invalid bed_ledger checkpoint length");
+		candidate.bedLedger.resize(static_cast<std::size_t>(n));
+		for (auto& b : candidate.bedLedger) {
+			b.mass = r.Real();
+			b.enthalpy = r.Real();
+			for (auto& v : b.momentum) v = r.Real();
+		}
+		if (!r.Done()) return Fail(error, "malformed bed_ledger checkpoint payload");
+		candidate.lastBedDeposition = lastBedField->GetBytes();
 	}
 	candidate.lastSources = sources->GetBytes();
 	s_ = std::move(candidate);

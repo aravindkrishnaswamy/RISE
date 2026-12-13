@@ -521,6 +521,9 @@ namespace RISEFireProductionFP64
 		//! When true (Phase 2 coupled/companion runs), enforce symmetric |dt*S_div| <= 0.5
 		//! instead of V1's one-sided dt*S_div <= 0.5. False on all dry V1 runs.
 		bool symmetricExpansionBound=false;
+		//! When true (Phase 2 isothermal char-bed equilibrium mode), suppress the
+		//! r271 inert-plume 100 kW burner heat source while keeping reaction disabled.
+		bool suppressInertPlumeHeat=false;
 
 		FireProductionFrozenMethaneSourceRequest() : timeStepS(0.0),
 			beginningTimeS(0.0),attemptIdentity(0u),pilotEstablished(false),predictiveRadiation(false),

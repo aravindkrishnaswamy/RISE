@@ -284,6 +284,7 @@ endif()
 set(RISE_STRICT_FP_TESTS
     CharBedColumnTest
     FireWetCompanionTest
+    FireCharBedCouplingTest
     SubstanceRecordTest
     ParcelKernelTest
     ParcelDepositionTest

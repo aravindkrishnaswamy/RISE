@@ -559,6 +559,113 @@ bool DecodeContinuumSourcesGrid(const Bytes& bytes,const std::array<std::size_t,
 	return true;
 }
 
+bool EncodeCharBedGrid(const FireRun::SolverFrameValues& values,Bytes& bytes,std::string& error)
+{
+	const std::size_t nx=values.dimensions[0], ny=values.dimensions[1], faces=nx*ny;
+	if (faces==0u || !(values.cellWidthM>0.0) || !std::isfinite(values.cellWidthM) ||
+		values.bedTemperatureK.size()!=faces || values.bedCharMassKGPerM2.size()!=faces ||
+		values.bedWaterMassKGPerM2.size()!=faces || values.bedFuelMassKGPerM2.size()!=faces)
+		return Fail(error,"fire char-bed frame fields are incomplete");
+	const double s=values.cellWidthM;
+	const std::array<double,16> xform={{s,0.0,0.0,0.0, 0.0,s,0.0,0.0, 0.0,0.0,s,0.0, 0.0,0.0,0.0,1.0}};
+	struct BedSpec { const char* name; const char* units; const std::vector<float>* data; float bg; };
+	const BedSpec specs[4]={
+		{"char_mass","kg/m2",&values.bedCharMassKGPerM2,0.0f},
+		{"fuel_mass","kg/m2",&values.bedFuelMassKGPerM2,0.0f},
+		{"temperature","K",&values.bedTemperatureK,300.0f},
+		{"water_mass","kg/m2",&values.bedWaterMassKGPerM2,0.0f}
+	};
+	GridFrame frame;
+	frame.channels.reserve(4u);
+	for (const BedSpec& sp : specs) {
+		GridChannel ch;
+		ch.name=sp.name;
+		ch.units=sp.units;
+		ch.components=1u;
+		ch.origin={{0,0,0}};
+		ch.dimensions={{static_cast<std::uint32_t>(nx),static_cast<std::uint32_t>(ny),1u}};
+		ch.indexToWorld=xform;
+		ch.background[0]=PackF32Word(sp.bg);
+		for (std::size_t lx=0u;lx<nx;lx+=8u)
+			for (std::size_t ly=0u;ly<ny;ly+=8u) {
+				GridBlock b;
+				b.origin={{static_cast<std::int32_t>(lx),static_cast<std::int32_t>(ly),0}};
+				b.dimensions={{static_cast<std::uint32_t>(std::min<std::size_t>(8u,nx-lx)),
+					static_cast<std::uint32_t>(std::min<std::size_t>(8u,ny-ly)),1u}};
+				const std::size_t bc=std::size_t(b.dimensions[0])*b.dimensions[1];
+				b.constant=false;
+				b.active.assign((bc+7u)/8u,0u);
+				for (std::size_t o=0u;o<bc;++o) b.active[o/8u]|=static_cast<std::uint8_t>(1u<<(o%8u));
+				b.values.resize(bc);
+				std::size_t o=0u;
+				for (std::uint32_t y=0u;y<b.dimensions[1];++y)
+					for (std::uint32_t x=0u;x<b.dimensions[0];++x,++o)
+						b.values[o]=PackF32Word((*sp.data)[(ly+y)*nx+(lx+x)]);
+				ch.blocks.push_back(std::move(b));
+			}
+		std::sort(ch.blocks.begin(),ch.blocks.end(),
+			[](const GridBlock& a,const GridBlock& b){return a.origin<b.origin;});
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeGrid(frame,SimulationGridCodecBudget(),bytes,error);
+}
+
+bool DecodeBedDepositionGrid(const Bytes& bytes,const std::array<std::size_t,3>& dims,double cellWidthM,
+	FireSim::FireBedDepositionInput& out,std::string& error)
+{
+	out.Clear();
+	GridFrame frame;
+	if (!DecodeGrid(bytes,SimulationGridCodecBudget(),frame,error)) return false;
+	const PortDeclaration expected=Parcels::BedDepositionPort(false);
+	if (frame.channels.size()!=expected.channels.size())
+		return Fail(error,"bed_deposition channel count differs from declaration");
+	const std::size_t nx=dims[0], ny=dims[1], faces=nx*ny;
+	const std::array<double,16> xform={{cellWidthM,0.0,0.0,0.0, 0.0,cellWidthM,0.0,0.0,
+		0.0,0.0,cellWidthM,0.0, 0.0,0.0,0.0,1.0}};
+	std::vector<double> mass(faces,0.0), enthalpy(faces,0.0);
+	bool anyNonZero=false;
+	for (std::size_t ci=0u;ci<frame.channels.size();++ci) {
+		const GridChannel& ch=frame.channels[ci];
+		const PortChannel& pc=expected.channels[ci];
+		if (ch.name!=pc.name || ch.units!=pc.units || ch.components!=pc.components)
+			return Fail(error,"bed_deposition channel schema mismatch on "+ch.name);
+		if (ch.dimensions[0]!=nx || ch.dimensions[1]!=ny || ch.dimensions[2]!=1u ||
+			ch.origin!=std::array<std::int32_t,3>{{0,0,0}} || ch.indexToWorld!=xform)
+			return Fail(error,"bed_deposition lattice differs from fire floor on "+ch.name);
+		if (ch.name!="mass_rate" && ch.name!="enthalpy_rate") continue;
+		const float bg=UnpackF32Word(ch.background[0]);
+		if (!std::isfinite(bg)) return Fail(error,"bed_deposition background is non-finite");
+		std::vector<double>& target=(ch.name=="mass_rate") ? mass : enthalpy;
+		if (bg!=0.0f) {
+			target.assign(faces,static_cast<double>(bg));
+			anyNonZero=true;
+		}
+		for (const GridBlock& b : ch.blocks) {
+			for (std::uint32_t y=0u;y<b.dimensions[1];++y)
+				for (std::uint32_t x=0u;x<b.dimensions[0];++x) {
+					const std::size_t local=x+std::size_t(b.dimensions[0])*y;
+					const bool active=b.constant ? (b.active[0]!=0u)
+						: ((b.active[local/8u] & static_cast<std::uint8_t>(1u<<(local%8u)))!=0u);
+					const float v=active ? UnpackF32Word(b.values[b.constant?0u:local]) : bg;
+					if (!std::isfinite(v)) return Fail(error,"bed_deposition sample is non-finite");
+					const std::size_t gx=static_cast<std::size_t>(std::int64_t(b.origin[0])-ch.origin[0])+x;
+					const std::size_t gy=static_cast<std::size_t>(std::int64_t(b.origin[1])-ch.origin[1])+y;
+					if (gx>=nx || gy>=ny) return Fail(error,"bed_deposition voxel out of fire floor bounds");
+					const std::size_t face=gy*nx+gx;
+					target[face]=(v==0.0f)?0.0:static_cast<double>(v);
+					anyNonZero=anyNonZero || (target[face]!=0.0);
+				}
+		}
+	}
+	if (anyNonZero) {
+		out.nx=nx; out.ny=ny; out.cellWidthM=cellWidthM; out.active=true;
+		out.waterMassRateKGPerM2S=std::move(mass);
+		out.fuelMassRateKGPerM2S.assign(faces,0.0);
+		out.enthalpyRateWPerM2=std::move(enthalpy);
+	}
+	return true;
+}
+
 void RemoveWithSidecar(const fs::path& path)
 {
 	std::error_code ec;
@@ -622,7 +729,7 @@ private:
 	//! empties the private one; a host directory is never emptied here).
 	bool RunDirectory(fs::path& directory,std::string& error,bool reset=false);
 	//! The legacy OpenVDB export runs only into a host side-output directory.
-	bool LegacyExport() const { return !side_.empty() && !wetCompanion_ && FireRun::LegacyFrameExportAvailable(); }
+	bool LegacyExport() const { return !side_.empty() && !wetCompanion_ && !charBedConfig_.enabled && FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
 	void JoinThread();
 	void WaitForDriverThread();
@@ -632,12 +739,13 @@ private:
 	bool OnStep(const FireRun::FireRunStepRendezvous& step);
 	bool LaunchThread(std::string& error);
 	bool PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
-		IFrameSink& sink,std::string& error);
+		IFrameSink& sink,std::uint64_t& publishedOutputs,std::string& error);
 	bool OfferMediumState(IPortExchange* ports,double atTime,std::string& error);
 	FireRun::FireCapstoneOptions capstone_;
 	FireRun::ProductionTemporalLaunch launch_;
 	FireRun::SolverFrameValues returned_;
 	FireRun::FireCouplingBridge coupling_;
+	FireSim::FireCharBedConfig charBedConfig_;
 	Implementation::FireSequenceManifest template_;
 	// configuration
 	std::unique_ptr<FireRun::FireStepRunner> runner_;   // the run (settings, state, working directory)
@@ -729,10 +837,13 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	runner_.reset();
 	side_.clear();
 	coupling_=FireRun::FireCouplingBridge();
+	charBedConfig_=FireSim::FireCharBedConfig();
 	wetCompanion_=false;
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
-		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion"};
+		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
+		"char_bed","char_bed_temperature_k","char_bed_char_kg_m2","char_bed_water_kg_m2",
+		"char_bed_emissivity","char_bed_convection_w_m2k","char_bed_isothermal_init"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -784,6 +895,46 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			wetCompanion_=v->GetIntegerArgument()==1;
 		else return Fail(error,"parameter wet_companion must be true or false");
 	}
+	if (const V* v=given("char_bed")) {
+		if (v->GetType()==V::Boolean) charBedConfig_.enabled=v->GetBoolean();
+		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
+			charBedConfig_.enabled=v->GetIntegerArgument()==1;
+		else return Fail(error,"parameter char_bed must be true or false");
+	}
+	auto parseBedDouble=[&](const char* name,double& dest,double lo,double hi,bool& wasSet)->bool{
+		wasSet=false;
+		const V* v=given(name);
+		if (!v) return true;
+		double val=0.0;
+		if (v->GetType()==V::Text) {
+			if (v->GetText().empty()) return true;
+			if (!ParseDouble(v->GetText(),val)) return Fail(error,std::string("parameter ")+name+" must be a finite number");
+		} else if (!Number(v,val)) {
+			return Fail(error,std::string("parameter ")+name+" must be a finite number");
+		}
+		if (!std::isfinite(val) || val<lo || val>hi)
+			return Fail(error,std::string("parameter ")+name+" out of range");
+		dest=val;
+		wasSet=true;
+		return true;
+	};
+	bool bedTempSet=false, bedCharSet=false, bedWaterSet=false, bedEpsSet=false, bedConvSet=false;
+	if (!parseBedDouble("char_bed_temperature_k",charBedConfig_.initialTemperatureK,300.0,2300.0,bedTempSet) ||
+		!parseBedDouble("char_bed_char_kg_m2",charBedConfig_.initialCharKGPerM2,0.01,500.0,bedCharSet) ||
+		!parseBedDouble("char_bed_water_kg_m2",charBedConfig_.initialWaterKGPerM2,0.0,500.0,bedWaterSet) ||
+		!parseBedDouble("char_bed_emissivity",charBedConfig_.emissivity,0.0,1.0,bedEpsSet) ||
+		!parseBedDouble("char_bed_convection_w_m2k",charBedConfig_.convectionWPerM2K,0.0,500.0,bedConvSet))
+		return false;
+	if (const V* v=given("char_bed_isothermal_init")) {
+		if (v->GetType()==V::Boolean) charBedConfig_.isothermalInit=v->GetBoolean();
+		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
+			charBedConfig_.isothermalInit=v->GetIntegerArgument()==1;
+		else return Fail(error,"parameter char_bed_isothermal_init must be true or false");
+	}
+	if (!charBedConfig_.enabled && (bedTempSet || bedCharSet || bedWaterSet || bedEpsSet || bedConvSet || charBedConfig_.isothermalInit))
+		return Fail(error,"char_bed_* parameters require char_bed TRUE");
+	if (charBedConfig_.enabled && charBedConfig_.initialWaterKGPerM2>0.0 && charBedConfig_.initialTemperatureK>373.15)
+		return Fail(error,"char_bed_water_kg_m2 > 0 requires char_bed_temperature_k <= 373.15 K");
 	// Result-affecting options: explicit > v5/library default.  (The process
 	// environment no longer supplies defaults: it never changes a scene's fire.)
 	V::Members options;
@@ -918,6 +1069,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"soot_lsp_prefactor requires soot_radiative_fraction_cap");
 	}
 
+	if (charBedConfig_.isothermalInit && !option("inert_plume").GetBoolean())
+		return Fail(error,"char_bed_isothermal_init requires inert_plume TRUE");
 	if (!pilotDuration.empty())
 		notes.push_back("SYNTHETIC_NON_PREDICTIVE: pilot_duration "+pilotDuration+" holds the ignition pilot (the "
 			"burner-rim ring of floor cells at 900 K) for "+pilotDuration+" flow-through times instead of 1. It is a "
@@ -978,14 +1131,24 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (cpu_) members.emplace_back("backend",V::String("cpu"));
 	if (fuelId!="methane") members.emplace_back("fuel",V::String(fuelId));
 	if (wetCompanion_) members.emplace_back("wet_companion",V::Bool(true));
+	if (charBedConfig_.enabled) {
+		members.emplace_back("char_bed",V::Bool(true));
+		if (bedTempSet) members.emplace_back("char_bed_temperature_k",V::String(ShortestText(charBedConfig_.initialTemperatureK)));
+		if (bedCharSet) members.emplace_back("char_bed_char_kg_m2",V::String(ShortestText(charBedConfig_.initialCharKGPerM2)));
+		if (bedWaterSet) members.emplace_back("char_bed_water_kg_m2",V::String(ShortestText(charBedConfig_.initialWaterKGPerM2)));
+		if (bedEpsSet) members.emplace_back("char_bed_emissivity",V::String(ShortestText(charBedConfig_.emissivity)));
+		if (bedConvSet) members.emplace_back("char_bed_convection_w_m2k",V::String(ShortestText(charBedConfig_.convectionWPerM2K)));
+		if (charBedConfig_.isothermalInit) members.emplace_back("char_bed_isothermal_init",V::Bool(true));
+	}
 	// An option keyed only when set (pilot_duration) is left out unset, so every
 	// existing fire configuration keeps its effective parameters and key.
 	for (auto& m : options)
 		if (!(FireSolverOptionKeyedOnlyWhenSet(m.first) && m.second.GetText().empty())) members.push_back(m);
 	effective_=V::MapValue(members);
 
+	const bool includeSteam=wetCompanion_ || charBedConfig_.enabled;
 	Bytes envelope;
-	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,wetCompanion_,envelope,error)) return false;
+	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,includeSteam,envelope,error)) return false;
 	if (!template_.LoadFrameTemplate(envelope,error)) return Fail(error,"fire sequence record refused: "+error);
 
 	SolverDescription out;
@@ -1003,11 +1166,24 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	CacheOutput volume{"volume","grid.v1",{}};
 	for (const auto& ch : template_.Channels()) volume.channels.push_back({ch.name,ch.units,ch.valueType});
 	c.outputs={volume};
+	if (charBedConfig_.enabled) {
+		CacheOutput bed{"bed","grid.v1",{
+			{"char_mass","kg/m2","float32"},
+			{"fuel_mass","kg/m2","float32"},
+			{"temperature","K","float32"},
+			{"water_mass","kg/m2","float32"}}};
+		c.outputs.push_back(std::move(bed));
+	}
 	c.physicalRecords=envelope;
 	PortDeclaration continuumAccept=Parcels::ContinuumSourcesPort(false);
 	continuumAccept.doseTransfers.push_back({"mass_rate_fuel","momentum_rate_z",0,0,-9.80665});
 	continuumAccept.doseTransfers.push_back({"mass_rate_h2o","momentum_rate_z",0,0,-9.80665});
 	out.ports={Parcels::MediumStatePort(true),continuumAccept};
+	if (charBedConfig_.enabled) {
+		PortDeclaration bedAccept=Parcels::BedDepositionPort(false);
+		bedAccept.doseTransfers.push_back({"mass_rate","momentum_rate",0,2,-9.80665});
+		out.ports.push_back(std::move(bedAccept));
+	}
 	std::string cpuDetail;
 	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(runConfig,cpuDetail);
 	out.capabilities.backends={
@@ -1097,7 +1273,8 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	// where this build can write it and the host keeps a side-output directory.
 	p.legacyFrameExport=LegacyExport();
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
-	p.coupling=wetCompanion_ ? &coupling_ : nullptr;
+	coupling_.charBedConfig=charBedConfig_;
+	p.coupling=(wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
 	runner_->Bind(p);
 	std::error_code ec;
 	// The runner's private directory starts empty for a restore too: it holds only
@@ -1293,8 +1470,9 @@ bool FireSolver::LaunchThread(std::string& error)
 // Where the legacy export is also written, its import must equal the native
 // frame bit for bit: the version-5 identity, checked on every frame.
 bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
-	IFrameSink& sink,std::string& error)
+	IFrameSink& sink,std::uint64_t& publishedOutputs,std::string& error)
 {
+	publishedOutputs=0u;
 	const std::string frame="frame "+std::to_string(index)+": ";
 	if (!step.values) return Fail(error,frame+"the driver published no frame fields");
 	const double time=step.simulationTimeS;
@@ -1327,8 +1505,17 @@ bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const Fire
 			{"format",V::String(Implementation::FireMethaneFrameReceiptFormatV2)},
 			{"grid_sha256",V::String(RISECBOR64::SHA256Hex(payload))}}),receipt,&error))
 		return Fail(error,frame+error);
-	return sink.Publish(static_cast<std::int64_t>(index),"volume",time,
-		std::make_shared<const Bytes>(std::move(payload)),receipt,error);
+	if (!sink.Publish(static_cast<std::int64_t>(index),"volume",time,
+		std::make_shared<const Bytes>(std::move(payload)),receipt,error)) return false;
+	++publishedOutputs;
+	if (charBedConfig_.enabled) {
+		Bytes bedPayload;
+		if (!EncodeCharBedGrid(*step.values,bedPayload,error)) return Fail(error,frame+error);
+		if (!sink.Publish(static_cast<std::int64_t>(index),"bed",time,
+			std::make_shared<const Bytes>(std::move(bedPayload)),{},error)) return false;
+		++publishedOutputs;
+	}
+	return true;
 }
 
 bool FireSolver::OfferMediumState(IPortExchange* ports,double atTime,std::string& error)
@@ -1381,15 +1568,18 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 			result.position=PositionLocked();
 			return true;
 		}
-		coupling_.wetCompanionEnabled=wetCompanion_;
+		coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
+		coupling_.charBedConfig=charBedConfig_;
 		coupling_.couplingVeto=false;
 		coupling_.macroControl=true;
 		coupling_.macroEndTimeS=clampedEnd;
 		coupling_.interphase.Clear();
+		coupling_.bedDeposition.Clear();
 		if (ports && clampedEnd>time_) {
 			const double acceptTime=time_;
 			const auto dims=launch_.launchCase.dimensions;
 			const double dx=launch_.launchCase.cellWidthM;
+			const bool bedEnabled=charBedConfig_.enabled;
 			lock.unlock();
 			std::shared_ptr<const Bytes> bytes;
 			std::string why;
@@ -1402,22 +1592,36 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 				if (!bytes) { decoded=false; why="continuum_sources offered a null payload"; }
 				else decoded=DecodeContinuumSourcesGrid(*bytes,dims,dx,accepted,why);
 			}
+			FireSim::FireBedDepositionInput acceptedBed;
+			if (decoded && bedEnabled) {
+				std::shared_ptr<const Bytes> bedBytes;
+				const PortStatus bedStatus=ports->Accept("bed_deposition",acceptTime,bedBytes,why);
+				if (bedStatus==PortStatus::Failed) {
+					decoded=false;
+				} else if (bedStatus==PortStatus::Ready) {
+					if (!bedBytes) { decoded=false; why="bed_deposition offered a null payload"; }
+					else decoded=DecodeBedDepositionGrid(*bedBytes,dims,dx,acceptedBed,why);
+				}
+			}
 			lock.lock();
 			if (!decoded) return failed(why);
-			if (!wetCompanion_ && accepted.HasAnySource())
+			if (!wetCompanion_ && !charBedConfig_.enabled && accepted.HasAnySource())
 				return failed("fire.methane received nonzero continuum_sources without wet_companion TRUE");
 			coupling_.interphase=std::move(accepted);
+			coupling_.bedDeposition=std::move(acceptedBed);
 		}
 	} else {
-		coupling_.wetCompanionEnabled=wetCompanion_;
+		coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
+		coupling_.charBedConfig=charBedConfig_;
 		coupling_.macroControl=false;
 		coupling_.macroEndTimeS=0.0;
 		coupling_.interphase.Clear();
+		coupling_.bedDeposition.Clear();
 		coupling_.couplingVeto=false;
 	}
 
 	if (phase_==Phase::Ready) {
-		launch_.persistence.coupling=(macro || wetCompanion_) ? &coupling_ : nullptr;
+		launch_.persistence.coupling=(macro || wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
 		phase_=Phase::Running;
 		lock.unlock();
 		std::string why;
@@ -1463,12 +1667,13 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 				const auto* step=static_cast<const FireRun::FireRunStepRendezvous*>(parked_);
 				lock.unlock();
 				std::string why;
-				const bool published=PublishFrame(index,steps,*step,sink,why);
+				std::uint64_t publishedCount=0u;
+				const bool published=PublishFrame(index,steps,*step,sink,publishedCount,why);
 				lock.lock();
 				if (!published) return failed(why);
 				parkedFrame_=false;
 				next_=static_cast<std::int64_t>(index+1);
-				++result.framesPublished;
+				result.framesPublished+=publishedCount;
 			}
 			if (macro) {
 				if (atMacro && !atLast && static_cast<std::uint64_t>(next_)<frames_) {
@@ -1622,6 +1827,7 @@ bool FireSolver::RestoreState(const SolverStateToken& token,std::string& error)
 		parkedLastStep_=false;
 		coupling_.couplingVeto=false;
 		coupling_.interphase.Clear();
+		coupling_.bedDeposition.Clear();
 		coupling_.mediumState=saved->mediumState;
 		if (saved->finished) {
 			finished_=true;
@@ -1666,7 +1872,11 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
 	return parameter=="pilot_duration" || parameter=="condensable_yield" ||
-		parameter=="enclosure_skirt_m" || parameter=="wet_companion";
+		parameter=="enclosure_skirt_m" || parameter=="wet_companion" ||
+		parameter=="char_bed" || parameter=="char_bed_temperature_k" ||
+		parameter=="char_bed_char_kg_m2" || parameter=="char_bed_water_kg_m2" ||
+		parameter=="char_bed_emissivity" || parameter=="char_bed_convection_w_m2k" ||
+		parameter=="char_bed_isothermal_init";
 }
 
 bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,

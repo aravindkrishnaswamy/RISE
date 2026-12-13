@@ -159,3 +159,4 @@ SimulationAssetLifecycleTest	pool	1
 ConnectionLegalityTest	pool	1
 CharBedColumnTest	pool	1
 FireWetCompanionTest	pool	1
+FireCharBedCouplingTest	exclusive	35	Char-bed + wet-companion coupled fire solves (isothermal 300K/373.15K zero-drift and rain dousing)

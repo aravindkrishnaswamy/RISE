@@ -534,6 +534,18 @@ namespace RISE
 				if(!writer.Pod(wetSize))return false;
 				if(wetSize>0u&&!writer.Bytes(wetBytes.data(),wetBytes.size()))return false;
 			}
+			const unsigned char bedActive=checkpoint.charBedState.Active()?1u:0u;
+			if(!writer.Pod(bedActive))return false;
+			if(bedActive){
+				RISECBOR64::Value bedVal;
+				RISECBOR64::Bytes bedBytes;
+				std::string bedErr;
+				if(!EncodeCharBedState(checkpoint.charBedState,bedVal,&bedErr)||
+					!RISECBOR64::Encode(bedVal,bedBytes,&bedErr))return false;
+				const std::uint64_t bedSize=static_cast<std::uint64_t>(bedBytes.size());
+				if(!writer.Pod(bedSize))return false;
+				if(bedSize>0u&&!writer.Bytes(bedBytes.data(),bedBytes.size()))return false;
+			}
 		}
 		return true;
 	}
@@ -541,7 +553,7 @@ namespace RISE
 	std::uint64_t Binary64CheckpointPayloadDigest(const MethaneRunCheckpoint& checkpoint)
 	{
 		CheckpointWriter writer;
-		const std::uint64_t digestVersion=checkpoint.wetCompanionState.Active()?15u:
+		const std::uint64_t digestVersion=(checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())?15u:
 			(checkpoint.condensableState.Active()?14u:13u);
 		if(!WriteCheckpointSerializedPrefix(writer,checkpoint,digestVersion))return 0u;
 		const std::uint64_t digest=writer.Checksum();
@@ -676,6 +688,7 @@ namespace RISE
 		if(version>=8u&&!reader.String(checkpoint.values.priorActiveSetAlgorithmVersion))return false;
 		checkpoint.condensableState.Clear();
 		checkpoint.wetCompanionState.Clear();
+		checkpoint.charBedState.Clear();
 		if(version>=14u){
 			unsigned char active=0u;
 			if(!reader.Pod(active)||active>1u)return false;
@@ -712,6 +725,18 @@ namespace RISE
 				std::string wetErr;
 				if(!RISECBOR64::DecodeCanonical(wetBytes,wetVal,&wetErr)||
 					!DecodeWetCompanionState(wetVal,checkpoint.wetCompanionState,&wetErr))return false;
+			}
+			unsigned char bedActive=0u;
+			if(!reader.Pod(bedActive)||bedActive>1u)return false;
+			if(bedActive){
+				std::uint64_t bedSize=0u;
+				if(!reader.Pod(bedSize)||bedSize>(std::uint64_t(1u)<<30u))return false;
+				RISECBOR64::Bytes bedBytes(static_cast<std::size_t>(bedSize));
+				if(bedSize>0u&&!reader.Bytes(bedBytes.data(),bedBytes.size()))return false;
+				RISECBOR64::Value bedVal;
+				std::string bedErr;
+				if(!RISECBOR64::DecodeCanonical(bedBytes,bedVal,&bedErr)||
+					!DecodeCharBedState(bedVal,checkpoint.charBedState,&bedErr))return false;
 			}
 		}
 		if(version>=10u){unsigned char manifoldAvailable=0u;double timeStepS=0.0;
@@ -948,7 +973,7 @@ namespace RISE
 		const std::uint64_t requestedVersion)
 	{
 		const std::uint64_t version=(requestedVersion==13u)?
-			(checkpoint.wetCompanionState.Active()?15u:
+			((checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())?15u:
 			 (checkpoint.condensableState.Active()?14u:13u)):requestedVersion;
 		if(version<5u||version>15u){error="run checkpoint output version is invalid";return false;}
 		if(path.has_parent_path())std::filesystem::create_directories(path.parent_path());
@@ -982,7 +1007,7 @@ namespace RISE
 		RISECBOR64::Bytes& file,std::string& error,const std::uint64_t requestedVersion)
 	{
 		const std::uint64_t version=(requestedVersion==13u)?
-			(checkpoint.wetCompanionState.Active()?15u:
+			((checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())?15u:
 			 (checkpoint.condensableState.Active()?14u:13u)):requestedVersion;
 		if(version<5u||version>15u){error="run checkpoint output version is invalid";return false;}
 		RISECBOR64::Bytes candidate;

@@ -70,7 +70,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 				if (txt.empty() || txt == "off" || (end && *end == '\0' && sv == 0.0)) continue;
 			}
 		}
-		if (member.first == "wet_companion") {
+		if (member.first == "wet_companion" || member.first == "char_bed" ||
+			member.first == "char_bed_isothermal_init") {
 			if ((member.second.GetType() == V::Boolean && !member.second.GetBoolean()) ||
 				(member.second.GetType() == V::UnsignedInteger && member.second.GetIntegerArgument() == 0))
 				continue;
@@ -272,6 +273,23 @@ ParameterSchema Build()
 		"Phase 2 preview_only staggered wet companion adapter: advances water vapor (q_H2O,v) and re-condensed steam "
 		"mist (q_H2O,l) via FCT while keeping the V1 core manifold byte-frozen, exports the schema-3 `steam` channel "
 		"(g/m3), and couples two-way interphase sources from dispersed.parcels. Enters the cache key only when TRUE");
+	P("char_bed", SchemaType::Bool, "FALSE", "",
+		"Phase 2 preview_only 2D volumetric char-bed column on the floor z=0: couples 1D -z total-species irradiance "
+		"sweep, saturation evaporation into companion water vapor, cooling-bank floor heating, bed_deposition input, "
+		"and 2D `bed` grid.v1 output. Enters the cache key only when TRUE");
+	P("char_bed_temperature_k", SchemaType::Text, "", "K",
+		"Initial 2D char-bed temperature in [300, 2300] K (default 300 K; keyed only when char_bed is TRUE)");
+	P("char_bed_char_kg_m2", SchemaType::Text, "", "kg/m2",
+		"Initial 2D char-bed char areal mass in [0.01, 500] kg/m2 (default 5.0; keyed only when char_bed is TRUE)");
+	P("char_bed_water_kg_m2", SchemaType::Text, "", "kg/m2",
+		"Initial 2D char-bed liquid water areal mass in [0, 500] kg/m2 (default 0.0; keyed only when char_bed is TRUE)");
+	P("char_bed_emissivity", SchemaType::Text, "", "1",
+		"2D char-bed radiative emissivity in [0, 1] (default 0.92; keyed only when char_bed is TRUE)");
+	P("char_bed_convection_w_m2k", SchemaType::Text, "", "W/(m2*K)",
+		"2D char-bed convective heat transfer coefficient in [0, 500] W/(m2*K) (default 15.0; keyed only when char_bed is TRUE)");
+	P("char_bed_isothermal_init", SchemaType::Bool, "FALSE", "",
+		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
+		"(requires char_bed TRUE and inert_plume TRUE; keyed only when TRUE)");
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

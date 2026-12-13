@@ -1391,5 +1391,322 @@ namespace RISE
 			}
 			return true;
 		}
+
+		// ------------------------------------------------------------------
+		// Phase 2 2D Char-Bed Column State, Substep Evaluator & Codec
+		// ------------------------------------------------------------------
+
+		void FireCharBedState::Reset(
+			const std::size_t inNx,
+			const std::size_t inNy,
+			const double dxM,
+			const FireCharBedConfig& cfg)
+		{
+			nx = inNx;
+			ny = inNy;
+			cellWidthM = dxM;
+			emissivity = cfg.emissivity;
+			convectionWPerM2K = cfg.convectionWPerM2K;
+			enabled = cfg.enabled && inNx > 0u && inNy > 0u && dxM > 0.0;
+			cells.clear();
+			if( !enabled ) return;
+			Simulation::CharBed::CellState initCell;
+			initCell.charMassKGPerM2 = cfg.initialCharKGPerM2;
+			initCell.waterMassKGPerM2 = cfg.initialWaterKGPerM2;
+			initCell.fuelMassKGPerM2 = cfg.initialFuelKGPerM2;
+			initCell.temperatureK = cfg.initialTemperatureK;
+			initCell.pendingCoolingJPerM2 = 0.0;
+			cells.assign(inNx * inNy, initCell);
+		}
+
+		void FireCharBedState::Clear()
+		{
+			nx = 0u;
+			ny = 0u;
+			cellWidthM = 0.0;
+			emissivity = 0.92;
+			convectionWPerM2K = 15.0;
+			enabled = false;
+			cells.clear();
+		}
+
+		double FireCharBedState::TotalCharMassKG() const
+		{
+			if( !Active() ) return 0.0;
+			const double area = cellWidthM * cellWidthM;
+			double s = 0.0;
+			for( const auto& c : cells ) s += std::max(0.0, c.charMassKGPerM2);
+			return s * area;
+		}
+
+		double FireCharBedState::TotalWaterMassKG() const
+		{
+			if( !Active() ) return 0.0;
+			const double area = cellWidthM * cellWidthM;
+			double s = 0.0;
+			for( const auto& c : cells ) s += std::max(0.0, c.waterMassKGPerM2);
+			return s * area;
+		}
+
+		double FireCharBedState::TotalFuelMassKG() const
+		{
+			if( !Active() ) return 0.0;
+			const double area = cellWidthM * cellWidthM;
+			double s = 0.0;
+			for( const auto& c : cells ) s += std::max(0.0, c.fuelMassKGPerM2);
+			return s * area;
+		}
+
+		bool EvaluateCharBedSubstep(
+			const std::array<std::size_t, 3>& dims,
+			const double cellWidthM,
+			const double topBoundaryTemperatureK,
+			const double minimumTemperatureK,
+			const double maximumTemperatureK,
+			const double dtS,
+			const std::vector<MethaneCellState>& beginningCore,
+			const FireSimulationMethaneRecord& fuel,
+			const FireWetCompanionState* wetCompanion,
+			const FireWetInterphaseInput* interphase,
+			const FireBedDepositionInput* bedDeposition,
+			const FireCharBedState& bedState,
+			FireCharBedSubstepResult& result,
+			std::string* error)
+		{
+			const std::size_t nx = dims[0], ny = dims[1], nz = dims[2];
+			const std::size_t faces = nx * ny;
+			const std::size_t cellCount = faces * nz;
+			if( !bedState.Active() || bedState.nx != nx || bedState.ny != ny ||
+				!(cellWidthM > 0.0) || !(dtS > 0.0) || beginningCore.size() != cellCount ) {
+				return Fail(error, "char-bed substep input dimensions or state are invalid");
+			}
+
+			static const Simulation::CharBed::Materials materials = []() {
+				Simulation::CharBed::Materials m;
+				std::string ignored;
+				Simulation::CharBed::DefaultMaterials(m, ignored);
+				return m;
+			}();
+
+			const FireSimulationGasOpacityRecord& opacity = FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1();
+			const FireThermochemistrySpecies* co2Species = fuel.FindSpecies("CO2");
+			const FireThermochemistrySpecies* h2oSpecies = fuel.FindSpecies("H2O");
+			if( !co2Species || !h2oSpecies ) {
+				return Fail(error, "char-bed optical sweep lacks CO2 or H2O thermochemistry");
+			}
+			constexpr double kAvogadro = 6.02214076e23;
+			constexpr double kSigmaSB = 5.670374419e-8;
+			const double co2ToMolecules = 1000.0 * kAvogadro / co2Species->molecularWeightKGPerKMol;
+			const double h2oToMolecules = 1000.0 * kAvogadro / h2oSpecies->molecularWeightKGPerKMol;
+
+			const bool hasWet = wetCompanion && wetCompanion->Active() &&
+				wetCompanion->vaporKGPerM3.size() == cellCount;
+			const bool hasSprayKappa = interphase && interphase->sprayKappaAbsPerM.size() == cellCount;
+
+			Simulation::CharBed::ColumnGrid column;
+			column.nx = nx;
+			column.ny = ny;
+			column.nz = nz;
+			column.cellHeightM = cellWidthM;
+			column.topTemperatureK = std::clamp(topBoundaryTemperatureK, 0.0, 5000.0);
+			column.cells.resize(cellCount);
+
+			std::string opErr;
+			for( std::size_t c = 0u; c < cellCount; ++c ) {
+				const MethaneCellState& st = beginningCore[c];
+				const double T = std::clamp(st.temperatureK, 0.0, 5000.0);
+				const double tOpac = std::clamp(T, opacity.TemperatureMinK(), opacity.TemperatureMaxK());
+				auto& oc = column.cells[c];
+				oc.temperatureK = T;
+
+				const double rhoCO2 = std::max(0.0, st.constituent[MethaneCO2]);
+				const double rhoH2OCore = std::max(0.0, st.constituent[MethaneH2O]);
+				const double rhoH2OComp = hasWet ? std::max(0.0, wetCompanion->vaporKGPerM3[c]) : 0.0;
+
+				if( rhoCO2 > 0.0 ) {
+					double xs = 0.0, d1 = 0.0, d2 = 0.0;
+					if( !opacity.PlanckMeanCrossSectionM2PerMolecule("CO2", tOpac, tOpac, xs, d1, d2, &opErr) ) {
+						return Fail(error, "char-bed CO2 opacity failed: " + opErr);
+					}
+					oc.co2AbsorptionPerM = std::max(0.0, rhoCO2 * co2ToMolecules * xs);
+				}
+				if( rhoH2OCore > 0.0 || rhoH2OComp > 0.0 ) {
+					double xs = 0.0, d1 = 0.0, d2 = 0.0;
+					if( !opacity.PlanckMeanCrossSectionM2PerMolecule("H2O", tOpac, tOpac, xs, d1, d2, &opErr) ) {
+						return Fail(error, "char-bed H2O opacity failed: " + opErr);
+					}
+					oc.coreWaterAbsorptionPerM = std::max(0.0, rhoH2OCore * h2oToMolecules * xs);
+					oc.companionWaterAbsorptionPerM = std::max(0.0, rhoH2OComp * h2oToMolecules * xs);
+				}
+				const double rhoSoot = std::max(0.0, st.constituent[MethaneCarbon]);
+				if( rhoSoot > 0.0 ) {
+					const double coeff = MethaneSootExchangeCoefficientWPerM3K5(st);
+					oc.sootAbsorptionPerM = std::max(0.0, (coeff / (4.0 * kSigmaSB)) * T);
+				}
+				if( hasSprayKappa ) {
+					oc.sprayAbsorptionPerM = std::max(0.0, interphase->sprayKappaAbsPerM[c]);
+				}
+			}
+
+			std::string bedErr;
+			if( !Simulation::CharBed::SweepFloorIrradiance(column, result.floorIrradianceWPerM2, bedErr) ) {
+				return Fail(error, "char-bed irradiance sweep failed: " + bedErr);
+			}
+
+			const double tMin = std::max(minimumTemperatureK, fuel.TemperatureMinK());
+			const double tMax = std::min(maximumTemperatureK, fuel.TemperatureMaxK());
+			std::array<double, MethaneSpeciesCount> hMin{};
+			if( !fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(tMin, hMin.data(), hMin.size(), error) ) {
+				return false;
+			}
+
+			Simulation::CharBed::Options bedOptions;
+			bedOptions.emissivity = bedState.emissivity;
+			bedOptions.minimumTemperatureK = tMin;
+			bedOptions.maximumTemperatureK = tMax;
+			bedOptions.solveSaturation = true;
+
+			result.nextState = bedState;
+			result.bedWaterVaporRateKGPerM3S.assign(cellCount, 0.0);
+			result.bedFuelVaporRateKGPerM3S.assign(cellCount, 0.0);
+			result.bedFloorHeatingWPerM3.assign(cellCount, 0.0);
+			result.bedVaporEnthalpyWPerM3.assign(cellCount, 0.0);
+
+			const bool hasDep = bedDeposition && bedDeposition->HasData(faces);
+			for( std::size_t face = 0u; face < faces; ++face ) {
+				const MethaneCellState& gasCell = beginningCore[face]; // z = 0 layer
+				const double tGas = std::max(tMin, gasCell.temperatureK);
+				double hFloorCore = 0.0;
+				for( std::size_t s = 0u; s < MethaneSpeciesCount; ++s ) {
+					hFloorCore += std::max(0.0, gasCell.constituent[s]) * hMin[s];
+				}
+				const double headroomJPerM3 = (tGas <= tMin)
+					? 0.0
+					: kAlphaSub * std::max(0.0, gasCell.sensibleEnergyJPerM3 - hFloorCore);
+
+				Simulation::CharBed::CellForcing forcing;
+				forcing.incidentRadiationWPerM2 = result.floorIrradianceWPerM2[face];
+				forcing.gasTemperatureK = tGas;
+				forcing.convectionWPerM2K = bedState.convectionWPerM2K;
+				if( hasDep ) {
+					forcing.waterDepositionKGPerM2S = std::max(0.0, bedDeposition->waterMassRateKGPerM2S[face]);
+					forcing.fuelDepositionKGPerM2S = std::max(0.0, bedDeposition->fuelMassRateKGPerM2S[face]);
+					forcing.depositionEnthalpyWPerM2 = bedDeposition->enthalpyRateWPerM2[face];
+				}
+				forcing.cellHeightM = cellWidthM;
+				forcing.gasHeadroomAboveFloorJPerM3 = headroomJPerM3;
+
+				Simulation::CharBed::StepResult stepRes;
+				if( !Simulation::CharBed::AdvanceCell(
+					materials, bedState.cells[face], forcing, bedOptions, dtS, stepRes, bedErr) ) {
+					return Fail(error, "char-bed cell advance failed: " + bedErr);
+				}
+				result.nextState.cells[face] = stepRes.state;
+				result.bedWaterVaporRateKGPerM3S[face] = stepRes.waterVaporSourceKGPerM3S;
+				result.bedFuelVaporRateKGPerM3S[face] = stepRes.fuelVaporSourceKGPerM3S;
+				result.bedFloorHeatingWPerM3[face] = stepRes.floorHeatingWPerM3;
+				result.bedVaporEnthalpyWPerM3[face] =
+					stepRes.waterVaporEnthalpyWPerM3 + stepRes.fuelVaporEnthalpyWPerM3;
+			}
+			return true;
+		}
+
+		bool EncodeCharBedState(
+			const FireCharBedState& state,
+			RISECBOR64::Value& out,
+			std::string* error)
+		{
+			using V = RISECBOR64::Value;
+			if( !state.Active() ) {
+				out = V::MapValue({{"enabled", V::Bool(false)}});
+				return true;
+			}
+			const std::size_t faces = state.FaceCount();
+			if( faces == 0u || state.cells.size() != faces ) {
+				return Fail(error, "char-bed state vector does not match grid face count");
+			}
+			std::vector<double> ch(faces), wa(faces), fu(faces), te(faces), pc(faces);
+			for( std::size_t i = 0u; i < faces; ++i ) {
+				ch[i] = state.cells[i].charMassKGPerM2;
+				wa[i] = state.cells[i].waterMassKGPerM2;
+				fu[i] = state.cells[i].fuelMassKGPerM2;
+				te[i] = state.cells[i].temperatureK;
+				pc[i] = state.cells[i].pendingCoolingJPerM2;
+			}
+			out = V::MapValue({
+				{"cell_width_m", V::Float(state.cellWidthM)},
+				{"char_mass", V::BytesValue(PackDoubleVector(ch))},
+				{"convection", V::Float(state.convectionWPerM2K)},
+				{"dimensions", V::ArrayValue({V::Unsigned(state.nx), V::Unsigned(state.ny)})},
+				{"emissivity", V::Float(state.emissivity)},
+				{"enabled", V::Bool(true)},
+				{"fuel_mass", V::BytesValue(PackDoubleVector(fu))},
+				{"pending_cooling", V::BytesValue(PackDoubleVector(pc))},
+				{"temperature", V::BytesValue(PackDoubleVector(te))},
+				{"water_mass", V::BytesValue(PackDoubleVector(wa))}
+			});
+			return true;
+		}
+
+		bool DecodeCharBedState(
+			const RISECBOR64::Value& value,
+			FireCharBedState& state,
+			std::string* error)
+		{
+			using V = RISECBOR64::Value;
+			state.Clear();
+			if( value.GetType() != V::Map ) {
+				return Fail(error, "char-bed checkpoint is not a map");
+			}
+			const V* en = value.Find("enabled");
+			if( !en || en->GetType() != V::Boolean ) {
+				return Fail(error, "char-bed checkpoint lacks enabled flag");
+			}
+			if( !en->GetBoolean() ) return true;
+			const V* dims = value.Find("dimensions");
+			if( !dims || dims->GetType() != V::Array || dims->GetArray().size() != 2u ||
+				dims->GetArray()[0].GetType() != V::UnsignedInteger ||
+				dims->GetArray()[1].GetType() != V::UnsignedInteger ) {
+				return Fail(error, "char-bed checkpoint dimensions are invalid");
+			}
+			const std::size_t nx = static_cast<std::size_t>(dims->GetArray()[0].GetIntegerArgument());
+			const std::size_t ny = static_cast<std::size_t>(dims->GetArray()[1].GetIntegerArgument());
+			const std::size_t faces = nx * ny;
+			auto readDouble = [&](const char* key, double& dest) -> bool {
+				const V* v = value.Find(key);
+				if( !v || v->GetType() != V::Float64 || !std::isfinite(v->GetFloat()) ) return false;
+				dest = v->GetFloat();
+				return true;
+			};
+			auto readVec = [&](const char* key, std::vector<double>& dest) -> bool {
+				const V* v = value.Find(key);
+				if( !v || v->GetType() != V::ByteString ) return false;
+				return UnpackDoubleVector(v->GetBytes(), dest) && dest.size() == faces;
+			};
+			double dx = 0.0, eps = 0.92, conv = 15.0;
+			std::vector<double> ch, wa, fu, te, pc;
+			if( !readDouble("cell_width_m", dx) || !(dx > 0.0) ||
+				!readDouble("emissivity", eps) || !readDouble("convection", conv) ||
+				!readVec("char_mass", ch) || !readVec("water_mass", wa) ||
+				!readVec("fuel_mass", fu) || !readVec("temperature", te) ||
+				!readVec("pending_cooling", pc) ) {
+				return Fail(error, "char-bed checkpoint payload is malformed");
+			}
+			state.nx = nx;
+			state.ny = ny;
+			state.cellWidthM = dx;
+			state.emissivity = eps;
+			state.convectionWPerM2K = conv;
+			state.enabled = true;
+			state.cells.resize(faces);
+			for( std::size_t i = 0u; i < faces; ++i ) {
+				state.cells[i].charMassKGPerM2 = ch[i];
+				state.cells[i].waterMassKGPerM2 = wa[i];
+				state.cells[i].fuelMassKGPerM2 = fu[i];
+				state.cells[i].temperatureK = te[i];
+				state.cells[i].pendingCoolingJPerM2 = pc[i];
+			}
+			return true;
+		}
 	}
 }

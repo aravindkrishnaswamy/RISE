@@ -79,6 +79,10 @@ namespace RISE
 		std::vector<float> temperature, reaction, carbon; // K, W/m3, kg/m3 (carbon converts at VDB export)
 		std::vector<float> condensed;                     // kg/m3 (Stage W2 condensed organics; empty when off)
 		std::vector<float> steam;                         // kg/m3 (Phase 2 condensed water mist; empty when off)
+		std::vector<float> bedTemperatureK;               // K (Phase 2 2D char bed; empty when off)
+		std::vector<float> bedCharMassKGPerM2;            // kg/m2
+		std::vector<float> bedWaterMassKGPerM2;           // kg/m2
+		std::vector<float> bedFuelMassKGPerM2;            // kg/m2
 		std::vector<std::array<float,3> > velocity;
 		double realizedHeatReleaseW=0.0, fuelConsumptionKGPerS=0.0;
 		double realizedRadiativeFraction=0.0, acceptedEscapeFactor=0.0;
@@ -345,6 +349,7 @@ namespace RISE
 		//! Stage W2 companion condensable-organics state (serialized only in v14 when active).
 		FireCondensableFieldState condensableState;
 		FireWetCompanionState wetCompanionState;
+		FireCharBedState charBedState;
 	};
 
 	template<typename Field> bool WriteMACField(CheckpointWriter& writer,const Field& field)

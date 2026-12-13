@@ -142,7 +142,8 @@ namespace RISE
 		RISE::FireProductionResidentStepRequest& request,std::string& error,
 		const unsigned int workerCount,
 		const std::vector<CellTransportEvaluation>* reusableTransport,
-		const std::vector<unsigned char>* invalidReusableTransport)
+		const std::vector<unsigned char>* invalidReusableTransport,
+		const MethaneCellState* ambientOverride)
 	{
 		request=RISE::FireProductionResidentStepRequest();
 		const std::size_t cells=state.states.size();
@@ -158,6 +159,7 @@ namespace RISE
 		const FireSimulationMethaneRecord& fuel=*pFuel;
 		const FireSimulationTransportRecord& transport=FireSimulationTransportRecord::ForFuel(fuel);
 		MethaneCellState ambient,injected;if(!AmbientAndInjected(ambient,injected,error,fuel))return false;
+		if(ambientOverride)ambient=*ambientOverride;
 		request.force.shape.nx=state.dimensions[0];request.force.shape.ny=state.dimensions[1];
 		request.force.shape.nz=state.dimensions[2];
 		request.force.shape.cellWidthM=static_cast<float>(state.cellWidthM);
@@ -1938,6 +1940,7 @@ namespace RISE
 		// Stage W2 companion condensable-organics state (allocated only when condensable_yield > 0).
 		FireCondensableFieldState condensableState;
 		FireWetCompanionState wetCompanionState;
+		FireCharBedState charBedState;
 		std::array<double,6> invGasSpeciesMW={{0.0,0.0,0.0,0.0,0.0,0.0}};
 		for(std::size_t k=0u;k<6u;++k){
 			const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[k].c_str());
@@ -1946,8 +1949,13 @@ namespace RISE
 		if(authored.hasCondensableYield&&authored.condensableYield>0.0){
 			condensableState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM,authored.condensableYield);
 		}
-		if(persistence.coupling&&persistence.coupling->wetCompanionEnabled){
+		const bool charBedEnabled=persistence.coupling&&persistence.coupling->charBedConfig.enabled;
+		const bool charBedIsothermalInit=charBedEnabled&&persistence.coupling->charBedConfig.isothermalInit;
+		if((persistence.coupling&&persistence.coupling->wetCompanionEnabled)||charBedEnabled){
 			wetCompanionState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM);
+		}
+		if(charBedEnabled){
+			charBedState.Reset(shape.nx,shape.ny,shape.cellWidthM,persistence.coupling->charBedConfig);
 		}
 		const std::array<std::size_t,2> centerXIndex={{(shape.nx-1u)/2u,shape.nx/2u}},
 			centerYIndex={{(shape.ny-1u)/2u,shape.ny/2u}};
@@ -2112,6 +2120,33 @@ namespace RISE
 		std::vector<std::uint8_t> canonicalPilotMask;
 		Check(FireCase::BuildPilotMask(authored,caseRecord.derived,canonicalPilotMask,error),
 			"capstone installs the canonical r57 intensive pilot annulus");
+		if(charBedIsothermalInit){
+			const double tIso=persistence.coupling->charBedConfig.initialTemperatureK;
+			MethaneCellState isoState;
+			isoState.temperatureK=tIso;
+			for(std::size_t i=0u;i<MethaneSpeciesCount;++i)
+				isoState.constituent[i]=fuel.AmbientMassFractions()[i];
+			const double isoRho=fuel.ThermodynamicPressurePa()/(8314.46261815324*tIso*ambientInvW);
+			for(double& x:isoState.constituent)x*=isoRho;
+			isoState.rhoTotalZ=0.0;
+			if(!fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(isoState,fuel),
+				isoState.temperatureK,isoState.sensibleEnergyJPerM3,&error)){
+				values.structuredError="char_bed_isothermal_init_failure:"+error;return values;
+			}
+			if(persistence.productionMetal&&!canonicalizeProductionBinary32State(isoState)){
+				values.structuredError="char_bed_isothermal_init_failure:"+error;return values;
+			}
+			states.assign(shape.CellCount(),isoState);
+			ambient=isoState;
+			config.openBoundary.ambientDensityKGPerM3=ambient.GasDensity();
+			config.openBoundary.ambientState=ToConservativeVector(ambient);
+			config.transport.ambientGasDensityKGPerM3=ambient.GasDensity();
+			std::fill(sourcePattern.begin(),sourcePattern.end(),0.0);
+			std::fill(config.openBoundary.bottomFuelMask.begin(),config.openBoundary.bottomFuelMask.end(),false);
+			std::fill(config.openBoundary.bottomFuelMassFluxKGPerM2S.begin(),
+				config.openBoundary.bottomFuelMassFluxKGPerM2S.end(),0.0);
+			std::fill(canonicalPilotMask.begin(),canonicalPilotMask.end(),static_cast<std::uint8_t>(0u));
+		}
 		const double scheduleFlowThroughTimeS=FireCase::ScheduleFlowThroughTimeS(caseRecord.derived);
 		values.matchedScheduleFlowThroughTimeS=scheduleFlowThroughTimeS;
 		const double pilotEndS=caseRecord.derived.pilotDurationMultiplier*scheduleFlowThroughTimeS;
@@ -2317,6 +2352,14 @@ namespace RISE
 				}
 				wetCompanionState=std::move(checkpoint.wetCompanionState);
 			}
+			if(checkpoint.charBedState.Active()){
+				if(checkpoint.charBedState.nx!=shape.nx||checkpoint.charBedState.ny!=shape.ny||
+					checkpoint.charBedState.cells.size()!=shape.nx*shape.ny){
+					values.structuredError="checkpoint_resume_failure:char bed state mismatch";
+					return values;
+				}
+				charBedState=std::move(checkpoint.charBedState);
+			}
 			states=std::move(checkpoint.states);momentum=std::move(checkpoint.momentum);
 			productionManifoldObservation=checkpoint.productionManifoldObservation;
 			config.transport.producerPrecision=checkpointPrecision;
@@ -2426,6 +2469,26 @@ namespace RISE
 			else values.condensed.clear();
 			if(wetCompanionState.Active())values.steam.resize(shape.CellCount());
 			else values.steam.clear();
+			if(charBedState.Active()){
+				const std::size_t faces=shape.nx*shape.ny;
+				values.bedTemperatureK.resize(faces);
+				values.bedCharMassKGPerM2.resize(faces);
+				values.bedWaterMassKGPerM2.resize(faces);
+				values.bedFuelMassKGPerM2.resize(faces);
+				for(std::size_t face=0u;face<faces;++face){
+					const auto& bc=charBedState.cells[face];
+					auto f32=[](const double v){float f=static_cast<float>(v);return f==0.0f?0.0f:f;};
+					values.bedTemperatureK[face]=f32(bc.temperatureK);
+					values.bedCharMassKGPerM2[face]=f32(bc.charMassKGPerM2);
+					values.bedWaterMassKGPerM2[face]=f32(bc.waterMassKGPerM2);
+					values.bedFuelMassKGPerM2[face]=f32(bc.fuelMassKGPerM2);
+				}
+			}else{
+				values.bedTemperatureK.clear();
+				values.bedCharMassKGPerM2.clear();
+				values.bedWaterMassKGPerM2.clear();
+				values.bedFuelMassKGPerM2.clear();
+			}
 			values.velocity.resize(shape.CellCount());
 			for(std::size_t cell=0u;cell<shape.CellCount();++cell){
 				values.temperature[cell]=static_cast<float>(states[cell].temperatureK);
@@ -2511,6 +2574,7 @@ namespace RISE
 			checkpoint.productionManifoldObservation=productionManifoldObservation;
 			checkpoint.condensableState=std::move(condensableState);
 			checkpoint.wetCompanionState=std::move(wetCompanionState);
+			checkpoint.charBedState=std::move(charBedState);
 			bool serialized=false;
 			try{
 				FireStateProducerPrecision precision=FireStateProducerPrecision::Unknown;
@@ -2524,6 +2588,7 @@ namespace RISE
 			values=std::move(checkpoint.values);
 			condensableState=std::move(checkpoint.condensableState);
 			wetCompanionState=std::move(checkpoint.wetCompanionState);
+			charBedState=std::move(checkpoint.charBedState);
 			centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 			centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 			planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);
@@ -2879,7 +2944,9 @@ namespace RISE
 				wetCompanionState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM);
 			}
 			const bool wetCompanionStepActive=wetCompanionState.Active();
+			const bool charBedStepActive=charBedState.Active();
 			WetCompanionSubstepResult acceptedWetSubstep;
+			FireCharBedSubstepResult acceptedBedSubstep;
 			if(persistence.Test().burnerLauncherFixture)values.burnerFixtureQ0SHA=ProductionBeginningFieldSHA256(
 				caseRecord.caseRecordId,shape,states,momentum,advanced.velocityMPerS);
 			solverPhase="resident step attempt";
@@ -3007,6 +3074,7 @@ namespace RISE
 				bool packetOK=true;profileStageStart=std::chrono::steady_clock::now();
 				RISE::FireProductionFrozenSourcePacketSeal projectedHeunSource;
 				WetCompanionSubstepResult trialWetSubstep;
+				FireCharBedSubstepResult trialBedSubstep;
 				double floorInterceptedW=-1.0,floorConvectedW=0.0,floorMaximumWallK=0.0;
 				// First-layer gas temperature rise outside the burner, r bands 0.15-0.3,
 				// 0.3-0.5, 0.5-0.7 and 0.7-1.0 m from the domain centre (r269 comparison).
@@ -3070,6 +3138,7 @@ namespace RISE
 					sourceRequest.pilotEstablished=simulationTimeS>=pilotEndS;
 					sourceRequest.predictiveRadiation=false;sourceRequest.workerCount=workerCount;
 					sourceRequest.runConfig=&runConfig;
+					sourceRequest.suppressInertPlumeHeat=charBedIsothermalInit;
 					sourceRequest.noncanonicalDetail=&runState.noncanonicalDetail;
 					sourceRequest.sourceMemos=runState.sourceMemos;
 					if(caseRecord.derived.floorEmissivity>0.0){
@@ -3087,7 +3156,26 @@ namespace RISE
 								static_cast<float>(std::sqrt(u*u+v*v));
 						}
 					}
-					if(wetCompanionStepActive){
+					if(charBedStepActive){
+						const FireWetInterphaseInput* interphasePtr=hasInterphaseSources?
+							&persistence.coupling->interphase:nullptr;
+						const FireBedDepositionInput* bedDepPtr=(persistence.coupling&&
+							persistence.coupling->bedDeposition.HasData(shape.nx*shape.ny))?
+							&persistence.coupling->bedDeposition:nullptr;
+						const double topTempK=charBedIsothermalInit?
+							persistence.coupling->charBedConfig.initialTemperatureK:
+							caseRecord.derived.pilotAmbientTemperatureK;
+						if(!EvaluateCharBedSubstep(
+							{{shape.nx,shape.ny,shape.nz}},shape.cellWidthM,topTempK,
+							caseRecord.derived.pilotAmbientTemperatureK,
+							caseRecord.derived.maximumAcceptedTemperatureK,
+							trialStep,packetBeginning,fuel,
+							wetCompanionStepActive?&wetCompanionState:nullptr,
+							interphasePtr,bedDepPtr,charBedState,trialBedSubstep,&error)){
+							packetOK=false;
+						}
+					}
+					if(packetOK&&wetCompanionStepActive){
 						sourceRequest.externalWaterVaporKGPerM3=&wetCompanionState.vaporKGPerM3;
 						sourceRequest.externalWaterLiquidKGPerM3=&wetCompanionState.liquidKGPerM3;
 						sourceRequest.symmetricExpansionBound=true;
@@ -3121,14 +3209,17 @@ namespace RISE
 								caseRecord.derived.pilotAmbientTemperatureK,
 								caseRecord.derived.maximumAcceptedTemperatureK,
 								trialStep,staggeredPol,wetCompanionState,interphasePtr,
-								nullptr,nullptr,nullptr,nullptr,
+								charBedStepActive?&trialBedSubstep.bedWaterVaporRateKGPerM3S:nullptr,
+								charBedStepActive?&trialBedSubstep.bedFuelVaporRateKGPerM3S:nullptr,
+								charBedStepActive?&trialBedSubstep.bedFloorHeatingWPerM3:nullptr,
+								charBedStepActive?&trialBedSubstep.bedVaporEnthalpyWPerM3:nullptr,
 								augPackets,fuelZ0Delta,trialWetSubstep,augError))
 								return false;
 							companionScaledDiv=trialWetSubstep.companionScaledDivDelta;
 							return true;
 						};
 					}
-					packetOK=!persistence.Test().forceZeroSourceForTest&&
+					packetOK=packetOK&&!persistence.Test().forceZeroSourceForTest&&
 						FireSim::FireProductionCanonicalSourceAuthority::Build(sourceRequest,projectedHeunSource,&error)&&
 						CarryCanonicalSourceForPersistence(projectedHeunSource,packets,escape,error);
 					if(packetOK&&!projectedHeunSource.FloorHeatingWPerM3().empty()){
@@ -3262,7 +3353,8 @@ namespace RISE
 					RISE::FireProductionResidentStepRequest request;
 					packetOK=packetOK&&ProductionStep::BuildProductionRequest(
 						productionState,divergenceTarget,trialStep,request,error,workerCount,
-						&cellTransportEvaluations,&invalidReusableTransport);
+						&cellTransportEvaluations,&invalidReusableTransport,
+						charBedIsothermalInit?&ambient:nullptr);
 					request.runConfig=&runConfig;request.force.runConfig=&runConfig;
 					if(packetOK&&runConfig.IsSet(FireRunSetting::RequestLayoutIdentityRED)){
 						RISE::FireProductionResidentStepRequest serialRequest;
@@ -3347,6 +3439,10 @@ namespace RISE
 								if(wetCompanionStepActive){
 									projectedHeunRequest.externalMomentumRateKGPerM2S2=
 										trialWetSubstep.externalMomentumRateKGPerM2S2;
+								}
+								if(charBedIsothermalInit){
+									projectedHeunRequest.lineage.eos.physicalFlux.ambientTemperatureK=
+										static_cast<float>(ambient.temperatureK);
 								}
 								attemptComputed=attemptComputed&&(persistence.cpuBackend?
 									RISE::AttemptFireProductionProjectedHeunResidentStepCPU(projectedHeunRequest,
@@ -3488,9 +3584,12 @@ namespace RISE
 								persistence.productionOnsetDiagnosticDirectory/
 								"reference_composition_candidate_fixed_column.raw.csv";
 						}
+						const bool heunDiagReady=!persistence.UsesProjectedHeunOwner()||
+							(!projectedHeunDiagnostics.heunStressMomentumRateKGPerM2S2[2].empty()&&
+							 !projectedHeunDiagnostics.heunEddyKinematicViscosityM2PerS.empty());
 						if(attemptComputed&&
 							disposition==RISE::FireProductionResidentStepAttemptDisposition::Accepted&&
-							!effectiveMomentumAuditPath.empty()){
+							!effectiveMomentumAuditPath.empty()&&heunDiagReady){
 							RISE::FireProductionResidentStepResult physicalOnly;
 							RISE::FireProductionFrozenForceAdvanceResult forceCPU;
 							RISE::FireProductionFrozenForceResult forceFieldsCPU;
@@ -4162,6 +4261,7 @@ namespace RISE
 								acceptedExternalFuelMassKG=persistence.portedProductionTransport?
 									ProductionBurnerFuelDoseKG(projectedHeunRequest):externalFuelMassKG;
 								if(wetCompanionStepActive)acceptedWetSubstep=std::move(trialWetSubstep);
+								if(charBedStepActive)acceptedBedSubstep=std::move(trialBedSubstep);
 							}
 						}else{
 							advancedOK=false;
@@ -4496,6 +4596,9 @@ namespace RISE
 							persistence.coupling->couplingVeto=true;
 						}
 					}
+					if(charBedStepActive){
+						charBedState=std::move(acceptedBedSubstep.nextState);
+					}
 					config.transport.producerPrecision=advanceOutputPrecision;
 					values.maximumAcceptedEOSResidual=std::max(
 						values.maximumAcceptedEOSResidual,stepAcceptedEOSMaximum);
@@ -4762,6 +4865,7 @@ namespace RISE
 					checkpoint.productionManifoldObservation=productionManifoldObservation;
 					checkpoint.condensableState=std::move(condensableState);
 					checkpoint.wetCompanionState=std::move(wetCompanionState);
+					checkpoint.charBedState=std::move(charBedState);
 					std::filesystem::path checkpointOutput=finalCheckpointDue?
 						persistence.finalCheckpointPath:persistence.checkpointPath;
 					if(equivalenceSnapshotDue){
@@ -4827,6 +4931,7 @@ namespace RISE
 					values=std::move(checkpoint.values);
 					condensableState=std::move(checkpoint.condensableState);
 					wetCompanionState=std::move(checkpoint.wetCompanionState);
+					charBedState=std::move(checkpoint.charBedState);
 					centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 					centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 					planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);

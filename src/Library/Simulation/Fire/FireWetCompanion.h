@@ -28,6 +28,7 @@
 #define RISE_SIMULATION_FIRE_WET_COMPANION_H
 
 #include "FireCondensableStream.h"
+#include "../Bed/CharBedColumn.h"
 #include "../../Utilities/FireSimulationRecords.h"
 #include "../../Utilities/FireProductionSourceKernel.h"
 #include "../../Utilities/RISECBOR64.h"
@@ -278,6 +279,107 @@ namespace RISE
 		bool DecodeWetCompanionState(
 			const RISECBOR64::Value& value,
 			FireWetCompanionState& state,
+			std::string* error = nullptr);
+
+		//! Phase 2 opt-in 2D volumetric char-bed configuration.
+		struct FireCharBedConfig
+		{
+			bool enabled = false;
+			bool isothermalInit = false;
+			double initialTemperatureK = 300.0;
+			double initialCharKGPerM2 = 5.0;
+			double initialWaterKGPerM2 = 0.0;
+			double initialFuelKGPerM2 = 0.0;
+			double emissivity = 0.92;
+			double convectionWPerM2K = 15.0;
+		};
+
+		//! Decoded bed_deposition port payload held across one macro step.
+		struct FireBedDepositionInput
+		{
+			std::size_t nx = 0u, ny = 0u;
+			double cellWidthM = 0.0;
+			bool active = false;
+			std::vector<double> waterMassRateKGPerM2S;
+			std::vector<double> fuelMassRateKGPerM2S;
+			std::vector<double> enthalpyRateWPerM2;
+
+			void Clear()
+			{
+				nx = 0u; ny = 0u; cellWidthM = 0.0; active = false;
+				waterMassRateKGPerM2S.clear();
+				fuelMassRateKGPerM2S.clear();
+				enthalpyRateWPerM2.clear();
+			}
+
+			bool HasData(std::size_t expectedFaces) const
+			{
+				return active &&
+					waterMassRateKGPerM2S.size() == expectedFaces &&
+					fuelMassRateKGPerM2S.size() == expectedFaces &&
+					enthalpyRateWPerM2.size() == expectedFaces;
+			}
+		};
+
+		//! Persistent 2D char-bed column state on the fire floor (z = 0, x-fast y*nx+x).
+		struct FireCharBedState
+		{
+			std::size_t nx = 0u, ny = 0u;
+			double cellWidthM = 0.0;
+			double emissivity = 0.92;
+			double convectionWPerM2K = 15.0;
+			bool enabled = false;
+			std::vector<Simulation::CharBed::CellState> cells;
+
+			bool Active() const { return enabled && nx > 0u && ny > 0u && cells.size() == nx * ny; }
+			std::size_t FaceCount() const { return nx * ny; }
+
+			void Reset(std::size_t inNx, std::size_t inNy, double dxM, const FireCharBedConfig& cfg);
+			void Clear();
+
+			double TotalCharMassKG() const;
+			double TotalWaterMassKG() const;
+			double TotalFuelMassKG() const;
+		};
+
+		//! Result of one tentative 2D char-bed substep (does NOT mutate input state).
+		struct FireCharBedSubstepResult
+		{
+			FireCharBedState nextState;
+			std::vector<double> floorIrradianceWPerM2;
+			std::vector<double> bedWaterVaporRateKGPerM3S;
+			std::vector<double> bedFuelVaporRateKGPerM3S;
+			std::vector<double> bedFloorHeatingWPerM3;
+			std::vector<double> bedVaporEnthalpyWPerM3;
+		};
+
+		//! Evaluates the 1D -z total-species irradiance sweep and tentative 2D
+		//! char-bed column update from frozen substep-start `bedState`, producing
+		//! volumetric z=0 floor sources for EvaluateWetCompanionSubstep.
+		bool EvaluateCharBedSubstep(
+			const std::array<std::size_t, 3>& dims,
+			double cellWidthM,
+			double topBoundaryTemperatureK,
+			double minimumTemperatureK,
+			double maximumTemperatureK,
+			double dtS,
+			const std::vector<MethaneCellState>& beginningCore,
+			const FireSimulationMethaneRecord& fuel,
+			const FireWetCompanionState* wetCompanion,
+			const FireWetInterphaseInput* interphase,
+			const FireBedDepositionInput* bedDeposition,
+			const FireCharBedState& bedState,
+			FireCharBedSubstepResult& result,
+			std::string* error = nullptr);
+
+		bool EncodeCharBedState(
+			const FireCharBedState& state,
+			RISECBOR64::Value& out,
+			std::string* error = nullptr);
+
+		bool DecodeCharBedState(
+			const RISECBOR64::Value& value,
+			FireCharBedState& state,
 			std::string* error = nullptr);
 	}
 }

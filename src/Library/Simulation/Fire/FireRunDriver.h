@@ -100,6 +100,8 @@ namespace RISE
 		bool macroControl=false;
 		double macroEndTimeS=0.0;
 		FireSim::FireWetInterphaseInput interphase;
+		FireSim::FireCharBedConfig charBedConfig;
+		FireSim::FireBedDepositionInput bedDeposition;
 		bool couplingVeto=false;
 		FireMediumStateSnapshot mediumState;
 	};
@@ -493,7 +495,8 @@ namespace RISE
 			RISE::FireProductionResidentStepRequest& request,std::string& error,
 			unsigned int workerCount=1u,
 			const std::vector<CellTransportEvaluation>* reusableTransport=nullptr,
-			const std::vector<unsigned char>* invalidReusableTransport=nullptr);
+			const std::vector<unsigned char>* invalidReusableTransport=nullptr,
+			const MethaneCellState* ambientOverride=nullptr);
 		bool ApplyProductionResultUnchecked(const RISE::FireProductionResidentStepResult& production,
 			MethaneRunCheckpoint& state,std::string& error,
 			const bool enforceOracleEOSValidityDetector=true,

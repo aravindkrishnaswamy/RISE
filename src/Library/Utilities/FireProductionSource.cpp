@@ -482,7 +482,7 @@ namespace RISE
 				}
 				// r271 inert plume: the frozen volumetric heat source, uniform over the burner-masked cells of each
 				// layer, enters the energy dose before the expansion target is derived from the packet (as the floor).
-				if(inertPlume){
+				if(inertPlume&&!request.suppressInertPlumeHeat){
 					if(floorRadiation)return Fail(error,"production canonical source inert plume excludes floor radiation");
 					std::vector<double> pattern;
 					if(!FireCase::BuildSourcePattern(fireCase.authored,fireCase.derived,pattern,caseError)||
@@ -661,7 +661,7 @@ namespace RISE
 					HashByteValues(candidate.sourceInputIdentity_,request.floorAbsorbingFaceMask);
 					HashFloatValues(candidate.sourceInputIdentity_,request.floorTangentialSpeedMPerS);}
 				}
-				if(inertPlume){
+				if(inertPlume&&!request.suppressInertPlumeHeat){
 					HashDomain(candidate.sourceInputIdentity_,"RISE canonical frozen source r271 inert plume v1");
 					HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeHeatW);
 					for(std::size_t z=0u;z<static_cast<std::size_t>(FireCase::InertPlumeLayers);++z)
