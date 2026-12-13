@@ -166,7 +166,7 @@ namespace RISE
 			void RasterizeScenePrepared(const IScene&, Scalar, IRenderPreparationController&, const Rect*, IRasterizeSequence*) const override;
 			void RasterizeSceneAnimationPrepared(const IScene&, Scalar, Scalar, unsigned int, bool, bool, IRenderPreparationController&, const Rect*, const unsigned int*, IRasterizeSequence*) const override;
 			using Rasterizer::SupportsFireMediaTransport;
-			bool SupportsFireMediaTransport(const IScene&) const;
+			bool SupportsFireMediaTransport(const IScene&) const override;
 			bool SetPreparedFireMetadata(const FrameStoreOutput::Metadata&) const;
 			FrameStoreOutput::Metadata PreparedFireMetadata() const;
 			void ClearFireAuthorization() const;

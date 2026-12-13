@@ -407,8 +407,10 @@ MLTRasterizer::MLTSample MLTRasterizer::EvaluateSample(
 	// per proposal — PSSMLT's primary-sample vector can't mutate
 	// branch choices at delta vertices.  Force threshold=1.0 on both
 	// sides permanently.
-	pIntegrator->GenerateLightSubpath( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, rc.random );
-	pIntegrator->GenerateEyeSubpath( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts );
+	std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+	std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+	pIntegrator->GenerateLightSubpath( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, rc.random, &lightPhaseClosures );
+	pIntegrator->GenerateEyeSubpath( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts, 0, &eyePhaseClosures );
 
 	// (The aperture sample `cameraLensSample` was drawn from the
 	// reserved film/lens stream alongside the film and lens samples,

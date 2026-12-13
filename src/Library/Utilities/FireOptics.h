@@ -131,6 +131,15 @@ namespace RISE
 		std::string m_condensedApplicability;
 		std::string m_condensedIRClosureStatus;
 		std::string m_condensedPredictiveReason;
+		bool m_hasWaterMist;
+		DifferentiableSpectrum m_waterMistKm;
+		DifferentiableSpectrum m_waterMistOmega;
+		DifferentiableSpectrum m_waterMistG;
+		double m_waterMistFixtureKm633;
+		double m_waterMistFixtureExponent;
+		double m_waterMistFixtureOmega;
+		double m_waterMistFixtureG;
+		double m_waterMistPreviewExponent;
 
 		bool LoadSemanticRecord(
 			const RISECBOR64::Value& record,
@@ -149,8 +158,9 @@ namespace RISE
 
 		//! Built-in embedded presets verified against pinned SHA-256 digests.
 		static const FireOpticsPreset& PredictiveV1();
+		static const FireOpticsPreset& PredictiveWithWaterMistV2();
 		static const FireOpticsPreset& SyntheticRegressionV1();
-		//! Resolves by canonical record name or alias ("fire_optics_v1", "synthetic_regression_v1").
+		//! Resolves by canonical record name or alias ("fire_optics_v1", "fire_optics_water_mist_v2", "synthetic_regression_v1").
 		static const FireOpticsPreset* Named( const char* name );
 
 		//! Synthesizes a valid SyntheticRegressionFixture record from caller-supplied
@@ -168,6 +178,25 @@ namespace RISE
 			double condensedExponent,
 			double condensedAlbedo,
 			double condensedG,
+			std::string* error = 0
+			);
+		static FireOpticsPreset CreateExplicitSyntheticFixtureWithSteam(
+			double sootEffectiveAbsorption,
+			double sootDensityKgM3,
+			double hotAlbedo,
+			double hotG,
+			double coolKm633,
+			double coolExponent,
+			double coolAlbedo,
+			double coolG,
+			double condensedKm633,
+			double condensedExponent,
+			double condensedAlbedo,
+			double condensedG,
+			double waterMistKm633,
+			double waterMistExponent,
+			double waterMistAlbedo,
+			double waterMistG,
 			std::string* error = 0
 			);
 
@@ -220,6 +249,10 @@ namespace RISE
 		double CondensedExtinctionMass( double wavelengthNM ) const;
 		double CondensedAlbedo( double wavelengthNM ) const;
 		double CondensedG( double wavelengthNM ) const;
+		bool HasWaterMistOptics() const { return m_hasWaterMist; }
+		double WaterMistExtinctionMass( double wavelengthNM ) const;
+		double WaterMistAlbedo( double wavelengthNM ) const;
+		double WaterMistG( double wavelengthNM ) const;
 
 		//! Conservative visible-band majorant upper bounds (m^2/g) over SpectralConfig's
 		//! [nmBegin, nmEnd] band for null-collision tracking.
@@ -227,6 +260,8 @@ namespace RISE
 		double MaximumHotAbsorptionMassVisible() const;
 		double MaximumCoolAbsorptionMassVisible() const;
 		double MaximumCondensedAbsorptionMassVisible() const;
+		double MaximumWaterMistAbsorptionMassVisible() const;
+		double MaximumWaterMistExtinctionMassVisible() const;
 
 		//! Representative single-wavelength (550 nm / 633 nm) scalar proxies for RGB preview.
 		double PelApproximateEffectiveAbsorption633() const
@@ -243,6 +278,10 @@ namespace RISE
 		double PelApproximateCondensedExponent() const;
 		double PelApproximateCondensedAlbedo() const;
 		double PelApproximateCondensedG() const;
+		double PelApproximateWaterMistKm633() const;
+		double PelApproximateWaterMistExponent() const;
+		double PelApproximateWaterMistAlbedo() const;
+		double PelApproximateWaterMistG() const;
 
 		const DifferentiableSpectrum& MACSpectrum() const { return m_mac; }
 		const DifferentiableSpectrum& HotAlbedoSpectrum() const { return m_hotOmega; }

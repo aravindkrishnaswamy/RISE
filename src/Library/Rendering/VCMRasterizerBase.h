@@ -151,6 +151,7 @@ namespace RISE
 			/// Normalization snapshot read by the eye pass.  Public
 			/// so IntegratePixel can reach it via a cast in Step 7.
 			const VCMNormalization& GetNormalization() const { return mVCMNormalization; }
+			bool GetEnableVM() const { return pIntegrator && pIntegrator->GetEnableVM(); }
 
 			/// Light vertex store built during the light pass and
 			/// queried by EvaluateMerges during the eye pass.

@@ -48,8 +48,6 @@ namespace RISE
 {
 	class IORStack;
 	class IObject;
-	class LightSampler;
-	class IORStack;
 
 	namespace Implementation
 	{
@@ -78,6 +76,25 @@ namespace RISE
 				const bool spectral,
 				const bool requireContinuationCapability = false
 				);
+			CollisionPhaseClosure( CollisionPhaseClosure&& other ) noexcept
+				: m_pPhase( other.m_pPhase ), m_owned( other.m_owned )
+			{
+				other.m_pPhase = nullptr;
+				other.m_owned = false;
+			}
+			CollisionPhaseClosure& operator=( CollisionPhaseClosure&& other ) noexcept
+			{
+				if( this != &other ) {
+					if( m_owned && m_pPhase ) {
+						m_pPhase->release();
+					}
+					m_pPhase = other.m_pPhase;
+					m_owned = other.m_owned;
+					other.m_pPhase = nullptr;
+					other.m_owned = false;
+				}
+				return *this;
+			}
 			~CollisionPhaseClosure();
 
 			const IPhaseFunction* Get() const { return m_pPhase; }

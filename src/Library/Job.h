@@ -2405,13 +2405,17 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none );
+		bool AddFireMediumBoundV2(
+			const char* name, const char* sequence_manifest,
+			const FireMediumV2Options& options );
 		bool AddFireMediumBoundImpl(
 			const char* name, const char* sequence_manifest,
 			const char* channel_carbon, const char* channel_temperature,
 			const char* channel_condensed, const char* channel_reaction,
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
-			bool chem_model_none, MultichannelHeterogeneousMedium* rebindTarget, bool mutationAlreadyLocked = false);
+			bool chem_model_none, MultichannelHeterogeneousMedium* rebindTarget, bool mutationAlreadyLocked = false,
+			const char* channel_steam = nullptr, bool isV2 = false, double thermalCutoffKelvin = 0.0 );
 		std::string SimulationSourceDiskRevision() const;
 		bool RefreshFireSources(bool& changed,std::string& error);
 		bool SetFireFidelityMode( const char* mode );
@@ -2441,6 +2445,17 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none );
+		bool AddFireMediumFromSimulationV2(
+			const char* name, const char* source,
+			const FireMediumV2Options& options );
+		bool AddFireMediumFromSimulationImpl(
+			const char* name, const char* source,
+			const char* channel_carbon, const char* channel_temperature,
+			const char* channel_condensed, const char* channel_reaction,
+			const char* channel_chem_ch, const char* channel_chem_c2,
+			const char* channel_chem_co2, const char* channel_velocity,
+			bool chem_model_none,
+			const char* channel_steam, bool isV2, double thermalCutoffKelvin );
 
 		//! Simulation M6: an object follows a body of a transform.v1 output
 		//! (IJob::SetObjectTransformSource).

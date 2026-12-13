@@ -59,6 +59,7 @@
 #include <atomic>
 #include <optional>
 #include "BDPTIntegrator.h"
+#include "../Materials/HeterogeneousMedium.h"
 #include "../Materials/RoughDielectricMaterial.h"
 #include "../Utilities/FiniteMath.h"
 #include "../Interfaces/IMaterial.h"
@@ -1374,6 +1375,50 @@ namespace {
 		return medium.EvalDistancePdfNM( ray, dist, /*scattered=*/false, dist, tag.nm );
 	}
 
+	template<class Tag>
+	inline typename SpectralValueTraits<Tag>::value_type
+	BDPTNoScatterSurvivalWeight(
+		const IMedium& medium, const Ray& ray, const Scalar dist, const Tag& tag );
+
+	template<>
+	inline RISEPel BDPTNoScatterSurvivalWeight<PelTag>(
+		const IMedium& medium, const Ray& ray, const Scalar dist, const PelTag& tag )
+	{
+		if( medium.IsFireMedium() ) {
+			const MultichannelHeterogeneousMedium* pFire =
+				dynamic_cast<const MultichannelHeterogeneousMedium*>( &medium );
+			RISEPel tauPel( 0, 0, 0 );
+			Scalar tauProp = 0;
+			if( pFire && pFire->EvalDeterministicOpticalDepthPel( ray, dist, tauPel, tauProp ) ) {
+				RISEPel weight( 1, 1, 1 );
+				for( int c = 0; c < 3; ++c ) {
+					const Scalar diff = std::clamp( tauProp - tauPel[c], Scalar(-700.0), Scalar(700.0) );
+					weight[c] = std::exp( diff );
+				}
+				return weight;
+			}
+			const Scalar logSurv = medium.EvalLogDistancePdf( ray, dist, /*scattered=*/false, dist );
+			const RISEPel Tr = EvalMediumTransmittance<PelTag>( medium, ray, dist, tag );
+			const Scalar pSurvival = std::exp( std::clamp( logSurv, Scalar(-700.0), Scalar(700.0) ) );
+			return BDPTSurvivalWeight( Tr, pSurvival );
+		}
+		const RISEPel Tr = EvalMediumTransmittance<PelTag>( medium, ray, dist, tag );
+		const Scalar pSurvival = EvalNoScatterSurvivalPdf<PelTag>( medium, ray, dist, tag );
+		return BDPTSurvivalWeight( Tr, pSurvival );
+	}
+
+	template<>
+	inline Scalar BDPTNoScatterSurvivalWeight<NMTag>(
+		const IMedium& medium, const Ray& ray, const Scalar dist, const NMTag& tag )
+	{
+		if( medium.IsFireMedium() ) {
+			return Scalar( 1 );
+		}
+		const Scalar Tr = EvalMediumTransmittance<NMTag>( medium, ray, dist, tag );
+		const Scalar pSurvival = EvalNoScatterSurvivalPdf<NMTag>( medium, ray, dist, tag );
+		return BDPTSurvivalWeight( Tr, pSurvival );
+	}
+
 	/// Scalar magnitude for the "transmittance effectively zero" early
 	/// out (< 1e-6).  Pel: max channel (ColorMath::MaxValue, the RGB
 	/// original).  NM: the bare scalar (the NM original tested Tr < 1e-6
@@ -1688,7 +1733,8 @@ namespace {
 		std::vector<BDPTVertex>& vertices,
 		std::vector<uint32_t>& subpathStarts,
 		const Tag& tag,
-		const SampledWavelengths* pSwlHWSS );
+		const SampledWavelengths* pSwlHWSS,
+		std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures );
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1715,7 +1761,8 @@ unsigned int BDPTIntegrator::GenerateLightSubpath(
 	ISampler& sampler,
 	std::vector<BDPTVertex>& vertices,
 	std::vector<uint32_t>& subpathStarts,
-	const RandomNumberGenerator& random
+	const RandomNumberGenerator& random,
+	std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures
 	) const
 {
 	return GenerateLightSubpathImpl<PelTag>(
@@ -1724,7 +1771,7 @@ unsigned int BDPTIntegrator::GenerateLightSubpath(
 		pLightGuidingField, maxLightGuidingDepth, guidingAlpha, guidingSamplingType,
 #endif
 		scene, caster, sampler, random,
-		vertices, subpathStarts, PelTag{}, nullptr );
+		vertices, subpathStarts, PelTag{}, nullptr, phaseClosures );
 }
 
 
@@ -1865,6 +1912,31 @@ namespace {
 		const Scalar t_m, const PelTag&, Scalar& outSigmaTScalar )
 	{
 		const MediumCoefficients coeff = medium.GetCoefficients( scatterPt );
+		if( medium.IsFireMedium() ) {
+			const Scalar sigma_t_prop = IMedium::PelProposalExtinction( coeff.sigma_t );
+			outSigmaTScalar = sigma_t_prop;
+			RISEPel medWeight( 0, 0, 0 );
+			if( sigma_t_prop > 0 ) {
+				const MultichannelHeterogeneousMedium* pFire =
+					dynamic_cast<const MultichannelHeterogeneousMedium*>( &medium );
+				RISEPel tauPel( 0, 0, 0 );
+				Scalar tauProp = 0;
+				if( pFire && pFire->EvalDeterministicOpticalDepthPel( ray, t_m, tauPel, tauProp ) ) {
+					for( int c = 0; c < 3; ++c ) {
+						const Scalar diff = std::clamp( tauProp - tauPel[c], Scalar(-700.0), Scalar(700.0) );
+						medWeight[c] = std::exp( diff ) * ( coeff.sigma_s[c] / sigma_t_prop );
+					}
+				} else {
+					const Scalar logPdf = medium.EvalLogDistancePdf( ray, t_m, /*scattered=*/true, t_m );
+					const RISEPel Tr = medium.EvalTransmittance( ray, t_m );
+					const Scalar pdf = std::exp( std::clamp( logPdf, Scalar(-700.0), Scalar(700.0) ) );
+					if( pdf > 0 ) {
+						medWeight = Tr * coeff.sigma_s * ( Scalar(1) / pdf );
+					}
+				}
+			}
+			return medWeight;
+		}
 		const RISEPel Tr = medium.EvalTransmittance( ray, t_m );
 		const Scalar sigma_t_max = ColorMath::MaxValue( coeff.sigma_t );
 		outSigmaTScalar = sigma_t_max;
@@ -1879,15 +1951,14 @@ namespace {
 	}
 	template<>
 	inline Scalar ComputeMediumScatterWeight<NMTag>(
-		const IMedium& medium, const Point3& scatterPt, const Ray& ray,
-		const Scalar t_m, const NMTag& tag, Scalar& outSigmaTScalar )
+		const IMedium& medium, const Point3& scatterPt, const Ray&,
+		const Scalar, const NMTag& tag, Scalar& outSigmaTScalar )
 	{
 		const MediumCoefficientsNM coeff = medium.GetCoefficientsNM( scatterPt, tag.nm );
-		const Scalar TrNM = medium.EvalTransmittanceNM( ray, t_m, tag.nm );
 		const Scalar sigma_t_nm = coeff.sigma_t;
 		outSigmaTScalar = sigma_t_nm;
 		Scalar medWeightNM = 0;
-		if( sigma_t_nm > 0 && TrNM > 0 ) {
+		if( sigma_t_nm > 0 ) {
 			medWeightNM = coeff.sigma_s / sigma_t_nm;
 		}
 		return medWeightNM;
@@ -1914,12 +1985,16 @@ namespace {
 		std::vector<uint32_t>& subpathStarts,
 		const Tag& tag,
 		const SampledWavelengths* pSwlHWSS,
-		PixelAOV* pPrimaryAOV )
+		PixelAOV* pPrimaryAOV,
+		std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures )
 	{
 		typedef SpectralValueTraits<Tag> Traits;
 		typedef typename Traits::value_type V;
 
 		vertices.clear();
+		if( phaseClosures ) {
+			phaseClosures->clear();
+		}
 		vertices.reserve( maxEyeDepth + 1 );
 		subpathStarts.clear();
 		subpathStarts.push_back( 0 );
@@ -2160,6 +2235,7 @@ namespace {
 			// inherit the enclosing medium info for connection transmittance.
 			const IObject* pMedObj_eye = 0;
 			const IMedium* pMed_eye = 0;
+			bool eyeMediumAtCap = false;
 			{
 				const IObject* pMedObj = 0;
 				const IMedium* pMed = MediumTracking::GetCurrentMediumWithObject(
@@ -2193,6 +2269,7 @@ namespace {
 					// half of the ruling is the `volBounces` gate in
 					// EvaluateAllStrategiesImpl (and VCM's twins).
 					const bool bAtCap = eyeVolumeBounces >= stabilityConfig.maxVolumeBounce;
+					eyeMediumAtCap = bAtCap;
 					bool scattered = false;
 					Scalar t_m = 0;
 					if( !bAtCap ) {
@@ -2253,7 +2330,16 @@ namespace {
 						mv.pMaterial = 0;
 						mv.pObject = 0;
 						mv.pMediumVol = pMed;
-						mv.pPhaseFunc = pMed->GetPhaseFunction();
+						if( phaseClosures ) {
+							Scalar nmVal = 0;
+							if constexpr( Traits::is_nm ) {
+								nmVal = tag.nm;
+							}
+							phaseClosures->emplace_back( *pMed, scatterPt, nmVal, Traits::is_nm );
+							mv.pPhaseFunc = phaseClosures->back().Get();
+						} else {
+							mv.pPhaseFunc = pMed->GetPhaseFunction();
+						}
 						mv.pMediumObject = pMedObj;
 						mv.sigma_t_scalar = sigmaTScalar;
 						mv.volumeBounces = eyeVolumeBounces + 1;
@@ -2383,22 +2469,31 @@ namespace {
 						}
 
 						// Sample the phase function for continuation direction
-						const IPhaseFunction* pPhase = pMed->GetPhaseFunction();
+						const IPhaseFunction* pPhase = vertices.back().pPhaseFunc;
 						if( !pPhase ) {
 							break;
 						}
 
 						const Vector3 wi = pPhase->Sample( wo, sampler );
-						const Scalar phasePdf = pPhase->Pdf( wo, wi );
-						if( phasePdf <= NEARZERO ) {
-							break;
+						Scalar phasePdf = 0;
+						RISEPel guidingPhaseWeight( 1, 1, 1 );
+						if constexpr( Traits::is_pel ) {
+							phasePdf = pPhase->PdfProposal( wo, wi );
+							if( phasePdf <= NEARZERO ) {
+								break;
+							}
+							const RISEPel phaseValPel = pPhase->EvaluatePel( wo, wi );
+							const RISEPel phaseWeightPel = phaseValPel * ( Scalar(1) / phasePdf );
+							beta = beta * phaseWeightPel;
+							guidingPhaseWeight = phaseWeightPel;
+						} else {
+							phasePdf = pPhase->Pdf( wo, wi );
+							if( phasePdf <= NEARZERO ) {
+								break;
+							}
+							const Scalar phaseVal = pPhase->Evaluate( wo, wi );
+							beta = beta * ( phaseVal / phasePdf );
 						}
-
-						// Phase function throughput: value / pdf.
-						// For isotropic: p = 1/(4pi), pdf = 1/(4pi), so weight = 1.
-						// For HG: value and pdf are identical (self-normalized), weight = 1.
-						const Scalar phaseVal = pPhase->Evaluate( wo, wi );
-						beta = beta * (phaseVal / phasePdf);
 
 						// Russian roulette for volume scattering
 						const PathTransportUtilities::RussianRouletteResult rr =
@@ -2421,9 +2516,7 @@ namespace {
 							vertices.back().guidingHasDirectionIn = true;
 							vertices.back().guidingDirectionIn = wi;
 							vertices.back().guidingPdfDirectionIn = phasePdf;
-							vertices.back().guidingScatteringWeight =
-								RISEPel( phaseVal / phasePdf, phaseVal / phasePdf,
-									phaseVal / phasePdf );
+							vertices.back().guidingScatteringWeight = guidingPhaseWeight;
 							vertices.back().guidingRussianRouletteSurvivalProbability = rr.survivalProb;
 							vertices.back().guidingRoughness = 1.0;
 						}
@@ -2468,18 +2561,7 @@ namespace {
 					}
 					else if( ri.geometric.bHit )
 					{
-						// No-scatter SURVIVAL: the eye subpath reached the
-						// surface WITHOUT a medium scatter event.  Under the
-						// analog estimator that "no scatter" outcome is itself
-						// a stochastic survival whose probability already
-						// carries Beer-Lambert (via the analog survival pdf);
-						// multiplying beta by the full Tr again would
-						// double-count.  Apply the survival weight
-						// Tr / pSurvival (deterministic no-scatter survival pdf;
-						// = 1 for monochrome/NM homogeneous, correct for hetero).
-						const V Tr = EvalMediumTransmittance<Tag>( *pMed, currentRay, ri.geometric.range, tag );
-						const Scalar pSurvival = EvalNoScatterSurvivalPdf<Tag>( *pMed, currentRay, ri.geometric.range, tag );
-						beta = beta * BDPTSurvivalWeight( Tr, pSurvival );
+						beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, ri.geometric.range, tag );
 					}
 				}
 			}
@@ -2610,10 +2692,8 @@ namespace {
 					// this same throughput via the shared generator, so this is the
 					// single fix point for PT-reference / BDPT / VCM s=0 consistency.
 					V betaEsc = beta;
-					if( pMed_eye ) {
-						const V Tr = EvalMediumTransmittance<Tag>( *pMed_eye, currentRay, RISE_INFINITY, tag );
-						const Scalar pSurvival = EvalNoScatterSurvivalPdf<Tag>( *pMed_eye, currentRay, RISE_INFINITY, tag );
-						betaEsc = betaEsc * BDPTSurvivalWeight( Tr, pSurvival );
+					if( pMed_eye && !eyeMediumAtCap ) {
+						betaEsc = betaEsc * BDPTNoScatterSurvivalWeight<Tag>( *pMed_eye, currentRay, RISE_INFINITY, tag );
 					}
 					StoreThroughput<Tag>( vEnv, betaEsc );
 					if constexpr( Traits::is_nm ) {
@@ -3924,7 +4004,8 @@ unsigned int BDPTIntegrator::GenerateEyeSubpath(
 	ISampler& sampler,
 	std::vector<BDPTVertex>& vertices,
 	std::vector<uint32_t>& subpathStarts,
-	PixelAOV* pPrimaryAOV
+	PixelAOV* pPrimaryAOV,
+	std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures
 	) const
 {
 	return GenerateEyeSubpathImpl<PelTag>(
@@ -3933,7 +4014,7 @@ unsigned int BDPTIntegrator::GenerateEyeSubpath(
 		pGuidingField, maxGuidingDepth, guidingAlpha, guidingSamplingType,
 #endif
 		rc, cameraRay, screenPos, scene, caster, sampler,
-		vertices, subpathStarts, PelTag{}, 0, pPrimaryAOV );
+		vertices, subpathStarts, PelTag{}, 0, pPrimaryAOV, phaseClosures );
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -7183,12 +7264,16 @@ unsigned int GenerateLightSubpathImpl(
 	std::vector<BDPTVertex>& vertices,
 	std::vector<uint32_t>& subpathStarts,
 	const Tag& tag,
-	const SampledWavelengths* pSwlHWSS )
+	const SampledWavelengths* pSwlHWSS,
+	std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures )
 {
 	typedef SpectralValueTraits<Tag> Traits;
 	typedef typename Traits::value_type V;
 
 	vertices.clear();
+	if( phaseClosures ) {
+		phaseClosures->clear();
+	}
 	subpathStarts.clear();
 	subpathStarts.push_back( 0 );
 
@@ -7624,7 +7709,16 @@ unsigned int GenerateLightSubpathImpl(
 					mv.pMaterial = 0;
 					mv.pObject = 0;
 					mv.pMediumVol = pMed;
-					mv.pPhaseFunc = pMed->GetPhaseFunction();
+					if( phaseClosures ) {
+						Scalar nmVal = 0;
+						if constexpr( Traits::is_nm ) {
+							nmVal = tag.nm;
+						}
+						phaseClosures->emplace_back( *pMed, scatterPt, nmVal, Traits::is_nm );
+						mv.pPhaseFunc = phaseClosures->back().Get();
+					} else {
+						mv.pPhaseFunc = pMed->GetPhaseFunction();
+					}
 					mv.pMediumObject = pMedObj;
 					mv.sigma_t_scalar = sigma_t_max;
 					mv.volumeBounces = volumeBounces + 1;
@@ -7654,19 +7748,28 @@ unsigned int GenerateLightSubpathImpl(
 					vertices.push_back( mv );
 
 					// Sample phase function continuation
-					const IPhaseFunction* pPhase = pMed->GetPhaseFunction();
+					const IPhaseFunction* pPhase = vertices.back().pPhaseFunc;
 					if( !pPhase ) {
 						break;
 					}
 
 					const Vector3 wi = pPhase->Sample( wo, sampler );
-					const Scalar phasePdf = pPhase->Pdf( wo, wi );
-					if( phasePdf <= NEARZERO ) {
-						break;
+					Scalar phasePdf = 0;
+					if constexpr( Traits::is_pel ) {
+						phasePdf = pPhase->PdfProposal( wo, wi );
+						if( phasePdf <= NEARZERO ) {
+							break;
+						}
+						const RISEPel phaseValPel = pPhase->EvaluatePel( wo, wi );
+						beta = beta * ( phaseValPel * ( Scalar(1) / phasePdf ) );
+					} else {
+						phasePdf = pPhase->Pdf( wo, wi );
+						if( phasePdf <= NEARZERO ) {
+							break;
+						}
+						const Scalar phaseVal = pPhase->Evaluate( wo, wi );
+						beta = beta * ( phaseVal / phasePdf );
 					}
-
-					const Scalar phaseVal = pPhase->Evaluate( wo, wi );
-					beta = beta * (phaseVal / phasePdf);
 
 					// Russian roulette
 					{
@@ -7722,18 +7825,7 @@ unsigned int GenerateLightSubpathImpl(
 				}
 				else if( ri.geometric.bHit )
 				{
-					// No-scatter SURVIVAL: the light subpath reached the surface
-					// WITHOUT a medium scatter event.  Same analog convention as
-					// the eye-subpath surface-hit branch -- the survival
-					// probability already carries the analog
-					// Beer-Lambert, so apply the weight Tr / pSurvival (the
-					// deterministic no-scatter survival pdf), NOT the full Tr,
-					// or the medium reads ~2x too thick.  Must match the eye
-					// side so BDPT connections stay unbiased.
-					const V Tr = EvalMediumTransmittance<Tag>(
-						*pMed, currentRay, ri.geometric.range, tag );
-					const Scalar pSurvival = EvalNoScatterSurvivalPdf<Tag>( *pMed, currentRay, ri.geometric.range, tag );
-					beta = beta * BDPTSurvivalWeight( Tr, pSurvival );
+					beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, ri.geometric.range, tag );
 				}
 			}
 		}
@@ -8879,7 +8971,8 @@ unsigned int BDPTIntegrator::GenerateLightSubpathNM(
 	std::vector<uint32_t>& subpathStarts,
 	const Scalar nm,
 	const RandomNumberGenerator& random,
-	const SampledWavelengths* pSwlHWSS
+	const SampledWavelengths* pSwlHWSS,
+	std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures
 	) const
 {
 	return GenerateLightSubpathImpl<NMTag>(
@@ -8888,7 +8981,7 @@ unsigned int BDPTIntegrator::GenerateLightSubpathNM(
 		pLightGuidingField, maxLightGuidingDepth, guidingAlpha, guidingSamplingType,
 #endif
 		scene, caster, sampler, random,
-		vertices, subpathStarts, NMTag( nm ), pSwlHWSS );
+		vertices, subpathStarts, NMTag( nm ), pSwlHWSS, phaseClosures );
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -8906,7 +8999,8 @@ unsigned int BDPTIntegrator::GenerateEyeSubpathNM(
 	std::vector<uint32_t>& subpathStarts,
 	const Scalar nm,
 	const SampledWavelengths* pSwlHWSS,
-	PixelAOV* pPrimaryAOV
+	PixelAOV* pPrimaryAOV,
+	std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures
 	) const
 {
 	return GenerateEyeSubpathImpl<NMTag>(
@@ -8915,7 +9009,7 @@ unsigned int BDPTIntegrator::GenerateEyeSubpathNM(
 		pGuidingField, maxGuidingDepth, guidingAlpha, guidingSamplingType,
 #endif
 		rc, cameraRay, screenPos, scene, caster, sampler,
-		vertices, subpathStarts, NMTag( nm ), pSwlHWSS, pPrimaryAOV );
+		vertices, subpathStarts, NMTag( nm ), pSwlHWSS, pPrimaryAOV, phaseClosures );
 }
 
 //////////////////////////////////////////////////////////////////////

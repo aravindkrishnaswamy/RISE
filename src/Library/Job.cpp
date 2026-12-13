@@ -84,6 +84,7 @@
 #include "Rendering/HyperspectralRadiometricRasterizer.h"
 #include "Painters/BlackBodyPainter.h"
 #include "Rendering/PixelBasedRasterizerHelper.h"	// GetRayCaster() — reach the active rasterizer's caster for radiance_scale
+#include "Rendering/VCMRasterizerBase.h"
 #include "Rendering/BlockRasterizeSequence.h"
 #include "Rendering/AdaptiveTileSizer.h"
 #include "Cameras/PinholeCamera.h"
@@ -10882,13 +10883,35 @@ bool Job::AddFireMediumBound(
   channelReaction,channelChemCH,channelChemC2,channelChemCO2,channelVelocity,chemModelNone,nullptr);
 }
 
+bool Job::AddFireMediumBoundV2(
+	const char* name, const char* sequenceManifest,
+	const FireMediumV2Options& options )
+{
+	if( options.version != 1u ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: unsupported FireMediumV2Options version" );
+		return false;
+	}
+	if( !std::isfinite(options.thermalCutoffKelvin) || options.thermalCutoffKelvin < 0.0 ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: thermal_cutoff_kelvin must be finite and >= 0" );
+		return false;
+	}
+	return AddFireMediumBoundImpl( name, sequenceManifest,
+		options.channelCarbon, options.channelTemperature,
+		options.channelCondensed, options.channelReaction,
+		options.channelChemCH, options.channelChemC2,
+		options.channelChemCO2, options.channelVelocity,
+		options.chemModelNone, nullptr, false,
+		options.channelSteam, true, options.thermalCutoffKelvin );
+}
+
 bool Job::AddFireMediumBoundImpl(
 	const char* name, const char* sequenceManifest,
 	const char* channelCarbon, const char* channelTemperature,
 	const char* channelCondensed, const char* channelReaction,
 	const char* channelChemCH, const char* channelChemC2,
 	const char* channelChemCO2, const char* channelVelocity,
-	const bool chemModelNone, MultichannelHeterogeneousMedium* rebindTarget, const bool mutationAlreadyLocked )
+	const bool chemModelNone, MultichannelHeterogeneousMedium* rebindTarget, const bool mutationAlreadyLocked,
+	const char* channelSteam, const bool isV2, const double thermalCutoffKelvin )
 {
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex,std::defer_lock);
 	if(!mutationAlreadyLocked)preparedLock.lock();
@@ -10921,6 +10944,7 @@ bool Job::AddFireMediumBoundImpl(
 	request("channel_condensed",channelCondensed); request("channel_reaction",channelReaction);
 	request("channel_chem_ch",channelChemCH); request("channel_chem_c2",channelChemC2);
 	request("channel_chem_co2",channelChemCO2); request("channel_velocity",channelVelocity);
+	request("channel_steam",channelSteam);
 	if( chemModelNone ) requested += (requested.empty() ? "" : ", ") + std::string("chem_model none");
 	const auto refuse = [&](const std::string& why) {
 		const std::string message = std::string("fire_medium `") + name + "`: " + why +
@@ -10937,9 +10961,10 @@ bool Job::AddFireMediumBoundImpl(
 		!exact(channelCarbon,"carbon") || !exact(channelTemperature,"temperature") ||
 		!exact(channelCondensed,"condensed") || !exact(channelReaction,"reaction") ||
 		!exact(channelChemCH,"chem_CH") || !exact(channelChemC2,"chem_C2") ||
-		!exact(channelChemCO2,"chem_CO2") || !exact(channelVelocity,"velocity") )
-		return refuse("a channel binding differs from the version-1 manifest schema names "
-			"(carbon, temperature, condensed, reaction, chem_CH, chem_C2, chem_CO2, velocity); "
+		!exact(channelChemCO2,"chem_CO2") || !exact(channelVelocity,"velocity") ||
+		!exact(channelSteam,"steam") )
+		return refuse("a channel binding differs from the manifest schema names "
+			"(carbon, temperature, condensed, reaction, chem_CH, chem_C2, chem_CO2, velocity, steam); "
 			"channel_carbon and channel_temperature are required");
 	const bool boundChem=bound(channelChemCH)||bound(channelChemC2)||bound(channelChemCO2);
 	if( chemModelNone==boundChem ) return refuse(chemModelNone ?
@@ -10953,13 +10978,14 @@ bool Job::AddFireMediumBoundImpl(
 		return false;
 	};
 	for( const char* selected : {channelCarbon,channelTemperature,channelCondensed,
-		channelReaction,channelChemCH,channelChemC2,channelChemCO2,channelVelocity} )
+		channelReaction,channelChemCH,channelChemC2,channelChemCO2,channelVelocity,channelSteam} )
 		if( bound(selected) && !manifestHas(selected) )
 			return refuse(std::string("the medium binds channel `") + selected + "`, which the cache does not carry");
-	for( const char* optional : {"condensed","reaction","velocity"} ) {
+	for( const char* optional : {"condensed","reaction","velocity","steam"} ) {
 		const bool selected = (std::strcmp(optional,"condensed")==0 && bound(channelCondensed)) ||
 			(std::strcmp(optional,"reaction")==0 && bound(channelReaction)) ||
-			(std::strcmp(optional,"velocity")==0 && bound(channelVelocity));
+			(std::strcmp(optional,"velocity")==0 && bound(channelVelocity)) ||
+			(std::strcmp(optional,"steam")==0 && bound(channelSteam));
 		if( manifestHas(optional) != selected ) return refuse(selected ?
 			std::string("the medium binds channel `") + optional + "`, which the cache does not carry" :
 			std::string("the cache carries channel `") + optional + "`, which the medium does not bind; add `channel_" +
@@ -10988,6 +11014,9 @@ bool Job::AddFireMediumBoundImpl(
 	if( !optics.LoadCanonicalRecord(manifest->OpticalRecord(),&error) ) {
 		return invalid( "optical record: " + error );
 	}
+	if( bound(channelSteam) && !optics.HasWaterMistOptics() ) {
+		optics = FireOpticsPreset::PredictiveWithWaterMistV2();
+	}
 	const RISECBOR64::Bytes* fuelBytes = manifest->EmbeddedRecord("fuel_record");
 	const RISECBOR64::Bytes* thermoBytes = manifest->EmbeddedRecord("gas_thermochemistry_record");
 	const RISECBOR64::Bytes* transportBytes = manifest->EmbeddedRecord("transport_closure_record");
@@ -11008,15 +11037,24 @@ bool Job::AddFireMediumBoundImpl(
 		!std::isfinite(resolvedSootDensityKGPerM3) || resolvedSootDensityKGPerM3<=0.0 ) {
 		return invalid( "fuel/optics soot-density binding: " + error );
 	}
-	const double commonMinimum = std::max({fuel.TemperatureMinK(),
-		thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
-		opacity.TemperatureMinK()});
-	const double commonMaximum = std::min({fuel.TemperatureMaxK(),
-		thermochemistry.TemperatureMaxK(),transport.TemperatureMaxK(),
-		opacity.TemperatureMaxK()});
-	if( manifest->TemperatureDomainMinimumK() != commonMinimum ||
-		manifest->TemperatureDomainMaximumK() != commonMaximum ) {
-		return invalid( "declared common temperature domain is not the embedded-record intersection" );
+	if( manifest->SchemaVersion() < 3u ) {
+		const double commonMinimum = std::max({fuel.TemperatureMinK(),
+			thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
+			opacity.TemperatureMinK()});
+		const double commonMaximum = std::min({fuel.TemperatureMaxK(),
+			thermochemistry.TemperatureMaxK(),transport.TemperatureMaxK(),
+			opacity.TemperatureMaxK()});
+		if( manifest->TemperatureDomainMinimumK() != commonMinimum ||
+			manifest->TemperatureDomainMaximumK() != commonMaximum ) {
+			return invalid( "declared common temperature domain is not the embedded-record intersection" );
+		}
+	} else {
+		const double commonMinimum = std::max(fuel.TemperatureMinK(), thermochemistry.TemperatureMinK());
+		const double commonMaximum = std::min(fuel.TemperatureMaxK(), thermochemistry.TemperatureMaxK());
+		if( manifest->TemperatureDomainMinimumK() < commonMinimum ||
+			manifest->TemperatureDomainMaximumK() > commonMaximum ) {
+			return invalid( "declared common temperature domain exceeds the embedded thermo intersection" );
+		}
 	}
 	const Implementation::FireSequenceChannelDescriptor* carbon = nullptr;
 	for( const Implementation::FireSequenceChannelDescriptor& channel : manifest->Channels() )
@@ -11031,13 +11069,16 @@ bool Job::AddFireMediumBoundImpl(
 	const Point3 maximum((carbon->coreFaceBoundsMeters[3]+translation[0])/scale,
 		(carbon->coreFaceBoundsMeters[4]+translation[1])/scale,
 		(carbon->coreFaceBoundsMeters[5]+translation[2])/scale);
+	const Scalar effectiveThermalCutoff = isV2 ? thermalCutoffKelvin : 0.0;
+	const bool effectiveUseV2Pel = isV2 || bound(channelSteam) || optics.HasWaterMistOptics();
 	HenyeyGreensteinPhaseFunction* phase = new HenyeyGreensteinPhaseFunction(0.0);
 	MultichannelHeterogeneousMedium* medium = new MultichannelHeterogeneousMedium(
 		initialFrame,manifest->ChemNormalizationIntervalsNM(),
 		static_cast<unsigned int>(carbon->dimensions[0]),
 		static_cast<unsigned int>(carbon->dimensions[1]),
 		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase,
-		manifest->SourceQualification());
+		manifest->SourceQualification(),
+		effectiveThermalCutoff, effectiveUseV2Pel);
 	phase->release();
 	if( !medium->IsValid() ) {
 		medium->release();
@@ -11061,14 +11102,18 @@ bool Job::AddFireMediumBoundImpl(
 	std::shared_ptr<Implementation::FireSequencePreparationController> controller(
 		new Implementation::FireSequencePreparationController(*manifest));
 	RISECBOR64::Bytes installerBytes;
-	const RISECBOR64::Value installerRecord = RISECBOR64::Value::MapValue({
+	RISECBOR64::Value::Members installerMembers = {
 		{"cdf_algorithm",RISECBOR64::Value::String("thermal_emission_alias_v1")},
 		{"manager_name",RISECBOR64::Value::String(name)},
 		{"majorant_algorithm",RISECBOR64::Value::String("fire_trilinear_block_majorant_v1")},
 		{"optical_record_id",RISECBOR64::Value::String(optics.RecordId())},
 		{"scene_unit_meters",RISECBOR64::Value::Float(scale)},
 		{"sequence_id",RISECBOR64::Value::String(manifest->SequenceId())}
-	});
+	};
+	if( isV2 ) {
+		installerMembers.push_back( {"thermal_cutoff_kelvin", RISECBOR64::Value::Float(effectiveThermalCutoff)} );
+	}
+	const RISECBOR64::Value installerRecord = RISECBOR64::Value::MapValue(installerMembers);
 	if( !RISECBOR64::Encode(installerRecord,installerBytes,&error) ||
 		!medium->BindSequencePreparationController(*controller,
 			RISECBOR64::SHA256Hex(installerBytes),error) ) {
@@ -11625,6 +11670,41 @@ bool Job::AddFireMediumFromSimulation(
 	const char* channel_chem_co2, const char* channel_velocity,
 	const bool chem_model_none )
 {
+	return AddFireMediumFromSimulationImpl( name, source,
+		channel_carbon, channel_temperature, channel_condensed, channel_reaction,
+		channel_chem_ch, channel_chem_c2, channel_chem_co2, channel_velocity,
+		chem_model_none, nullptr, false, 0.0 );
+}
+
+bool Job::AddFireMediumFromSimulationV2(
+	const char* name, const char* source,
+	const FireMediumV2Options& options )
+{
+	if( options.version != 1u ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: unsupported FireMediumV2Options version" );
+		return false;
+	}
+	if( !std::isfinite(options.thermalCutoffKelvin) || options.thermalCutoffKelvin < 0.0 ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: thermal_cutoff_kelvin must be finite and >= 0" );
+		return false;
+	}
+	return AddFireMediumFromSimulationImpl( name, source,
+		options.channelCarbon, options.channelTemperature,
+		options.channelCondensed, options.channelReaction,
+		options.channelChemCH, options.channelChemC2,
+		options.channelChemCO2, options.channelVelocity,
+		options.chemModelNone, options.channelSteam, true, options.thermalCutoffKelvin );
+}
+
+bool Job::AddFireMediumFromSimulationImpl(
+	const char* name, const char* source,
+	const char* channel_carbon, const char* channel_temperature,
+	const char* channel_condensed, const char* channel_reaction,
+	const char* channel_chem_ch, const char* channel_chem_c2,
+	const char* channel_chem_co2, const char* channel_velocity,
+	const bool chem_model_none,
+	const char* channel_steam, const bool isV2, const double thermalCutoffKelvin )
+{
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddFireMedium:: `%s`: %s", name ? name : "", message.c_str() );
 		SetFinalizeDiagIfEmpty( std::string( "fire_medium `" ) + ( name ? name : "" ) + "`: " + message );
@@ -11650,9 +11730,11 @@ bool Job::AddFireMediumFromSimulation(
 	}
 	MultichannelHeterogeneousMedium::SequenceSourceBinding binding;
 	binding.cacheRoot=spec.cacheDir.string();binding.simulation=sim;binding.output=out;
-	const char* channels[8]={channel_carbon,channel_temperature,channel_condensed,channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity};
-	for(unsigned i=0;i<8;++i)binding.channels[i]=channels[i]?channels[i]:"";
+	const char* channels[9]={channel_carbon,channel_temperature,channel_condensed,channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity,channel_steam};
+	for(unsigned i=0;i<9;++i)binding.channels[i]=channels[i]?channels[i]:"";
 	binding.chemModelNone=chem_model_none;
+	binding.isV2=isV2;
+	binding.thermalCutoffKelvin=thermalCutoffKelvin;
 	std::string error;
 	const Simulation::CacheState disk = Simulation::InspectCache( spec.cacheDir, std::size_t(256) << 20, error );
 	if( disk == Simulation::CacheState::Missing ) {
@@ -11685,8 +11767,9 @@ bool Job::AddFireMediumFromSimulation(
 			return fail( "output `" + sim + "." + out + "` is not a fire grid (grid.v1 with carbon and temperature)" );
 	}
 	const std::string manifest = ( spec.cacheDir / "manifest.cbor" ).string();
-	const bool added=AddFireMediumBound(name,manifest.c_str(),channel_carbon,channel_temperature,channel_condensed,
-		channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity,chem_model_none);
+	const bool added=AddFireMediumBoundImpl(name,manifest.c_str(),channel_carbon,channel_temperature,channel_condensed,
+		channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity,chem_model_none,
+		nullptr,false,channel_steam,isV2,thermalCutoffKelvin);
 	if(added) {
 		Simulation::CacheSnapshot snapshot;
 		if(Simulation::CacheSnapshot::Open(spec.cacheDir,std::size_t(64)<<20,snapshot,error)) {
@@ -12487,7 +12570,8 @@ bool Job::RefreshFireSources(bool& changed,std::string& error)
   const auto& c=binding.channels;
   const bool hasFrames=open&&std::any_of(snapshot.Entries().begin(),snapshot.Entries().end(),[&](const auto& entry){return entry.output==binding.output;});
   if(hasFrames&&AddFireMediumBoundImpl(named.first.c_str(),(std::filesystem::path(binding.cacheRoot)/"manifest.cbor").string().c_str(),
-   c[0].c_str(),c[1].c_str(),c[2].c_str(),c[3].c_str(),c[4].c_str(),c[5].c_str(),c[6].c_str(),c[7].c_str(),binding.chemModelNone,medium,true)) {
+   c[0].c_str(),c[1].c_str(),c[2].c_str(),c[3].c_str(),c[4].c_str(),c[5].c_str(),c[6].c_str(),c[7].c_str(),binding.chemModelNone,medium,true,
+   c[8].c_str(),binding.isV2,binding.thermalCutoffKelvin)) {
    binding.cacheKey=snapshot.Description().key;binding.cacheEpoch=snapshot.Description().epoch;
    medium->ConfigureSequenceSource(std::move(binding));changed=true;
   }else if(replaced) {
@@ -17076,32 +17160,6 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			reasons.insert("keyframed_temporal_sampling_unsupported");
 		}
 		const std::string& kind = rasterizerKind;
-		unsupportedIntegrator =
-			kind == "bdpt_pel_rasterizer" || kind == "bdpt_spectral_rasterizer" ||
-			kind == "vcm_pel_rasterizer" || kind == "vcm_spectral_rasterizer" ||
-			kind == "mlt_rasterizer" || kind == "mlt_spectral_rasterizer";
-		if( (kind == "auto_rasterizer" || kind == "auto_spectral_rasterizer") &&
-			(autoIntegrator == AutoIntegratorChoice::BDPT ||
-			 autoIntegrator == AutoIntegratorChoice::VCM) ) {
-			unsupportedIntegrator = true;
-		}
-		if( rasterizer->IsAutoDispatcher() ) {
-			const char* resolved = rasterizer->ResolvedIntegratorName();
-			unsupportedIntegrator = unsupportedIntegrator || (resolved &&
-				(std::strcmp(resolved,"bdpt") == 0 || std::strcmp(resolved,"vcm") == 0));
-		}
-		if( unsupportedIntegrator ) {
-			reasons.insert("unsupported_integrator_for_fire_media");
-		}
-		const bool pelTransport =
-			kind == "interactive_pel_rasterizer" ||
-			kind == "pixelpel_rasterizer" || kind == "pathtracing_pel_rasterizer" ||
-			kind == "auto_rasterizer" || kind == "bdpt_pel_rasterizer" ||
-			kind == "vcm_pel_rasterizer" || kind == "mlt_rasterizer";
-		if( pelTransport ) {
-			reasons.insert("pel_transport");
-			transportPreview = true;
-		}
 		const bool spectralTransport =
 			kind == "pixelintegratingspectral_rasterizer" ||
 			kind == "pathtracing_spectral_rasterizer" ||
@@ -17109,6 +17167,49 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			kind == "auto_spectral_rasterizer" ||
 			kind == "bdpt_spectral_rasterizer" ||
 			kind == "vcm_spectral_rasterizer" || kind == "mlt_spectral_rasterizer";
+		bool hasEmissiveFireMedia = false;
+		for( const IMedium* medium : activeMedia ) {
+			if( medium && medium->IsFireMedium() && medium->HasActiveVolumeEmission(spectralTransport) ) {
+				hasEmissiveFireMedia = true;
+				break;
+			}
+		}
+		if( hasEmissiveFireMedia ) {
+			unsupportedIntegrator =
+				kind == "bdpt_pel_rasterizer" || kind == "bdpt_spectral_rasterizer" ||
+				kind == "vcm_pel_rasterizer" || kind == "vcm_spectral_rasterizer" ||
+				kind == "mlt_rasterizer" || kind == "mlt_spectral_rasterizer";
+			if( (kind == "auto_rasterizer" || kind == "auto_spectral_rasterizer") &&
+				(autoIntegrator == AutoIntegratorChoice::BDPT ||
+				 autoIntegrator == AutoIntegratorChoice::VCM) ) {
+				unsupportedIntegrator = true;
+			}
+			if( rasterizer->IsAutoDispatcher() ) {
+				const char* resolved = rasterizer->ResolvedIntegratorName();
+				unsupportedIntegrator = unsupportedIntegrator || (resolved &&
+					(std::strcmp(resolved,"bdpt") == 0 || std::strcmp(resolved,"vcm") == 0));
+			}
+		}
+		if( unsupportedIntegrator ) {
+			reasons.insert("unsupported_integrator_for_fire_media");
+		}
+		const auto* vcmBase = dynamic_cast<const Implementation::VCMRasterizerBase*>(rasterizer);
+		const char* resolvedAutoName = rasterizer->IsAutoDispatcher() ? rasterizer->ResolvedIntegratorName() : nullptr;
+		const bool vcmSpectralWithVM =
+			(kind == "vcm_spectral_rasterizer" && (!vcmBase || vcmBase->GetEnableVM())) ||
+			(kind == "auto_spectral_rasterizer" &&
+				((resolvedAutoName && std::strcmp(resolvedAutoName,"vcm") == 0) ||
+				 autoIntegrator == AutoIntegratorChoice::VCM));
+		const bool pelTransport =
+			kind == "interactive_pel_rasterizer" ||
+			kind == "pixelpel_rasterizer" || kind == "pathtracing_pel_rasterizer" ||
+			kind == "auto_rasterizer" || kind == "bdpt_pel_rasterizer" ||
+			kind == "vcm_pel_rasterizer" || kind == "mlt_rasterizer" ||
+			vcmSpectralWithVM;
+		if( pelTransport ) {
+			reasons.insert("pel_transport");
+			transportPreview = true;
+		}
 		if( spectralTransport && useHWSS ) {
 			reasons.insert("hwss_transport");
 			transportPreview = true;

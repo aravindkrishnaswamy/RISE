@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "HeterogeneousMedium.h"
+#include "../Painters/BlackBodyPainter.h"
 #include "../Painters/SimulatedGridScalarPainter.h"
 #include "../Painters/ExpressionPainter.h"
 #include "../Painters/AddScalarPainter.h"
@@ -460,9 +461,11 @@ namespace
 		const Scalar m_hotWeight;
 		const Scalar m_coolWeight;
 		const Scalar m_condWeight;
+		const Scalar m_steamWeight;
 		const Scalar m_hotG;
 		const Scalar m_coolG;
 		const Scalar m_condG;
+		const Scalar m_steamG;
 
 	protected:
 		~ConstituentHGPhaseClosure() override = default;
@@ -472,16 +475,20 @@ namespace
 			const Scalar hotScattering,
 			const Scalar coolScattering,
 			const Scalar condScattering,
+			const Scalar steamScattering,
 			const Scalar hotG,
 			const Scalar coolG,
-			const Scalar condG
+			const Scalar condG,
+			const Scalar steamG
 			) :
-		  m_hotWeight( hotScattering / (hotScattering + coolScattering + condScattering) ),
-		  m_coolWeight( coolScattering / (hotScattering + coolScattering + condScattering) ),
-		  m_condWeight( condScattering / (hotScattering + coolScattering + condScattering) ),
+		  m_hotWeight( hotScattering / (hotScattering + coolScattering + condScattering + steamScattering) ),
+		  m_coolWeight( coolScattering / (hotScattering + coolScattering + condScattering + steamScattering) ),
+		  m_condWeight( condScattering / (hotScattering + coolScattering + condScattering + steamScattering) ),
+		  m_steamWeight( steamScattering / (hotScattering + coolScattering + condScattering + steamScattering) ),
 		  m_hotG( hotG ),
 		  m_coolG( coolG ),
-		  m_condG( condG )
+		  m_condG( condG ),
+		  m_steamG( steamG )
 		{
 		}
 
@@ -493,14 +500,22 @@ namespace
 				m_coolWeight * HenyeyGreensteinPhaseFunction::EvaluateWithG(
 					cosTheta, m_coolG ) +
 				m_condWeight * HenyeyGreensteinPhaseFunction::EvaluateWithG(
-					cosTheta, m_condG );
+					cosTheta, m_condG ) +
+				m_steamWeight * HenyeyGreensteinPhaseFunction::EvaluateWithG(
+					cosTheta, m_steamG );
 		}
 
 		Vector3 Sample( const Vector3& wi, ISampler& sampler ) const override
 		{
 			const Scalar select = sampler.Get1D();
-			const Scalar g = select < m_hotWeight ? m_hotG :
-				(select < m_hotWeight + m_coolWeight ? m_coolG : m_condG);
+			Scalar g = m_steamG;
+			if( select < m_hotWeight ) {
+				g = m_hotG;
+			} else if( select < m_hotWeight + m_coolWeight ) {
+				g = m_coolG;
+			} else if( select < m_hotWeight + m_coolWeight + m_condWeight || m_steamWeight <= 0.0 ) {
+				g = m_condG;
+			}
 			return HenyeyGreensteinPhaseFunction::SampleWithG( wi, sampler, g );
 		}
 
@@ -512,7 +527,7 @@ namespace
 		Scalar GetMeanCosine() const override
 		{
 			return m_hotWeight * m_hotG + m_coolWeight * m_coolG +
-				m_condWeight * m_condG;
+				m_condWeight * m_condG + m_steamWeight * m_steamG;
 		}
 	};
 
@@ -559,12 +574,15 @@ namespace
 		RISEPel m_hotWeight;
 		RISEPel m_coolWeight;
 		RISEPel m_condWeight;
+		RISEPel m_steamWeight;
 		Scalar m_hotProposalWeight;
 		Scalar m_coolProposalWeight;
 		Scalar m_condProposalWeight;
+		Scalar m_steamProposalWeight;
 		const Scalar m_hotG;
 		const Scalar m_coolG;
 		const Scalar m_condG;
+		const Scalar m_steamG;
 
 	protected:
 		~ConstituentHGPelPhaseClosure() override = default;
@@ -574,30 +592,37 @@ namespace
 			const RISEPel& hotScattering,
 			const RISEPel& coolScattering,
 			const RISEPel& condScattering,
+			const RISEPel& steamScattering,
 			const Scalar hotProposal,
 			const Scalar coolProposal,
 			const Scalar condProposal,
+			const Scalar steamProposal,
 			const Scalar hotG,
 			const Scalar coolG,
-			const Scalar condG
+			const Scalar condG,
+			const Scalar steamG
 			) :
 		  m_hotWeight( 0.0 ),
 		  m_coolWeight( 0.0 ),
 		  m_condWeight( 0.0 ),
-		  m_hotProposalWeight( hotProposal/(hotProposal+coolProposal+condProposal) ),
-		  m_coolProposalWeight( coolProposal/(hotProposal+coolProposal+condProposal) ),
-		  m_condProposalWeight( condProposal/(hotProposal+coolProposal+condProposal) ),
+		  m_steamWeight( 0.0 ),
+		  m_hotProposalWeight( hotProposal/(hotProposal+coolProposal+condProposal+steamProposal) ),
+		  m_coolProposalWeight( coolProposal/(hotProposal+coolProposal+condProposal+steamProposal) ),
+		  m_condProposalWeight( condProposal/(hotProposal+coolProposal+condProposal+steamProposal) ),
+		  m_steamProposalWeight( steamProposal/(hotProposal+coolProposal+condProposal+steamProposal) ),
 		  m_hotG( hotG ),
 		  m_coolG( coolG ),
-		  m_condG( condG )
+		  m_condG( condG ),
+		  m_steamG( steamG )
 		{
 			for( unsigned int channel = 0; channel < 3u; ++channel ) {
 				const Scalar total = hotScattering[channel] +
-					coolScattering[channel] + condScattering[channel];
+					coolScattering[channel] + condScattering[channel] + steamScattering[channel];
 				if( total > 0.0 ) {
 					m_hotWeight[channel] = hotScattering[channel]/total;
 					m_coolWeight[channel] = coolScattering[channel]/total;
 					m_condWeight[channel] = condScattering[channel]/total;
+					m_steamWeight[channel] = steamScattering[channel]/total;
 				}
 			}
 		}
@@ -616,15 +641,22 @@ namespace
 				cosTheta, m_coolG );
 			const Scalar cond = HenyeyGreensteinPhaseFunction::EvaluateWithG(
 				cosTheta, m_condG );
-			return m_hotWeight*hot + m_coolWeight*cool + m_condWeight*cond;
+			const Scalar steam = HenyeyGreensteinPhaseFunction::EvaluateWithG(
+				cosTheta, m_steamG );
+			return m_hotWeight*hot + m_coolWeight*cool + m_condWeight*cond + m_steamWeight*steam;
 		}
 
 		Vector3 Sample( const Vector3& wi, ISampler& sampler ) const override
 		{
 			const Scalar select = sampler.Get1D();
-			const Scalar g = select < m_hotProposalWeight ? m_hotG :
-				(select < m_hotProposalWeight + m_coolProposalWeight ?
-					m_coolG : m_condG);
+			Scalar g = m_steamG;
+			if( select < m_hotProposalWeight ) {
+				g = m_hotG;
+			} else if( select < m_hotProposalWeight + m_coolProposalWeight ) {
+				g = m_coolG;
+			} else if( select < m_hotProposalWeight + m_coolProposalWeight + m_condProposalWeight || m_steamProposalWeight <= 0.0 ) {
+				g = m_condG;
+			}
 			return HenyeyGreensteinPhaseFunction::SampleWithG( wi, sampler, g );
 		}
 
@@ -641,13 +673,15 @@ namespace
 				m_coolProposalWeight *
 				HenyeyGreensteinPhaseFunction::EvaluateWithG(cosTheta,m_coolG) +
 				m_condProposalWeight *
-				HenyeyGreensteinPhaseFunction::EvaluateWithG(cosTheta,m_condG);
+				HenyeyGreensteinPhaseFunction::EvaluateWithG(cosTheta,m_condG) +
+				m_steamProposalWeight *
+				HenyeyGreensteinPhaseFunction::EvaluateWithG(cosTheta,m_steamG);
 		}
 
 		Scalar GetMeanCosine() const override
 		{
 			return m_hotProposalWeight*m_hotG + m_coolProposalWeight*m_coolG +
-				m_condProposalWeight*m_condG;
+				m_condProposalWeight*m_condG + m_steamProposalWeight*m_steamG;
 		}
 	};
 
@@ -696,9 +730,11 @@ namespace
 		const IVolumeAccessor* m_carbon;
 		const IVolumeAccessor* m_temperature;
 		const IVolumeAccessor* m_condensed;
+		const IVolumeAccessor* m_steam;
 		Scalar m_hotExtinctionMass;
 		Scalar m_coolExtinctionMass;
 		Scalar m_condExtinctionMass;
+		Scalar m_steamExtinctionMass;
 		Scalar m_massMajorant;
 		Scalar m_hotFractionMinK;
 		Scalar m_hotFractionMaxK;
@@ -708,6 +744,7 @@ namespace
 			safe_release( m_carbon );
 			safe_release( m_temperature );
 			safe_release( m_condensed );
+			safe_release( m_steam );
 		}
 
 		Scalar Evaluate( const Scalar x, const Scalar y, const Scalar z ) const
@@ -719,8 +756,9 @@ namespace
 			const Scalar massExtinction =
 				phi * m_hotExtinctionMass + (1.0 - phi) * m_coolExtinctionMass;
 			const Scalar condensed = m_condensed ? m_condensed->GetValue( x, y, z ) : 0.0;
-			return (carbon * massExtinction + condensed * m_condExtinctionMass) /
-				m_massMajorant;
+			const Scalar steam = m_steam ? m_steam->GetValue( x, y, z ) : 0.0;
+			return (carbon * massExtinction + condensed * m_condExtinctionMass +
+				steam * m_steamExtinctionMass) / m_massMajorant;
 		}
 
 	public:
@@ -728,26 +766,31 @@ namespace
 			const IVolumeAccessor& carbon,
 			const IVolumeAccessor& temperature,
 			const IVolumeAccessor* condensed,
+			const IVolumeAccessor* steam,
 			const Scalar hotExtinctionMass,
 			const Scalar coolExtinctionMass,
 			const Scalar condExtinctionMass,
+			const Scalar steamExtinctionMass,
 			const Scalar hotFractionMinK,
 			const Scalar hotFractionMaxK
 			) :
 		  m_carbon( &carbon ),
 		  m_temperature( &temperature ),
 		  m_condensed( condensed ),
+		  m_steam( steam ),
 		  m_hotExtinctionMass( hotExtinctionMass ),
 		  m_coolExtinctionMass( coolExtinctionMass ),
 		  m_condExtinctionMass( condExtinctionMass ),
-		  m_massMajorant( fmax( hotExtinctionMass,
-			fmax( coolExtinctionMass, condExtinctionMass ) ) ),
+		  m_steamExtinctionMass( steamExtinctionMass ),
+		  m_massMajorant( fmax( fmax( hotExtinctionMass, coolExtinctionMass ),
+			fmax( condExtinctionMass, steamExtinctionMass ) ) ),
 		  m_hotFractionMinK( hotFractionMinK ),
 		  m_hotFractionMaxK( hotFractionMaxK )
 		{
 			m_carbon->addref();
 			m_temperature->addref();
 			if( m_condensed ) m_condensed->addref();
+			if( m_steam ) m_steam->addref();
 		}
 
 		Scalar GetValue( Scalar x, Scalar y, Scalar z ) const override
@@ -762,7 +805,7 @@ namespace
 
 		void BindVolume( const IVolume* ) override
 		{
-			// Derived from the two immutable baked channel accessors.
+			// Derived from the immutable baked channel accessors.
 		}
 	};
 
@@ -772,30 +815,36 @@ namespace
 	{
 		const IVolumeAccessor* m_carbon;
 		const IVolumeAccessor* m_condensed;
+		const IVolumeAccessor* m_steam;
 
 	protected:
 		~SummedConcentrationAccessor() override
 		{
 			safe_release( m_carbon );
 			safe_release( m_condensed );
+			safe_release( m_steam );
 		}
 
 		Scalar Evaluate( const Scalar x, const Scalar y, const Scalar z ) const
 		{
 			return m_carbon->GetValue( x, y, z ) +
-				(m_condensed ? m_condensed->GetValue( x, y, z ) : 0.0);
+				(m_condensed ? m_condensed->GetValue( x, y, z ) : 0.0) +
+				(m_steam ? m_steam->GetValue( x, y, z ) : 0.0);
 		}
 
 	public:
 		SummedConcentrationAccessor(
 			const IVolumeAccessor& carbon,
-			const IVolumeAccessor* condensed
+			const IVolumeAccessor* condensed,
+			const IVolumeAccessor* steam
 			) :
 		  m_carbon( &carbon ),
-		  m_condensed( condensed )
+		  m_condensed( condensed ),
+		  m_steam( steam )
 		{
 			m_carbon->addref();
 			if( m_condensed ) m_condensed->addref();
+			if( m_steam ) m_steam->addref();
 		}
 
 		Scalar GetValue( Scalar x, Scalar y, Scalar z ) const override
@@ -1278,7 +1327,7 @@ Scalar HeterogeneousMedium::SampleDistance(
 				// fire media are not separable in one density channel.
 				const Point3 samplePt = Point3Ops::mkPoint3(
 					pRay->origin, pRay->Dir() * t );
-				const Scalar sigma_t_local = ColorMath::MaxValue(
+				const Scalar sigma_t_local = self->PelProposalScalar(
 					self->GetCoefficients(samplePt).sigma_t );
 
 				// Accept/reject with local majorant
@@ -1878,13 +1927,13 @@ namespace
 		struct CellRecord
 		{
 			Scalar tBegin, tEnd;
-			Scalar before[3], after[3];		///< cumulative integrals at tBegin / tEnd
+			Scalar before[4], after[4];		///< cumulative integrals (cool, hot, cond, steam) at tBegin / tEnd
 			int cx, cy, cz;
 		};
 		unsigned long long epoch;
 		Scalar ox, oy, oz, dx, dy, dz;
 		KnotWalker walker;
-		Scalar total[3];					///< cumulative integrals up to walker.t
+		Scalar total[4];					///< cumulative integrals up to walker.t
 		std::vector<CellRecord> cells;
 	};
 }
@@ -1923,7 +1972,7 @@ Scalar HeterogeneousMedium::IntegrateOpticalDepthCellGL(
 			} else {
 				const RISEPel sigmaT = GetCoefficients(samplePt).sigma_t;
 				dq = pelChannel >= 0 ? sigmaT[pelChannel] :
-					ColorMath::MaxValue(sigmaT);
+					PelProposalScalar(sigmaT);
 			}
 			segIntegral += kGLWeights7[q]*dq;
 		}
@@ -2059,12 +2108,30 @@ Scalar HeterogeneousMedium::EvalDistancePdf(
 	if( scattered )
 	{
 		const Point3 pt = ray.PointAtLength( t );
-		return ColorMath::MaxValue(GetCoefficients(pt).sigma_t) * T_real;
+		return PelProposalScalar(GetCoefficients(pt).sigma_t) * T_real;
 	}
 	else
 	{
 		return T_real;
 	}
+}
+
+Scalar HeterogeneousMedium::EvalLogDistancePdf(
+	const Ray& ray,
+	const Scalar t,
+	const bool scattered,
+	const Scalar maxDist
+	) const
+{
+	if( !m_bound ) return scattered ? -RISE_INFINITY : 0.0;
+	const Scalar targetDist = scattered ? t : maxDist;
+	const Scalar tau = EvalDeterministicOpticalDepth(
+		ray, targetDist, PelTrackingMajorant() );
+	if( !scattered ) return -tau;
+
+	const Scalar localSigmaT = PelProposalScalar(
+		GetCoefficients( ray.PointAtLength( t ) ).sigma_t );
+	return localSigmaT > 0.0 ? log( localSigmaT ) - tau : -RISE_INFINITY;
 }
 
 Scalar HeterogeneousMedium::EvalLogDistancePdfNM(
@@ -2305,7 +2372,10 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const Point3& bboxMax,
 	const Scalar sceneUnitMeters,
 	const FireOpticsPreset& optics,
-	const IPhaseFunction& phase
+	const IPhaseFunction& phase,
+	const IScalarPainter* steamPainter,
+	const Scalar thermalCutoffKelvin,
+	const bool useV2PelThermalEmission
 	) :
   HeterogeneousMedium(
 	  TrackingSigmaTVisible( sceneUnitMeters, optics ),
@@ -2313,6 +2383,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
   m_pCarbonAccessor( 0 ),
   m_pTemperatureAccessor( 0 ),
 	  m_pCondensedAccessor( 0 ),
+	  m_pSteamAccessor( 0 ),
 	  m_pChemAccessor{ 0, 0, 0 },
 	  m_pChemSPD{ 0, 0, 0 },
 	  m_chemIntervalMin{ chemCHIntervalMin, chemC2IntervalMin, chemCO2IntervalMin },
@@ -2334,17 +2405,26 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_smokeNCond( optics.PelApproximateCondensedExponent() ),
 	  m_smokeAlbedoCond( optics.PelApproximateCondensedAlbedo() ),
 	  m_smokeGCond( optics.PelApproximateCondensedG() ),
+	  m_steamKm( optics.PelApproximateWaterMistKm633() ),
+	  m_steamN( optics.PelApproximateWaterMistExponent() ),
+	  m_steamAlbedo( optics.PelApproximateWaterMistAlbedo() ),
+	  m_steamG( optics.PelApproximateWaterMistG() ),
   m_hotAbsorptionMass633( optics.HotAbsorptionMass(633.0) ),
   m_hotExtinctionMass633( optics.HotExtinctionMass(633.0) ),
 	  m_coolExtinctionMass633( optics.CoolExtinctionMass(633.0) ),
 	  m_condExtinctionMass633( optics.CondensedExtinctionMass(633.0) ),
+	  m_steamExtinctionMass633( optics.WaterMistExtinctionMass(633.0) ),
 	  m_pelResponseMass( 0.0 ),
 	  m_pelHotMean( 0.0 ),
 	  m_pelCoolMean( 0.0 ),
 	  m_pelCondMean( 0.0 ),
+	  m_pelSteamMean( 0.0 ),
 	  m_samplingHotMass( 0.0 ),
 	  m_samplingCoolMass( 0.0 ),
 	  m_samplingCondMass( 0.0 ),
+	  m_samplingSteamMass( 0.0 ),
+	  m_thermalCutoffKelvin( (RISE::IsFiniteDouble(thermalCutoffKelvin) && thermalCutoffKelvin > 0.0) ? thermalCutoffKelvin : 0.0 ),
+	  m_useV2PelThermalEmission( useV2PelThermalEmission || optics.HasWaterMistOptics() ),
 	  m_effectiveAbsorptionAblation( NoEffectiveAbsorptionAblation ),
 	  m_emissionBinSize( 0, 0, 0 ),
 	  m_thermalEmissionImportance( 0.0 ),
@@ -2358,9 +2438,9 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_valid( false ),
 	  m_sequenceBacked( false )
 {
-	const IScalarPainter* scalarSources[6]={&carbonPainter,&temperaturePainter,condensedPainter,chemCHPainter,chemC2Painter,chemCO2Painter};
+	const IScalarPainter* scalarSources[7]={&carbonPainter,&temperaturePainter,condensedPainter,chemCHPainter,chemC2Painter,chemCO2Painter,steamPainter};
 	std::set<const Implementation::SimulatedGridScalarPainter*> grids;
-	for(unsigned i=0;i<6;++i) {
+	for(unsigned i=0;i<7;++i) {
 		m_scalarSources[i]=scalarSources[i];
 		if(scalarSources[i])scalarSources[i]->addref();
 		CollectScalarGridDependencies(scalarSources[i],grids);
@@ -2390,6 +2470,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const bool validOptics =
 		RISE::IsFiniteDouble( sceneUnitMeters ) &&
 		sceneUnitMeters > 0.0 && optics.IsValid() &&
+		RISE::IsFiniteDouble( thermalCutoffKelvin ) && thermalCutoffKelvin >= 0.0 &&
 		m_sootEm >= 0.0 && m_sootDensity > 0.0 &&
 		m_sootAlbedoHot >= 0.0 && m_sootAlbedoHot < 1.0 &&
 		m_sootGHot > -1.0 && m_sootGHot < 1.0 &&
@@ -2400,10 +2481,16 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 			(m_smokeKmCond >= 0.0 && m_smokeNCond >= 0.0 &&
 			m_smokeAlbedoCond >= 0.0 && m_smokeAlbedoCond <= 1.0 &&
 			m_smokeGCond > -1.0 && m_smokeGCond < 1.0)) &&
+		(!steamPainter ||
+			(optics.HasWaterMistOptics() &&
+			m_steamKm >= 0.0 && m_steamN >= 0.0 &&
+			m_steamAlbedo >= 0.0 && m_steamAlbedo < 1.0 &&
+			m_steamG > -1.0 && m_steamG < 1.0)) &&
 		(!hasAnyChem || hasAllChem);
 	if( !validDimensions || !validBounds || !validOptics ||
 		carbonPainter.HasPerChannelVariation() || temperaturePainter.HasPerChannelVariation() ||
 		(condensedPainter && condensedPainter->HasPerChannelVariation()) ||
+		(steamPainter && steamPainter->HasPerChannelVariation()) ||
 		(hasAllChem && (chemPainters[0]->HasPerChannelVariation() ||
 			chemPainters[1]->HasPerChannelVariation() ||
 			chemPainters[2]->HasPerChannelVariation())) ) {
@@ -2417,6 +2504,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const RISEPel coolIntegral = IntegrateFirePelResponsePower( m_smokeNCarbon );
 	const RISEPel condIntegral = condensedPainter ?
 		IntegrateFirePelResponsePower( m_smokeNCond ) : m_pelResponseMass;
+	const RISEPel steamIntegral = (steamPainter || optics.HasWaterMistOptics()) ?
+		IntegrateFirePelResponsePower( m_steamN ) : m_pelResponseMass;
 	bool validPelProjection = true;
 	for( unsigned int channel = 0; channel < 3u; ++channel ) {
 		const Scalar responseMass = m_pelResponseMass[channel];
@@ -2428,6 +2517,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		m_pelHotMean[channel] = hotIntegral[channel]/responseMass;
 		m_pelCoolMean[channel] = coolIntegral[channel]/responseMass;
 		m_pelCondMean[channel] = condIntegral[channel]/responseMass;
+		m_pelSteamMean[channel] = steamIntegral[channel]/responseMass;
 		const Scalar projectedHotSigmaA =
 			m_hotAbsorptionMass633*m_pelHotMean[channel];
 		const Scalar projectedHotSigmaS = projectedHotSigmaA *
@@ -2440,15 +2530,22 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 			(1.0-m_smokeAlbedoCond)*m_pelCondMean[channel];
 		const Scalar projectedCondSigmaS = m_condExtinctionMass633 *
 			m_smokeAlbedoCond*m_pelCondMean[channel];
+		const Scalar projectedSteamSigmaA = m_steamExtinctionMass633 *
+			(1.0-m_steamAlbedo)*m_pelSteamMean[channel];
+		const Scalar projectedSteamSigmaS = m_steamExtinctionMass633 *
+			m_steamAlbedo*m_pelSteamMean[channel];
 		assert( projectedHotSigmaA >= 0.0 && projectedHotSigmaS >= 0.0 &&
 			projectedCoolSigmaA >= 0.0 && projectedCoolSigmaS >= 0.0 &&
-			projectedCondSigmaA >= 0.0 && projectedCondSigmaS >= 0.0 );
+			projectedCondSigmaA >= 0.0 && projectedCondSigmaS >= 0.0 &&
+			projectedSteamSigmaA >= 0.0 && projectedSteamSigmaS >= 0.0 );
 		if( !RISE::IsFiniteDouble(projectedHotSigmaA) || projectedHotSigmaA < 0.0 ||
 			!RISE::IsFiniteDouble(projectedHotSigmaS) || projectedHotSigmaS < 0.0 ||
 			!RISE::IsFiniteDouble(projectedCoolSigmaA) || projectedCoolSigmaA < 0.0 ||
 			!RISE::IsFiniteDouble(projectedCoolSigmaS) || projectedCoolSigmaS < 0.0 ||
 			!RISE::IsFiniteDouble(projectedCondSigmaA) || projectedCondSigmaA < 0.0 ||
-			!RISE::IsFiniteDouble(projectedCondSigmaS) || projectedCondSigmaS < 0.0 ) {
+			!RISE::IsFiniteDouble(projectedCondSigmaS) || projectedCondSigmaS < 0.0 ||
+			!RISE::IsFiniteDouble(projectedSteamSigmaA) || projectedSteamSigmaA < 0.0 ||
+			!RISE::IsFiniteDouble(projectedSteamSigmaS) || projectedSteamSigmaS < 0.0 ) {
 			validPelProjection = false;
 		}
 	}
@@ -2461,10 +2558,14 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	m_samplingCoolMass = IntegrateFireSamplingPower( m_smokeNCarbon );
 	m_samplingCondMass = condensedPainter ?
 		IntegrateFireSamplingPower( m_smokeNCond ) : 0.0;
+	m_samplingSteamMass = (steamPainter || optics.HasWaterMistOptics()) ?
+		IntegrateFireSamplingPower( m_steamN ) : 0.0;
 	if( !RISE::IsFiniteDouble(m_samplingHotMass) || m_samplingHotMass <= 0.0 ||
 		!RISE::IsFiniteDouble(m_samplingCoolMass) || m_samplingCoolMass <= 0.0 ||
 		(condensedPainter &&
-			(!RISE::IsFiniteDouble(m_samplingCondMass) || m_samplingCondMass <= 0.0)) ) {
+			(!RISE::IsFiniteDouble(m_samplingCondMass) || m_samplingCondMass <= 0.0)) ||
+		((steamPainter || optics.HasWaterMistOptics()) &&
+			(!RISE::IsFiniteDouble(m_samplingSteamMass) || m_samplingSteamMass <= 0.0)) ) {
 		GlobalLog()->PrintEasyError(
 			"MultichannelHeterogeneousMedium:: nonnegative Pel phase-sampling response is invalid" );
 		return;
@@ -2484,6 +2585,12 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 			bboxMin, bboxMax, "condensed", false, &maximumCondensed );
 		if( !m_pCondensedAccessor ) return;
 		m_hasNonzeroCondensedInventory = maximumCondensed > 0.0;
+	}
+	if( steamPainter ) {
+		m_pSteamAccessor = BakeScalarChannel(
+			m_bound ? *steamPainter : SequenceZeroPainter(), volWidth, volHeight, volDepth,
+			bboxMin, bboxMax, "steam", false );
+		if( !m_pSteamAccessor ) return;
 	}
 	if( hasAllChem ) {
 		for( unsigned int band = 0; band < 3u; ++band ) {
@@ -2510,19 +2617,19 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	}
 
 	IVolumeAccessor* trackingAccessor = new MultichannelExtinctionAccessor(
-		*m_pCarbonAccessor, *m_pTemperatureAccessor, m_pCondensedAccessor,
+		*m_pCarbonAccessor, *m_pTemperatureAccessor, m_pCondensedAccessor, m_pSteamAccessor,
 		m_hotExtinctionMass633, m_coolExtinctionMass633,
-		m_condExtinctionMass633, m_optics.HotFractionMinK(),
+		m_condExtinctionMass633, m_steamExtinctionMass633, m_optics.HotFractionMinK(),
 		m_optics.HotFractionMaxK() );
 	// The local tracking accessor evaluates carbon * k(phi(T)).  Building
 	// a majorant from that nonlinear product's corner samples can miss an
 	// interior maximum when carbon and temperature gradients oppose each
 	// other.  Build the grid from carbon alone and scale it by the global
 	// max of every constituent mass extinction (already in
-	// m_sigma_t_majorant).  Carbon + condensed is trilinear on the shared
+	// m_sigma_t_majorant).  Carbon + condensed + steam is trilinear on the shared
 	// lattice, so its per-cell corner maximum is conservative.
 	IVolumeAccessor* majorantAccessor = new SummedConcentrationAccessor(
-		*m_pCarbonAccessor, m_pCondensedAccessor );
+		*m_pCarbonAccessor, m_pCondensedAccessor, m_pSteamAccessor );
 	BuildFlatGrids();
 	InitializeTrackingAccessor( *trackingAccessor, *majorantAccessor );
 	++m_fireMajorantGeneration;
@@ -2552,7 +2659,9 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const Scalar sceneUnitMeters,
 	const FireOpticsPreset& optics,
 	const IPhaseFunction& phase,
-	const std::string& sourceQualification
+	const std::string& sourceQualification,
+	const Scalar thermalCutoffKelvin,
+	const bool useV2PelThermalEmission
 	) :
 	MultichannelHeterogeneousMedium(
 		SequenceZeroPainter(),SequenceTemperaturePainter(),
@@ -2566,7 +2675,9 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		chemNormalizationIntervalsNM[0][0],chemNormalizationIntervalsNM[0][1],
 		chemNormalizationIntervalsNM[1][0],chemNormalizationIntervalsNM[1][1],
 		chemNormalizationIntervalsNM[2][0],chemNormalizationIntervalsNM[2][1],
-		volWidth,volHeight,volDepth,bboxMin,bboxMax,sceneUnitMeters,optics,phase )
+		volWidth,volHeight,volDepth,bboxMin,bboxMax,sceneUnitMeters,optics,phase,
+		frame.channels.count("steam") ? &SequenceZeroPainter() : nullptr,
+		thermalCutoffKelvin, useV2PelThermalEmission )
 {
 	m_sourceQualification = sourceQualification;
 	m_sequenceBacked = true;
@@ -2619,6 +2730,7 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  safe_release(clone->m_pCarbonAccessor); clone->m_pCarbonAccessor=m_pCarbonAccessor; if(clone->m_pCarbonAccessor)clone->m_pCarbonAccessor->addref();
  safe_release(clone->m_pTemperatureAccessor); clone->m_pTemperatureAccessor=m_pTemperatureAccessor; if(clone->m_pTemperatureAccessor)clone->m_pTemperatureAccessor->addref();
  safe_release(clone->m_pCondensedAccessor); clone->m_pCondensedAccessor=m_pCondensedAccessor; if(clone->m_pCondensedAccessor)clone->m_pCondensedAccessor->addref();
+ safe_release(clone->m_pSteamAccessor); clone->m_pSteamAccessor=m_pSteamAccessor; if(clone->m_pSteamAccessor)clone->m_pSteamAccessor->addref();
  for(unsigned i=0;i<sizeof(m_pChemAccessor)/sizeof(m_pChemAccessor[0]);++i){safe_release(clone->m_pChemAccessor[i]);clone->m_pChemAccessor[i]=m_pChemAccessor[i];if(clone->m_pChemAccessor[i])clone->m_pChemAccessor[i]->addref();}
  for(unsigned i=0;i<sizeof(m_pChemSPD)/sizeof(m_pChemSPD[0]);++i){safe_release(clone->m_pChemSPD[i]);clone->m_pChemSPD[i]=m_pChemSPD[i];if(clone->m_pChemSPD[i])clone->m_pChemSPD[i]->addref();}
  std::copy(std::begin(m_chemIntervalMin),std::end(m_chemIntervalMin),std::begin(clone->m_chemIntervalMin));
@@ -2642,17 +2754,26 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  clone->m_smokeNCond=m_smokeNCond;
  clone->m_smokeAlbedoCond=m_smokeAlbedoCond;
  clone->m_smokeGCond=m_smokeGCond;
+ clone->m_steamKm=m_steamKm;
+ clone->m_steamN=m_steamN;
+ clone->m_steamAlbedo=m_steamAlbedo;
+ clone->m_steamG=m_steamG;
  clone->m_hotAbsorptionMass633=m_hotAbsorptionMass633;
  clone->m_hotExtinctionMass633=m_hotExtinctionMass633;
  clone->m_coolExtinctionMass633=m_coolExtinctionMass633;
  clone->m_condExtinctionMass633=m_condExtinctionMass633;
+ clone->m_steamExtinctionMass633=m_steamExtinctionMass633;
  clone->m_pelResponseMass=m_pelResponseMass;
  clone->m_pelHotMean=m_pelHotMean;
  clone->m_pelCoolMean=m_pelCoolMean;
  clone->m_pelCondMean=m_pelCondMean;
+ clone->m_pelSteamMean=m_pelSteamMean;
  clone->m_samplingHotMass=m_samplingHotMass;
  clone->m_samplingCoolMass=m_samplingCoolMass;
  clone->m_samplingCondMass=m_samplingCondMass;
+ clone->m_samplingSteamMass=m_samplingSteamMass;
+ clone->m_thermalCutoffKelvin=m_thermalCutoffKelvin;
+ clone->m_useV2PelThermalEmission=m_useV2PelThermalEmission;
  clone->m_effectiveAbsorptionAblation=m_effectiveAbsorptionAblation;
  clone->m_emissionCellAlias=m_emissionCellAlias;
  clone->m_emissionCells=m_emissionCells;
@@ -2669,6 +2790,7 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  clone->m_flatCellChemOccupied=m_flatCellChemOccupied;
  clone->m_flatCurrent=m_flatCurrent;
  clone->m_hasAnyExtinction=m_hasAnyExtinction;
+ clone->m_hasAnyChemEmission=m_hasAnyChemEmission;
  clone->m_opticsEpoch=m_opticsEpoch;
  clone->m_fireDerivedStructuresCurrent=m_fireDerivedStructuresCurrent;
  clone->m_forTestBlockFireDerivedRebuild=m_forTestBlockFireDerivedRebuild;
@@ -2713,6 +2835,7 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_pCarbonAccessor,other.m_pCarbonAccessor);
 	swap(m_pTemperatureAccessor,other.m_pTemperatureAccessor);
 	swap(m_pCondensedAccessor,other.m_pCondensedAccessor);
+	swap(m_pSteamAccessor,other.m_pSteamAccessor);
 	swap(m_pChemAccessor,other.m_pChemAccessor);
 	swap(m_pChemSPD,other.m_pChemSPD);
 	swap(m_chemIntervalMin,other.m_chemIntervalMin);
@@ -2736,17 +2859,26 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_smokeNCond,other.m_smokeNCond);
 	swap(m_smokeAlbedoCond,other.m_smokeAlbedoCond);
 	swap(m_smokeGCond,other.m_smokeGCond);
+	swap(m_steamKm,other.m_steamKm);
+	swap(m_steamN,other.m_steamN);
+	swap(m_steamAlbedo,other.m_steamAlbedo);
+	swap(m_steamG,other.m_steamG);
 	swap(m_hotAbsorptionMass633,other.m_hotAbsorptionMass633);
 	swap(m_hotExtinctionMass633,other.m_hotExtinctionMass633);
 	swap(m_coolExtinctionMass633,other.m_coolExtinctionMass633);
 	swap(m_condExtinctionMass633,other.m_condExtinctionMass633);
+	swap(m_steamExtinctionMass633,other.m_steamExtinctionMass633);
 	swap(m_pelResponseMass,other.m_pelResponseMass);
 	swap(m_pelHotMean,other.m_pelHotMean);
 	swap(m_pelCoolMean,other.m_pelCoolMean);
 	swap(m_pelCondMean,other.m_pelCondMean);
+	swap(m_pelSteamMean,other.m_pelSteamMean);
 	swap(m_samplingHotMass,other.m_samplingHotMass);
 	swap(m_samplingCoolMass,other.m_samplingCoolMass);
 	swap(m_samplingCondMass,other.m_samplingCondMass);
+	swap(m_samplingSteamMass,other.m_samplingSteamMass);
+	swap(m_thermalCutoffKelvin,other.m_thermalCutoffKelvin);
+	swap(m_useV2PelThermalEmission,other.m_useV2PelThermalEmission);
 	swap(m_effectiveAbsorptionAblation,other.m_effectiveAbsorptionAblation);
 	swap(m_emissionCellAlias,other.m_emissionCellAlias);
 	swap(m_emissionCells,other.m_emissionCells);
@@ -2763,6 +2895,7 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_flatCellChemOccupied,other.m_flatCellChemOccupied);
 	swap(m_flatCurrent,other.m_flatCurrent);
 	swap(m_hasAnyExtinction,other.m_hasAnyExtinction);
+	swap(m_hasAnyChemEmission,other.m_hasAnyChemEmission);
 	swap(m_opticsEpoch,other.m_opticsEpoch);
 	swap(m_fireDerivedStructuresCurrent,other.m_fireDerivedStructuresCurrent);
 	swap(m_forTestBlockFireDerivedRebuild,other.m_forTestBlockFireDerivedRebuild);
@@ -2795,6 +2928,7 @@ MultichannelHeterogeneousMedium::~MultichannelHeterogeneousMedium()
 	safe_release( m_pCarbonAccessor );
 	safe_release( m_pTemperatureAccessor );
 	safe_release( m_pCondensedAccessor );
+	safe_release( m_pSteamAccessor );
 	for( unsigned int band = 0; band < 3u; ++band ) {
 		safe_release( m_pChemAccessor[band] );
 		safe_release( m_pChemSPD[band] );
@@ -2808,6 +2942,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 	decltype(m_pCarbonAccessor) pCarbonAccessor{};
 	decltype(m_pTemperatureAccessor) pTemperatureAccessor{};
 	decltype(m_pCondensedAccessor) pCondensedAccessor{};
+	decltype(m_pSteamAccessor) pSteamAccessor{};
 	decltype(m_pChemAccessor) pChemAccessor{};
 	decltype(m_hasNonzeroCondensedInventory) hasNonzeroCondensedInventory{};
 	decltype(m_pAccessor) pAccessor{};
@@ -2829,6 +2964,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 	decltype(m_flatCellChemOccupied) flatCellChemOccupied{};
 	decltype(m_flatCurrent) flatCurrent{};
 	decltype(m_hasAnyExtinction) hasAnyExtinction{};
+	decltype(m_hasAnyChemEmission) hasAnyChemEmission{};
 	decltype(m_previewFidelity) previewFidelity{};
 	decltype(m_predictiveFidelity) predictiveFidelity{};
 	~FrameStorage()
@@ -2838,6 +2974,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		safe_release(pCarbonAccessor);
 		safe_release(pTemperatureAccessor);
 		safe_release(pCondensedAccessor);
+		safe_release(pSteamAccessor);
 		for( auto& accessor : pChemAccessor ) safe_release(accessor);
 	}
 	void Swap(MultichannelHeterogeneousMedium& medium) noexcept
@@ -2846,6 +2983,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		swap(pCarbonAccessor,medium.m_pCarbonAccessor);
 		swap(pTemperatureAccessor,medium.m_pTemperatureAccessor);
 		swap(pCondensedAccessor,medium.m_pCondensedAccessor);
+		swap(pSteamAccessor,medium.m_pSteamAccessor);
 		swap(pChemAccessor,medium.m_pChemAccessor);
 		swap(hasNonzeroCondensedInventory,medium.m_hasNonzeroCondensedInventory);
 		swap(pAccessor,medium.m_pAccessor);
@@ -2867,6 +3005,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		swap(flatCellChemOccupied,medium.m_flatCellChemOccupied);
 		swap(flatCurrent,medium.m_flatCurrent);
 		swap(hasAnyExtinction,medium.m_hasAnyExtinction);
+		swap(hasAnyChemEmission,medium.m_hasAnyChemEmission);
 		swap(previewFidelity,medium.m_previewFidelity);
 		swap(predictiveFidelity,medium.m_predictiveFidelity);
 	}
@@ -2878,6 +3017,7 @@ bool MultichannelHeterogeneousMedium::InstallPreparedFireSequenceFrame(
 	const auto carbon = frame.channels.find("carbon");
 	const auto temperature = frame.channels.find("temperature");
 	const auto condensed = frame.channels.find("condensed");
+	const auto steam = frame.channels.find("steam");
 	const auto chemCH = frame.channels.find("chem_CH");
 	const auto chemC2 = frame.channels.find("chem_C2");
 	const auto chemCO2 = frame.channels.find("chem_CO2");
@@ -2891,6 +3031,7 @@ bool MultichannelHeterogeneousMedium::InstallPreparedFireSequenceFrame(
 		carbon->second.dimensions[2] != m_volDepth ||
 		temperature->second.dimensions != carbon->second.dimensions ||
 		(condensed != frame.channels.end() && condensed->second.dimensions != carbon->second.dimensions) ||
+		(steam != frame.channels.end() && (!m_optics.HasWaterMistOptics() || steam->second.dimensions != carbon->second.dimensions)) ||
 		(anyChem && !allChem) || (allChem && (!m_pChemSPD[0] || !m_pChemSPD[1] || !m_pChemSPD[2])) ||
 		(allChem && (chemCH->second.dimensions!=carbon->second.dimensions ||
 			chemC2->second.dimensions!=carbon->second.dimensions ||
@@ -2907,6 +3048,7 @@ bool MultichannelHeterogeneousMedium::InstallPreparedFireSequenceFrame(
 		m_pCarbonAccessor = DenseSequenceAccessor(carbon->second);
 		m_pTemperatureAccessor = DenseSequenceAccessor(temperature->second);
 		m_pCondensedAccessor = condensed == frame.channels.end() ? nullptr : DenseSequenceAccessor(condensed->second);
+		m_pSteamAccessor = steam == frame.channels.end() ? nullptr : DenseSequenceAccessor(steam->second);
 		if( allChem ) {
 			m_pChemAccessor[0] = DenseSequenceAccessor(chemCH->second);
 			m_pChemAccessor[1] = DenseSequenceAccessor(chemC2->second);
@@ -2918,6 +3060,7 @@ bool MultichannelHeterogeneousMedium::InstallPreparedFireSequenceFrame(
 		RecomputeFireFidelity();
 		m_opticsEpoch = NextOpticsEpoch();
 		if( !m_pCarbonAccessor || !m_pTemperatureAccessor || (condensed != frame.channels.end() && !m_pCondensedAccessor) ||
+			(steam != frame.channels.end() && !m_pSteamAccessor) ||
 			(allChem && (!m_pChemAccessor[0] || !m_pChemAccessor[1] || !m_pChemAccessor[2])) ||
 			!RebuildFireDerivedStructuresForRender() ) {
 			restore();
@@ -3028,7 +3171,8 @@ bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std:
 			m_scalarSources[2],m_scalarSources[3],m_scalarSources[4],m_scalarSources[5],
 			m_pChemSPD[0],m_pChemSPD[1],m_pChemSPD[2],m_chemIntervalMin[0],m_chemIntervalMax[0],
 			m_chemIntervalMin[1],m_chemIntervalMax[1],m_chemIntervalMin[2],m_chemIntervalMax[2],
-			m_volWidth,m_volHeight,m_volDepth,m_bboxMin,m_bboxMax,m_sceneUnitMeters,m_optics,*m_pPhase);
+			m_volWidth,m_volHeight,m_volDepth,m_bboxMin,m_bboxMax,m_sceneUnitMeters,m_optics,*m_pPhase,
+			m_scalarSources[6],m_thermalCutoffKelvin,m_useV2PelThermalEmission);
 		if(!candidate->IsValid()){candidate->release();return false;}
 		if(m_effectiveAbsorptionAblation!=NoEffectiveAbsorptionAblation &&
 			(!candidate->ForTest_SetEffectiveAbsorptionAblation(m_effectiveAbsorptionAblation) ||
@@ -3055,12 +3199,12 @@ bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std:
 		!m_pCarbonAccessor || !m_pTemperatureAccessor ) return false;
 	BuildFlatGrids();
 	IVolumeAccessor* trackingAccessor = new MultichannelExtinctionAccessor(
-		*m_pCarbonAccessor, *m_pTemperatureAccessor, m_pCondensedAccessor,
+		*m_pCarbonAccessor, *m_pTemperatureAccessor, m_pCondensedAccessor, m_pSteamAccessor,
 		m_hotExtinctionMass633, m_coolExtinctionMass633,
-		m_condExtinctionMass633, m_optics.HotFractionMinK(),
+		m_condExtinctionMass633, m_steamExtinctionMass633, m_optics.HotFractionMinK(),
 		m_optics.HotFractionMaxK() );
 	IVolumeAccessor* majorantAccessor = new SummedConcentrationAccessor(
-		*m_pCarbonAccessor, m_pCondensedAccessor );
+		*m_pCarbonAccessor, m_pCondensedAccessor, m_pSteamAccessor );
 	InitializeTrackingAccessor(*trackingAccessor,*majorantAccessor);
 	++m_fireMajorantGeneration;
 	safe_release(trackingAccessor);
@@ -3105,6 +3249,7 @@ bool MultichannelHeterogeneousMedium::BuildBakedChannelRecord(
 	if( !appendChannel("carbon",m_pCarbonAccessor) ||
 		!appendChannel("temperature",m_pTemperatureAccessor) ||
 		!appendChannel("condensed",m_pCondensedAccessor) ||
+		!appendChannel("steam",m_pSteamAccessor) ||
 		!appendChannel("chem_ch",m_pChemAccessor[0]) ||
 		!appendChannel("chem_c2",m_pChemAccessor[1]) ||
 		!appendChannel("chem_co2",m_pChemAccessor[2]) ) return false;
@@ -3326,6 +3471,7 @@ Scalar MultichannelHeterogeneousMedium::EmissionBinUpperBound(
 	Scalar maxCarbon = 0.0;
 	Scalar maxTemperature = 0.0;
 	Scalar maxCondensed = 0.0;
+	Scalar maxSteam = 0.0;
 	const int halfW = static_cast<int>(m_volWidth / 2u);
 	const int halfH = static_cast<int>(m_volHeight / 2u);
 	const int halfD = static_cast<int>(m_volDepth / 2u);
@@ -3342,6 +3488,9 @@ Scalar MultichannelHeterogeneousMedium::EmissionBinUpperBound(
 					maxTemperature = fmax( maxTemperature, voxel.temperature );
 					if( m_pCondensedAccessor ) {
 						maxCondensed = fmax( maxCondensed, voxel.condensed );
+					}
+					if( m_pSteamAccessor ) {
+						maxSteam = fmax( maxSteam, voxel.steam );
 					}
 				}
 			}
@@ -3361,15 +3510,22 @@ Scalar MultichannelHeterogeneousMedium::EmissionBinUpperBound(
 					maxCondensed = fmax( maxCondensed,
 						m_pCondensedAccessor->GetValue( ix, iy, iz ) );
 				}
+				if( m_pSteamAccessor ) {
+					maxSteam = fmax( maxSteam,
+						m_pSteamAccessor->GetValue( ix, iy, iz ) );
+				}
 			}
 		}
 	}
-	if( (maxCarbon <= 0.0 && maxCondensed <= 0.0) || maxTemperature <= 0.0 ) return 0.0;
+	if( (maxCarbon <= 0.0 && maxCondensed <= 0.0 && maxSteam <= 0.0) ||
+		maxTemperature <= 0.0 ||
+		(m_thermalCutoffKelvin > 0.0 && maxTemperature < m_thermalCutoffKelvin) ) return 0.0;
 
 	const Scalar hotAbsorptionMax = m_optics.MaximumHotAbsorptionMassVisible();
 	const Scalar coolAbsorptionMax = m_optics.MaximumCoolAbsorptionMassVisible();
 	const Scalar carbonAbsorptionMax = fmax( hotAbsorptionMax, coolAbsorptionMax );
 	const Scalar condAbsorptionMax = m_optics.MaximumCondensedAbsorptionMassVisible();
+	const Scalar steamAbsorptionMax = m_optics.MaximumWaterMistAbsorptionMassVisible();
 
 	// Wien's displacement gives the maximum of B_lambda(T) on the band.
 	// Clamp that analytic peak to [380,780]; separating the absorption and
@@ -3387,8 +3543,11 @@ Scalar MultichannelHeterogeneousMedium::EmissionBinUpperBound(
 	const Scalar condensedUpper = StablePositiveProduct( {
 		binVolume, Scalar(400.0), m_sceneUnitMeters,
 		maxCondensed, condAbsorptionMax, planckMax } );
-	if( carbonUpper < 0.0 || condensedUpper < 0.0 ) return -1.0;
-	return carbonUpper + condensedUpper;
+	const Scalar steamUpper = StablePositiveProduct( {
+		binVolume, Scalar(400.0), m_sceneUnitMeters,
+		maxSteam, steamAbsorptionMax, planckMax } );
+	if( carbonUpper < 0.0 || condensedUpper < 0.0 || steamUpper < 0.0 ) return -1.0;
+	return carbonUpper + condensedUpper + steamUpper;
 }
 
 bool MultichannelHeterogeneousMedium::BuildThermalEmissionImportance()
@@ -3455,30 +3614,35 @@ bool MultichannelHeterogeneousMedium::BuildThermalEmissionImportance()
 				if( !RISE::IsFiniteDouble(binVolume) || binVolume <= 0.0 ) {
 					weightsOk = false; return;
 				}
+				const Scalar upper = EmissionBinUpperBound( x, y, z );
+				if( !RISE::IsFiniteDouble( upper ) || upper < 0.0 ) {
+					weightsOk = false; return;
+				}
 				Scalar proposalAverage = 0.0;
-				for( unsigned int gz = 0; gz < 2; ++gz ) {
-					for( unsigned int gy = 0; gy < 2; ++gy ) {
-						for( unsigned int gx = 0; gx < 2; ++gx ) {
-							const Point3 samplePoint(
-								binMin.x + spatialNodes[gx] * representedSize.x,
-								binMin.y + spatialNodes[gy] * representedSize.y,
-								binMin.z + spatialNodes[gz] * representedSize.z );
-							// Fetch the point's state once; the 21 wavelength
-							// nodes reuse it.
-							Scalar carbon, temperature, condensed;
-							FetchCarbonTemperatureCondensed(
-								samplePoint, carbon, temperature, condensed );
-							proposalAverage += GaussLegendre21::IntegrateVisibleBand(
-								[&]( const Scalar nm ) {
-									return ThermalEmissionFromState(
-										carbon, temperature, condensed, nm );
-								} ) / Scalar(8.0);
+				if( upper > 0.0 ) {
+					for( unsigned int gz = 0; gz < 2; ++gz ) {
+						for( unsigned int gy = 0; gy < 2; ++gy ) {
+							for( unsigned int gx = 0; gx < 2; ++gx ) {
+								const Point3 samplePoint(
+									binMin.x + spatialNodes[gx] * representedSize.x,
+									binMin.y + spatialNodes[gy] * representedSize.y,
+									binMin.z + spatialNodes[gz] * representedSize.z );
+								// Fetch the point's state once; the 21 wavelength
+								// nodes reuse it.
+								Scalar carbon, temperature, condensed, steam;
+								FetchCarbonTemperatureCondensedSteam(
+									samplePoint, carbon, temperature, condensed, steam );
+								proposalAverage += GaussLegendre21::IntegrateVisibleBand(
+									[&]( const Scalar nm ) {
+										return ThermalEmissionFromState(
+											carbon, temperature, condensed, steam, nm );
+									} ) / Scalar(8.0);
+							}
 						}
 					}
 				}
 				const Scalar proposal = proposalAverage > 0.0 ?
 					StablePositiveProduct( {binVolume,proposalAverage} ) : 0.0;
-				const Scalar upper = EmissionBinUpperBound( x, y, z );
 				const Scalar weight = (Scalar(1.0) - supportMix) * proposal +
 					supportMix * upper;
 				if( !RISE::IsFiniteDouble( proposal ) || proposal < 0.0 ||
@@ -3601,6 +3765,8 @@ void MultichannelHeterogeneousMedium::BuildFlatGrids()
 					voxel.temperature = m_pTemperatureAccessor->GetValue( ax, ay, az );
 					voxel.condensed = m_pCondensedAccessor
 						? m_pCondensedAccessor->GetValue( ax, ay, az ) : 0.0;
+					voxel.steam = m_pSteamAccessor
+						? m_pSteamAccessor->GetValue( ax, ay, az ) : 0.0;
 					if( hasChem ) {
 						FlatChemVoxel& chem = m_flatChem[index];
 						for( unsigned int band = 0; band < 3u; ++band ) {
@@ -3629,7 +3795,7 @@ void MultichannelHeterogeneousMedium::BuildFlatGrids()
 							for( std::size_t dx = 0; dx < 2u; ++dx ) {
 								const std::size_t index = (xi+dx) + pw*((yi+dy) + ph*(zi+dz));
 								const FlatVoxel& voxel = m_flat[index];
-								if( !(voxel.carbon == 0.0) || !(voxel.condensed == 0.0) ) occupied = true;
+								if( !(voxel.carbon == 0.0) || !(voxel.condensed == 0.0) || !(voxel.steam == 0.0) ) occupied = true;
 								if( hasChem ) {
 									const FlatChemVoxel& chem = m_flatChem[index];
 									if( !(chem.band[0] == 0.0) || !(chem.band[1] == 0.0) ||
@@ -3647,6 +3813,12 @@ void MultichannelHeterogeneousMedium::BuildFlatGrids()
 	m_hasAnyExtinction = false;
 	for( const unsigned char occ : m_flatCellOccupied ) {
 		if( occ != 0 ) { m_hasAnyExtinction = true; break; }
+	}
+	m_hasAnyChemEmission = false;
+	if( hasChem ) {
+		for( const unsigned char occ : m_flatCellChemOccupied ) {
+			if( occ != 0 ) { m_hasAnyChemEmission = true; break; }
+		}
 	}
 	m_flatCurrent = true;
 }
@@ -3708,10 +3880,10 @@ void MultichannelHeterogeneousMedium::CellMassIntegrals(
 	const int cx,
 	const int cy,
 	const int cz,
-	Scalar (&integrals)[3]
+	Scalar (&integrals)[4]
 	) const
 {
-	integrals[0] = integrals[1] = integrals[2] = 0.0;
+	integrals[0] = integrals[1] = integrals[2] = integrals[3] = 0.0;
 	const int hw = static_cast<int>( m_volWidth/2u );
 	const int hh = static_cast<int>( m_volHeight/2u );
 	const int hd = static_cast<int>( m_volDepth/2u );
@@ -3720,7 +3892,7 @@ void MultichannelHeterogeneousMedium::CellMassIntegrals(
 	// the field is zero.
 	if( lx < -1 || lx > int(m_volWidth)-1 || ly < -1 || ly > int(m_volHeight)-1 ||
 		lz < -1 || lz > int(m_volDepth)-1 ) return;
-	if( FlatCellEmpty( cx, cy, cz ) ) return;	// carbon and condensed vanish over the whole cell
+	if( FlatCellEmpty( cx, cy, cz ) ) return;	// carbon, condensed, and steam vanish over the whole cell
 
 	const std::size_t pw = std::size_t(m_volWidth) + 2u;
 	const std::size_t ph = std::size_t(m_volHeight) + 2u;
@@ -3728,17 +3900,19 @@ void MultichannelHeterogeneousMedium::CellMassIntegrals(
 	const std::size_t base = std::size_t(lx+1) + pw*(std::size_t(ly+1) + ph*std::size_t(lz+1));
 	const std::size_t offsets[8] = { 0, 1, pw, pw+1, sz, sz+1, sz+pw, sz+pw+1 };
 	// Corner order matches BlendCorners: llA lhA hlA hhA llB lhB hlB hhB.
-	Scalar corner[3][8];
+	Scalar corner[4][8];
 	Scalar temperatureMin = RISE_INFINITY, temperatureMax = -RISE_INFINITY;
 	for( unsigned int i = 0; i < 8u; ++i ) {
 		const FlatVoxel& voxel = m_flat[base+offsets[i]];
 		corner[0][i] = voxel.carbon;
 		corner[1][i] = voxel.temperature;
 		corner[2][i] = voxel.condensed;
+		corner[3][i] = voxel.steam;
 		temperatureMin = fmin( temperatureMin, voxel.temperature );
 		temperatureMax = fmax( temperatureMax, voxel.temperature );
 	}
 	const bool hasCondensed = m_pCondensedAccessor != 0;
+	const bool hasSteam = m_pSteamAccessor != 0;
 
 	const Scalar offW = InterpolationAccessorOffset(m_volWidth);
 	const Scalar offH = InterpolationAccessorOffset(m_volHeight);
@@ -3805,14 +3979,14 @@ void MultichannelHeterogeneousMedium::CellMassIntegrals(
 	static const Scalar kGL2Node = 0.577350269189625764509148780502;	// 1/sqrt(3)
 	const unsigned int nodeCount = constantPhi ? 2u : 7u;
 
-	Scalar cool = 0.0, hot = 0.0, condensedIntegral = 0.0;
+	Scalar cool = 0.0, hot = 0.0, condensedIntegral = 0.0, steamIntegral = 0.0;
 	for( size_t panel = 0; panel + 1 < panels.size(); ++panel ) {
 		const Scalar panelBegin = panels[panel];
 		const Scalar panelEnd = panels[panel+1];
 		if( panelEnd <= panelBegin ) continue;
 		const Scalar halfLen = 0.5*(panelEnd-panelBegin);
 		const Scalar midPt = 0.5*(panelBegin+panelEnd);
-		Scalar coolSum = 0.0, hotSum = 0.0, condSum = 0.0;
+		Scalar coolSum = 0.0, hotSum = 0.0, condSum = 0.0, steamSum = 0.0;
 		for( unsigned int q = 0; q < nodeCount; ++q ) {
 			const Scalar node = constantPhi ? (q == 0 ? -kGL2Node : kGL2Node) : kCellGLNodes[q];
 			const Scalar weight = constantPhi ? 1.0 : kCellGLWeights[q];
@@ -3824,14 +3998,17 @@ void MultichannelHeterogeneousMedium::CellMassIntegrals(
 			hotSum += weight*(carbon*phi);
 			coolSum += weight*(carbon*(1.0 - phi));
 			if( hasCondensed ) condSum += weight*blend( corner[2], ut, vt, wt );
+			if( hasSteam ) steamSum += weight*blend( corner[3], ut, vt, wt );
 		}
 		hot += halfLen*hotSum;
 		cool += halfLen*coolSum;
 		condensedIntegral += halfLen*condSum;
+		steamIntegral += halfLen*steamSum;
 	}
 	integrals[0] = cool;
 	integrals[1] = hot;
 	integrals[2] = condensedIntegral;
+	integrals[3] = steamIntegral;
 }
 
 bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
@@ -3853,12 +4030,13 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
 	const Scalar tClip = fmin( tExit, targetDist );
 	if( tEntry >= tClip ) return true;
 
-	// sigma_t(nm) = unit*( coolExt*carbon*(1-phi) + hotExt*carbon*phi + condExt*condensed ),
+	// sigma_t(nm) = unit*( coolExt*carbon*(1-phi) + hotExt*carbon*phi + condExt*condensed + steamExt*steam ),
 	// the extinction (absorption + scattering) of each constituent.
 	const Scalar hotExtinctionMass = optics.hotAbsorptionMass/optics.oneMinusHotAlbedo;
-	const auto combine = [&]( const Scalar (&j)[3] ) {
+	const auto combine = [&]( const Scalar (&j)[4] ) {
 		return m_sceneUnitMeters*( optics.coolExtinctionMass*j[0] +
-			hotExtinctionMass*j[1] + optics.condExtinctionMass*j[2] );
+			hotExtinctionMass*j[1] + optics.condExtinctionMass*j[2] +
+			optics.steamExtinctionMass*j[3] );
 	};
 
 	const Scalar offsetW = InterpolationAccessorOffset(m_volWidth);
@@ -3889,7 +4067,7 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
 		cache->ox = ray.origin.x; cache->oy = ray.origin.y; cache->oz = ray.origin.z;
 		cache->dx = ray.Dir().x; cache->dy = ray.Dir().y; cache->dz = ray.Dir().z;
 		cache->cells.clear();
-		cache->total[0] = cache->total[1] = cache->total[2] = 0.0;
+		cache->total[0] = cache->total[1] = cache->total[2] = cache->total[3] = 0.0;
 		cache->walker.Init( ray, tEntry, tExit, m_bboxMin, m_bboxExtent,
 			m_volWidth, m_volHeight, m_volDepth, offsetW, offsetH, offsetD );
 	}
@@ -3903,12 +4081,12 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
 		const Scalar tBegin = walker.t;
 		if( tNext > tBegin + 1e-15 )
 		{
-			Scalar cell[3];
+			Scalar cell[4];
 			CellMassIntegrals( ray, tBegin, tNext, walker.cx, walker.cy, walker.cz, cell );
-			if( cell[0] != 0.0 || cell[1] != 0.0 || cell[2] != 0.0 ) {
+			if( cell[0] != 0.0 || cell[1] != 0.0 || cell[2] != 0.0 || cell[3] != 0.0 ) {
 				OpticalDepthRayCache::CellRecord record;
 				record.tBegin = tBegin; record.tEnd = tNext;
-				for( unsigned int k = 0; k < 3u; ++k ) {
+				for( unsigned int k = 0; k < 4u; ++k ) {
 					record.before[k] = cache->total[k];
 					record.after[k] = cache->total[k] + cell[k];
 					cache->total[k] = record.after[k];
@@ -3923,11 +4101,11 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
 	if( !walker.done && walker.t < tClip )
 	{
 		// The target lies inside the walker's pending cell: partial cell.
-		Scalar total[3] = { cache->total[0], cache->total[1], cache->total[2] };
+		Scalar total[4] = { cache->total[0], cache->total[1], cache->total[2], cache->total[3] };
 		if( tClip > walker.t + 1e-15 ) {
-			Scalar partial[3];
+			Scalar partial[4];
 			CellMassIntegrals( ray, walker.t, tClip, walker.cx, walker.cy, walker.cz, partial );
-			for( unsigned int k = 0; k < 3u; ++k ) total[k] += partial[k];
+			for( unsigned int k = 0; k < 4u; ++k ) total[k] += partial[k];
 		}
 		tau = combine( total );
 		return true;
@@ -3946,13 +4124,85 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthNMFast(
 		tau = combine( record.after );
 		return true;
 	}
-	Scalar total[3] = { record.before[0], record.before[1], record.before[2] };
+	Scalar total[4] = { record.before[0], record.before[1], record.before[2], record.before[3] };
 	if( tClip > record.tBegin + 1e-15 ) {
-		Scalar partial[3];
+		Scalar partial[4];
 		CellMassIntegrals( ray, record.tBegin, tClip, record.cx, record.cy, record.cz, partial );
-		for( unsigned int k = 0; k < 3u; ++k ) total[k] += partial[k];
+		for( unsigned int k = 0; k < 4u; ++k ) total[k] += partial[k];
 	}
 	tau = combine( total );
+	return true;
+}
+
+bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthPelFast(
+	const Ray& ray,
+	const Scalar targetDist,
+	RISEPel& tauPerChannel,
+	Scalar& tauProposal
+	) const
+{
+	tauPerChannel = RISEPel( 0.0 );
+	tauProposal = 0.0;
+	if( !m_flatCurrent ) return false;
+	if( !m_bound || !m_valid ) return true;
+
+	Scalar tEntry = 0, tExit = 0;
+	if( !IntersectBBox( ray, tEntry, tExit ) ) return true;
+	tEntry = fmax( tEntry, 0.0 );
+	const Scalar tClip = fmin( tExit, targetDist );
+	if( tEntry >= tClip ) return true;
+
+	const Scalar offsetW = InterpolationAccessorOffset(m_volWidth);
+	const Scalar offsetH = InterpolationAccessorOffset(m_volHeight);
+	const Scalar offsetD = InterpolationAccessorOffset(m_volDepth);
+	KnotWalker walker;
+	walker.Init( ray, tEntry, tClip, m_bboxMin, m_bboxExtent,
+		m_volWidth, m_volHeight, m_volDepth, offsetW, offsetH, offsetD );
+	Scalar total[4] = { 0.0, 0.0, 0.0, 0.0 };
+	while( !walker.Finished() ) {
+		const Scalar tBegin = walker.t;
+		const Scalar tNext = walker.PeekEnd();
+		if( tNext > tBegin + 1e-15 ) {
+			Scalar cell[4];
+			CellMassIntegrals( ray, tBegin, tNext, walker.cx, walker.cy, walker.cz, cell );
+			for( unsigned int k = 0; k < 4u; ++k ) total[k] += cell[k];
+		}
+		walker.Advance( tNext );
+	}
+	tauPerChannel = m_sceneUnitMeters * (
+		m_pelCoolMean * (m_coolExtinctionMass633 * total[0]) +
+		m_pelHotMean  * (m_hotExtinctionMass633  * total[1]) +
+		m_pelCondMean * (m_condExtinctionMass633 * total[2]) +
+		m_pelSteamMean * (m_steamExtinctionMass633 * total[3]) );
+	tauProposal = PelProposalExtinction( tauPerChannel );
+	return true;
+}
+
+bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthPel(
+	const Ray& ray,
+	const Scalar dist,
+	RISEPel& tauPerChannel,
+	Scalar& tauProposal
+	) const
+{
+	if( !m_bound || !m_valid ) {
+		tauPerChannel = RISEPel( 0.0 );
+		tauProposal = 0.0;
+		return false;
+	}
+	if( dist <= 0.0 ) {
+		tauPerChannel = RISEPel( 0.0 );
+		tauProposal = 0.0;
+		return true;
+	}
+	if( EvalDeterministicOpticalDepthPelFast( ray, dist, tauPerChannel, tauProposal ) ) {
+		return true;
+	}
+	const Scalar maj = PelTrackingMajorant();
+	for( int c = 0; c < 3; ++c ) {
+		tauPerChannel[c] = EvalDeterministicOpticalDepthImpl( ray, dist, maj, false, 0.0, c );
+	}
+	tauProposal = PelProposalExtinction( tauPerChannel );
 	return true;
 }
 
@@ -3993,10 +4243,11 @@ bool MultichannelHeterogeneousMedium::FetchFlat(
 	const Point3& worldPt,
 	Scalar& carbon,
 	Scalar& temperature,
-	Scalar& condensed
+	Scalar& condensed,
+	Scalar& steam
 	) const
 {
-	carbon = temperature = condensed = 0.0;
+	carbon = temperature = condensed = steam = 0.0;
 	if( worldPt.x < m_bboxMin.x || worldPt.x > m_bboxMax.x ||
 		worldPt.y < m_bboxMin.y || worldPt.y > m_bboxMax.y ||
 		worldPt.z < m_bboxMin.z || worldPt.z > m_bboxMax.z ) {
@@ -4026,6 +4277,9 @@ bool MultichannelHeterogeneousMedium::FetchFlat(
 	temperature = BlendCorners( [grid]( std::size_t i ) { return grid[i].temperature; }, base, pw, sz, ut, vt, wt );
 	if( m_pCondensedAccessor ) {
 		condensed = BlendCorners( [grid]( std::size_t i ) { return grid[i].condensed; }, base, pw, sz, ut, vt, wt );
+	}
+	if( m_pSteamAccessor ) {
+		steam = BlendCorners( [grid]( std::size_t i ) { return grid[i].steam; }, base, pw, sz, ut, vt, wt );
 	}
 	return true;
 }
@@ -4068,27 +4322,29 @@ bool MultichannelHeterogeneousMedium::FetchFlatChem(
 	return true;
 }
 
-void MultichannelHeterogeneousMedium::FetchCarbonTemperatureCondensed(
+void MultichannelHeterogeneousMedium::FetchCarbonTemperatureCondensedSteam(
 	const Point3& worldPt,
 	Scalar& carbon,
 	Scalar& temperature,
-	Scalar& condensed
+	Scalar& condensed,
+	Scalar& steam
 	) const
 {
 	// A missing fire cache has no samples. Keep this guard before both
 	// access paths so thermal emission can share the bound Planck kernel
 	// without a second branch in the wavelength calculation.
 	if( !m_bound ) {
-		carbon = temperature = condensed = 0.0;
+		carbon = temperature = condensed = steam = 0.0;
 		return;
 	}
 	if( m_flatCurrent ) {
-		FetchFlat( worldPt, carbon, temperature, condensed );
+		FetchFlat( worldPt, carbon, temperature, condensed, steam );
 		return;
 	}
 	carbon = LookupCarbon( worldPt );
 	temperature = LookupTemperature( worldPt );
 	condensed = LookupCondensed( worldPt );
+	steam = LookupSteam( worldPt );
 }
 
 MultichannelHeterogeneousMedium::NMOptics MultichannelHeterogeneousMedium::OpticsAtNM(
@@ -4124,9 +4380,12 @@ MultichannelHeterogeneousMedium::NMOptics MultichannelHeterogeneousMedium::Optic
 		optics.coolAlbedo = m_optics.CoolAlbedo( nm );
 		optics.condExtinctionMass = m_optics.CondensedExtinctionMass( nm );
 		optics.condAlbedo = m_optics.CondensedAlbedo( nm );
+		optics.steamExtinctionMass = m_optics.WaterMistExtinctionMass( nm );
+		optics.steamAlbedo = m_optics.WaterMistAlbedo( nm );
 	} else {
 		optics.hotAbsorptionMass = optics.oneMinusHotAlbedo = optics.coolExtinctionMass =
-			optics.coolAlbedo = optics.condExtinctionMass = optics.condAlbedo = 0.0;
+			optics.coolAlbedo = optics.condExtinctionMass = optics.condAlbedo =
+			optics.steamExtinctionMass = optics.steamAlbedo = 0.0;
 	}
 	entry.epoch = m_opticsEpoch;
 	entry.nm = nm;
@@ -4187,8 +4446,8 @@ void MultichannelHeterogeneousMedium::AppendOpticalDepthBreakpoints(
 Scalar MultichannelHeterogeneousMedium::LookupCarbon( const Point3& worldPt ) const
 {
 	if( m_flatCurrent ) {
-		Scalar c, t, k;
-		FetchFlat( worldPt, c, t, k );
+		Scalar c, t, k, s;
+		FetchFlat( worldPt, c, t, k, s );
 		return c;
 	}
 	return m_pCarbonAccessor ? LookupChannel( *m_pCarbonAccessor, worldPt ) : 0.0;
@@ -4197,8 +4456,8 @@ Scalar MultichannelHeterogeneousMedium::LookupCarbon( const Point3& worldPt ) co
 Scalar MultichannelHeterogeneousMedium::LookupTemperature( const Point3& worldPt ) const
 {
 	if( m_flatCurrent ) {
-		Scalar c, t, k;
-		FetchFlat( worldPt, c, t, k );
+		Scalar c, t, k, s;
+		FetchFlat( worldPt, c, t, k, s );
 		return t;
 	}
 	return m_pTemperatureAccessor ? LookupChannel( *m_pTemperatureAccessor, worldPt ) : 0.0;
@@ -4207,11 +4466,21 @@ Scalar MultichannelHeterogeneousMedium::LookupTemperature( const Point3& worldPt
 Scalar MultichannelHeterogeneousMedium::LookupCondensed( const Point3& worldPt ) const
 {
 	if( m_flatCurrent ) {
-		Scalar c, t, k;
-		FetchFlat( worldPt, c, t, k );
+		Scalar c, t, k, s;
+		FetchFlat( worldPt, c, t, k, s );
 		return k;
 	}
 	return m_pCondensedAccessor ? LookupChannel( *m_pCondensedAccessor, worldPt ) : 0.0;
+}
+
+Scalar MultichannelHeterogeneousMedium::LookupSteam( const Point3& worldPt ) const
+{
+	if( m_flatCurrent ) {
+		Scalar c, t, k, s;
+		FetchFlat( worldPt, c, t, k, s );
+		return s;
+	}
+	return m_pSteamAccessor ? LookupChannel( *m_pSteamAccessor, worldPt ) : 0.0;
 }
 
 Scalar MultichannelHeterogeneousMedium::HotOpticsFraction( const Point3& worldPt ) const
@@ -4285,6 +4554,8 @@ Scalar MultichannelHeterogeneousMedium::PelTrackingMajorant() const
 			m_coolExtinctionMass633*m_pelCoolMean[channel] );
 		projectedMassMaximum = fmax( projectedMassMaximum,
 			m_condExtinctionMass633*m_pelCondMean[channel] );
+		projectedMassMaximum = fmax( projectedMassMaximum,
+			m_steamExtinctionMass633*m_pelSteamMean[channel] );
 	}
 	return m_sceneUnitMeters*projectedMassMaximum;
 }
@@ -4304,25 +4575,30 @@ MediumCoefficients MultichannelHeterogeneousMedium::GetCoefficients(
 	) const
 {
 	if( !m_bound ) return { RISEPel(0.0), RISEPel(0.0), RISEPel(0.0) };
-	const Scalar carbon = LookupCarbon( pt );
-	const Scalar phi = HotOpticsFraction( pt );
+	Scalar carbon = 0.0, temperature = 0.0, condensed = 0.0, steam = 0.0;
+	FetchCarbonTemperatureCondensedSteam( pt, carbon, temperature, condensed, steam );
+	const Scalar phi = m_optics.HotFraction( temperature );
 	const Scalar hotAbsorption633 = carbon * phi * m_hotAbsorptionMass633;
 	const Scalar hotScattering633 = hotAbsorption633 *
 		m_sootAlbedoHot / (1.0 - m_sootAlbedoHot);
 	const Scalar coolExtinction633 = carbon * (1.0 - phi) *
 		m_coolExtinctionMass633;
 	const Scalar coolScattering633 = coolExtinction633 * m_smokeAlbedoCarbon;
-	const Scalar condExtinction633 = LookupCondensed( pt ) * m_condExtinctionMass633;
+	const Scalar condExtinction633 = condensed * m_condExtinctionMass633;
 	const Scalar condScattering633 = condExtinction633 * m_smokeAlbedoCond;
+	const Scalar steamExtinction633 = steam * m_steamExtinctionMass633;
+	const Scalar steamScattering633 = steamExtinction633 * m_steamAlbedo;
 
 	const RISEPel sigmaA = m_sceneUnitMeters *
 		(m_pelHotMean*hotAbsorption633 +
 		 m_pelCoolMean*(coolExtinction633-coolScattering633) +
-		 m_pelCondMean*(condExtinction633-condScattering633));
+		 m_pelCondMean*(condExtinction633-condScattering633) +
+		 m_pelSteamMean*(steamExtinction633-steamScattering633));
 	const RISEPel sigmaS = m_sceneUnitMeters *
 		(m_pelHotMean*hotScattering633 +
 		 m_pelCoolMean*coolScattering633 +
-		 m_pelCondMean*condScattering633);
+		 m_pelCondMean*condScattering633 +
+		 m_pelSteamMean*steamScattering633);
 	for( unsigned int channel = 0; channel < 3u; ++channel ) {
 		assert( sigmaA[channel] >= 0.0 && sigmaS[channel] >= 0.0 );
 	}
@@ -4350,8 +4626,8 @@ MediumCoefficientsNM MultichannelHeterogeneousMedium::GetCoefficientsNM(
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return c;
 
-	Scalar carbon, temperature, condensed;
-	FetchCarbonTemperatureCondensed( pt, carbon, temperature, condensed );
+	Scalar carbon, temperature, condensed, steam;
+	FetchCarbonTemperatureCondensedSteam( pt, carbon, temperature, condensed, steam );
 	const Scalar phi = m_optics.HotFraction( temperature );
 	const Scalar hotAbsorption = carbon * phi * optics.hotAbsorptionMass;
 	const Scalar hotExtinction = hotAbsorption/optics.oneMinusHotAlbedo;
@@ -4361,11 +4637,14 @@ MediumCoefficientsNM MultichannelHeterogeneousMedium::GetCoefficientsNM(
 	const Scalar coolScattering = coolExtinction * optics.coolAlbedo;
 	const Scalar condExtinction = condensed * optics.condExtinctionMass;
 	const Scalar condScattering = condExtinction * optics.condAlbedo;
+	const Scalar steamExtinction = steam * optics.steamExtinctionMass;
+	const Scalar steamScattering = steamExtinction * optics.steamAlbedo;
 	const Scalar sigmaA = m_sceneUnitMeters *
 		(hotAbsorption + coolExtinction - coolScattering +
-		 condExtinction - condScattering);
+		 condExtinction - condScattering +
+		 steamExtinction - steamScattering);
 	const Scalar sigmaS = m_sceneUnitMeters *
-		(hotScattering + coolScattering + condScattering);
+		(hotScattering + coolScattering + condScattering + steamScattering);
 	c.sigma_t = sigmaA + sigmaS;
 	c.sigma_s = sigmaS;
 	return c;
@@ -4408,8 +4687,8 @@ const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosure(
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return 0;
 
-	Scalar carbon, temperature, condensed;
-	FetchCarbonTemperatureCondensed( pt, carbon, temperature, condensed );
+	Scalar carbon, temperature, condensed, steam;
+	FetchCarbonTemperatureCondensedSteam( pt, carbon, temperature, condensed, steam );
 	const Scalar phi = m_optics.HotFraction( temperature );
 	const Scalar hotExtinction = carbon * phi * optics.hotAbsorptionMass/
 		optics.oneMinusHotAlbedo;
@@ -4423,12 +4702,16 @@ const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosure(
 		optics.condExtinctionMass;
 	const Scalar condScattering = m_sceneUnitMeters * condExtinction *
 		optics.condAlbedo;
-	const Scalar totalScattering = hotScattering + coolScattering + condScattering;
+	const Scalar steamExtinction = steam * optics.steamExtinctionMass;
+	const Scalar steamScattering = m_sceneUnitMeters * steamExtinction *
+		optics.steamAlbedo;
+	const Scalar totalScattering = hotScattering + coolScattering + condScattering + steamScattering;
 	if( !RISE::IsFiniteDouble( totalScattering ) || totalScattering <= 0.0 ) return 0;
 
 	return new ConstituentHGPhaseClosure(
-		hotScattering, coolScattering, condScattering,
-		m_optics.HotG(nm), m_optics.CoolG(nm), m_optics.CondensedG(nm) );
+		hotScattering, coolScattering, condScattering, steamScattering,
+		m_optics.HotG(nm), m_optics.CoolG(nm), m_optics.CondensedG(nm),
+		m_optics.WaterMistG(nm) );
 }
 
 const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosurePel(
@@ -4437,26 +4720,31 @@ const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosurePel(
 {
 	if( !m_bound || !m_valid ) return 0;
 
-	const Scalar carbon = LookupCarbon( pt );
-	const Scalar phi = HotOpticsFraction( pt );
+	Scalar carbon = 0.0, temperature = 0.0, condensed = 0.0, steam = 0.0;
+	FetchCarbonTemperatureCondensedSteam( pt, carbon, temperature, condensed, steam );
+	const Scalar phi = m_optics.HotFraction( temperature );
 	const Scalar hotScattering633 = carbon*phi*m_hotAbsorptionMass633 *
 		m_sootAlbedoHot/(1.0-m_sootAlbedoHot);
 	const Scalar coolScattering633 = carbon*(1.0-phi)*
 		m_coolExtinctionMass633*m_smokeAlbedoCarbon;
-	const Scalar condScattering633 = LookupCondensed(pt)*
+	const Scalar condScattering633 = condensed*
 		m_condExtinctionMass633*m_smokeAlbedoCond;
+	const Scalar steamScattering633 = steam*
+		m_steamExtinctionMass633*m_steamAlbedo;
 	const RISEPel hotScattering = m_pelHotMean*hotScattering633;
 	const RISEPel coolScattering = m_pelCoolMean*coolScattering633;
 	const RISEPel condScattering = m_pelCondMean*condScattering633;
+	const RISEPel steamScattering = m_pelSteamMean*steamScattering633;
 	const Scalar hotProposal = hotScattering633*m_samplingHotMass;
 	const Scalar coolProposal = coolScattering633*m_samplingCoolMass;
 	const Scalar condProposal = condScattering633*m_samplingCondMass;
-	const Scalar totalProposal = hotProposal+coolProposal+condProposal;
+	const Scalar steamProposal = steamScattering633*m_samplingSteamMass;
+	const Scalar totalProposal = hotProposal+coolProposal+condProposal+steamProposal;
 	if( !RISE::IsFiniteDouble(totalProposal) || totalProposal <= 0.0 ) return 0;
 	return new ConstituentHGPelPhaseClosure(
-		hotScattering,coolScattering,condScattering,
-		hotProposal,coolProposal,condProposal,
-		m_sootGHot,m_smokeGCarbon,m_smokeGCond );
+		hotScattering,coolScattering,condScattering,steamScattering,
+		hotProposal,coolProposal,condProposal,steamProposal,
+		m_sootGHot,m_smokeGCarbon,m_smokeGCond,m_steamG );
 }
 
 Scalar MultichannelHeterogeneousMedium::GetThermalEmissionNM(
@@ -4465,22 +4753,24 @@ Scalar MultichannelHeterogeneousMedium::GetThermalEmissionNM(
 	) const
 {
 	if( !m_valid ) return 0.0;
-	Scalar carbon, temperature, condensed;
-	FetchCarbonTemperatureCondensed( pt, carbon, temperature, condensed );
-	return ThermalEmissionFromState( carbon, temperature, condensed, nm );
+	Scalar carbon, temperature, condensed, steam;
+	FetchCarbonTemperatureCondensedSteam( pt, carbon, temperature, condensed, steam );
+	return ThermalEmissionFromState( carbon, temperature, condensed, steam, nm );
 }
 
 Scalar MultichannelHeterogeneousMedium::ThermalEmissionFromState(
 	const Scalar carbon,
 	const Scalar temperature,
 	const Scalar condensed,
+	const Scalar steam,
 	const Scalar nm
 	) const
 {
 	// Same arithmetic as GetCoefficientsNM for the absorption part, from an
-	// already fetched (carbon, temperature, condensed) state.
+	// already fetched (carbon, temperature, condensed, steam) state.
 	if( !m_valid ) return 0.0;
-	if( carbon == 0.0 && condensed == 0.0 ) return 0.0;	// sigma_t == 0 exactly
+	if( temperature <= 0.0 || (m_thermalCutoffKelvin > 0.0 && temperature < m_thermalCutoffKelvin) ) return 0.0;
+	if( carbon == 0.0 && condensed == 0.0 && steam == 0.0 ) return 0.0;	// sigma_t == 0 exactly
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return 0.0;
 	const Scalar phi = m_optics.HotFraction( temperature );
@@ -4492,11 +4782,14 @@ Scalar MultichannelHeterogeneousMedium::ThermalEmissionFromState(
 	const Scalar coolScattering = coolExtinction * optics.coolAlbedo;
 	const Scalar condExtinction = condensed * optics.condExtinctionMass;
 	const Scalar condScattering = condExtinction * optics.condAlbedo;
+	const Scalar steamExtinction = steam * optics.steamExtinctionMass;
+	const Scalar steamScattering = steamExtinction * optics.steamAlbedo;
 	const Scalar sigmaA = m_sceneUnitMeters *
 		(hotAbsorption + coolExtinction - coolScattering +
-		 condExtinction - condScattering);
+		 condExtinction - condScattering +
+		 steamExtinction - steamScattering);
 	const Scalar sigmaS = m_sceneUnitMeters *
-		(hotScattering + coolScattering + condScattering);
+		(hotScattering + coolScattering + condScattering + steamScattering);
 	const Scalar sigmaT = sigmaA + sigmaS;
 	const Scalar sigmaAbsorption = sigmaT - sigmaS;
 	return sigmaAbsorption > 0.0
@@ -4509,14 +4802,33 @@ RISEPel MultichannelHeterogeneousMedium::GetThermalEmissionPel(
 	) const
 {
 	if( !m_bound || !m_valid ) return RISEPel( 0.0 );
+	const Scalar temperature = LookupTemperature( pt );
+	if( temperature <= 0.0 || (m_thermalCutoffKelvin > 0.0 && temperature < m_thermalCutoffKelvin) ) {
+		return RISEPel( 0.0 );
+	}
+	if( m_useV2PelThermalEmission ) {
+		// V2 Kirchhoff-exact Pel thermal emission sharing BlackBodyPainter V2's
+		// gamut-mapped 4096-entry log-T LUT (/ ySum):
+		//   j_th,Pel,c(x) = max(0, sigma_t,Pel,c - sigma_s,Pel,c) * (1/pi) * M_Pel,c^2019(T(x)).
+		const MediumCoefficients coeff = GetCoefficients( pt );
+		const RISEPel blackbodyRadiance =
+			Implementation::BlackBodyPainter::EvaluateRadianceColorV2(
+				temperature, true, m_thermalCutoffKelvin ) * INV_PI;
+		RISEPel emission( 0.0 );
+		for( unsigned int channel = 0; channel < 3u; ++channel ) {
+			const Scalar sigmaA = fmax( Scalar(0.0), coeff.sigma_t[channel] - coeff.sigma_s[channel] );
+			emission[channel] = sigmaA * fmax( Scalar(0.0), blackbodyRadiance[channel] );
+		}
+		return emission;
+	}
 	RISEPel emission( 0.0 );
 	for( unsigned int channel = 0; channel < 3u; ++channel ) {
 		emission[channel] = GaussLegendre21::IntegrateVisibleBand(
-			[this,&pt,channel]( const Scalar nm ) {
+			[this,&pt,channel,temperature]( const Scalar nm ) {
 				const MediumCoefficientsNM coeff = GetCoefficientsNM(pt,nm);
 				const Scalar sigmaA = coeff.sigma_t-coeff.sigma_s;
 				return sigmaA > 0.0 ? FirePelResponse(nm)[channel]*sigmaA*
-					PlanckSpectralRadianceNM(nm,LookupTemperature(pt)) : 0.0;
+					PlanckSpectralRadianceNM(nm,temperature) : 0.0;
 			} );
 	}
 	return emission;

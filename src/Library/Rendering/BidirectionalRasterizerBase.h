@@ -69,7 +69,9 @@ namespace RISE
 				);
 
 			virtual ~BidirectionalRasterizerBase();
+			virtual bool IsSpectralDomain() const { return false; }
 			virtual bool SupportsFireMediaTransport() const override { return false; }
+			virtual bool SupportsFireMediaTransport( const IScene& scene ) const override { return !SceneHasEmissiveFireMedium( scene, IsSpectralDomain() ); }
 
 			/// Scaling factor for splat film resolution.  Pel returns 1;
 			/// Spectral returns nSpectralSamples [ * SampledWavelengths::N

@@ -2218,7 +2218,7 @@ namespace
 			const Ray rayCM( Point3( 50, 50, 12.5 ), Vector3( 0, 0, 1 ) );
 			const Scalar transM = m->EvalDistancePdf( rayM, 0.5, false, 0.5 );
 			const Scalar transCM = cm->EvalDistancePdf( rayCM, 50.0, false, 50.0 );
-			const Scalar expectedTau = ColorMath::MaxValue(cM.sigma_t) * 0.5;
+			const Scalar expectedTau = IMedium::PelProposalExtinction(cM.sigma_t) * 0.5;
 			Check( Near( -std::log( transM ), expectedTau, 1e-10 ),
 				"deterministic optical depth matches the uniform slab" );
 			Check( Near( transCM, transM, 1e-12 ),

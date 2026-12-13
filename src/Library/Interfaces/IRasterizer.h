@@ -40,7 +40,8 @@ namespace RISE
 	{
 		None,
 		Prediction,
-		Render
+		Render,
+		InternalProbe
 	};
 
 	class IRasterizer : public virtual IReference

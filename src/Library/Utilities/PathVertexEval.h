@@ -264,8 +264,7 @@ namespace RISE
 				if( !vertex.pPhaseFunc ) {
 					return RISEPel( 0, 0, 0 );
 				}
-				const Scalar p = vertex.pPhaseFunc->Evaluate( -wi, wo );
-				return RISEPel( p, p, p );
+				return vertex.pPhaseFunc->EvaluatePel( -wi, wo );
 			}
 
 			if( !vertex.pMaterial ) {
@@ -540,12 +539,16 @@ namespace RISE
 			const BDPTVertex& vertex,
 			const Vector3& wi,
 			const Vector3& wo,
-			Scalar& outPdf
+			Scalar& outPdf,
+			const bool isPel = true
 			)
 		{
 			// Medium scatter vertex: phase function sampling PDF.
 			if( vertex.type == BDPTVertex::MEDIUM ) {
-				outPdf = vertex.pPhaseFunc ? vertex.pPhaseFunc->Pdf( -wi, wo ) : Scalar( 0 );
+				outPdf = vertex.pPhaseFunc
+					? ( isPel ? vertex.pPhaseFunc->PdfProposal( -wi, wo )
+					          : vertex.pPhaseFunc->Pdf( -wi, wo ) )
+					: Scalar( 0 );
 				return true;
 			}
 
@@ -574,7 +577,7 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit ) ) {
+			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit, /*isPel=*/false ) ) {
 				return shortCircuit;
 			}
 
@@ -604,7 +607,7 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit ) ) {
+			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit, /*isPel=*/false ) ) {
 				return shortCircuit;
 			}
 
@@ -714,7 +717,7 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit ) ) {
+			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit, /*isPel=*/false ) ) {
 				return shortCircuit;
 			}
 
@@ -737,7 +740,7 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit ) ) {
+			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit, /*isPel=*/false ) ) {
 				return shortCircuit;
 			}
 

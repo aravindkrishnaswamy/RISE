@@ -10735,6 +10735,8 @@ namespace RISE
 						return refuse( "the chem channels must be named chem_CH, chem_C2 and chem_CO2" );
 					if( bag.Has("channel_condensed") && bag.GetString("channel_condensed") != "condensed" )
 						return refuse( "channel_condensed must be `condensed`" );
+					if( bag.Has("channel_steam") && bag.GetString("channel_steam") != "steam" )
+						return refuse( "channel_steam must be `steam`" );
 					if( !pJob.SetFireFidelityMode(bag.GetString("fidelity_mode").c_str()) )
 						return refuse( "fidelity_mode `" + bag.GetString("fidelity_mode") + "` is not accepted" );
 					// M4: exactly one of `sequence_manifest <path>` and `source <simulation>.<output>`.
@@ -10746,6 +10748,26 @@ namespace RISE
 						GlobalLog()->PrintEasyError(why.c_str());
 						if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = why;
 						return false;
+					}
+					const bool useV2 = bag.Has("channel_steam") || bag.Has("thermal_cutoff_kelvin");
+					if( useV2 ) {
+						FireMediumV2Options options;
+						options.channelCarbon = "carbon";
+						options.channelTemperature = "temperature";
+						options.channelCondensed = bag.Has("channel_condensed") ? "condensed" : "";
+						options.channelReaction = bag.Has("channel_reaction") ? "reaction" : "";
+						options.channelChemCH = allChem ? "chem_CH" : "";
+						options.channelChemC2 = allChem ? "chem_C2" : "";
+						options.channelChemCO2 = allChem ? "chem_CO2" : "";
+						options.channelVelocity = bag.Has("channel_velocity") ? "velocity" : "";
+						options.channelSteam = bag.Has("channel_steam") ? "steam" : "";
+						options.chemModelNone = chemNone;
+						options.thermalCutoffKelvin = bag.Has("thermal_cutoff_kelvin") ? bag.GetDouble("thermal_cutoff_kelvin") : 500.0;
+						if( hasSource )
+							return pJob.AddFireMediumFromSimulationV2(bag.GetString("name").c_str(),
+								bag.GetString("source").c_str(), options);
+						return pJob.AddFireMediumBoundV2(bag.GetString("name").c_str(),
+							bag.GetString("sequence_manifest").c_str(), options);
 					}
 					if( hasSource )
 						return pJob.AddFireMediumFromSimulation(bag.GetString("name").c_str(),
@@ -10788,6 +10810,8 @@ namespace RISE
 						{ auto& p=P(); p.name="channel_chem_c2"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"chem_C2"}; p.description="C2 chem channel binding; must be exactly `chem_C2`.  All three chem channels are given together, or `chem_model none` instead"; }
 						{ auto& p=P(); p.name="channel_chem_co2"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"chem_CO2"}; p.description="CO2* chem channel binding; must be exactly `chem_CO2`.  All three chem channels are given together, or `chem_model none` instead"; }
 						{ auto& p=P(); p.name="channel_velocity"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"velocity"}; p.description="Optional velocity channel binding (`velocity`); enables motion blur"; }
+						{ auto& p=P(); p.name="channel_steam"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"steam"}; p.description="Optional condensed water-mist channel binding (`steam`); routes to V2 Mie water-mist optics"; }
+						{ auto& p=P(); p.name="thermal_cutoff_kelvin"; p.kind=ValueKind::Double; p.required=false; p.description="Optional visible-band thermal emission cutoff in Kelvin (default 500.0 K on V2)"; }
 						return cd;
 					}();
 					return d;

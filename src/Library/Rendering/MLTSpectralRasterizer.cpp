@@ -49,6 +49,7 @@
 #include "pch.h"
 #include "../Utilities/RenderParallelScope.h"
 #include "MLTSpectralRasterizer.h"
+#include "../Lights/LightSampler.h"
 #include "../Managers/ObjectManager.h"
 #include "../Utilities/Color/ColorUtils.h"
 #include "../RasterImages/RasterImage.h"
@@ -418,6 +419,10 @@ MLTRasterizer::MLTSample MLTSpectralRasterizer::EvaluateSampleSpectral(
 			const size_t bundleStart = allStrategyXYZ.size();
 			const Scalar u = wavelengthSamples[ss];
 			SampledWavelengths swl = SampledWavelengths::SampleEquidistant( u, lambda_begin, lambda_end );
+			if( const LightSampler* pLS = pCaster ? pCaster->GetLightSampler() : nullptr;
+				pLS && pLS->SceneHasFireMedia() ) {
+				swl.TerminateSecondary();
+			}
 
 			const Scalar heroNM = swl.HeroLambda();
 
@@ -434,9 +439,11 @@ MLTRasterizer::MLTSample MLTSpectralRasterizer::EvaluateSampleSpectral(
 			// max-over-wavelengths RR (PT HWSS firefly fix applies here
 			// too — hero-driven RR still amplifies companions on rare
 			// survivors regardless of MLT's chain acceptance).
-			pIntegrator->GenerateLightSubpathNM( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, heroNM, rc.random, &swl );
+			std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+			std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+			pIntegrator->GenerateLightSubpathNM( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, heroNM, rc.random, &swl, &lightPhaseClosures );
 
-			pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts, heroNM, &swl );
+			pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts, heroNM, &swl, 0, &eyePhaseClosures );
 
 			// Helper: accumulate strategy results into allStrategyXYZ
 			auto accumulateResults = [&]( const std::vector<BDPTIntegrator::ConnectionResultNM>& results,
@@ -549,9 +556,11 @@ MLTRasterizer::MLTSample MLTSpectralRasterizer::EvaluateSampleSpectral(
 
 			// MLT forces threshold=1.0 (single-branch) — see top-level note.
 			// Non-HWSS single-wavelength path: pSwlHWSS = nullptr.
-			pIntegrator->GenerateLightSubpathNM( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, nm, rc.random, nullptr );
+			std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+			std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+			pIntegrator->GenerateLightSubpathNM( scene, *pCaster, sampler, lightVerts, lightSubpathStarts, nm, rc.random, nullptr, &lightPhaseClosures );
 
-			pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts, nm, nullptr );
+			pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, screenPos, scene, *pCaster, sampler, eyeVerts, eyeSubpathStarts, nm, nullptr, 0, &eyePhaseClosures );
 
 			results = pIntegrator->EvaluateAllStrategiesNM( lightVerts, eyeVerts, scene, *pCaster, camera, cameraLensSample, nm, &sampler );
 

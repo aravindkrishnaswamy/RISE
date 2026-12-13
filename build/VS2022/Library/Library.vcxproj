@@ -1476,6 +1476,7 @@
     <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.h" />
     <ClInclude Include="..\..\..\src\Library\Interfaces\BlackBodyPainterV2Options.h" />
+    <ClInclude Include="..\..\..\src\Library\Interfaces\FireMediumV2Options.h" />
     <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h" />
     <ClInclude Include="..\..\..\src\Library\Painters\SimulatedGridScalarPainter.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\SimulatedGridSource.h" />

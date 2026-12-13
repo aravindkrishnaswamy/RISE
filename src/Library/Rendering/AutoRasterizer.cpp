@@ -216,13 +216,40 @@ namespace
 	//! heterogeneous, or when its homogeneous coefficients carry emission.
 	//! Scan both object interiors and the global medium; stop at the first
 	//! match.  Homogeneous media ignore the query point by contract.
-	bool SceneHasPTOnlyMedium( const IScene& scene )
+	bool SceneHasActiveFireMedium( const IScene& scene )
 	{
-		auto requiresPT = []( const IMedium* medium ) -> bool {
+		if( const IMedium* g = scene.GetGlobalMedium() ) {
+			if( g->IsFireMedium() ) return true;
+		}
+		const IObjectManager* objects = scene.GetObjects();
+		if( !objects ) return false;
+		struct Scan : public IEnumCallback<IObject>
+		{
+			bool found = false;
+			bool operator()( const IObject& obj ) override
+			{
+				const IMedium* m = obj.GetInteriorMedium();
+				if( m && m->IsFireMedium() ) {
+					found = true;
+					return false;
+				}
+				return true;
+			}
+		} scan;
+		objects->EnumerateObjects( scan );
+		return scan.found;
+	}
+
+	bool SceneHasPTOnlyMedium( const IScene& scene, const bool spectralDomain )
+	{
+		auto requiresPT = [spectralDomain]( const IMedium* medium ) -> bool {
 			if( !medium ) {
 				return false;
 			}
-			if( medium->IsFireMedium() || !medium->IsHomogeneous() ) {
+			if( medium->IsFireMedium() ) {
+				return medium->HasActiveVolumeEmission( spectralDomain );
+			}
+			if( !medium->IsHomogeneous() ) {
 				return true;
 			}
 			const MediumCoefficients coeff = medium->GetCoefficients( Point3(0,0,0) );
@@ -267,9 +294,11 @@ namespace
 	//! pure-virtual IRasterizerOutput methods need overriding.
 	class ProbeCaptureOutput
 		: public virtual IRasterizerOutput
+		, public virtual IFireRasterizerOutputRoute
 		, public virtual Reference
 	{
 	public:
+		FireArtifactRouteKind FireArtifactRoute() const override { return FireArtifactRouteKind::DisplayOnly; }
 		std::vector<double> lum;	///< per-pixel luminance, row-major
 		unsigned int width;
 		unsigned int height;
@@ -560,7 +589,7 @@ AutoIntegratorChoice AutoRasterizer::SelectIntegrator( const IScene* scene ) con
 	// precede the optional Tier-2 probe: a probe result may refine supported
 	// surface scenes, but may not select an integrator that lacks the PT-only
 	// medium feature set.
-	if( SceneHasPTOnlyMedium( *scene ) ) {
+	if( SceneHasPTOnlyMedium( *scene, mSpectral ) ) {
 		SetResolveReason("fire, heterogeneous, or emissive medium");
 		return AutoIntegratorChoice::PT;
 	}
@@ -831,6 +860,9 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 			~ProbeOutputGuard() { safe_release(output); }
 		} probeOutputGuard{ cap };
 		d->AddRasterizerOutput( cap );
+		if( SceneHasActiveFireMedium( *scene ) ) {
+			AuthorizeInternalFireDelegate( *d, *scene, FireRenderPreflightAuthorization::InternalProbe );
+		}
 		if( mFailProbeForTest.exchange(false,std::memory_order_acq_rel) ) {
 			throw std::runtime_error("injected Auto probe failure after output registration");
 		}
@@ -841,7 +873,10 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 		// Phase-3 inter-run proxy. The opt-in test mode instead supplies
 		// distinct salts and forces one thread.
 		const auto t0 = std::chrono::steady_clock::now();
-		d->RasterizeScene( *scene, /*pRect*/ 0, /*pRasterSequence*/ 0 );
+		{
+			PixelBasedRasterizerHelper::PreparedProbeScope preparedProbeScope;
+			d->RasterizeScene( *scene, /*pRect*/ 0, /*pRasterSequence*/ 0 );
+		}
 		const auto t1 = std::chrono::steady_clock::now();
 		totalSeconds += std::chrono::duration<double>( t1 - t0 ).count();
 
@@ -1245,7 +1280,29 @@ void AutoRasterizer::EnsureResolved( const IScene* scene ) const
 	{
 		std::unique_lock<std::mutex> lock(gAutoResolutionMutex);
 		for( ;; ) {
-			if( mResolutionComplete ) return;
+			if( mResolutionComplete ) {
+				bool needsReResolveToPT = false;
+				if( mPinned == AutoIntegratorChoice::Auto && scene ) {
+					AutoIntegratorChoice currentResolved = AutoIntegratorChoice::PT;
+					{
+						std::lock_guard<std::mutex> stateLock(mResolutionStateMutex);
+						currentResolved = mResolved;
+					}
+					if( currentResolved != AutoIntegratorChoice::PT &&
+						SceneHasPTOnlyMedium( *scene, mSpectral ) ) {
+						needsReResolveToPT = true;
+					}
+				}
+				if( !needsReResolveToPT ) return;
+				if( !waitingFrom && !gAutoResolutionsActive.empty() ) {
+					throw std::runtime_error(
+						"output_provenance_unavailable: Auto delegate resolution is concurrent");
+				}
+				mResolutionComplete = false;
+				mResolutionInProgress = true;
+				gAutoResolutionsActive.insert(this);
+				break;
+			}
 			if( !mResolutionInProgress ) {
 				if( !waitingFrom && !gAutoResolutionsActive.empty() ) {
 					throw std::runtime_error(
@@ -1368,12 +1425,14 @@ void AutoRasterizer::EnsureResolved( const IScene* scene ) const
 					replayedAfterMutation = true;
 					continue;
 				}
+				IRasterizer* previousDelegate = mDelegate;
 				mDelegate = candidate;
 				candidate = nullptr;
 				{
 					std::lock_guard<std::mutex> stateLock(mResolutionStateMutex);
 					mResolved = choice;
 				}
+				candidate = previousDelegate; // released by CandidateUnwindGuard outside outsMutex
 				break;
 			}
 		}

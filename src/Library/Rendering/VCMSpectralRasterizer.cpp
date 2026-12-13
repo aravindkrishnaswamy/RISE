@@ -39,6 +39,7 @@
 #include "../Utilities/MortonCode.h"
 #include "../Utilities/Color/ColorUtils.h"
 #include "../Shaders/BDPTIntegrator.h"
+#include "../Lights/LightSampler.h"
 #include "../Shaders/BDPTVertex.h"
 
 #include <vector>
@@ -306,6 +307,10 @@ void VCMSpectralRasterizer::IntegratePixel(
 				if( bUseHWSS ) {
 					const Scalar u = rc.random.CanonicalRandom();
 					swl = SampledWavelengths::SampleEquidistant( u, lambda_begin, lambda_end, num_wavelengths );
+					if( const LightSampler* pLS = pCaster ? pCaster->GetLightSampler() : nullptr;
+						pLS && pLS->SceneHasFireMedia() ) {
+						swl.TerminateSecondary();
+					}
 					heroNM = swl.HeroLambda();
 				} else {
 					heroNM = ( num_wavelengths < 10000 )
@@ -343,9 +348,10 @@ void VCMSpectralRasterizer::IntegratePixel(
 				// failure mode mirroring the PT HWSS fix).  Non-HWSS
 				// single-wavelength NM passes nullptr.
 				const SampledWavelengths* pSwlHWSSPass = bUseHWSS ? &swl : nullptr;
+				std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
 				if( mVCMNormalization.mEnableVC ) {
 					pGen->GenerateLightSubpathNM(
-						pScene, *pCaster, sampler, localLightVerts, localLightSubpathStartsNM, heroNM, rc.random, pSwlHWSSPass );
+						pScene, *pCaster, sampler, localLightVerts, localLightSubpathStartsNM, heroNM, rc.random, pSwlHWSSPass, &lightPhaseClosures );
 				}
 
 				// Debt 28: the point on the camera's entrance APERTURE that the t=1
@@ -360,11 +366,12 @@ void VCMSpectralRasterizer::IntegratePixel(
 
 				eyeVerts.clear();
 				static thread_local std::vector<uint32_t> eyeSubpathStartsNM;
+				std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
 				PixelAOV primaryAOV;
 				pGen->GenerateEyeSubpathNM(
 					rc, cameraRay, ptOnScreen, pScene, *pCaster, sampler, eyeVerts,
 					eyeSubpathStartsNM, heroNM, pSwlHWSSPass,
-					( ss == 0 && pAOVBuffers ) ? &primaryAOV : 0 );
+					( ss == 0 && pAOVBuffers ) ? &primaryAOV : 0, &eyePhaseClosures );
 				// AOV capture (hero wavelength, first bundle). The generator
 				// records both modes against the actual trace-time intersection.
 				// Record an examined miss before the empty-path early return.

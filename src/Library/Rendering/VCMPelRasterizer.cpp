@@ -317,15 +317,17 @@ void VCMPelRasterizer::IntegratePixel(
 			localLightVerts.clear();
 			localLightMis.clear();
 			static thread_local std::vector<uint32_t> localLightSubpathStarts;
+			std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
 			if( mVCMNormalization.mEnableVC ) {
-				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, localLightVerts, localLightSubpathStarts, rc.random );
+				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, localLightVerts, localLightSubpathStarts, rc.random, &lightPhaseClosures );
 			}
 
 			eyeVerts.clear();
 			static thread_local std::vector<uint32_t> eyeSubpathStarts_vcm;
+			std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
 			PixelAOV primaryAOV;
 			pGen->GenerateEyeSubpath( rc, cameraRay, ptOnScreen, pScene, *pCaster,
-				sampler, eyeVerts, eyeSubpathStarts_vcm, pAOVBuffers ? &primaryAOV : 0 );
+				sampler, eyeVerts, eyeSubpathStarts_vcm, pAOVBuffers ? &primaryAOV : 0, &eyePhaseClosures );
 			// GenerateEyeSubpath captures raw primary depth plus either Fast
 			// primary guides or Accurate first-non-delta guides at trace time.
 			// Record an examined miss before the empty-path early return so an

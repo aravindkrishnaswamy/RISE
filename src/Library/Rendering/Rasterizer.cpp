@@ -171,6 +171,35 @@ Rasterizer::Rasterizer( FrameStore* frameStore ) :
 	}
 }
 
+bool Rasterizer::SceneHasEmissiveFireMedium(
+	const IScene& scene,
+	const bool spectralDomain )
+{
+	auto isEmissiveFire = [spectralDomain]( const IMedium* medium ) -> bool {
+		return medium && medium->IsFireMedium() && medium->HasActiveVolumeEmission( spectralDomain );
+	};
+	if( isEmissiveFire( scene.GetGlobalMedium() ) ) return true;
+	const IObjectManager* objects = scene.GetObjects();
+	if( !objects ) return false;
+	struct Scan : public IEnumCallback<IObject>
+	{
+		bool spectral;
+		bool found = false;
+		explicit Scan( bool s ) : spectral(s) {}
+		bool operator()( const IObject& obj ) override
+		{
+			const IMedium* m = obj.GetInteriorMedium();
+			if( m && m->IsFireMedium() && m->HasActiveVolumeEmission( spectral ) ) {
+				found = true;
+				return false;
+			}
+			return true;
+		}
+	} scan( spectralDomain );
+	objects->EnumerateObjects( scan );
+	return scan.found;
+}
+
 bool Rasterizer::RequireFireRenderPreflight(
 	const IScene& scene,
 	const FireRenderPreflightAuthorization authorization ) const
@@ -210,13 +239,16 @@ bool Rasterizer::RequireFireRenderPreflight(
 		throw std::runtime_error(
 			"output_provenance_unavailable: active fire media changed after preflight");
 	}
-	if( !SupportsFireMediaTransport() ) {
+	if( !SupportsFireMediaTransport(scene) ) {
 		GlobalLog()->PrintEasyError(
 			"unsupported_integrator_for_fire_media: rasterizer entry rejected before workers launch");
 		throw std::runtime_error(
 			"unsupported_integrator_for_fire_media: rasterizer entry rejected before workers launch");
 	}
-	if( authorized != authorization || authorizedScene != &scene ) {
+	const bool isInternalProbe =
+		authorization == FireRenderPreflightAuthorization::Render &&
+		authorized == FireRenderPreflightAuthorization::InternalProbe;
+	if( (!isInternalProbe && authorized != authorization) || authorizedScene != &scene ) {
 		GlobalLog()->PrintEasyError(
 			"output_provenance_unavailable: fire rasterizer entry requires Job preflight");
 		throw std::runtime_error(
@@ -237,6 +269,32 @@ bool Rasterizer::RequireFireRenderPreflight(
 	bool valid = authorizedOutputTopologyGeneration == currentTopology &&
 		authorizedSceneMediaBinding == currentSceneMediaBinding &&
 		bindingInProgress == 0u;
+	if( isInternalProbe ) {
+		struct ProbeRouteCheck : public IEnumCallback<IRasterizerOutput>
+		{
+			bool ok = true;
+			bool operator()( const IRasterizerOutput& output ) override
+			{
+				const IFireRasterizerOutputRoute* route =
+					dynamic_cast<const IFireRasterizerOutputRoute*>(&output);
+				if( !route || route->FireArtifactRoute() != FireArtifactRouteKind::DisplayOnly ) {
+					ok = false;
+					return false;
+				}
+				return true;
+			}
+		} probeCheck;
+		EnumerateRasterizerOutputs(probeCheck);
+		valid = valid && currentStore == nullptr && probeCheck.ok;
+		safe_release(currentStore);
+		if( !valid ) {
+			GlobalLog()->PrintEasyError(
+				"output_provenance_unavailable: fire internal probe requires null FrameStore and DisplayOnly outputs");
+			throw std::runtime_error(
+				"output_provenance_unavailable: fire internal probe requires null FrameStore and DisplayOnly outputs");
+		}
+		return false;
+	}
 	bool metadataLeased = false;
 	if( valid && authorization == FireRenderPreflightAuthorization::Render ) {
 		std::lock_guard<std::mutex> outputsLock(outsMutex);
@@ -408,6 +466,11 @@ bool Rasterizer::AuthorizeFireRenderPreflight(
 		mFireOutputTopologyGeneration.load(std::memory_order_acquire);
 	FireRouteCollector routes;
 	EnumerateRasterizerOutputs(routes);
+	if( authorization == FireRenderPreflightAuthorization::InternalProbe ) {
+		if( routes.invalid || routes.sawArtifact || !SupportsFireMediaTransport(scene) ) {
+			return false;
+		}
+	}
 	if( routes.invalid || (routes.sawArtifact && !routes.sawPrimary) ||
 		mFireOutputBindingInProgress.load(std::memory_order_acquire) != 0u ||
 		observedTopology !=
@@ -424,6 +487,10 @@ bool Rasterizer::AuthorizeFireRenderPreflight(
 		}
 		store = mFrameStore;
 		if( store ) store->addref();
+	}
+	if( authorization == FireRenderPreflightAuthorization::InternalProbe && store != nullptr ) {
+		safe_release(store);
+		return false;
 	}
 	uint64_t storeGeneration = store ? store->Generation() : 0u;
 	std::string metadataBinding;

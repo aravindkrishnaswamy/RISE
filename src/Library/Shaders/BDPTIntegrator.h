@@ -83,6 +83,7 @@
 #include "../Utilities/BSSRDFSampling.h"
 #include "../Utilities/Color/SampledWavelengths.h"
 #include "BDPTVertex.h"
+#include "../Utilities/MediumTransport.h"
 #include "../Utilities/RandomNumbers.h"
 #include <atomic>
 #include <mutex>
@@ -235,7 +236,8 @@ namespace RISE
 				ISampler& sampler,
 				std::vector<BDPTVertex>& vertices,
 				std::vector<uint32_t>& subpathStarts,
-				const RandomNumberGenerator& random
+				const RandomNumberGenerator& random,
+				std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures = nullptr
 				) const;
 
 			/// Generates an eye subpath from a camera ray.
@@ -253,7 +255,8 @@ namespace RISE
 				ISampler& sampler,
 				std::vector<BDPTVertex>& vertices,
 				std::vector<uint32_t>& subpathStarts,
-				PixelAOV* pPrimaryAOV = 0
+				PixelAOV* pPrimaryAOV = 0,
+				std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures = nullptr
 				) const;
 
 			/// Connects and evaluates a single (s,t) strategy.
@@ -378,7 +381,8 @@ namespace RISE
 				std::vector<uint32_t>& subpathStarts,
 				const Scalar nm,
 				const RandomNumberGenerator& random,
-				const SampledWavelengths* pSwlHWSS
+				const SampledWavelengths* pSwlHWSS,
+				std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures = nullptr
 				) const;
 
 			/// NM eye subpath.  See GenerateLightSubpathNM for the
@@ -394,7 +398,8 @@ namespace RISE
 				std::vector<uint32_t>& subpathStarts,
 				const Scalar nm,
 				const SampledWavelengths* pSwlHWSS,
-				PixelAOV* pPrimaryAOV = 0
+				PixelAOV* pPrimaryAOV = 0,
+				std::vector<MediumTransport::CollisionPhaseClosure>* phaseClosures = nullptr
 				) const;
 
 			ConnectionResultNM ConnectAndEvaluateNM(

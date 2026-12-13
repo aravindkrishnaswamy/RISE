@@ -30,6 +30,7 @@
 #include "SimulationPlaybackOptions.h"
 #include "FinalizeDiagnostic.h"
 #include "BlackBodyPainterV2Options.h"
+#include "FireMediumV2Options.h"
 #include "SimulationDescriptor.h"   // Simulation M4: AddSimulation
 #include <string>
 #include <utility>   // std::pair -- ApplyCstParamEdits' (param, value) batch
@@ -5142,6 +5143,10 @@ namespace RISE
 		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryFromSimulationV2: not available yet"); return false; }
 		virtual bool AddBlackBodyPainterV2(const char*, const BlackBodyPainterV2Options&)
 		{ RISE::SetFinalizeDiagIfEmpty("AddBlackBodyPainterV2: not available yet"); return false; }
+		virtual bool AddFireMediumBoundV2(const char*, const char*, const FireMediumV2Options&)
+		{ RISE::SetFinalizeDiagIfEmpty("AddFireMediumBoundV2: not available yet"); return false; }
+		virtual bool AddFireMediumFromSimulationV2(const char*, const char*, const FireMediumV2Options&)
+		{ RISE::SetFinalizeDiagIfEmpty("AddFireMediumFromSimulationV2: not available yet"); return false; }
 
 	};
 

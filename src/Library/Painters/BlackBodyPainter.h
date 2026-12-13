@@ -89,6 +89,10 @@ namespace RISE
 			//! Planck's hemispherical spectral exitance (W m^-2 m^-1) at
 			//! wavelength `lambda` in METRES.
 			static Scalar SpectralExitance( const Scalar T, const Scalar lambda ) { return IntensityForWavelength( T, lambda ); }
+			//! V2 2019-SI gamut-mapped Rec.709 RGB hemispherical spectral exitance
+			//! M_Pel^2019(T) sharing the 4096-entry log-T LUT (/ ySum) with GetRadianceColor.
+			//! Returns 0 when T < cutoffKelvin or T < 50 K.
+			static RISEPel EvaluateRadianceColorV2( Scalar T, bool perNanometer = true, Scalar cutoffKelvin = 0.0 );
 
 			// Constructor based on temperature of blackbody
 			BlackBodyPainter( const Scalar temp, const Scalar lambda_begin, const Scalar lambda_end, const unsigned int num_freq, const bool normalize, const Scalar scale );

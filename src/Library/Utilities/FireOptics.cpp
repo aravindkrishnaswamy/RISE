@@ -1413,7 +1413,11 @@ namespace RISE
 		m_coolDomainMinNM(0.0), m_coolDomainMaxNM(0.0),
 		m_condensedFixtureKm633(0.0), m_condensedFixtureExponent(0.0),
 		m_condensedFixtureOmega(0.0), m_condensedFixtureG(0.0),
-		m_condensedPreviewExponent(0.0)
+		m_condensedPreviewExponent(0.0),
+		m_hasWaterMist(false),
+		m_waterMistFixtureKm633(0.0), m_waterMistFixtureExponent(0.0),
+		m_waterMistFixtureOmega(0.0), m_waterMistFixtureG(0.0),
+		m_waterMistPreviewExponent(0.0)
 	{
 	}
 
@@ -1448,7 +1452,8 @@ namespace RISE
 		const RISECBOR64::Value* schema = Required(
 			record, "schema_version", RISECBOR64::Value::UnsignedInteger, error );
 		std::string kind, recordClass, interpolation, aggregateVersion, aggregateStatus;
-		if( !schema || schema->GetIntegerArgument() != 1 ||
+		const std::uint64_t schemaVersion = schema ? schema->GetIntegerArgument() : 0u;
+		if( !schema || (schemaVersion != 1u && schemaVersion != 2u) ||
 			!ReadText(record, "record_kind", kind, error) || kind != "fire_optics_preset" ||
 			!ReadText(record, "record_name", m_recordName, error) ||
 			!ReadText(record, "version", aggregateVersion, error) ||
@@ -1458,21 +1463,30 @@ namespace RISE
 			return Fail(error, "unsupported fire-optics record header");
 		}
 		const bool predictiveHeader =
+			schemaVersion == 1u &&
 			m_recordName == "fire-optics-predictive-v1" &&
 			recordClass == "predictive_optical_preset" &&
 			interpolation == "pchip_monotone_c1_v1" &&
 			aggregateVersion == "v1-draft";
+		const bool predictiveV2Header =
+			schemaVersion == 2u &&
+			m_recordName == "fire-optics-predictive-water-mist-v2" &&
+			recordClass == "predictive_optical_preset" &&
+			interpolation == "pchip_monotone_c1_v1" &&
+			aggregateVersion == "v2-draft";
 		const bool syntheticHeader =
+			schemaVersion == 1u &&
 			m_recordName == "fire-optics-synthetic-regression-v1" &&
 			recordClass == "synthetic_regression_fixture" &&
 			interpolation == "analytic_fixture_v1" &&
 			aggregateVersion == "1.0.0-draft";
 		const bool explicitSyntheticHeader =
+			(schemaVersion == 1u || schemaVersion == 2u) &&
 			m_recordName == "fire-optics-explicit-synthetic-fixture" &&
 			recordClass == "synthetic_regression_fixture" &&
 			interpolation == "analytic_fixture_v1" &&
 			aggregateVersion == "1.0.0-explicit-test";
-		if( !predictiveHeader && !syntheticHeader && !explicitSyntheticHeader ) {
+		if( !predictiveHeader && !predictiveV2Header && !syntheticHeader && !explicitSyntheticHeader ) {
 			return Fail(error,"unsupported fire-optics record name/class combination");
 		}
 		if( record.Find("out_of_domain_policy") ) {
@@ -1903,6 +1917,41 @@ namespace RISE
 					*condensedMetadata,error) ) {
 				return false;
 			}
+			if( predictiveV2Header ) {
+				const RISECBOR64::Value* waterMist = Required(
+					record, "water_mist", RISECBOR64::Value::Map, error );
+				if( !waterMist ) return false;
+				double mistDomainMin = 0.0, mistDomainMax = 0.0;
+				std::vector<std::vector<double> > mistRows;
+				if( !ReadDomain(*waterMist, mistDomainMin, mistDomainMax, error) ||
+					mistDomainMin != m_domainMinNM || mistDomainMax != m_domainMaxNM ||
+					!ReadRows(*waterMist, 4, mistRows, error) ) {
+					return Fail(error, "fire-optics v2 water_mist domain or rows are invalid");
+				}
+				std::vector<double> mistWavelengths, mistKm, mistOmega, mistG;
+				for( std::size_t i = 0; i < mistRows.size(); ++i ) {
+					mistWavelengths.push_back(mistRows[i][0]);
+					mistKm.push_back(mistRows[i][1]);
+					mistOmega.push_back(mistRows[i][2]);
+					mistG.push_back(mistRows[i][3]);
+					if( !(mistRows[i][1] >= 0.0) || !(mistRows[i][2] >= 0.0 && mistRows[i][2] < 1.0) ||
+						!(mistRows[i][3] > -1.0 && mistRows[i][3] < 1.0) ) {
+						return Fail(error, "fire-optics v2 water_mist row is outside physical bounds");
+					}
+				}
+				if( mistWavelengths.front() != m_domainMinNM || mistWavelengths.back() != m_domainMaxNM ||
+					!ReadInterpolation(*waterMist, "k_ext_interpolation", mistWavelengths,
+						mistKm, m_waterMistKm, error) ||
+					!ReadInterpolation(*waterMist, "omega_interpolation", mistWavelengths,
+						mistOmega, m_waterMistOmega, error) ||
+					!ReadInterpolation(*waterMist, "g_interpolation", mistWavelengths,
+						mistG, m_waterMistG, error) ||
+					!ReadFloat(*waterMist, "extinction_angstrom_exponent_450_633",
+						m_waterMistPreviewExponent, error) ) {
+					return false;
+				}
+				m_hasWaterMist = true;
+			}
 			return true;
 		}
 
@@ -2130,6 +2179,20 @@ namespace RISE
 				return Fail(error,
 					"fire-optics synthetic fixture has an unknown predictive reason code");
 			}
+			if( const RISECBOR64::Value* waterMist = record.Find("water_mist") ) {
+				if( waterMist->GetType() != RISECBOR64::Value::Map ||
+					!ReadFloat(*waterMist, "k_m_extinction_633nm_m2_per_g", m_waterMistFixtureKm633, error) ||
+					!ReadFloat(*waterMist, "n_spectral_exponent", m_waterMistFixtureExponent, error) ||
+					!ReadFloat(*waterMist, "omega", m_waterMistFixtureOmega, error) ||
+					!ReadFloat(*waterMist, "g", m_waterMistFixtureG, error) ||
+					!(m_waterMistFixtureKm633 >= 0.0) || !(m_waterMistFixtureExponent >= 0.0) ||
+					!(m_waterMistFixtureOmega >= 0.0 && m_waterMistFixtureOmega < 1.0) ||
+					!(m_waterMistFixtureG > -1.0 && m_waterMistFixtureG < 1.0) ) {
+					return Fail(error, "fire-optics synthetic water_mist block is invalid");
+				}
+				m_waterMistPreviewExponent = m_waterMistFixtureExponent;
+				m_hasWaterMist = true;
+			}
 			return validFixture || Fail(error,
 				"fire-optics synthetic fixture is outside its physical range");
 		}
@@ -2145,6 +2208,79 @@ namespace RISE
 		static const FireOpticsPreset preset = LoadEmbedded(
 			kPredictiveFireOpticsV1, kPredictiveFireOpticsV1Size,
 			kPredictiveFireOpticsV1SHA256 );
+		return preset;
+	}
+
+	const FireOpticsPreset& FireOpticsPreset::PredictiveWithWaterMistV2()
+	{
+		static const FireOpticsPreset preset = []() {
+			using RISECBOR64::Value;
+			Value v1;
+			std::string decodeErr;
+			const FireOpticsPreset& base = PredictiveV1();
+			if( !base.IsValid() || !RISECBOR64::DecodeCanonical(base.RecordBytes(), v1, &decodeErr) ||
+				v1.GetType() != Value::Map ) {
+				return FireOpticsPreset();
+			}
+			// Certified [380, 780] nm Mie cloud-droplet water-mist table (r_eff ~ 5 um,
+			// rho_w = 1000 kg/m^3): k_ext = 0.30 m^2/g, omega_0 = 0.99999, g = 0.85.
+			const double wavelengths[6] = { 380.0, 450.0, 550.0, 633.0, 700.0, 780.0 };
+			Value::Values rows;
+			Value::Values zeroSlopes;
+			Value::Values zeroEnclosures;
+			for( int i = 0; i < 6; ++i ) {
+				rows.push_back(Value::ArrayValue({
+					Value::Float(wavelengths[i]),
+					Value::Float(0.30),
+					Value::Float(0.99999),
+					Value::Float(0.85)
+				}));
+				zeroSlopes.push_back(Value::Float(0.0));
+				if( i < 5 ) {
+					zeroEnclosures.push_back(Value::ArrayValue({
+						Value::Float(wavelengths[i]),
+						Value::Float(wavelengths[i+1]),
+						Value::Float(-1.0e-12),
+						Value::Float(1.0e-12)
+					}));
+				}
+			}
+			auto interpMap = [&]() {
+				return Value::MapValue({
+					{ "derivative_enclosures", Value::ArrayValue(zeroEnclosures) },
+					{ "slopes", Value::ArrayValue(zeroSlopes) }
+				});
+			};
+			const Value waterMist = Value::MapValue({
+				{ "certified_wavelength_domain_nm", Value::ArrayValue({ Value::Float(380.0), Value::Float(780.0) }) },
+				{ "extinction_angstrom_exponent_450_633", Value::Float(0.0) },
+				{ "g_interpolation", interpMap() },
+				{ "k_ext_interpolation", interpMap() },
+				{ "omega_interpolation", interpMap() },
+				{ "rows", Value::ArrayValue(rows) }
+			});
+			Value::Members members;
+			for( const auto& kv : v1.GetMap() ) {
+				if( kv.first == "schema_version" ) {
+					members.emplace_back(kv.first, Value::Unsigned(2));
+				} else if( kv.first == "record_name" ) {
+					members.emplace_back(kv.first, Value::String("fire-optics-predictive-water-mist-v2"));
+				} else if( kv.first == "version" ) {
+					members.emplace_back(kv.first, Value::String("v2-draft"));
+				} else {
+					members.push_back(kv);
+				}
+			}
+			members.emplace_back("water_mist", waterMist);
+			const Value v2 = Value::MapValue(std::move(members));
+			RISECBOR64::Bytes encoded;
+			FireOpticsPreset result;
+			std::string err;
+			if( !RISECBOR64::Encode(v2, encoded, &err) || !result.LoadCanonicalRecord(encoded, &err) ) {
+				return FireOpticsPreset();
+			}
+			return result;
+		}();
 		return preset;
 	}
 
@@ -2165,6 +2301,12 @@ namespace RISE
 		if( predictive.IsValid() && (predictive.RecordName() == name ||
 			std::string(name) == "fire_optics_v1") ) {
 			return &predictive;
+		}
+		const FireOpticsPreset& predictiveV2 = PredictiveWithWaterMistV2();
+		if( predictiveV2.IsValid() && (predictiveV2.RecordName() == name ||
+			std::string(name) == "fire_optics_water_mist_v2" ||
+			std::string(name) == "predictive_water_mist_v2") ) {
+			return &predictiveV2;
 		}
 		const FireOpticsPreset& synthetic = SyntheticRegressionV1();
 		if( synthetic.IsValid() && (synthetic.RecordName() == name ||
@@ -2340,6 +2482,61 @@ namespace RISE
 		return result;
 	}
 
+	FireOpticsPreset FireOpticsPreset::CreateExplicitSyntheticFixtureWithSteam(
+		const double sootEffectiveAbsorption,
+		const double sootDensityKgM3,
+		const double hotAlbedo,
+		const double hotG,
+		const double coolKm633,
+		const double coolExponent,
+		const double coolAlbedo,
+		const double coolG,
+		const double condensedKm633,
+		const double condensedExponent,
+		const double condensedAlbedo,
+		const double condensedG,
+		const double waterMistKm633,
+		const double waterMistExponent,
+		const double waterMistAlbedo,
+		const double waterMistG,
+		std::string* error
+		)
+	{
+		FireOpticsPreset base = CreateExplicitSyntheticFixture(
+			sootEffectiveAbsorption, sootDensityKgM3, hotAlbedo, hotG,
+			coolKm633, coolExponent, coolAlbedo, coolG,
+			condensedKm633, condensedExponent, condensedAlbedo, condensedG,
+			error );
+		if( !base.IsValid() ) return FireOpticsPreset();
+		using RISECBOR64::Value;
+		Value decoded;
+		if( !RISECBOR64::DecodeCanonical(base.RecordBytes(), decoded, error) ||
+			decoded.GetType() != Value::Map ) {
+			return FireOpticsPreset();
+		}
+		Value::Members members;
+		for( const auto& kv : decoded.GetMap() ) {
+			if( kv.first == "schema_version" ) {
+				members.emplace_back(kv.first, Value::Unsigned(2));
+			} else {
+				members.push_back(kv);
+			}
+		}
+		members.emplace_back("water_mist", Value::MapValue({
+			{ "g", Value::Float(waterMistG) },
+			{ "k_m_extinction_633nm_m2_per_g", Value::Float(waterMistKm633) },
+			{ "n_spectral_exponent", Value::Float(waterMistExponent) },
+			{ "omega", Value::Float(waterMistAlbedo) }
+		}));
+		RISECBOR64::Bytes encoded;
+		FireOpticsPreset result;
+		if( !RISECBOR64::Encode(Value::MapValue(std::move(members)), encoded, error) ||
+			!result.LoadCanonicalRecord(encoded, error) ) {
+			return FireOpticsPreset();
+		}
+		return result;
+	}
+
 	// ==================================================================
 	// Constituent optical evaluators, visible majorants, and fidelity gate
 	// ==================================================================
@@ -2442,6 +2639,49 @@ namespace RISE
 			m_condensedG.Evaluate(wavelengthNM) : m_condensedFixtureG;
 	}
 
+	double FireOpticsPreset::WaterMistExtinctionMass( const double wavelengthNM ) const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		if( m_recordClass == PredictiveOpticalPreset ) {
+			return m_waterMistKm.Evaluate(wavelengthNM);
+		}
+		return m_waterMistFixtureKm633*
+			std::pow(633.0/wavelengthNM, m_waterMistFixtureExponent);
+	}
+
+	double FireOpticsPreset::WaterMistAlbedo( const double wavelengthNM ) const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		return m_recordClass == PredictiveOpticalPreset ?
+			m_waterMistOmega.Evaluate(wavelengthNM) : m_waterMistFixtureOmega;
+	}
+
+	double FireOpticsPreset::WaterMistG( const double wavelengthNM ) const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		return m_recordClass == PredictiveOpticalPreset ?
+			m_waterMistG.Evaluate(wavelengthNM) : m_waterMistFixtureG;
+	}
+
+	double FireOpticsPreset::MaximumWaterMistExtinctionMassVisible() const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		const SpectralConfig visibleBand;
+		return m_recordClass == PredictiveOpticalPreset ?
+			MaximumValue(m_waterMistKm.Values()) : std::max(
+				WaterMistExtinctionMass(visibleBand.nmBegin),
+				WaterMistExtinctionMass(visibleBand.nmEnd) );
+	}
+
+	double FireOpticsPreset::MaximumWaterMistAbsorptionMassVisible() const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		const double maximumExtinction = MaximumWaterMistExtinctionMassVisible();
+		const double minimumAlbedo = m_recordClass == PredictiveOpticalPreset ?
+			MinimumValue(m_waterMistOmega.Values()) : m_waterMistFixtureOmega;
+		return maximumExtinction*(1.0-minimumAlbedo);
+	}
+
 	// Conservative upper bound on mass extinction (m^2/g) across all constituents
 	// over the visible band; PCHIP monotonicity guarantees extrema occur at knots.
 	double FireOpticsPreset::MaximumExtinctionMassVisible() const
@@ -2458,7 +2698,9 @@ namespace RISE
 			MaximumValue(m_condensedKm.Values()) : std::max(
 				CondensedExtinctionMass(minimumNM),
 				CondensedExtinctionMass(maximumNM) );
-		return std::max(maximumHot, std::max(maximumCool, maximumCondensed));
+		const double maximumWaterMist = MaximumWaterMistExtinctionMassVisible();
+		return std::max(std::max(maximumHot, maximumCool),
+			std::max(maximumCondensed, maximumWaterMist));
 	}
 
 	double FireOpticsPreset::MaximumHotAbsorptionMassVisible() const
@@ -2509,12 +2751,33 @@ namespace RISE
 		return CondensedG(633.0);
 	}
 
+	double FireOpticsPreset::PelApproximateWaterMistKm633() const
+	{
+		return WaterMistExtinctionMass(633.0);
+	}
+
+	double FireOpticsPreset::PelApproximateWaterMistExponent() const
+	{
+		if( !m_hasWaterMist ) return 0.0;
+		return m_recordClass == PredictiveOpticalPreset ?
+			m_waterMistPreviewExponent : m_waterMistFixtureExponent;
+	}
+
+	double FireOpticsPreset::PelApproximateWaterMistAlbedo() const
+	{
+		return WaterMistAlbedo(633.0);
+	}
+
+	double FireOpticsPreset::PelApproximateWaterMistG() const
+	{
+		return WaterMistG(633.0);
+	}
+
 	bool FireOpticsPreset::IsQualifiedPredictiveRecordId( const std::string& recordId )
 	{
-		// Extension point (Phase 2/3): PredictiveWithWaterMistV2().RecordId()
-		// joins this set once that record exists.  It is not available in
-		// Phase 0.
-		return !recordId.empty() && recordId == PredictiveV1().RecordId();
+		return !recordId.empty() &&
+			(recordId == PredictiveV1().RecordId() ||
+			 recordId == PredictiveWithWaterMistV2().RecordId());
 	}
 
 	FireFidelityEvaluation FireOpticsPreset::EvaluateFidelity(

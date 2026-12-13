@@ -91,6 +91,18 @@ namespace RISE
 				Scalar base_cur_time;
 			};
 
+			//! Scoped depth guard permitting internal AutoRasterizer probes
+			//! on scenes carrying time-varying fire media whose frame has
+			//! already been prepared.
+			class PreparedProbeScope
+			{
+			public:
+				PreparedProbeScope();
+				~PreparedProbeScope();
+				PreparedProbeScope( const PreparedProbeScope& ) = delete;
+				PreparedProbeScope& operator=( const PreparedProbeScope& ) = delete;
+			};
+
 			//! Viewport-private camera override for interactive still-frame
 			//! RasterizeScene (docs/gui/CAMERAS_AND_VIEWS.md §5.5).  Non-owning;
 			//! ignored by animation and prediction paths; set/cleared on render

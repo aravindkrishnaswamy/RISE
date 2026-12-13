@@ -219,6 +219,8 @@ namespace RISE
 				FireRenderPreflightAuthorization ) const { return true; }
 			virtual void ClearFireDelegatePreflight() const {}
 			virtual bool SupportsFireMediaTransport() const { return true; }
+			virtual bool SupportsFireMediaTransport( const IScene& ) const { return SupportsFireMediaTransport(); }
+			static bool SceneHasEmissiveFireMedium( const IScene& scene, bool spectralDomain );
 
 		private:
 			friend class ::RISE::Job;

@@ -316,7 +316,8 @@ namespace
                             // rejected alpha endpoint or an empty continuation.
                             // Any branches belong to this same emission attempt.
                             ++tl.pathsShot;
-                            pGen->GenerateLightSubpath( scene, caster, sampler, tl.tmpLightVerts, tmpLightSubpathStarts, rc.random );
+                            std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+                            pGen->GenerateLightSubpath( scene, caster, sampler, tl.tmpLightVerts, tmpLightSubpathStarts, rc.random, &lightPhaseClosures );
                             if( tl.tmpLightVerts.empty() ) {
                                 continue;
                             }
@@ -505,7 +506,8 @@ namespace
 
 				SobolSampler sampler( 0, y * width + x );
 				verts.clear();
-				gen.GenerateEyeSubpath( rc, cameraRay, ptOnScreen, scene, caster, sampler, verts, starts, 0 );
+				std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+				gen.GenerateEyeSubpath( rc, cameraRay, ptOnScreen, scene, caster, sampler, verts, starts, 0, &eyePhaseClosures );
 
 				// Walk pure-delta interfaces (non-connectible surfaces) to
 				// the first merge vertex.  Anything else first (a medium
@@ -728,7 +730,8 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 				SobolSampler sampler( 0, y * width + x );
 				tmpLightVerts.clear();
 				static thread_local std::vector<uint32_t> tmpVolumeStarts;
-				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpVolumeStarts, rc.random );
+				std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpVolumeStarts, rc.random, &lightPhaseClosures );
 				accumulateMediumVertices( tmpLightVerts );
 			}
 		}
@@ -761,7 +764,8 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 					// Auto-radius pre-pass: use single-branch subpaths so
 					// segment-length median isn't skewed by branch-crossing
 					// prefix-copy boundaries (which are not real segments).
-					pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpLightSubpathStarts2, rc.random );
+					std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+					pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpLightSubpathStarts2, rc.random, &lightPhaseClosures );
 					if( s == 0 && sceneHasMedium ) {
 						accumulateMediumVertices( tmpLightVerts );	// DL-469
 					}

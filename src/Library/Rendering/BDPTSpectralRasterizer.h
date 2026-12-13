@@ -44,6 +44,7 @@ namespace RISE
 		protected:
 			virtual ~BDPTSpectralRasterizer();
 
+			bool IsSpectralDomain() const { return true; }
 			const char* GetProgressTitle() const { return "BDPT Spectral Rasterizing: "; }
 
 			// See BDPTPelRasterizer for the diamond-disambiguation rationale.

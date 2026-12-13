@@ -119,6 +119,14 @@ RISEPel Project2019(double T,bool source) {
   std::exp(a[0]+fraction*(b[0]-a[0])),std::exp(a[1]+fraction*(b[1]-a[1])),std::exp(a[2]+fraction*(b[2]-a[2]))));
 }
 }
+RISEPel BlackBodyPainter::EvaluateRadianceColorV2( const Scalar T, const bool perNM, const Scalar cutoff )
+{
+	if( !(T > 0.0) || !std::isfinite(T) || T < cutoff || T < 50.0 ) {
+		return RISEPel( 0.0, 0.0, 0.0 );
+	}
+	return Project2019( T, true ) * (perNM ? Scalar(1.0) : Scalar(1e9));
+}
+
 Scalar BlackBodyPainter::SampleTemperature(const RayIntersectionGeometric& ri) const {
  const double T=temperaturePainter?temperaturePainter->GetValuesAt(ri).v[0]:temperature;
  return (!(T>0) || !std::isfinite(T) || T<cutoffKelvin || T<50)?0:T;

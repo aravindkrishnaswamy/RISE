@@ -298,7 +298,10 @@ namespace RISE
 				//! scales first vertex's NEE training integrand only.
 				Scalar castRRCompensation_ = 1,
 				//! Self-excluded emitter object at previous vertex (full weight on return hit).
-				const IObject* pNEESelfObject_ = nullptr
+				const IObject* pNEESelfObject_ = nullptr,
+				RISEPel* pDirectResult = nullptr,
+				bool enteredFromVolumeScatter_ = false,
+				bool lastScatterWasCameraDirect_ = false
 				) const;
 
 			/// Traces a path starting from a pre-computed surface hit (NM).
@@ -333,7 +336,10 @@ namespace RISE
 				bool smsChainUncovered_ = false,	///< HWSS hand-off: chain crossed an SMS-uncovered delta vertex
 				const SMSChainRecord* pSMSChain_ = nullptr,	///< HWSS hand-off: recorded SMS anchor + delta chain
 				bool smsIgnoreExtended_ = false,	///< Internal HWSS hand-off provenance mode
-				const IObject* pNEESelfObject_ = nullptr	///< See IntegrateFromHit
+				const IObject* pNEESelfObject_ = nullptr,	///< See IntegrateFromHit
+				Scalar* pDirectResult = nullptr,
+				bool enteredFromVolumeScatter_ = false,
+				bool lastScatterWasCameraDirect_ = false
 				) const;
 
 			/// Traces a path starting from a pre-computed surface hit (HWSS).
@@ -364,7 +370,9 @@ namespace RISE
 				Scalar bsdfMisPdf_ = -1,		///< See IntegrateFromHit
 				Scalar castRRCompensation_ = 1,	///< Forwarded to firstHit hero-bundle NEE training only
 				const IORStack* preseededOriginLanes_ = 0,
-				const IObject* pNEESelfObject_ = nullptr	///< See IntegrateFromHit
+				const IObject* pNEESelfObject_ = nullptr,	///< See IntegrateFromHit
+				Scalar* pDirectResult = nullptr,
+				bool lastScatterWasCameraDirect_ = false
 				) const;
 
 			/// Traces one complete path for a single wavelength.
@@ -381,6 +389,22 @@ namespace RISE
 				bool* pPrimaryHit = 0
 				) const;
 
+			/// Traces one complete path for a single wavelength and splits
+			/// camera-direct radiance into `direct` under indirect-only mode.
+			Scalar IntegrateRayDirectIndirectNM(
+				const RuntimeContext& rc,
+				const RasterizerState& rast,
+				const Ray& cameraRay,
+				const Scalar nm,
+				const IScene& scene,
+				const IRayCaster& caster,
+				ISampler& sampler,
+				const IRadianceMap* pRadianceMap,
+				Scalar& direct,
+				PixelAOV* pAOV = 0,
+				bool* pPrimaryHit = 0
+				) const;
+
 			/// Traces one complete path for a bundle of HWSS wavelengths.
 			void IntegrateRayHWSS(
 				const RuntimeContext& rc,
@@ -392,6 +416,24 @@ namespace RISE
 				ISampler& sampler,
 				const IRadianceMap* pRadianceMap,
 				Scalar result[SampledWavelengths::N],
+				PixelAOV* pAOV = 0,
+				bool* pPrimaryHit = 0,
+				Scalar* pDirectResult = nullptr
+				) const;
+
+			/// Traces one complete path for a bundle of HWSS wavelengths and
+			/// splits camera-direct radiance into `direct[]` under indirect-only mode.
+			void IntegrateRayDirectIndirectHWSS(
+				const RuntimeContext& rc,
+				const RasterizerState& rast,
+				const Ray& cameraRay,
+				SampledWavelengths& swl,
+				const IScene& scene,
+				const IRayCaster& caster,
+				ISampler& sampler,
+				const IRadianceMap* pRadianceMap,
+				Scalar result[SampledWavelengths::N],
+				Scalar direct[SampledWavelengths::N],
 				PixelAOV* pAOV = 0,
 				bool* pPrimaryHit = 0
 				) const;
@@ -438,7 +480,9 @@ namespace RISE
 				bool smsChainUncovered_ = false,
 				const SMSChainRecord* pSMSChain_ = nullptr,
 				bool smsIgnoreExtended_ = false,
-				const IObject* pNEESelfObject_ = nullptr
+				const IObject* pNEESelfObject_ = nullptr,
+				bool enteredFromVolumeScatter_ = false,
+				bool lastScatterWasCameraDirect_ = false
 				) const;
 
 			template<class Tag>
@@ -483,7 +527,10 @@ namespace RISE
 				Scalar glossyFilterWidth,
 				PixelAOV* pAOV,
 				const Tag& tag,
-				Scalar bsdfMisPdf = -1
+				Scalar bsdfMisPdf = -1,
+				typename SpectralDispatch::SpectralValueTraits<Tag>::value_type* pDirectResult = nullptr,
+				bool enteredFromVolumeScatter = false,
+				bool lastScatterWasCameraDirect = false
 				) const;
 		};
 	}

@@ -39,6 +39,7 @@ namespace RISE
 
 			virtual ~VCMSpectralRasterizer();
 
+			bool IsSpectralDomain() const { return true; }
 			const char* GetProgressTitle() const { return "VCM Spectral Rasterizing: "; }
 
 			Scalar GetSplatSampleScale() const { return bUseHWSS ? static_cast<Scalar>( nSpectralSamples * SampledWavelengths::N ) : static_cast<Scalar>( nSpectralSamples ); }

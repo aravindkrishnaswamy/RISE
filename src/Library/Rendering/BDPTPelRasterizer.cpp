@@ -123,9 +123,11 @@ RISEPel BDPTPelRasterizer::IntegratePixelRGB(
 	// delta vertices).  Branching was excised in 2026-05; the
 	// `subpathStarts` outparam is retained for Phase-2 integrator
 	// cleanup but always contains exactly one [0, size) range.
-	pIntegrator->GenerateLightSubpath( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, rc.random );
+	std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+	std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+	pIntegrator->GenerateLightSubpath( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, rc.random, &lightPhaseClosures );
 	pIntegrator->GenerateEyeSubpath( rc, cameraRay, ptOnScreen, pScene, *pCaster,
-		sampler, eyeVerts, eyeSubpathStarts, pAOV );
+		sampler, eyeVerts, eyeSubpathStarts, pAOV, &eyePhaseClosures );
 	if( pPrimaryHit ) {
 		*pPrimaryHit = ( eyeVerts.size() >= 2 && !eyeVerts[1].IsInfiniteLight() );
 	}

@@ -436,6 +436,43 @@ namespace RISE
 			const Scalar /*tEnd*/
 			) const { return 0.5; }
 
+		/// Scalar Pel distance-proposal extinction for fire/smoke media:
+		/// average of the three RGB extinction channels, clamped non-negative.
+		static inline Scalar PelProposalExtinction( const RISEPel& sigmaT )
+		{
+			return fmax( Scalar(0.0), (sigmaT[0] + sigmaT[1] + sigmaT[2]) * (Scalar(1.0) / Scalar(3.0)) );
+		}
+
+		/// Natural logarithm of the deterministic Pel distance density.
+		/// Remains representable at arbitrarily high optical depths so
+		/// log-domain <PelTag> scatter/survival weights never underflow.
+		/// Subclasses with analytic or high-tau optical-depth integrators
+		/// override this directly; the default delegates to EvalDistancePdf
+		/// so custom heterogeneous media remain exact.
+		/// Appended at the absolute vtable tail.
+		virtual Scalar EvalLogDistancePdf(
+			const Ray& ray,
+			const Scalar t,
+			const bool scattered,
+			const Scalar maxDist
+			) const
+		{
+			const Scalar pdf = EvalDistancePdf( ray, t, scattered, maxDist );
+			return ( pdf > 0.0 ) ? log( pdf ) : -RISE_INFINITY;
+		}
+
+		/// True when this medium has non-zero active volumetric emission in the
+		/// requested transport domain (thermal emission above m_thermalCutoffKelvin,
+		/// or spectral chemiluminescence when spectralDomain is true).
+		/// Defaults to IsFireMedium() so custom fire test media retain active
+		/// emission; MultichannelHeterogeneousMedium overrides this so cool
+		/// non-emissive fire media (e.g. 300-373.15 K Mie steam) return false,
+		/// permitting BDPT/VCM/MLT transport and AutoRasterizer probing.
+		/// Appended at the absolute vtable tail.
+		virtual bool HasActiveVolumeEmission(
+			const bool /*spectralDomain*/
+			) const { return IsFireMedium(); }
+
 	};
 }
 

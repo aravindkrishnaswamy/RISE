@@ -23,6 +23,7 @@
 
 #include "pch.h"
 #include "BDPTSpectralRasterizer.h"
+#include "../Lights/LightSampler.h"
 #include "AOVBuffers.h"
 #include "../Utilities/Color/SampledWavelengths.h"
 #include "../Utilities/SobolSampler.h"
@@ -142,9 +143,11 @@ Scalar BDPTSpectralRasterizer::IntegratePixelNM(
 	// cleanup but always contains exactly one [0, size) range.
 	// Non-HWSS single-wavelength NM — pSwlHWSS=nullptr disables the
 	// max-over-wavelengths RR gate (only hero wavelength exists here).
-	pIntegrator->GenerateLightSubpathNM( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, nm, rc.random, nullptr );
+	std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+	std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+	pIntegrator->GenerateLightSubpathNM( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, nm, rc.random, nullptr, &lightPhaseClosures );
 	pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, ptOnScreen, pScene, *pCaster,
-		sampler, eyeVerts, eyeSubpathStarts, nm, nullptr, pAOV );
+		sampler, eyeVerts, eyeSubpathStarts, nm, nullptr, pAOV, &eyePhaseClosures );
 	if( pPrimaryHit ) {
 		*pPrimaryHit = ( eyeVerts.size() >= 2 && !eyeVerts[1].IsInfiniteLight() );
 	}
@@ -270,6 +273,10 @@ XYZPel BDPTSpectralRasterizer::IntegratePixelSpectral(
 			XYZPel bundleSum(0,0,0);
 			const Scalar u = rc.random.CanonicalRandom();
 			SampledWavelengths swl = SampledWavelengths::SampleEquidistant( u, lambda_begin, lambda_end, num_wavelengths );
+			if( const LightSampler* pLS = pCaster ? pCaster->GetLightSampler() : nullptr;
+				pLS && pLS->SceneHasFireMedia() ) {
+				swl.TerminateSecondary();
+			}
 
 			const Scalar heroNM = swl.HeroLambda();
 
@@ -303,9 +310,11 @@ XYZPel BDPTSpectralRasterizer::IntegratePixelSpectral(
 			eyeVerts.clear();
 			// HWSS: pass &swl so the NM generator uses max-over-
 			// wavelengths RR to avoid hero-driven firefly amplification.
-			pIntegrator->GenerateLightSubpathNM( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, heroNM, rc.random, &swl );
+			std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
+			std::vector<MediumTransport::CollisionPhaseClosure> eyePhaseClosures;
+			pIntegrator->GenerateLightSubpathNM( pScene, *pCaster, sampler, lightVerts, lightSubpathStarts, heroNM, rc.random, &swl, &lightPhaseClosures );
 			pIntegrator->GenerateEyeSubpathNM( rc, cameraRay, ptOnScreen, pScene, *pCaster,
-				sampler, eyeVerts, eyeSubpathStarts, heroNM, &swl, ss == 0 ? pAOV : 0 );
+				sampler, eyeVerts, eyeSubpathStarts, heroNM, &swl, ss == 0 ? pAOV : 0, &eyePhaseClosures );
 			if( eyeVerts.size() >= 2 && !eyeVerts[1].IsInfiniteLight() ) {
 				anyHit = true;
 			}

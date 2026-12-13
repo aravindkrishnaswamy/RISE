@@ -76,6 +76,7 @@ namespace RISE
 			/// (PixelBasedSpectralIntegratingRasterizer).  ~3.74 over [380, 780] nm.
 			Scalar				yNormalization;
 
+			bool IsSpectralDomain() const { return true; }
 			virtual ~MLTSpectralRasterizer();
 
 			/// Spectral version of EvaluateSample.  Samples one or more

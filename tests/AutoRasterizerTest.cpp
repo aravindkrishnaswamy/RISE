@@ -3141,6 +3141,8 @@ static void TestResolvedAutoFirePreflight()
 	AutoRasterizer* rasterizer = dynamic_cast<AutoRasterizer*>(job->GetRasterizer());
 	job->RemoveRasterizerOutputs();
 	const bool firstRendered = job->Rasterize();
+	const AutoIntegratorChoice initialResolved =
+		rasterizer ? rasterizer->ResolvedIntegrator() : AutoIntegratorChoice::Auto;
 	IsotropicPhaseFunction* phase = new IsotropicPhaseFunction();
 	HomogeneousFireTestMedium* fire = new HomogeneousFireTestMedium(*phase);
 	job->GetScene()->SetGlobalMedium(fire);
@@ -3150,13 +3152,16 @@ static void TestResolvedAutoFirePreflight()
 		!job->PredictRasterizationTime(1,&predictedMs,&actualMs);
 	const bool rejected = !job->Rasterize();
 	Check(firstRendered && rasterizer &&
-		rasterizer->ResolvedIntegrator() == AutoIntegratorChoice::VCM,
+		initialResolved == AutoIntegratorChoice::VCM,
 		"unpinned Auto first resolves to VCM on the caustic fixture: " + label);
+	Check(rasterizer &&
+		rasterizer->ResolvedIntegrator() == AutoIntegratorChoice::PT,
+		"unpinned Auto re-resolves back to PT when emissive fire appears: " + label);
 	Check(predictionRejected && predictedMs == 0xA5A5A5A5u &&
 		actualMs == 0x5A5A5A5Au,
-		"prediction preflight rejects the already-resolved unsupported delegate: " + label);
+		"prediction preflight rejects without provenance EXR after re-resolve: " + label);
 	Check(rejected,
-		"render preflight rejects the already-resolved unsupported delegate: " + label);
+		"render preflight rejects without provenance EXR after re-resolve: " + label);
 	safe_release(fire);
 	safe_release(phase);
 	safe_release(job);

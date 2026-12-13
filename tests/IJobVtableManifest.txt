@@ -390,3 +390,5 @@ virtual bool AddSimulatedGridScalarPainterFromSimulation(const char*,const char*
 virtual bool AddSimulatedPointsGeometryV2(const char*,const char*,const SimulatedPointsGeometryV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryV2: not available yet");return false;}
 virtual bool AddSimulatedPointsGeometryFromSimulationV2(const char*,const char*,const SimulatedPointsGeometryV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryFromSimulationV2: not available yet");return false;}
 virtual bool AddBlackBodyPainterV2(const char*,const BlackBodyPainterV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddBlackBodyPainterV2: not available yet");return false;}
+virtual bool AddFireMediumBoundV2(const char*,const char*,const FireMediumV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddFireMediumBoundV2: not available yet");return false;}
+virtual bool AddFireMediumFromSimulationV2(const char*,const char*,const FireMediumV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddFireMediumFromSimulationV2: not available yet");return false;}

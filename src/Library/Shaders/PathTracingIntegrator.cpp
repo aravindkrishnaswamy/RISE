@@ -55,6 +55,7 @@
 // clay-reflectance state SetClayOverride substitutes in -- a mid-grey
 // UniformColorPainter wrapped by one synthetic LambertianMaterial.
 #include "../Materials/LambertianMaterial.h"
+#include "../Materials/HeterogeneousMedium.h"
 #include "../Materials/NullBoundaryMaterial.h"
 #include "SSS/SSSContainment.h"
 #include "../Painters/UniformColorPainter.h"
@@ -444,6 +445,17 @@ namespace
 		return epsilonThermal / coeff.sigma_t;
 	}
 
+	static Scalar PTLogSumExp2( const Scalar logA, const Scalar logB )
+	{
+		const bool aFinite = RISE::IsFiniteDouble( logA );
+		const bool bFinite = RISE::IsFiniteDouble( logB );
+		if( !aFinite && !bFinite ) return -RISE_INFINITY;
+		if( !aFinite ) return logB;
+		if( !bFinite ) return logA;
+		const Scalar m = std::max( logA, logB );
+		return m + std::log( std::exp( logA - m ) + std::exp( logB - m ) );
+	}
+
 	static RISEPel PTEventThermalEmissionPel(
 		const IMedium& medium,
 		const Ray& ray,
@@ -455,15 +467,46 @@ namespace
 		if( !medium.IsFireMedium() ) return RISEPel( 0.0 );
 		const Point3 eventPoint = ray.PointAtLength( t );
 		const MediumCoefficients coeff = medium.GetCoefficients( eventPoint );
-		if( ColorMath::MaxValue(coeff.sigma_t) <= 0.0 ) return RISEPel( 0.0 );
+		const Scalar sigmaTProp = IMedium::PelProposalExtinction( coeff.sigma_t );
+		if( sigmaTProp <= 0.0 ) return RISEPel( 0.0 );
 		const RISEPel epsilonThermal = medium.GetThermalEmissionPel( eventPoint );
-		const Scalar pdf = sample.useExplicitThroughput ? sample.combinedPdf :
-			medium.EvalDistancePdf( ray,t,true,maxDist );
-		if( !PathTransportUtilities::IsPositiveFiniteDensity(pdf) ) {
+		if( ColorMath::MaxValue( epsilonThermal ) <= 0.0 ) return RISEPel( 0.0 );
+		const MultichannelHeterogeneousMedium* pFire =
+			dynamic_cast<const MultichannelHeterogeneousMedium*>( &medium );
+		RISEPel tauPel( 0, 0, 0 );
+		Scalar tauProp = 0.0;
+		if( pFire && pFire->EvalDeterministicOpticalDepthPel( ray, t, tauPel, tauProp ) ) {
+			RISEPel out( 0.0, 0.0, 0.0 );
+			if( sample.useExplicitThroughput ) {
+				if( !RISE::IsFiniteDouble( sample.logCombinedPdf ) ) {
+					return RISEPel( 0.0 );
+				}
+				for( int c = 0; c < 3; ++c ) {
+					const Scalar logRatio = std::clamp(
+						-tauPel[c] - sample.logCombinedPdf, Scalar(-700.0), Scalar(700.0) );
+					out[c] = std::exp( logRatio ) * epsilonThermal[c];
+				}
+				return out;
+			}
+			for( int c = 0; c < 3; ++c ) {
+				const Scalar logRatio = std::clamp(
+					tauProp - tauPel[c], Scalar(-700.0), Scalar(700.0) );
+				out[c] = std::exp( logRatio ) * ( epsilonThermal[c] / sigmaTProp );
+			}
+			return out;
+		}
+		const Scalar logPdf = sample.useExplicitThroughput
+			? sample.logCombinedPdf
+			: medium.EvalLogDistancePdf( ray, t, true, maxDist );
+		if( !RISE::IsFiniteDouble( logPdf ) ) {
 			return RISEPel( 0.0 );
 		}
-		return medium.EvalDeterministicTransmittancePel(ray,t) *
-			epsilonThermal * (1.0/pdf);
+		const Scalar pdf = std::exp( std::clamp( logPdf, Scalar(-700.0), Scalar(700.0) ) );
+		if( !PathTransportUtilities::IsPositiveFiniteDensity( pdf ) ) {
+			return RISEPel( 0.0 );
+		}
+		return medium.EvalDeterministicTransmittancePel( ray, t ) *
+			epsilonThermal * ( 1.0 / pdf );
 	}
 
 	//
@@ -597,6 +640,13 @@ namespace
 				const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 					pivots, ray, eqTNear, eqTFar, true, out.t );
 				out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
+				const Scalar logDt = ( wDt > 0.0 )
+					? ( std::log( wDt ) + pMedium->EvalLogDistancePdf( ray, out.t, true, maxDist ) )
+					: -RISE_INFINITY;
+				const Scalar logEq = ( wEq > 0.0 && pdf_eq > 0.0 )
+					? ( std::log( wEq ) + std::log( pdf_eq ) )
+					: -RISE_INFINITY;
+				out.logCombinedPdf = PTLogSumExp2( logDt, logEq );
 				out.useExplicitThroughput = true;
 			}
 			else
@@ -628,6 +678,13 @@ namespace
 					const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 						pivots, ray, eqTNear, eqTFar, true, out.t );
 					out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
+					const Scalar logDt = ( wDt > 0.0 )
+						? ( std::log( wDt ) + pMedium->EvalLogDistancePdf( ray, out.t, true, maxDist ) )
+						: -RISE_INFINITY;
+					const Scalar logEq = ( wEq > 0.0 && pdf_eq > 0.0 )
+						? ( std::log( wEq ) + std::log( pdf_eq ) )
+						: -RISE_INFINITY;
+					out.logCombinedPdf = PTLogSumExp2( logDt, logEq );
 					out.useExplicitThroughput = true;
 				}
 				else
@@ -1340,10 +1397,8 @@ namespace
 	}
 
 	// Reduce a transmittance value to the scalar used in the legacy
-	// max-channel medium-throughput denominator.  Pel -> min channel
-	// (matches the original ColorMath::MinValue(Tr)); Scalar -> itself.
+	// max-channel medium-throughput denominator (Pel -> min channel).
 	inline Scalar PTTrReduced( const RISEPel& Tr ) { return ColorMath::MinValue( Tr ); }
-	inline Scalar PTTrReduced( const Scalar  Tr ) { return Tr; }
 
 	// value_type divided by a scalar, preserving the per-variant
 	// arithmetic exactly: Pel multiplies by the reciprocal (matching the
@@ -1406,7 +1461,10 @@ namespace
 		const IMedium* pMedium, const Point3& pt, const PelTag& )
 	{
 		const MediumCoefficients c = pMedium->GetCoefficients( pt );
-		return PTMediumScatter<PelTag>{ c.sigma_s, ColorMath::MaxValue( c.sigma_t ) };
+		const Scalar sigmaTReduced = pMedium->IsFireMedium()
+			? IMedium::PelProposalExtinction( c.sigma_t )
+			: ColorMath::MaxValue( c.sigma_t );
+		return PTMediumScatter<PelTag>{ c.sigma_s, sigmaTReduced };
 	}
 
 	template<>
@@ -1489,6 +1547,21 @@ namespace
 		const IMedium* pMedium, const Ray& ray, const Scalar dist,
 		const Scalar noScatterPdfScale, const PelTag& tag )
 	{
+		if( pMedium->IsFireMedium() ) {
+			const MultichannelHeterogeneousMedium* pFire =
+				dynamic_cast<const MultichannelHeterogeneousMedium*>( pMedium );
+			RISEPel tauPel( 0, 0, 0 );
+			Scalar tauProp = 0.0;
+			if( pFire && pFire->EvalDeterministicOpticalDepthPel( ray, dist, tauPel, tauProp ) ) {
+				const Scalar invScale = ( noScatterPdfScale > 0.0 ) ? ( Scalar(1) / noScatterPdfScale ) : Scalar(1);
+				RISEPel weight( 1, 1, 1 );
+				for( int c = 0; c < 3; ++c ) {
+					const Scalar diff = std::clamp( tauProp - tauPel[c], Scalar(-700.0), Scalar(700.0) );
+					weight[c] = std::exp( diff ) * invScale;
+				}
+				return weight;
+			}
+		}
 		const RISEPel Tr = PTEvalTransmittance<PelTag>(pMedium,ray,dist,tag);
 		const Scalar pSurvival = noScatterPdfScale *
 			PTEvalNoScatterSurvivalPdf<PelTag>(pMedium,ray,dist,tag);
@@ -1502,6 +1575,89 @@ namespace
 	{
 		return PathTransportUtilities::NMNoEventSurvivalWeight(
 			noScatterPdfScale);
+	}
+
+	template<class Tag>
+	inline typename SpectralValueTraits<Tag>::value_type PTComputeMediumScatterWeight(
+		const IMedium* pCurrentMedium,
+		const Ray& ray,
+		const Scalar t_m,
+		const Scalar maxDist,
+		const MediumSampleOutcome& mso,
+		const PTMediumScatter<Tag>& coeff,
+		const Tag& tag )
+	{
+		using Traits = SpectralValueTraits<Tag>;
+		using Value = typename Traits::value_type;
+		Value medWeight = Traits::zero();
+		if constexpr ( Traits::is_pel ) {
+			if( pCurrentMedium->IsFireMedium() ) {
+				const MultichannelHeterogeneousMedium* pFire =
+					dynamic_cast<const MultichannelHeterogeneousMedium*>( pCurrentMedium );
+				RISEPel tauPel( 0, 0, 0 );
+				Scalar tauProp = 0.0;
+				if( pFire && pFire->EvalDeterministicOpticalDepthPel( ray, t_m, tauPel, tauProp ) ) {
+					if( mso.useExplicitThroughput ) {
+						if( RISE::IsFiniteDouble( mso.logCombinedPdf ) ) {
+							for( int c = 0; c < 3; ++c ) {
+								const Scalar diff = std::clamp(
+									-tauPel[c] - mso.logCombinedPdf, Scalar(-700.0), Scalar(700.0) );
+								medWeight[c] = std::exp( diff ) * coeff.sigma_s[c];
+							}
+						}
+						return medWeight;
+					}
+					const Scalar sigmaTProp = coeff.sigmaTReduced;
+					if( sigmaTProp > 0.0 ) {
+						for( int c = 0; c < 3; ++c ) {
+							const Scalar diff = std::clamp(
+								tauProp - tauPel[c], Scalar(-700.0), Scalar(700.0) );
+							medWeight[c] = std::exp( diff ) * ( coeff.sigma_s[c] / sigmaTProp );
+						}
+					}
+					return medWeight;
+				}
+			}
+			const Value Tr = PTEvalCollisionTransmittance<Tag>( pCurrentMedium, ray, t_m, tag );
+			if( mso.useExplicitThroughput && mso.combinedPdf > 0 ) {
+				medWeight = PTDivByScalar( Tr * coeff.sigma_s, mso.combinedPdf );
+			} else if( pCurrentMedium->IsFireMedium() ) {
+				const Scalar logPdf = pCurrentMedium->EvalLogDistancePdf( ray, t_m, true, maxDist );
+				const Scalar collisionPdf = RISE::IsFiniteDouble( logPdf )
+					? std::exp( std::clamp( logPdf, Scalar(-700.0), Scalar(700.0) ) )
+					: 0.0;
+				if( PathTransportUtilities::IsPositiveFiniteDensity( collisionPdf ) ) {
+					medWeight = PTDivByScalar( Tr * coeff.sigma_s, collisionPdf );
+				}
+			} else if( coeff.sigmaTReduced > 0 ) {
+				const Scalar Tr_scalar = PTTrReduced( Tr );
+				if( Tr_scalar > 0 ) {
+					medWeight = PTDivByScalar( Tr * coeff.sigma_s, coeff.sigmaTReduced * Tr_scalar );
+				}
+			}
+			return medWeight;
+		} else {
+			if( mso.useExplicitThroughput ) {
+				if( mso.combinedPdf > 0 ) {
+					const Scalar Tr = PTEvalCollisionTransmittance<Tag>( pCurrentMedium, ray, t_m, tag );
+					medWeight = ( Tr * coeff.sigma_s ) / mso.combinedPdf;
+				} else if( RISE::IsFiniteDouble( mso.logCombinedPdf ) && coeff.sigmaTReduced > 0 ) {
+					const Scalar logPdfDt = pCurrentMedium->EvalLogDistancePdfNM(
+						ray, t_m, true, maxDist, tag.nm );
+					if( RISE::IsFiniteDouble( logPdfDt ) ) {
+						const Scalar logTr = logPdfDt - std::log( coeff.sigmaTReduced );
+						const Scalar diff = std::clamp(
+							logTr - mso.logCombinedPdf, Scalar(-700.0), Scalar(700.0) );
+						medWeight = std::exp( diff ) * coeff.sigma_s;
+					}
+				}
+				return medWeight;
+			}
+			if( coeff.sigmaTReduced > 0 ) {
+				medWeight = coeff.sigma_s / coeff.sigmaTReduced;
+			}
+			return medWeight;
+		}
 	}
 
 	// Volume distance sampling with optional equiangular MIS.
@@ -2100,6 +2256,9 @@ PathTracingIntegrator::PathTracingIntegrator(
   pClaySPF( 0 ),
   pClayMaterial( 0 )
 {
+	if( stabilityConfig.maxVolumeBounce > 1024u ) {
+		stabilityConfig.maxVolumeBounce = 1024u;
+	}
 	if( smsConfig.enabled )
 	{
 		pSolver = new ManifoldSolver( smsConfig );
@@ -2182,7 +2341,9 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 	bool smsChainUncovered_initial,
 	const SMSChainRecord* pSMSChain_initial,
     bool smsIgnoreExtended_,
-	const IObject* pNEESelfObject_
+	const IObject* pNEESelfObject_,
+	bool enteredFromVolumeScatter_initial,
+	bool lastScatterWasCameraDirect_initial
 	) const
 {
 	using Traits = SpectralValueTraits<Tag>;
@@ -2360,6 +2521,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 
 	unsigned int depthIncrement = 1;
 	bool continueSameTransportSegment = false;
+	bool enteredFromVolumeScatter = enteredFromVolumeScatter_initial;
+	bool lastScatterWasCameraDirect = lastScatterWasCameraDirect_initial;
 	bool isCameraRaySegment = firstHit.geometric.bIsCameraRay;
 	for( unsigned int depth = startDepth; ; depth += depthIncrement )
 	{
@@ -2404,7 +2567,11 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 		}
 
 		if( !continueSameTransportSegment ) {
-			sampler.StartStream( 16 + depth );
+			if( enteredFromVolumeScatter ) {
+				sampler.StartStream( PTVolumeWalkStream( 0, volumeBounces ) );
+			} else {
+				sampler.StartStream( 16 + depth );
+			}
 		}
 		continueSameTransportSegment = false;
 
@@ -2472,42 +2639,29 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			const IMedium* pCurrentMedium = MediumTracking::GetCurrentMediumWithObject(
 				iorStack, &scene, pMediumObject );
 
-			// Fire media keep their own collision estimator at the volume cap:
-			// a thermal collision emits whether or not a scatter may follow
-			// (the fire branch below terminates the path at that collision),
-			// so only non-fire media take the deterministic DL-247 segment.
+			// Fire media with active volume emission keep their own collision
+			// estimator at the volume cap; non-emissive fire media (e.g. cold
+			// steam with thermal_cutoff_kelvin) take the deterministic DL-247
+			// transmittance segment just like non-fire media.
 			if( pCurrentMedium && volumeBounces >= stabilityConfig.maxVolumeBounce &&
-				!pCurrentMedium->IsFireMedium() )
+				!pCurrentMedium->HasActiveVolumeEmission( !Traits::is_pel ) )
 			{
-				// DL-247 RULING -- `max_volume_bounce` N is the order at
-				// which EVERY integrator truncates the medium's Neumann
-				// series: a path contributes only if it has at most N
-				// medium-scatter vertices, and every medium segment on it
-				// carries its true transmittance.  Past the cap no
-				// further scatter is permitted, so the segment is not
-				// SAMPLED (a sampled "scatter" would have nowhere to go);
-				// it carries its deterministic Beer-Lambert
-				// transmittance.  This loop used to sample anyway and let
-				// a scattered-at-cap event fall through all three
-				// branches below with NO attenuation -- the medium turned
-				// to vacuum past the cap, which neither BDPT/VCM (which
-				// drop paths with more than N scatter vertices) nor this
-				// file's own camera walks (deterministic Tr at the cap)
-				// did.  tests/MediumInsideOutsideInvariantTest.cpp's
-				// max_volume_bounce 2 rows are the parity proof.
 				const Scalar maxDist = bHit
 					? ( IsExactNullBoundaryMaterial( ri.pMaterial )
 						? ri.geometric.surfaceRange : ri.geometric.range )
 					: RISE_INFINITY;
-				// The medium's additive source along the segment is scored
-				// before the cap attenuates what lies beyond it (spectral
-				// only, matching the sampled branch below).
 				if constexpr ( !Traits::is_pel ) {
 					const Scalar additiveEmission = PTFullSegmentAdditiveEmissionNM(
 						*pCurrentMedium, currentRay, maxDist, tag.nm, rc.random );
 					const Scalar chemEmission = PTFullSegmentChemEmissionNM(
 						*pCurrentMedium, currentRay, maxDist, tag.nm, rc.random );
-					result = result + throughput * ( additiveEmission + chemEmission );
+					const Scalar segEmit = throughput * ( additiveEmission + chemEmission );
+					if( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
+						depth == 0 && volumeBounces == 0 ) {
+						if( pDirectResult ) *pDirectResult = *pDirectResult + segEmit;
+					} else {
+						result = result + segEmit;
+					}
 				}
 				const Value Tr = PTEvalTransmittance<Tag>(
 					pCurrentMedium, currentRay, maxDist, tag );
@@ -2526,7 +2680,13 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						*pCurrentMedium, currentRay, maxDist, tag.nm, rc.random );
 					const Scalar chemEmission = PTFullSegmentChemEmissionNM(
 						*pCurrentMedium, currentRay, maxDist, tag.nm, rc.random );
-					result = result + throughput * ( additiveEmission + chemEmission );
+					const Scalar segEmit = throughput * ( additiveEmission + chemEmission );
+					if( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
+						depth == 0 && volumeBounces == 0 ) {
+						if( pDirectResult ) *pDirectResult = *pDirectResult + segEmit;
+					} else {
+						result = result + segEmit;
+					}
 				}
 				IndependentSampler mediumSampler( rc.random );
 				const MediumSampleOutcome mso = PTSampleMediumDistance<Tag>(
@@ -2555,10 +2715,18 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					const Point3 scatterPt = currentRay.PointAtLength( t_m );
 					const MediumContinuationAvailability mediumAvailability =
 						ResolveMediumContinuationAvailability(
-							depth+1 < maxDepth,volumeBounces,stabilityConfig);
+							depth + 1 < maxDepth, volumeBounces, stabilityConfig );
+					const bool directCameraSegment =
+						EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
+						depth == 0 && volumeBounces == 0;
 					if constexpr ( Traits::is_pel ) {
-						result = result + throughput * PTEventThermalEmissionPel(
+						const Value therm = throughput * PTEventThermalEmissionPel(
 							*pCurrentMedium,currentRay,maxDist,t_m,mso );
+						if( directCameraSegment ) {
+							if( pDirectResult ) *pDirectResult = *pDirectResult + therm;
+						} else {
+							result = result + therm;
+						}
 					} else {
 						Scalar thermalEmission = PTEventThermalEmissionNM(
 							*pCurrentMedium, currentRay, maxDist, t_m, tag.nm, mso );
@@ -2579,7 +2747,12 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 								activeVolumeSegmentState.competitionAvailable,
 								activeVolumeSegmentState.continuationSingular);
 						}
-						result = result + throughput * thermalEmission;
+						const Scalar therm = throughput * thermalEmission;
+						if( directCameraSegment ) {
+							if( pDirectResult ) *pDirectResult = *pDirectResult + therm;
+						} else {
+							result = result + therm;
+						}
 					}
 
 					// DL-467: an emission-only segment ends at a scatter
@@ -2602,43 +2775,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					// Volume scatter event
 					const Vector3 wo = currentRay.Dir();
 					const PTMediumScatter<Tag> coeff = PTGetMediumScatter<Tag>( pCurrentMedium, scatterPt, tag );
-					const Value Tr = PTEvalCollisionTransmittance<Tag>(
-						pCurrentMedium, currentRay, t_m, tag );
-
-					Value medWeight = Traits::zero();
-					if( mso.useExplicitThroughput && mso.combinedPdf > 0 )
-					{
-						// Equiangular-MIS throughput: Tr * sigma_s / combinedPdf.
-						medWeight = PTDivByScalar( Tr * coeff.sigma_s, mso.combinedPdf );
-					}
-					else if constexpr ( Traits::is_pel )
-					{
-						if( pCurrentMedium->IsFireMedium() ) {
-							const Scalar collisionPdf = pCurrentMedium->EvalDistancePdf(
-								currentRay,t_m,true,maxDist);
-							if( PathTransportUtilities::IsPositiveFiniteDensity(collisionPdf) ) {
-								medWeight = PTDivByScalar(
-									Tr*coeff.sigma_s,collisionPdf);
-							}
-						} else if( coeff.sigmaTReduced > 0 ) {
-							const Scalar Tr_scalar = PTTrReduced( Tr );
-							if( Tr_scalar > 0 ) {
-								medWeight = PTDivByScalar( Tr * coeff.sigma_s,
-									coeff.sigmaTReduced * Tr_scalar );
-							}
-						}
-					}
-					else if( coeff.sigmaTReduced > 0 )
-					{
-						// Legacy max-channel throughput (no positional lights /
-						// outside medium bounds).  Per-channel equivalent:
-						//   sigma_s[c] / sigma_t_max * exp((sigma_t_max - sigma_t[c]) * t)
-						const Scalar Tr_scalar = PTTrReduced( Tr );
-						if( Tr_scalar > 0 ) {
-							medWeight = PTDivByScalar( Tr * coeff.sigma_s,
-								coeff.sigmaTReduced * Tr_scalar );
-						}
-					}
+					const Value medWeight = PTComputeMediumScatterWeight<Tag>(
+						pCurrentMedium, currentRay, t_m, maxDist, mso, coeff, tag );
 
 					if( PTPositiveMagnitude( medWeight ) <= 0 ) {
 						break;
@@ -2718,12 +2856,17 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 									counterfactualRRSurvival,tag.nm,
 									activeVolumeVertexSample,pCurrentMedium,
 									pMediumObject,&iorStack);
-							result = result + throughput*volumeLd;
+							const Scalar volEmitDirect = throughput * volumeLd;
+							if( directCameraSegment ) {
+								if( pDirectResult ) *pDirectResult = *pDirectResult + volEmitDirect;
+							} else {
+								result = result + volEmitDirect;
+							}
 						}
 					}
 
 					// NEE at scatter point
-					if( pLS && pPhase )
+					if( pLS && pPhase && mediumAvailability.vertexAllowed )
 					{
 						// DL-09: `&iorStack` -- this walk Advances through
 						// graded media, so volume NEE prices its connection
@@ -2737,7 +2880,11 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 							Value directContrib = throughput * Ld;
 							directContrib = ClampContribution( directContrib,
 								stabilityConfig.directClamp );
-							result = result + directContrib;
+							if( directCameraSegment ) {
+								if( pDirectResult ) *pDirectResult = *pDirectResult + directContrib;
+							} else {
+								result = result + directContrib;
+							}
 #ifdef RISE_ENABLE_OPENPGL
 							AddPTIGuidingScatteredContribution( volSegment, PTGuidingPel( Ld ) );
 #endif
@@ -2995,7 +3142,12 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					if( smsChain ) {
 						smsChain->broken = true;
 					}
+					lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 );
+					depthIncrement = ( depth + 1 < maxDepth ) ? 0u : 1u;
+					continueSameTransportSegment = true;
+					enteredFromVolumeScatter = true;
 					volumeBounces++;
+					sampler.StartStream( PTVolumeWalkStream( 0, volumeBounces ) );
 					continue;  // Re-enter loop: needsIntersection is still true
 				}
 				else if( !scattered && bHit )
@@ -3073,7 +3225,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// suppressed partner and this is the sole estimator of that
 				// specular-transport path, so it must survive.
 				const bool suppressIndirectEnv = EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
-					depth == 1 && !bPassedThroughSpecular;
+					( lastScatterWasCameraDirect || ( depth == 1 && volumeBounces == 0 && !bPassedThroughSpecular ) );
 				// review-p2d P1-1: light solo switches env-NEE off; the
 				// BSDF-side partner must go with it (see
 				// PTSoloSuppressEnvironment for why fractional leakage
@@ -3255,8 +3407,13 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 
 					// Continuation-ray env hit -- see suppressIndirectEnv's
 					// doc above for the exact depth==1 MIS-partner rule.
-					if( !suppressIndirectEnv && !soloSuppressEnv ) {
-						result = result + throughput * ( envRadiance * envMiWeight );
+					if( !soloSuppressEnv ) {
+						const Value envContrib = throughput * ( envRadiance * envMiWeight );
+						if( !suppressIndirectEnv ) {
+							result = result + envContrib;
+						} else if( pDirectResult ) {
+							*pDirectResult = *pDirectResult + envContrib;
+						}
 					}
 
 #ifdef RISE_ENABLE_OPENPGL
@@ -3287,6 +3444,13 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			depthIncrement = 0;
 			continueSameTransportSegment = true;
 			continue;
+		}
+
+		// Non-null surface hit: if we arrived from a volume walk stream,
+		// restore the surface vertex stream for this bounce depth.
+		if( enteredFromVolumeScatter ) {
+			sampler.StartStream( 16 + depth );
+			enteredFromVolumeScatter = false;
 		}
 
 		// ============================================================
@@ -3732,8 +3896,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					}
 				}
 
-				// Clamp at depth > 0 (not the first camera hit)
-				if( depth > 0 ) {
+				// Clamp at depth > 0 or after a volume bounce (not the first camera hit)
+				if( depth > 0 || volumeBounces > 0 ) {
 					emission = ClampContribution( emission, stabilityConfig.directClamp );
 				}
 
@@ -3759,11 +3923,13 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// of NEE at depth>=1 (genuinely indirect) and stays
 				// untouched regardless of specular history.
 				const bool suppressIndirectEmission = EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
-					( depth == 0 || ( depth == 1 && !bPassedThroughSpecular ) );
+					( ( depth == 0 && volumeBounces == 0 ) ||
+					  lastScatterWasCameraDirect ||
+					  ( depth == 1 && volumeBounces == 0 && !bPassedThroughSpecular ) );
 				const Value emissionContrib = throughput * emission;
 				if( !suppressIndirectEmission ) {
 					result = result + emissionContrib;
-				} else if( pDirectResult && depth == 0 ) {
+				} else if( pDirectResult ) {
 					*pDirectResult = *pDirectResult + emissionContrib;
 				}
 
@@ -3972,7 +4138,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 									}
 									sssDirectContrib = ClampContribution( sssDirectContrib,
 										stabilityConfig.directClamp );
-									if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+									if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 										result = result + sssDirectContrib;
 										if( pLS->GetPositionalLightCount()>0 &&
 											PTPositiveMagnitude(sssDirectContrib)>0.0 ) {
@@ -4110,7 +4276,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 										// Shader dispatch returns combined radiance. Protect the whole
 										// return if it includes unclamped reference A; ordinary-only
 										// and HWSS legacy returns retain the historical clamp.
-										if( depth > 0 && !referenceReturn.HasReferenceRadiance() ) {
+										if( ( depth > 0 || volumeBounces > 0 ) && !referenceReturn.HasReferenceRadiance() ) {
 											indirect = ClampContribution( indirect,
 												stabilityConfig.indirectClamp );
 										}
@@ -4276,7 +4442,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 									}
 									sssDirectContrib = ClampContribution( sssDirectContrib,
 										stabilityConfig.directClamp );
-									if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+									if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 										result = result + sssDirectContrib;
 										if( pLS->GetPositionalLightCount()>0 &&
 											PTPositiveMagnitude(sssDirectContrib)>0.0 ) {
@@ -4416,7 +4582,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 										// Shader dispatch returns combined radiance. Protect the whole
 										// return if it includes unclamped reference A; ordinary-only
 										// and HWSS legacy returns retain the historical clamp.
-										if( depth > 0 && !referenceReturn.HasReferenceRadiance() ) {
+										if( ( depth > 0 || volumeBounces > 0 ) && !referenceReturn.HasReferenceRadiance() ) {
 											indirect = ClampContribution( indirect,
 												stabilityConfig.indirectClamp );
 										}
@@ -4538,7 +4704,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 								ri.pObject, pCurrentMedium, false, pMediumObject, tag,
 								0, &iorStack, Scalar( 1 ), &iorStack, false, &iorStack );
 							Scalar krContrib = ClampContribution( throughput * directKr, stabilityConfig.directClamp );
-							if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+							if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 								result = result + krContrib;
 							} else if( pDirectResult ) {
 								*pDirectResult = *pDirectResult + krContrib;
@@ -4571,7 +4737,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						Scalar ktContrib = ClampContribution(
 							throughput * Scalar( enc.interiorWeight ) * directKt,
 							stabilityConfig.directClamp );
-						if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+						if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 							result = result + ktContrib;
 						} else if( pDirectResult ) {
 							*pDirectResult = *pDirectResult + ktContrib;
@@ -4614,6 +4780,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						diffuseBounces = diffuseBounces + 1;
 					}
 					bPassedThroughSpecular = nl.isDelta;
+					lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 && !nl.isDelta );
 					bHadNonSpecularShading = false;
 					bSMSChainUncovered = false;
 					if( smsChain ) {
@@ -4796,8 +4963,10 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// EVALUATED -- one that reaches PART 2 with a BSDF.
 				if( pS->isDelta ) {
 					bPassedThroughSpecular = true;
+					lastScatterWasCameraDirect = false;
 					} else {
 						bPassedThroughSpecular = false;
+						lastScatterWasCameraDirect = false;
 						bHadNonSpecularShading = false;
 					}
 				bSMSChainUncovered = nextSMSChainUncoveredSPF;
@@ -5019,7 +5188,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			// sampler stream stays in lockstep; only the contribution is
 			// zeroed.
 			const Value directContrib = throughput * directAll;
-			if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+			if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 				result = result + directContrib;
 			} else if( pDirectResult ) {
 				*pDirectResult = *pDirectResult + directContrib;
@@ -5378,6 +5547,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// is an SMS anchor only where SMS was evaluated at this
 				// vertex (DL-295; never at a competing volume-NEE vertex).
 				bPassedThroughSpecular = false;
+				lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 );
 				bHadNonSpecularShading = smsCurrentAnchor;
 				bSMSChainUncovered = false;
 				if( smsChain ) {
@@ -6112,8 +6282,10 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			// docs/RENDERING_INTEGRATORS.md #1/#3.
 			if( pS->isDelta ) {
 				bPassedThroughSpecular = true;
+				lastScatterWasCameraDirect = false;
 			} else {
 				bPassedThroughSpecular = false;
+				lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 );
 				bHadNonSpecularShading = smsCurrentAnchor;
 			}
 			bSMSChainUncovered = nextSMSChainUncovered;
@@ -6246,7 +6418,10 @@ RISEPel PathTracingIntegrator::IntegrateFromHit(
 	PixelAOV* pAOV,
 	Scalar bsdfMisPdf_,
 	Scalar castRRCompensation_,
-	const IObject* pNEESelfObject_
+	const IObject* pNEESelfObject_,
+	RISEPel* pDirectResult,
+	bool enteredFromVolumeScatter_,
+	bool lastScatterWasCameraDirect_
 	) const
 {
 	const LightSampler* preparedLights = caster.GetLightSampler();
@@ -6266,8 +6441,9 @@ RISEPel PathTracingIntegrator::IntegrateFromHit(
 		considerEmission_, importance_, rayType_, diffuseBounces_,
 		glossyBounces_, transmissionBounces_, translucentBounces_,
 		volumeBounces_, glossyFilterWidth_, smsPassedThroughSpecular_,
-		smsHadNonSpecularShading_, pAOV, nullptr, PelTag{}, bsdfMisPdf_,
-		castRRCompensation_, false, nullptr, false, pNEESelfObject_ );
+		smsHadNonSpecularShading_, pAOV, pDirectResult, PelTag{}, bsdfMisPdf_,
+		castRRCompensation_, false, nullptr, false, pNEESelfObject_,
+		enteredFromVolumeScatter_, lastScatterWasCameraDirect_ );
 }
 
 
@@ -6303,7 +6479,10 @@ PathTracingIntegrator::IntegrateFromHitForTag(
 	Scalar glossyFilterWidth,
 	PixelAOV* pAOV,
 	const Tag& tag,
-	Scalar bsdfMisPdf
+	Scalar bsdfMisPdf,
+	typename SpectralValueTraits<Tag>::value_type* pDirectResult,
+	bool enteredFromVolumeScatter,
+	bool lastScatterWasCameraDirect
 	) const
 {
 	if constexpr ( SpectralValueTraits<Tag>::is_pel )
@@ -6312,7 +6491,8 @@ PathTracingIntegrator::IntegrateFromHitForTag(
 			pRadianceMap, startDepth, initialIorStack, bsdfPdf, bsdfTimesCos,
 			considerEmission, importance, rayType, diffuseBounces, glossyBounces,
 			transmissionBounces, translucentBounces, volumeBounces, glossyFilterWidth,
-			false, false, pAOV, bsdfMisPdf );
+			false, false, pAOV, bsdfMisPdf, 1, nullptr, pDirectResult,
+			enteredFromVolumeScatter, lastScatterWasCameraDirect );
 	}
 	else
 	{
@@ -6320,7 +6500,8 @@ PathTracingIntegrator::IntegrateFromHitForTag(
 			pRadianceMap, startDepth, initialIorStack, bsdfPdf, bsdfTimesCos,
 			considerEmission, importance, rayType, diffuseBounces, glossyBounces,
 			transmissionBounces, translucentBounces, volumeBounces, glossyFilterWidth,
-			false, false, pAOV, bsdfMisPdf );
+			false, false, pAOV, bsdfMisPdf, 1, false, nullptr, false, nullptr,
+			pDirectResult, enteredFromVolumeScatter, lastScatterWasCameraDirect );
 	}
 }
 
@@ -6451,25 +6632,27 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				? ri.geometric.surfaceRange : ri.geometric.range )
 			: RISE_INFINITY;
 		const LightSampler* pLS = caster.GetLightSampler();
+		const bool bIndirectOnlyCamera = EffectivePathTracingIndirectOnly( rc, mIndirectOnly );
 		if constexpr ( !Traits::is_pel ) {
-			mediumSource = mediumSource + PTFullSegmentAdditiveEmissionNM(
+			const Scalar camAdd = PTFullSegmentAdditiveEmissionNM(
 				*pCurrentMedium, cameraRay, maxDist, tag.nm, rc.random );
-			mediumSource = mediumSource + PTFullSegmentChemEmissionNM(
+			const Scalar camChem = PTFullSegmentChemEmissionNM(
 				*pCurrentMedium, cameraRay, maxDist, tag.nm, rc.random );
+			if( bIndirectOnlyCamera ) {
+				if( pDirectResult ) *pDirectResult = *pDirectResult + ( camAdd + camChem );
+			} else {
+				mediumSource = mediumSource + camAdd + camChem;
+			}
 		}
 		IndependentSampler mediumSampler( rc.random );
 		const VolumeEmissionSegmentState volumeSegmentState =
 			CurrentVolumeEmissionSegmentState();
 		// DL-247 ruling: at `max_volume_bounce 0` no scatter is permitted
 		// at all, so the camera segment is not sampled and carries its
-		// deterministic Beer-Lambert transmittance (the survival weight
-		// below becomes Tr itself).  Every other cap samples as before.
-		// A fire medium is the exception: its thermal source is scored at
-		// sampled collisions whether or not a scatter may follow (the fire
-		// collision route below ends the path at that collision), so its
-		// camera segment is always sampled.
+		// deterministic Beer-Lambert transmittance unless the medium has
+		// active volume emission (e.g. hot fire thermal emission).
 		const bool bScatterAllowed = stabilityConfig.maxVolumeBounce > 0 ||
-			pCurrentMedium->IsFireMedium();
+			pCurrentMedium->HasActiveVolumeEmission( !Traits::is_pel );
 		MediumSampleOutcome mso = { 0, false, 0, 0, false, false, 1.0 };
 		if( bScatterAllowed ) {
 			mso = PTSampleMediumDistance<Tag>(
@@ -6515,8 +6698,13 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			const Point3 scatterPt = cameraRay.PointAtLength( t_m );
 			const Vector3 wo = cameraRay.Dir();
 			if constexpr ( Traits::is_pel ) {
-				mediumSource = mediumSource + PTEventThermalEmissionPel(
+				const Value therm = PTEventThermalEmissionPel(
 					*pCurrentMedium,cameraRay,maxDist,t_m,mso );
+				if( bIndirectOnlyCamera ) {
+					if( pDirectResult ) *pDirectResult = *pDirectResult + therm;
+				} else {
+					mediumSource = mediumSource + therm;
+				}
 			} else {
 				Scalar thermalEmission = PTEventThermalEmissionNM(
 					*pCurrentMedium, cameraRay, maxDist, t_m, tag.nm, mso );
@@ -6536,44 +6724,16 @@ PathTracingIntegrator::IntegrateRayTemplated(
 						logPMarch,logPV,volumeSegmentState.competitionAvailable,
 						volumeSegmentState.continuationSingular);
 				}
-				mediumSource = mediumSource + thermalEmission;
+				if( bIndirectOnlyCamera ) {
+					if( pDirectResult ) *pDirectResult = *pDirectResult + thermalEmission;
+				} else {
+					mediumSource = mediumSource + thermalEmission;
+				}
 			}
 			const PTMediumScatter<Tag> coeff = PTGetMediumScatter<Tag>( pCurrentMedium, scatterPt, tag );
-			const Value Tr = PTEvalCollisionTransmittance<Tag>(
-				pCurrentMedium, cameraRay, t_m, tag );
 			Value result = mediumSource;
-
-			Value medWeight = Traits::zero();
-			if( mso.useExplicitThroughput && mso.combinedPdf > 0 )
-			{
-				// Equiangular-MIS throughput: Tr * sigma_s / combinedPdf.
-				medWeight = PTDivByScalar( Tr * coeff.sigma_s, mso.combinedPdf );
-			}
-			else if constexpr ( Traits::is_pel )
-			{
-				if( pCurrentMedium->IsFireMedium() ) {
-					const Scalar collisionPdf = pCurrentMedium->EvalDistancePdf(
-						cameraRay,t_m,true,maxDist);
-					if( PathTransportUtilities::IsPositiveFiniteDensity(collisionPdf) ) {
-						medWeight = PTDivByScalar(
-							Tr*coeff.sigma_s,collisionPdf);
-					}
-				} else if( coeff.sigmaTReduced > 0 ) {
-					const Scalar Tr_scalar = PTTrReduced( Tr );
-					if( Tr_scalar > 0 ) {
-						medWeight = PTDivByScalar( Tr * coeff.sigma_s,
-							coeff.sigmaTReduced * Tr_scalar );
-					}
-				}
-			}
-			else if( coeff.sigmaTReduced > 0 )
-			{
-				const Scalar Tr_scalar = PTTrReduced( Tr );
-				if( Tr_scalar > 0 ) {
-					medWeight = PTDivByScalar( Tr * coeff.sigma_s,
-						coeff.sigmaTReduced * Tr_scalar );
-				}
-			}
+			const Value medWeight = PTComputeMediumScatterWeight<Tag>(
+				pCurrentMedium, cameraRay, t_m, maxDist, mso, coeff, tag );
 
 			if( PTPositiveMagnitude( medWeight ) <= 0 ) {
 				return result;
@@ -6591,10 +6751,11 @@ PathTracingIntegrator::IntegrateRayTemplated(
 					true,std::memory_order_relaxed);
 			}
 #endif
+			const unsigned int effectiveMaxDepth =
+				EffectivePathTracingMaxDepth( rc, mMaxPathDepth );
 			const MediumContinuationAvailability mediumAvailability =
 				ResolveMediumContinuationAvailability(
-					1 < EffectivePathTracingMaxDepth(rc,mMaxPathDepth),0,
-					stabilityConfig);
+					1 < effectiveMaxDepth, 0, stabilityConfig );
 			if constexpr ( Traits::is_pel ) {
 				// The collision terminates the source-only camera segment when
 				// either total/path depth or the volume-lobe cap excludes this
@@ -6657,29 +6818,17 @@ PathTracingIntegrator::IntegrateRayTemplated(
 							scatterPt,wo,*pPhase,mediumAvailability,
 							counterfactualRRSurvival,tag.nm,
 							volumeVertexSample,pCurrentMedium,pMediumObject,&iorStack);
-					result = result + medWeight*volumeLd;
+					const Scalar volEmitDirect = medWeight * volumeLd;
+					if( bIndirectOnlyCamera ) {
+						if( pDirectResult ) *pDirectResult = *pDirectResult + volEmitDirect;
+					} else {
+						result = result + volEmitDirect;
+					}
 				}
 			}
 
-			// NEE at scatter point.  GUI render modes P2b `indirect` fix
-			// (review-p2b P2-e): this in-scattering NEE is on the PRIMARY
-			// camera-ray segment -- the medium/volumetric analog of the
-			// depth==0 surface vertex the loop's own NEE gate (see
-			// SetIndirectOnly's doc) suppresses.  There is no explicit
-			// `depth` variable at this call site (it runs before the main
-			// loop's first iteration -- IntegrateFromHitForTag below is
-			// invoked with startDepth=1, i.e. the CONTINUATION ray is
-			// already past the camera-visible vertex), so the depth==0
-			// rule applies unconditionally here rather than via a depth
-			// comparison: a camera ray that scatters in fog before ever
-			// reaching a surface is exactly the "direct light at the
-			// camera-visible point" case indirect-only must suppress --
-			// otherwise a camera in fog with a lamp still shows the direct
-			// single-scatter glow.  Still EVALUATED (same RNG consumption/
-			// shadow-ray cost as every other mode, matching the surface
-			// site's lockstep contract) so the sampler stream stays in
-			// lockstep across modes; only the contribution is zeroed.
-			if( pLS && pPhase )
+			// NEE at scatter point.
+			if( pLS && pPhase && mediumAvailability.vertexAllowed )
 			{
 				Value Ld = PTEvaluateInScattering<Tag>(
 					scatterPt, wo, pCurrentMedium, pPhase, caster, pLS,
@@ -6819,12 +6968,15 @@ PathTracingIntegrator::IntegrateRayTemplated(
 					&volumeVertexSample.Pivots() : 0,
 				marchDirectionPdf,0.0,0.0);
 			Value continuationResult;
+			Value continuationDirect = Traits::zero();
 			{
 				const VolumeEmissionSegmentStateScope volumeStateScope(
 					downstreamVolumeState);
 				continuationResult = IntegrateFromHitForTag<Tag>(
 					rc, rast, continuation, scene, caster,
-					sampler, pRadianceMap, 1, iorStack, effectivePdf,
+					sampler, pRadianceMap,
+					( 1 < effectiveMaxDepth ) ? 0u : 1u,
+					iorStack, effectivePdf,
 					Traits::zero(), true, 1.0,
 					IRayCaster::RAY_STATE::eRayDiffuse,
 					0, 0, 0, 0, 1, 0,
@@ -6832,7 +6984,13 @@ PathTracingIntegrator::IntegrateRayTemplated(
 					// density (the guided mixture when volume guiding
 					// fired); the MIS partner volume NEE weighted against
 					// is the raw phase density.
-					pAOV, tag, phasePdf );
+					pAOV, tag, phasePdf,
+					pDirectResult ? &continuationDirect : nullptr,
+					/*enteredFromVolumeScatter=*/true,
+					/*lastScatterWasCameraDirect=*/true );
+			}
+			if( pDirectResult ) {
+				*pDirectResult = *pDirectResult + volThroughput * continuationDirect;
 			}
 			return result + volThroughput * continuationResult;
 		}
@@ -6976,22 +7134,8 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				const Point3 scatterPt = walkRay.PointAtLength( walkT );
 				const Vector3 wo = walkRay.Dir();
 				const PTMediumScatter<Tag> coeff = PTGetMediumScatter<Tag>( pCurrentMedium, scatterPt, tag );
-				const Value Tr = PTEvalTransmittance<Tag>( pCurrentMedium, walkRay, walkT, tag );
-
-				Value medWeight = Traits::zero();
-				if( walkMso.useExplicitThroughput && walkMso.combinedPdf > 0 )
-				{
-					// Equiangular-MIS throughput: Tr * sigma_s / combinedPdf.
-					medWeight = PTDivByScalar( Tr * coeff.sigma_s, walkMso.combinedPdf );
-				}
-				else if( coeff.sigmaTReduced > 0 )
-				{
-					const Scalar Tr_scalar = PTTrReduced( Tr );
-					if( Tr_scalar > 0 ) {
-						medWeight = PTDivByScalar( Tr * coeff.sigma_s,
-							coeff.sigmaTReduced * Tr_scalar );
-					}
-				}
+				const Value medWeight = PTComputeMediumScatterWeight<Tag>(
+					pCurrentMedium, walkRay, walkT, maxDist, walkMso, coeff, tag );
 
 				if( PTPositiveMagnitude( medWeight ) <= 0 ) {
 					// Degenerate scatter vertex.  At k == 1 `result` is still
@@ -7174,12 +7318,19 @@ PathTracingIntegrator::IntegrateRayTemplated(
 							pCurrentMedium, walkRay, ri2.geometric.range,
 							mso2.noScatterPdfScale, tag );
 
+						Value directAtHit = Traits::zero();
 						const Value hitResult = IntegrateFromHitForTag<Tag>( rc, rast, ri2, scene, caster,
-							sampler, pRadianceMap, 1, iorStack, walkPdf,
+							sampler, pRadianceMap, 0, iorStack, walkPdf,
 							Traits::zero(), true, 1.0,
 							IRayCaster::RAY_STATE::eRayDiffuse,
 							0, 0, 0, 0, volumeBounces, 0,
-							pAOV, tag, walkPdf );
+							pAOV, tag, walkPdf,
+							pDirectResult ? &directAtHit : nullptr,
+							/*enteredFromVolumeScatter=*/false,
+							/*lastScatterWasCameraDirect=*/( volumeBounces == 1 ) );
+						if( pDirectResult ) {
+							*pDirectResult = *pDirectResult + throughput * survivalWeight * directAtHit;
+						}
 
 						return result + throughput * survivalWeight * hitResult;
 					}
@@ -7195,12 +7346,19 @@ PathTracingIntegrator::IntegrateRayTemplated(
 					{
 						const Value Tr = PTEvalTransmittance<Tag>(
 							pCurrentMedium, walkRay, ri2.geometric.range, tag );
+						Value directAtHit = Traits::zero();
 						const Value hitResult = IntegrateFromHitForTag<Tag>( rc, rast, ri2, scene, caster,
-							sampler, pRadianceMap, 1, iorStack, walkPdf,
+							sampler, pRadianceMap, 0, iorStack, walkPdf,
 							Traits::zero(), true, 1.0,
 							IRayCaster::RAY_STATE::eRayDiffuse,
 							0, 0, 0, 0, volumeBounces, 0,
-							pAOV, tag, walkPdf );
+							pAOV, tag, walkPdf,
+							pDirectResult ? &directAtHit : nullptr,
+							/*enteredFromVolumeScatter=*/false,
+							/*lastScatterWasCameraDirect=*/( volumeBounces == 1 ) );
+						if( pDirectResult ) {
+							*pDirectResult = *pDirectResult + throughput * Tr * directAtHit;
+						}
 
 						return result + throughput * Tr * hitResult;
 					}
@@ -7344,22 +7502,12 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			}
 
 			Value directAtHit = Traits::zero();
-			Value hitResult;
-			if constexpr ( Traits::is_pel ) {
-				hitResult = IntegrateFromHitTemplated<Tag>( rc, rast, ri, scene, caster,
-					sampler, pRadianceMap, 0, iorStack,
-					0, Traits::zero(), true, 1.0,
-					IRayCaster::RAY_STATE::eRayView,
-					0, 0, 0, 0, 0, 0, false, false,
-					pAOV, pDirectResult ? &directAtHit : nullptr, tag );
-			} else {
-				hitResult = IntegrateFromHitForTag<Tag>( rc, rast, ri, scene, caster,
-					sampler, pRadianceMap, 0, iorStack,
-					0, Traits::zero(), true, 1.0,
-					IRayCaster::RAY_STATE::eRayView,
-					0, 0, 0, 0, 0, 0,
-					pAOV, tag );
-			}
+			const Value hitResult = IntegrateFromHitTemplated<Tag>( rc, rast, ri, scene, caster,
+				sampler, pRadianceMap, 0, iorStack,
+				0, Traits::zero(), true, 1.0,
+				IRayCaster::RAY_STATE::eRayView,
+				0, 0, 0, 0, 0, 0, false, false,
+				pAOV, pDirectResult ? &directAtHit : nullptr, tag );
 			// DL-247: an unsampled segment (`max_volume_bounce 0`, non-fire
 			// medium) carries its deterministic transmittance instead.
 			const Value survivalWeight = bScatterAllowed ?
@@ -7439,20 +7587,12 @@ PathTracingIntegrator::IntegrateRayTemplated(
 		return PTCombineMediumSource<Tag>( mediumSource, primaryEnvironment );
 	}
 
-	if constexpr ( Traits::is_pel ) {
-		return IntegrateFromHitTemplated<Tag>( rc, rast, ri, scene, caster,
-			sampler, pRadianceMap, 0, iorStack,
-			0, Traits::zero(), true, 1.0,
-			IRayCaster::RAY_STATE::eRayView,
-			0, 0, 0, 0, 0, 0, false, false,
-			pAOV, pDirectResult, tag );
-	}
-	return PTCombineMediumSource<Tag>( mediumSource, IntegrateFromHitForTag<Tag>( rc, rast, ri, scene, caster,
+	return PTCombineMediumSource<Tag>( mediumSource, IntegrateFromHitTemplated<Tag>( rc, rast, ri, scene, caster,
 		sampler, pRadianceMap, 0, iorStack,
 		0, Traits::zero(), true, 1.0,
 		IRayCaster::RAY_STATE::eRayView,
-		0, 0, 0, 0, 0, 0,
-		pAOV, tag ) );
+		0, 0, 0, 0, 0, 0, false, false,
+		pAOV, pDirectResult, tag ) );
 }
 
 
@@ -7542,27 +7682,25 @@ Scalar PathTracingIntegrator::IntegrateFromHitNM(
 	bool smsChainUncovered_,
 	const SMSChainRecord* pSMSChain_,
     bool smsIgnoreExtended_,
-	const IObject* pNEESelfObject_
+	const IObject* pNEESelfObject_,
+	Scalar* pDirectResult,
+	bool enteredFromVolumeScatter_initial,
+	bool lastScatterWasCameraDirect_initial
 	) const
 {
     const SMSLegacyModeScope smsMode(rc, smsIgnoreExtended_);
     if(rc.smsForceLegacy && pSolver && pSolver->ExtendedModeActive(scene)) {
         pSolver->WarnHWSSLegacyMode();
     }
-	// Thin forwarder to the shared templated body.  pAOV carries the
-	// denoiser AOV for the spectral (NM) path: NMTag::supports_aov is
-	// true, so IntegrateFromHitTemplated records normal/albedo at the
-	// first non-delta vertex (Accurate mode) exactly as the RGB path.
-	// The spectral rasterizer plumbs a PixelAOV through IntegrateRayNM;
-	// callers that do not denoise (PathTracingShaderOp) pass null.
 	return IntegrateFromHitTemplated<NMTag>(
 		rc, rast, firstHit, scene, caster, sampler, pRadianceMap,
 		startDepth, initialIorStack, bsdfPdf, bsdfTimesCosNM,
 		considerEmission, importance, rayType, diffuseBounces,
 		glossyBounces, transmissionBounces, translucentBounces,
 		volumeBounces, glossyFilterWidth, smsPassedThroughSpecular_initial,
-		smsHadNonSpecularShading_initial, pAOV, nullptr, NMTag{ nm }, bsdfMisPdf_,
-		castRRCompensation_, smsChainUncovered_, pSMSChain_, smsIgnoreExtended_, pNEESelfObject_ );
+		smsHadNonSpecularShading_initial, pAOV, pDirectResult, NMTag{ nm }, bsdfMisPdf_,
+		castRRCompensation_, smsChainUncovered_, pSMSChain_, smsIgnoreExtended_, pNEESelfObject_,
+		enteredFromVolumeScatter_initial, lastScatterWasCameraDirect_initial );
 }
 
 
@@ -7602,7 +7740,9 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 	Scalar bsdfMisPdf_,
 	Scalar castRRCompensation_,
 	const IORStack* preseededOriginLanes_,
-	const IObject* pNEESelfObject_
+	const IObject* pNEESelfObject_,
+	Scalar* pDirectResult,
+	bool lastScatterWasCameraDirect_initial
 	) const
 {
     // Phase 4 (docs/SMS_EXTENDED_DESIGN.md, "Phase 4 implementation
@@ -7710,6 +7850,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				laneRng.Reseed( laneSeed );
 				ScopedMediumTileSeed laneMediumSeed( laneSeed );
 				laneRc.smsReferenceRadiance = false;
+				Scalar laneDirect = 0;
 				hwssResult[i] = IntegrateFromHitNM( laneRc, rast, firstHit,
 					swl.lambda[i], scene, caster, sampler, pRadianceMap,
 					startDepth, laneStack, bsdfPdf, 0,
@@ -7717,7 +7858,12 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					diffuseBounces, glossyBounces, transmissionBounces,
 					translucentBounces, volumeBounces, glossyFilterWidth,
 					false, false, i == 0 ? pAOV : 0, bsdfMisPdf,
-					castRRCompensation_, false, nullptr, smsLegacyHandOff );
+					castRRCompensation_, false, nullptr, smsLegacyHandOff,
+					pNEESelfObject, pDirectResult ? &laneDirect : nullptr,
+					false, lastScatterWasCameraDirect_initial );
+				if( pDirectResult ) {
+					pDirectResult[i] += laneDirect;
+				}
 				if( laneRc.smsReferenceRadiance ) {
 					rc.smsReferenceRadiance = true;
 				}
@@ -7753,6 +7899,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				// index at the MIDPOINT; the delegated walk's first
 				// Advance must telescope from the segment's start.
 				GradedIndexMedium::AdoptTrackedTop( laneStack, initialIorStack );
+				Scalar laneDirect = 0;
 				hwssResult[i] = IntegrateFromHitNM( rc, rast, firstHit,
 					swl.lambda[i], scene, caster, sampler, pRadianceMap,
 					startDepth, laneStack, bsdfPdf, 0,
@@ -7764,7 +7911,11 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						// `startDepth` -- forward the cast-level RR
 						// compensation (see this function's own trailing
 						// parameter doc).
-						castRRCompensation_ , false, nullptr, smsLegacyHandOff, pNEESelfObject);
+						castRRCompensation_ , false, nullptr, smsLegacyHandOff, pNEESelfObject,
+						pDirectResult ? &laneDirect : nullptr, false, lastScatterWasCameraDirect_initial );
+				if( pDirectResult ) {
+					pDirectResult[i] += laneDirect;
+				}
 			}
 		}
 		return;
@@ -7813,6 +7964,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					// index at the MIDPOINT; the delegated walk's first
 					// Advance must telescope from the segment's start.
 					GradedIndexMedium::AdoptTrackedTop( laneStack, initialIorStack );
+					Scalar laneDirect = 0;
 					hwssResult[i] = IntegrateFromHitNM( rc, rast, firstHit,
 						swl.lambda[i], scene, caster, sampler, pRadianceMap,
 						startDepth, laneStack, bsdfPdf, 0,
@@ -7822,7 +7974,11 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						false, false, pAOV, bsdfMisPdf,
 						// DL-196: this delegation IS `firstHit` at
 						// `startDepth` too (see the Fallback 1 site above).
-						castRRCompensation_ , false, nullptr, smsLegacyHandOff, pNEESelfObject);
+						castRRCompensation_ , false, nullptr, smsLegacyHandOff, pNEESelfObject,
+						pDirectResult ? &laneDirect : nullptr, false, lastScatterWasCameraDirect_initial );
+					if( pDirectResult ) {
+						pDirectResult[i] += laneDirect;
+					}
 				}
 			}
 			return;
@@ -7884,6 +8040,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 	// to IntegrateFromHitNM, which tracks its own copy -- so a plain local
 	// initialized false is correct with no carried-in initial value needed).
 	bool bPassedThroughSpecular = false;
+	bool lastScatterWasCameraDirect = lastScatterWasCameraDirect_initial;
 	// DL-295: HWSS twin of the Pel/NM loop's `bSMSChainUncovered` (see
 	// PTNextSMSChainUncovered).  This body has no PART 1 latch -- its only
 	// SMS suppression is PART 3's `nextConsiderEmission` -- so the state
@@ -8167,7 +8324,8 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						Scalar walkT = t_m;
 						Scalar walkPdf = 0;
 						unsigned int walkVolumeBounces = volumeBounces;
-						unsigned int walkDepth = depth;
+						const unsigned int walkDepth = depth;
+						const bool bIndirectOnlyWalk = EffectivePathTracingIndirectOnly( rc, mIndirectOnly );
 
 						for( ;; )
 						{
@@ -8182,18 +8340,27 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							const Vector3 wo = walkRay.Dir();
 
 							const MediumCoefficientsNM coeff = pCurrentMedium->GetCoefficientsNM( scatterPt, lambda );
-							const Scalar Tr = pCurrentMedium->EvalTransmittanceNM( walkRay, walkT, lambda );
 
 							Scalar medWeight = 0;
-							if( walkMso.useExplicitThroughput && walkMso.combinedPdf > 0 )
+							if( walkMso.useExplicitThroughput )
 							{
-								// MIS throughput in hero-driven HWSS: per-wavelength
-								// Tr_w * sigma_s_w divided by the combined hero-driven PDF.
-								medWeight = Tr * coeff.sigma_s / walkMso.combinedPdf;
+								if( walkMso.combinedPdf > 0 ) {
+									const Scalar Tr = pCurrentMedium->EvalTransmittanceNM( walkRay, walkT, lambda );
+									medWeight = Tr * coeff.sigma_s / walkMso.combinedPdf;
+								} else if( RISE::IsFiniteDouble( walkMso.logCombinedPdf ) && coeff.sigma_t > 0 ) {
+									const Scalar logPdfDt = pCurrentMedium->EvalLogDistancePdfNM(
+										walkRay, walkT, true, maxDist, lambda );
+									if( RISE::IsFiniteDouble( logPdfDt ) ) {
+										const Scalar logTr = logPdfDt - std::log( coeff.sigma_t );
+										const Scalar diff = std::clamp(
+											logTr - walkMso.logCombinedPdf, Scalar(-700.0), Scalar(700.0) );
+										medWeight = std::exp( diff ) * coeff.sigma_s;
+									}
+								}
 							}
-							else if( coeff.sigma_t > 0 && Tr > 0 )
+							else if( coeff.sigma_t > 0 )
 							{
-								medWeight = Tr * coeff.sigma_s / (coeff.sigma_t * Tr);
+								medWeight = coeff.sigma_s / coeff.sigma_t;
 							}
 
 							if( medWeight <= 0 ) break;
@@ -8221,7 +8388,11 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 									Scalar directContrib = throughput * Ld;
 									directContrib = ClampContribution( directContrib,
 										stabilityConfig.directClamp );
-									hwssResult[w] += directContrib;
+									if( bIndirectOnlyWalk && walkDepth == 0 && walkVolumeBounces == 0 ) {
+										if( pDirectResult ) pDirectResult[w] += directContrib;
+									} else {
+										hwssResult[w] += directContrib;
+									}
 								}
 							}
 
@@ -8256,11 +8427,6 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							walkRay = Ray( scatterPt, wi );
 							walkPdf = phasePdf;
 							walkVolumeBounces++;
-							walkDepth++;
-
-							// Path-depth cap: the enclosing loop would have
-							// exited here, dropping the remainder.  Match it.
-							if( walkDepth >= maxDepth ) break;
 
 							//
 							// --- follow the continuation ---------------
@@ -8270,36 +8436,10 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							ri2.geometric.pCamera = scene.GetCamera();
 							scene.GetObjects()->IntersectRaySampled( ri2, sampler );
 
-							//
-							// --- sample this wavelength's medium along it
-							//
-							// DL-247: the IntegrateRayHWSS walk's defect,
-							// on the surface-bounce -> medium path; read
-							// that site's comment.  The segment to the next
-							// surface is IN the medium, so it is sampled
-							// (scatter -> continue the walk; no-scatter ->
-							// survival weight Tr / pSurvival) whether or not
-							// it ends on geometry, at this lane's OWN
-							// `lambda`.  At the bounce cap it carries its
-							// deterministic Beer-Lambert transmittance.
-							// Handing it straight to IntegrateFromHitNM let
-							// it cross as if through vacuum: +6 % inside vs
-							// outside the absorbing box of
-							// tests/MediumInsideOutsideInvariantTest.cpp
-							// once the camera-side walk was fixed (a camera
-							// inside the box reaches this walk through the
-							// floor bounce; one outside never does, because
-							// the dielectric shell has no BSDF and HWSS
-							// falls back to per-wavelength NM there).
-							//
 							const Scalar segDist = ri2.geometric.bHit
 								? ( IsExactNullBoundaryMaterial( ri2.pMaterial )
 									? ri2.geometric.surfaceRange : ri2.geometric.range )
 								: RISE_INFINITY;
-							// Fire branch: this lane's additive medium source
-							// along the continuation segment (full-segment
-							// estimator; independent of the collision sampling
-							// below and of the bounce cap).
 							hwssResult[w] += throughput * PTFullSegmentAdditiveEmissionNM(
 								*pCurrentMedium, walkRay, segDist, lambda, rc.random );
 							Scalar segWeight;
@@ -8317,12 +8457,8 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 									continue;			// next scatter event
 								}
 
-								const Scalar TrSeg = pCurrentMedium->EvalTransmittanceNM(
-									walkRay, segDist, lambda );
-								const Scalar pSurvival = mso2.noScatterPdfScale *
-									pCurrentMedium->EvalDistancePdfNM(
-										walkRay, segDist, /*scattered=*/false, segDist, lambda );
-								segWeight = ( pSurvival > 0.0 ) ? ( TrSeg / pSurvival ) : TrSeg;
+								segWeight = PathTransportUtilities::NMNoEventSurvivalWeight(
+									mso2.noScatterPdfScale );
 							}
 							else
 							{
@@ -8332,6 +8468,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 
 							if( ri2.geometric.bHit )
 							{
+								Scalar laneDirect = 0;
 								hwssResult[w] += throughput * segWeight * IntegrateFromHitNM(
 									rc, rast, ri2, lambda, scene, caster,
 									sampler, pRadianceMap, walkDepth, laneStack,
@@ -8339,36 +8476,19 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 									diffuseBounces, glossyBounces, transmissionBounces,
 									translucentBounces, walkVolumeBounces, glossyFilterWidth,
 									false, false,
-									// HWSS geometry is hero-driven.  Let only the hero
-									// continuation populate the shared, wavelength-independent
-									// Accurate guide so companion paths cannot race to define it.
 									w == 0 ? pAOV : 0 , -1, 1, false, nullptr, smsLegacyHandOff,
-									// DL-633: this ray leaves a VOLUME scatter, whose NEE
-									// excluded no object (the Pel/NM loop resets its own
-									// `pNEESelfObject` to 0 at a volume vertex likewise).
-									nullptr);
+									nullptr, pDirectResult ? &laneDirect : nullptr,
+									false, ( walkDepth == 0 && walkVolumeBounces == 1 ) );
+								if( pDirectResult ) {
+									pDirectResult[w] += throughput * segWeight * laneDirect;
+								}
 								break;
 							}
 
 							// --- the continuation escaped the scene -----
 							const Scalar escapeWeight = segWeight;
+							const bool bDirectVolEnv = ( walkDepth == 0 && walkVolumeBounces == 1 );
 
-							// MIS PARTNER RULE -- see the RGB/NM camera walk's
-							// escape site for the full derivation (phase-sampled
-							// env hit is env-NEE's MIS partner;
-							// MediumScatterMaterial::Pdf is the density the NEE
-							// side weighs against; the phase pdf is symmetric in
-							// its two arguments; no delta phase function exists;
-							// optimal-MIS training deliberately not accumulated).
-							// envPdf/walkPdf MUST be recomputed per-wavelength:
-							// pPhase->Sample above runs inside the per-wavelength
-							// loop, so each wavelength holds its OWN sampled
-							// direction, and EnvironmentSampler::Pdf of that
-							// direction generically differs across the bundle.
-							// They coincide only in the isotropic-phase /
-							// uniform-env special case -- do NOT hoist.
-							// `walkPdf` is the pdf of the LAST phase sample, i.e.
-							// of the very vertex whose NEE this partners.
 							if( !bSoloSuppressEnv )
 							{
 								if( scene.GetGlobalRadianceMap() )
@@ -8400,17 +8520,22 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 										}
 									}
 
-									hwssResult[w] += throughput * escapeWeight * envRadiance;
+									const Scalar envContrib = throughput * escapeWeight * envRadiance;
+									if( bIndirectOnlyWalk && bDirectVolEnv ) {
+										if( pDirectResult ) pDirectResult[w] += envContrib;
+									} else {
+										hwssResult[w] += envContrib;
+									}
 								}
 								else if( pRadianceMap )
 								{
-									// Local (shader-op) radiance map: no
-									// EnvironmentSampler exists for it, so there
-									// is no env-NEE strategy to partner and the
-									// hit carries full weight -- exactly what the
-									// enclosing loop's `!bHit` branch does.
-									hwssResult[w] += throughput * escapeWeight *
+									const Scalar envContrib = throughput * escapeWeight *
 										pRadianceMap->GetRadianceNM( walkRay, rast, lambda );
+									if( bIndirectOnlyWalk && bDirectVolEnv ) {
+										if( pDirectResult ) pDirectResult[w] += envContrib;
+									} else {
+										hwssResult[w] += envContrib;
+									}
 								}
 							}
 							break;
@@ -8480,7 +8605,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				// suppressed just above -- a double count in the opposite
 				// direction.
 				const bool suppressIndirectEnv = EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
-					depth == 1 && !bPassedThroughSpecular;
+					( lastScatterWasCameraDirect || ( depth == 1 && volumeBounces == 0 && !bPassedThroughSpecular ) );
 				// review-p2d P1-1: light solo switches env-NEE off; the
 				// BSDF-side partner must go with it (see
 				// PTSoloSuppressEnvironment for why fractional leakage
@@ -8527,10 +8652,13 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							}
 						}
 
-						// Continuation-ray env hit -- see suppressIndirectEnv's
-						// doc above for the exact depth==1 MIS-partner rule.
-						if( !suppressIndirectEnv && !soloSuppressEnv ) {
-							hwssResult[w] += throughputComp[w] * envRadiance;
+						if( !soloSuppressEnv ) {
+							const Scalar envContrib = throughputComp[w] * envRadiance;
+							if( !suppressIndirectEnv ) {
+								hwssResult[w] += envContrib;
+							} else if( pDirectResult ) {
+								pDirectResult[w] += envContrib;
+							}
 						}
 					}
 				}
@@ -8539,9 +8667,14 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					for( unsigned int w = 0; w < SampledWavelengths::N; w++ )
 					{
 						if( swl.terminated[w] ) continue;
-						if( !suppressIndirectEnv && !soloSuppressEnv ) {
-							hwssResult[w] += throughputComp[w] *
+						if( !soloSuppressEnv ) {
+							const Scalar envContrib = throughputComp[w] *
 								pRadianceMap->GetRadianceNM( currentRay, rast, swl.lambda[w] );
+							if( !suppressIndirectEnv ) {
+								hwssResult[w] += envContrib;
+							} else if( pDirectResult ) {
+								pDirectResult[w] += envContrib;
+							}
 						}
 					}
 				}
@@ -8667,6 +8800,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				// table, which SMS never supplies (DL-633): with no record the
 				// delegated body would otherwise never see that the guard closed it.
 				const bool laneAnchor = bSMSExtendedLoopHW ? smsLaneAnchor[w] : bSMSAnchor;
+				Scalar laneDirect = 0;
 				hwssResult[w] += throughputComp[w] * IntegrateFromHitNM(
 					rc, rast, ri, swl.lambda[w], scene, caster, sampler,
 					pRadianceMap, depth, laneStack, bsdfPdf, 0,
@@ -8675,19 +8809,14 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					importance, rayType,
 					diffuseBounces, glossyBounces, transmissionBounces,
 					translucentBounces, volumeBounces, glossyFilterWidth,
-					// DL-295: hand the delegated body this chain's SMS
-					// state -- whether an SMS anchor preceded it
-					// (`bSMSAnchor`, which used to be a constant `true` on
-					// the claim that a BSDF vertex always precedes this
-					// hand-off; a camera -> polished-coat -> glass chain has
-					// none) and whether it already crossed a delta vertex SMS
-					// cannot represent (`bSMSChainUncovered`, forwarded as its
-					// own parameter so the delegated body's PART 1 latch AND
-					// PART 3 both see it through the next SMS caster).
 					( bSMSExtendedLoopHW || smsChainHWSS ) && bPassedThroughSpecular, laneAnchor, pAOV, misBsdfPdfComp[w],
 					1, bSMSChainUncovered,
 					( smsChainHWSS && ( !bSMSExtendedLoopHW || laneAnchor ) ) ? &*smsChainHWSS : nullptr,
-					smsLegacyHandOff, pNEESelfObject);
+					smsLegacyHandOff, pNEESelfObject,
+					pDirectResult ? &laneDirect : nullptr, false, lastScatterWasCameraDirect );
+				if( pDirectResult ) {
+					pDirectResult[w] += throughputComp[w] * laneDirect;
+				}
 			}
 			break;
 		}
@@ -8730,6 +8859,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
                     // Phase 4: lane w's own anchor bit, record and emission
                     // gate, exactly as the no-BSDF delegation above.
                     const bool laneAnchor = bSMSExtendedLoopHW ? smsLaneAnchor[w] : bSMSAnchor;
+                    Scalar laneDirect = 0;
                     hwssResult[w] += throughputComp[w] * IntegrateFromHitNM(
 						rc, rast, ri, swl.lambda[w], scene, caster, sampler,
 						pRadianceMap, depth, laneStack, bsdfPdf, 0,
@@ -8738,31 +8868,14 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						importance, rayType,
 						diffuseBounces, glossyBounces, transmissionBounces,
 						translucentBounces, volumeBounces, glossyFilterWidth,
-						// (The gate argument reopens for an emitter outside the light
-						// table as at the no-BSDF hand-off above: DL-633.)
-						// SMS double-count guard — identical reasoning to the no-BSDF
-						// (glass) delegation above: forward whether an SMS anchor
-						// preceded this chain, so the delegated body suppresses the
-						// BSDF-sampled emission the HWSS-side SMS pass already counted.
-						// Previously dropped (defaulted false/false), double-counting HWSS
-						// SMS+SSS+glass+emitter paths — the HWSS sibling of Codex Finding 2.
-						// DL-295 review P1-1/P2-2: it used to pass a constant `true`
-						// ("reached only after >=1 non-specular SMS anchor", false for
-						// camera -> weave gap -> SSS) and no uncovered-chain state, so a
-						// gap followed by a smooth-SSS reflection read 0 under HWSS.
-						//
-						// DL-74 P2-1 (round-4 review): forward the incoming
-						// MIS PARTNER too.  Its three siblings -- the two
-						// HWSS-entry NM fallbacks and the no-BSDF (glass)
-						// mid-path delegation above -- all pass a partner;
-						// this one defaulted to -1 ("same as `bsdfPdf`").
-						// DL-170: what they forward is now THIS LANE's own
-						// `misBsdfPdfComp[w]`, not the hero's -- see the
-						// no-BSDF delegation above.
 						( bSMSExtendedLoopHW || smsChainHWSS ) && bPassedThroughSpecular, laneAnchor, pAOV, misBsdfPdfComp[w],
 						1, bSMSChainUncovered,
 						( smsChainHWSS && ( !bSMSExtendedLoopHW || laneAnchor ) ) ? &*smsChainHWSS : nullptr,
-						smsLegacyHandOff, pNEESelfObject);
+						smsLegacyHandOff, pNEESelfObject,
+						pDirectResult ? &laneDirect : nullptr, false, lastScatterWasCameraDirect );
+                    if( pDirectResult ) {
+                        pDirectResult[w] += throughputComp[w] * laneDirect;
+                    }
 				}
 				break;
 			}
@@ -8940,22 +9053,18 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						}
 					}
 
-					if( depth > 0 ) {
+					if( depth > 0 || volumeBounces > 0 ) {
 						emission = ClampContribution( emission, stabilityConfig.directClamp );
 					}
-					// GUI render modes P2b `indirect` (HWSS twin, review-p2c
-					// P2-b fix): gate on MIS-partner existence, not depth
-					// alone -- see the RGB/NM twin's fuller comment above.
-					// depth==0 always suppressed; depth==1 suppressed only
-					// when depth==0's scatter was non-delta (bPassedThrough-
-					// Specular false), i.e. only when NEE actually ran (and
-					// was suppressed) at depth==0.  A delta depth==0 scatter
-					// (mirror/glass) has no suppressed NEE partner, so this
-					// emission is the sole estimator and must survive.
 					const bool suppressIndirectEmissionHW = EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
-						( depth == 0 || ( depth == 1 && !bPassedThroughSpecular ) );
+						( ( depth == 0 && volumeBounces == 0 ) ||
+						  lastScatterWasCameraDirect ||
+						  ( depth == 1 && volumeBounces == 0 && !bPassedThroughSpecular ) );
+					const Scalar emitContrib = throughputComp[w] * emission;
 					if( !suppressIndirectEmissionHW ) {
-						hwssResult[w] += throughputComp[w] * emission;
+						hwssResult[w] += emitContrib;
+					} else if( pDirectResult ) {
+						pDirectResult[w] += emitContrib;
 					}
 				}
 			}
@@ -9028,8 +9137,10 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				// NEE's direct-lighting contribution at the camera-visible
 				// vertex only -- see SetIndirectOnly's doc.  Still
 				// EVALUATED so the sampler stream stays in lockstep.
-				if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 ) ) {
+				if( !( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) && depth == 0 && volumeBounces == 0 ) ) {
 					hwssResult[w] += throughputComp[w] * directNM;
+				} else if( pDirectResult ) {
+					pDirectResult[w] += throughputComp[w] * directNM;
 				}
 			}
 		}
@@ -9483,6 +9594,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 		// (see that site) -- records whether THIS depth's scatter was delta,
 		// read at the top of the NEXT iteration's emission/env-miss gate.
 		bPassedThroughSpecular = pS->isDelta;
+		lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 && !pS->isDelta );
 		bSMSChainUncovered = nextSMSChainUncovered;
 		// Phase 4: PART 3's SMS guard is the only rule that turns
 		// `considerEmission` off here (the Pel/NM `smsGuardedEmission`).
@@ -9560,6 +9672,47 @@ Scalar PathTracingIntegrator::IntegrateRayNM(
 		sampler, pRadianceMap, pAOV, nullptr, NMTag( nm ), pPrimaryHit );
 }
 
+Scalar PathTracingIntegrator::IntegrateRayDirectIndirectNM(
+	const RuntimeContext& rc,
+	const RasterizerState& rast,
+	const Ray& cameraRay,
+	const Scalar nm,
+	const IScene& scene,
+	const IRayCaster& caster,
+	ISampler& sampler,
+	const IRadianceMap* pRadianceMap,
+	Scalar& direct,
+	PixelAOV* pAOV,
+	bool* pPrimaryHit
+	) const
+{
+	direct = 0;
+	return IntegrateRayTemplated<NMTag>( rc, rast, cameraRay, scene, caster,
+		sampler, pRadianceMap, pAOV, &direct, NMTag( nm ), pPrimaryHit );
+}
+
+void PathTracingIntegrator::IntegrateRayDirectIndirectHWSS(
+	const RuntimeContext& rc,
+	const RasterizerState& rast,
+	const Ray& cameraRay,
+	SampledWavelengths& swl,
+	const IScene& scene,
+	const IRayCaster& caster,
+	ISampler& sampler,
+	const IRadianceMap* pRadianceMap,
+	Scalar result[SampledWavelengths::N],
+	Scalar direct[SampledWavelengths::N],
+	PixelAOV* pAOV,
+	bool* pPrimaryHit
+	) const
+{
+	for( unsigned int i = 0; i < SampledWavelengths::N; ++i ) {
+		direct[i] = 0;
+	}
+	IntegrateRayHWSS( rc, rast, cameraRay, swl, scene, caster, sampler,
+		pRadianceMap, result, pAOV, pPrimaryHit, direct );
+}
+
 
 //////////////////////////////////////////////////////////////////////
 // IntegrateRayHWSS — Hero wavelength spectral sampling variant
@@ -9579,7 +9732,8 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 	const IRadianceMap* pRadianceMap,
 	Scalar result[SampledWavelengths::N],
 	PixelAOV* pAOV,
-	bool* pPrimaryHit
+	bool* pPrimaryHit,
+	Scalar* pDirectResult
 	) const
 {
     // Phase 4: HWSS evaluates extended SMS per lane (see
@@ -9640,9 +9794,17 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 			for( unsigned int w = 0; w < SampledWavelengths::N; ++w ) {
 				if( !swl.terminated[w] ) {
 					bool laneHit = false;
-					result[w] = IntegrateRayNM( rc, rast, cameraRay,
-						swl.lambda[w], scene, caster, sampler, pRadianceMap, pAOV,
-						pPrimaryHit ? &laneHit : nullptr );
+					if( pDirectResult ) {
+						Scalar laneDirect = 0;
+						result[w] = IntegrateRayDirectIndirectNM( rc, rast, cameraRay,
+							swl.lambda[w], scene, caster, sampler, pRadianceMap, laneDirect, pAOV,
+							pPrimaryHit ? &laneHit : nullptr );
+						pDirectResult[w] += laneDirect;
+					} else {
+						result[w] = IntegrateRayNM( rc, rast, cameraRay,
+							swl.lambda[w], scene, caster, sampler, pRadianceMap, pAOV,
+							pPrimaryHit ? &laneHit : nullptr );
+					}
 					if( laneHit ) anyHit = true;
 				}
 			}
@@ -9734,8 +9896,15 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 				laneRng.Reseed( laneSeed );
 				ScopedMediumTileSeed laneMediumSeed( laneSeed );
 				laneRc.smsReferenceRadiance = false;
-				result[w] = IntegrateRayNM( laneRc, rast, cameraRay, swl.lambda[w],
-					scene, caster, sampler, pRadianceMap, w == 0 ? pAOV : 0 );
+				if( pDirectResult ) {
+					Scalar laneDirect = 0;
+					result[w] = IntegrateRayDirectIndirectNM( laneRc, rast, cameraRay, swl.lambda[w],
+						scene, caster, sampler, pRadianceMap, laneDirect, w == 0 ? pAOV : 0 );
+					pDirectResult[w] += laneDirect;
+				} else {
+					result[w] = IntegrateRayNM( laneRc, rast, cameraRay, swl.lambda[w],
+						scene, caster, sampler, pRadianceMap, w == 0 ? pAOV : 0 );
+				}
 				if( laneRc.smsReferenceRadiance ) {
 					rc.smsReferenceRadiance = true;
 				}
@@ -9762,24 +9931,31 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 		const LightSampler* pLS = caster.GetLightSampler();
 		Scalar additiveStart = 0.0;
 		Scalar additiveEnd = 0.0;
+		const bool bIndirectOnlyCamHW = EffectivePathTracingIndirectOnly( rc, mIndirectOnly );
 		if( PTMediumSegmentInterval(
 			*pCurrentMedium, cameraRay, maxDist, additiveStart, additiveEnd ) ) {
 			const Scalar additiveXi = pCurrentMedium->IsHomogeneous()
 				? 0.0 : rc.random.CanonicalRandom();
 			for( unsigned int w = 0; w < SampledWavelengths::N; ++w ) {
 				if( !swl.terminated[w] ) {
-					additiveSource[w] = PTFullSegmentAdditiveEmissionNM(
+					const Scalar addVal = PTFullSegmentAdditiveEmissionNM(
 						*pCurrentMedium, cameraRay, additiveStart, additiveEnd,
 						swl.lambda[w], additiveXi );
-					result[w] += additiveSource[w];
+					if( bIndirectOnlyCamHW ) {
+						if( pDirectResult ) pDirectResult[w] += addVal;
+					} else {
+						additiveSource[w] = addVal;
+						result[w] += additiveSource[w];
+					}
 				}
 			}
 		}
 		IndependentSampler mediumSampler( rc.random );
 		// DL-247 ruling: at `max_volume_bounce 0` the camera segment is
-		// not sampled and each lane carries its deterministic Tr (see the
-		// RGB/NM twin).
-		const bool bScatterAllowed = stabilityConfig.maxVolumeBounce > 0;
+		// not sampled and each lane carries its deterministic Tr unless
+		// active volume emission is present.
+		const bool bScatterAllowed = stabilityConfig.maxVolumeBounce > 0 ||
+			pCurrentMedium->HasActiveVolumeEmission( true );
 		// Hero wavelength drives free-flight sampling; MIS combinedPdf
 		// in distance measure (hero-driven delta tracking + wavelength-
 		// independent equiangular).
@@ -9864,18 +10040,27 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 					const Vector3 wo = walkRay.Dir();
 
 					const MediumCoefficientsNM coeff = pCurrentMedium->GetCoefficientsNM( scatterPt, lambda );
-					const Scalar Tr = pCurrentMedium->EvalTransmittanceNM( walkRay, walkT, lambda );
 
 					Scalar medWeight = 0;
-					if( walkMso.useExplicitThroughput && walkMso.combinedPdf > 0 )
+					if( walkMso.useExplicitThroughput )
 					{
-						// MIS throughput in hero-driven HWSS: per-wavelength
-						// Tr_w * sigma_s_w divided by the combined hero-driven PDF.
-						medWeight = Tr * coeff.sigma_s / walkMso.combinedPdf;
+						if( walkMso.combinedPdf > 0 ) {
+							const Scalar Tr = pCurrentMedium->EvalTransmittanceNM( walkRay, walkT, lambda );
+							medWeight = Tr * coeff.sigma_s / walkMso.combinedPdf;
+						} else if( RISE::IsFiniteDouble( walkMso.logCombinedPdf ) && coeff.sigma_t > 0 ) {
+							const Scalar logPdfDt = pCurrentMedium->EvalLogDistancePdfNM(
+								walkRay, walkT, true, maxDist, lambda );
+							if( RISE::IsFiniteDouble( logPdfDt ) ) {
+								const Scalar logTr = logPdfDt - std::log( coeff.sigma_t );
+								const Scalar diff = std::clamp(
+									logTr - walkMso.logCombinedPdf, Scalar(-700.0), Scalar(700.0) );
+								medWeight = std::exp( diff ) * coeff.sigma_s;
+							}
+						}
 					}
-					else if( coeff.sigma_t > 0 && Tr > 0 )
+					else if( coeff.sigma_t > 0 )
 					{
-						medWeight = Tr * coeff.sigma_s / (coeff.sigma_t * Tr);
+						medWeight = coeff.sigma_s / coeff.sigma_t;
 					}
 
 					if( medWeight <= 0 ) break;
@@ -9912,6 +10097,8 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 								stabilityConfig.directClamp );
 							if( !bIndirectOnly || volumeBounces > 0 ) {
 								result[w] += directContrib;
+							} else if( pDirectResult ) {
+								pDirectResult[w] += directContrib;
 							}
 						}
 					}
@@ -10005,12 +10192,8 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 							continue;			// next scatter event
 						}
 
-						const Scalar TrSeg = pCurrentMedium->EvalTransmittanceNM(
-							walkRay, segDist, lambda );
-						const Scalar pSurvival = mso2.noScatterPdfScale *
-							pCurrentMedium->EvalDistancePdfNM(
-								walkRay, segDist, /*scattered=*/false, segDist, lambda );
-						segWeight = ( pSurvival > 0.0 ) ? ( TrSeg / pSurvival ) : TrSeg;
+						segWeight = PathTransportUtilities::NMNoEventSurvivalWeight(
+							mso2.noScatterPdfScale );
 					}
 					else
 					{
@@ -10020,43 +10203,26 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 
 					if( ri2.geometric.bHit )
 					{
+						Scalar laneDirect = 0;
 						result[w] += throughput * segWeight * IntegrateFromHitNM(
 							rc, rast, ri2, lambda, scene, caster,
-							sampler, pRadianceMap, 1, laneStacks[w], walkPdf, 0,
+							sampler, pRadianceMap, 0, laneStacks[w], walkPdf, 0,
 							true, 1.0, IRayCaster::RAY_STATE::eRayDiffuse,
 							0, 0, 0, 0, volumeBounces, 0, false, false,
-							// HWSS geometry is hero-driven. Let only the hero
-							// continuation populate the shared, wavelength-independent
-							// Accurate guide so companion paths cannot race to define it.
-							// Phase 4: a medium hand-off is no SMS anchor (DL-340);
-							// it is extended exactly when this bundle is.
-							w == 0 ? pAOV : 0 , -1, 1, false, nullptr, !smsExtendedHWSS);
+							w == 0 ? pAOV : 0 , -1, 1, false, nullptr, !smsExtendedHWSS,
+							nullptr, pDirectResult ? &laneDirect : nullptr,
+							false, ( volumeBounces == 1 ) );
+						if( pDirectResult ) {
+							pDirectResult[w] += throughput * segWeight * laneDirect;
+						}
 						break;
 					}
 
 					// --- the continuation escaped the scene -------------
 					const Scalar escapeWeight = segWeight;
 
-					// MIS PARTNER RULE -- HWSS twin of the RGB/NM
-					// IntegrateRayTemplated volume escape; see that site's
-					// doc for the full derivation (phase-sampled env hit is
-					// env-NEE's MIS partner; MediumScatterMaterial::Pdf is
-					// the pdf the NEE side weighs against; the phase pdf is
-					// symmetric in its two arguments; no delta phase
-					// function exists; optimal-MIS training deliberately not
-					// accumulated).  envPdf/walkPdf MUST be recomputed
-					// per-wavelength: pPhase->Sample above runs inside the
-					// per-wavelength loop, so each wavelength holds its OWN
-					// sampled direction, and EnvironmentSampler::Pdf of that
-					// direction generically differs across the bundle (any
-					// HG medium or non-uniform env map).  They coincide only
-					// in the isotropic-phase / uniform-env special case the
-					// VolumeEnvFurnaceTest scene exercises -- do NOT hoist
-					// this out of the loop as a "redundant" recomputation.
-					// `walkPdf` is the pdf of the LAST phase sample, i.e. of
-					// the very vertex whose NEE this partners.
 					const bool bDirectPartner = ( volumeBounces == 1 );
-					if( ( !bIndirectOnly || !bDirectPartner ) &&
+					if( ( !bIndirectOnly || !bDirectPartner || pDirectResult ) &&
 						!bSoloSuppressEnv && scene.GetGlobalRadianceMap() )
 					{
 						Scalar envRadiance =
@@ -10086,7 +10252,12 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 							}
 						}
 
-						result[w] += throughput * escapeWeight * envRadiance;
+						const Scalar envContrib = throughput * escapeWeight * envRadiance;
+						if( bIndirectOnly && bDirectPartner ) {
+							if( pDirectResult ) pDirectResult[w] += envContrib;
+						} else {
+							result[w] += envContrib;
+						}
 					}
 					break;
 				}
@@ -10112,16 +10283,23 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 						cameraRay, maxDist, swl.lambda[w] );
 			}
 
+			Scalar directAtHit[SampledWavelengths::N] = { 0 };
 			IntegrateFromHitHWSS( rc, rast, ri, swl, scene, caster,
 				sampler, pRadianceMap, 0, iorStack,
 				0, true, 1.0, IRayCaster::RAY_STATE::eRayView,
-				0, 0, 0, 0, 0, 0, result, pAOV, -1, 1, preseededOriginLanes );
+				0, 0, 0, 0, 0, 0, result, pAOV, -1, 1, preseededOriginLanes,
+				nullptr, pDirectResult ? directAtHit : nullptr );
 
 			for( unsigned int w = 0; w < SampledWavelengths::N; w++ ) {
-				// IntegrateFromHitHWSS zeroes result[] on entry, so the camera
-				// segment's additive medium source is re-added here.
-				result[w] = additiveSource[w] + result[w] *
-					( ( bScatterAllowed && pSurvivalHero > 0.0 ) ? ( Tr[w] / pSurvivalHero ) : Tr[w] );
+				const Scalar weightW = bScatterAllowed
+					? ( ( w == 0 )
+						? PathTransportUtilities::NMNoEventSurvivalWeight( mso.noScatterPdfScale )
+						: ( ( pSurvivalHero > 0.0 ) ? ( Tr[w] / pSurvivalHero ) : Tr[w] ) )
+					: Tr[w];
+				result[w] = additiveSource[w] + result[w] * weightW;
+				if( pDirectResult ) {
+					pDirectResult[w] += directAtHit[w] * weightW;
+				}
 			}
 			return;
 		}
@@ -10139,7 +10317,11 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 				const Scalar Tr = swl.terminated[w] ? Scalar(0) :
 					pCurrentMedium->EvalTransmittanceNM(
 						cameraRay, maxDist, swl.lambda[w] );
-				escapeTr[w] = ( bScatterAllowed && pSurvivalHero > 0.0 ) ? ( Tr / pSurvivalHero ) : Tr;
+				escapeTr[w] = bScatterAllowed
+					? ( ( w == 0 )
+						? PathTransportUtilities::NMNoEventSurvivalWeight( mso.noScatterPdfScale )
+						: ( ( pSurvivalHero > 0.0 ) ? ( Tr / pSurvivalHero ) : Tr ) )
+					: Tr;
 			}
 		}
 	}
@@ -10147,23 +10329,13 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 	// No medium, or medium with no scatter and no surface hit
 	if( !ri.geometric.bHit )
 	{
-		// GUI render modes P2b `indirect` (HWSS twin): directly-visible
-		// background is a direct contribution -- return black under
-		// indirect-only (see the RGB IntegrateRayTemplated twin).
-		if( EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) ) {
+		const bool bIndirectOnlyMiss = EffectivePathTracingIndirectOnly( rc, mIndirectOnly );
+		if( bIndirectOnlyMiss && !pDirectResult ) {
 			return;
 		}
-
-		// See RGB IntegrateRay above — when isBackground=false the
-		// camera-visible background stays black; indirect bounces
-		// still pull from the global radiance map elsewhere.
 		if( !caster.IsRadianceMapVisibleAsBackground() ) {
 			return;
 		}
-
-		// review-p2d P1-1 (HWSS twin of the Pel/NM camera-background gate).
-		// Returning early is safe here: IntegrateRayHWSS zeroes result[] on
-		// entry, so an unwritten result reads black rather than garbage.
 		if( PTSoloSuppressEnvironment( caster ) ) {
 			return;
 		}
@@ -10172,8 +10344,13 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 		{
 			for( unsigned int w = 0; w < SampledWavelengths::N; w++ ) {
 				if( !swl.terminated[w] ) {
-					result[w] += escapeTr[w] *
+					const Scalar envContrib = escapeTr[w] *
 						pRadianceMap->GetRadianceNM( cameraRay, rast, swl.lambda[w] );
+					if( bIndirectOnlyMiss ) {
+						if( pDirectResult ) pDirectResult[w] += envContrib;
+					} else {
+						result[w] += envContrib;
+					}
 				}
 			}
 		}
@@ -10181,9 +10358,14 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 		{
 			for( unsigned int w = 0; w < SampledWavelengths::N; w++ ) {
 				if( !swl.terminated[w] ) {
-					result[w] += escapeTr[w] *
+					const Scalar envContrib = escapeTr[w] *
 						scene.GetGlobalRadianceMap()->GetRadianceNM(
 							cameraRay, rast, swl.lambda[w] );
+					if( bIndirectOnlyMiss ) {
+						if( pDirectResult ) pDirectResult[w] += envContrib;
+					} else {
+						result[w] += envContrib;
+					}
 				}
 			}
 		}
@@ -10193,5 +10375,6 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 	IntegrateFromHitHWSS( rc, rast, ri, swl, scene, caster,
 		sampler, pRadianceMap, 0, iorStack,
 		0, true, 1.0, IRayCaster::RAY_STATE::eRayView,
-		0, 0, 0, 0, 0, 0, result, pAOV, -1, 1, preseededOriginLanes );
+		0, 0, 0, 0, 0, 0, result, pAOV, -1, 1, preseededOriginLanes,
+		nullptr, pDirectResult );
 }

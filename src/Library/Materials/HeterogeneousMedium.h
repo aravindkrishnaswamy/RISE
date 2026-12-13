@@ -221,6 +221,14 @@ namespace RISE
 		/// band bound for its projected coefficients.
 		virtual Scalar PelTrackingMajorant() const;
 
+		/// Scalar Pel distance-proposal extinction for tracking and distance PDFs.
+		/// Ordinary heterogeneous media use max(sigma_R, sigma_G, sigma_B); fire media
+		/// override with PelProposalExtinction(sigmaT) = max(0, (R+G+B)/3).
+		virtual Scalar PelProposalScalar( const RISEPel& sigmaT ) const
+		{
+			return ColorMath::MaxValue( sigmaT );
+		}
+
 		/// Construct the tracking substrate without an accessor.  Used by
 		/// derived baked media that must create their channel accessors after
 		/// base construction, then install a derived extinction accessor.
@@ -380,6 +388,13 @@ namespace RISE
 			const Scalar maxDist
 			) const override;
 
+		Scalar EvalLogDistancePdf(
+			const Ray& ray,
+			const Scalar t,
+			const bool scattered,
+			const Scalar maxDist
+			) const override;
+
 		Scalar EvalDistancePdfNM(
 			const Ray& ray,
 			const Scalar t,
@@ -429,8 +444,10 @@ namespace RISE
 	public:
 		struct SequenceSourceBinding {
 			std::string cacheRoot, simulation, output, cacheKey, cacheEpoch;
-			std::array<std::string,8> channels;
+			std::array<std::string,9> channels;
 			bool chemModelNone = false;
+			bool isV2 = false;
+			Scalar thermalCutoffKelvin = 0.0;
 		};
 	protected:
 		SequenceSourceBinding m_sequenceSource;
@@ -438,6 +455,7 @@ namespace RISE
 		IVolumeAccessor* m_pCarbonAccessor;
 		IVolumeAccessor* m_pTemperatureAccessor;
 		IVolumeAccessor* m_pCondensedAccessor;
+		IVolumeAccessor* m_pSteamAccessor;
 		IVolumeAccessor* m_pChemAccessor[3];
 		const IFunction1D* m_pChemSPD[3];
 		Scalar m_chemIntervalMin[3];
@@ -461,17 +479,26 @@ namespace RISE
 		Scalar m_smokeNCond;
 		Scalar m_smokeAlbedoCond;
 		Scalar m_smokeGCond;
+		Scalar m_steamKm;
+		Scalar m_steamN;
+		Scalar m_steamAlbedo;
+		Scalar m_steamG;
 		Scalar m_hotAbsorptionMass633;
 		Scalar m_hotExtinctionMass633;
 		Scalar m_coolExtinctionMass633;
 		Scalar m_condExtinctionMass633;
+		Scalar m_steamExtinctionMass633;
 		RISEPel m_pelResponseMass;
 		RISEPel m_pelHotMean;
 		RISEPel m_pelCoolMean;
 		RISEPel m_pelCondMean;
+		RISEPel m_pelSteamMean;
 		Scalar m_samplingHotMass;
 		Scalar m_samplingCoolMass;
 		Scalar m_samplingCondMass;
+		Scalar m_samplingSteamMass;
+		Scalar m_thermalCutoffKelvin;
+		bool m_useV2PelThermalEmission;
 		EffectiveAbsorptionAblation m_effectiveAbsorptionAblation;
 
 		struct EmissionCell
@@ -501,7 +528,7 @@ namespace RISE
 			Scalar carbon;
 			Scalar temperature;
 			Scalar condensed;
-			Scalar pad;
+			Scalar steam;
 		};
 		struct FlatChemVoxel
 		{
@@ -510,10 +537,11 @@ namespace RISE
 		};
 		std::vector<FlatVoxel> m_flat;
 		std::vector<FlatChemVoxel> m_flatChem;
-		std::vector<unsigned char> m_flatCellOccupied;	///< carbon/condensed nonzero at any of a cell's 8 corners
+		std::vector<unsigned char> m_flatCellOccupied;	///< carbon/condensed/steam nonzero at any of a cell's 8 corners
 		std::vector<unsigned char> m_flatCellChemOccupied;
 		bool m_flatCurrent;
-		bool m_hasAnyExtinction = true;	///< true iff any cell in m_flatCellOccupied is nonzero (carbon or condensed > 0)
+		bool m_hasAnyExtinction = true;	///< true iff any cell in m_flatCellOccupied is nonzero (carbon/condensed/steam > 0)
+		bool m_hasAnyChemEmission = false;	///< true iff any cell in m_flatCellChemOccupied is nonzero
 		/// Unique id naming the current optics/ablation state, used to key
 		/// the per-thread wavelength-constant cache.
 		unsigned long long m_opticsEpoch;
@@ -526,6 +554,8 @@ namespace RISE
 			Scalar coolAlbedo;
 			Scalar condExtinctionMass;
 			Scalar condAlbedo;
+			Scalar steamExtinctionMass;
+			Scalar steamAlbedo;
 			bool supported;
 		};
 		NMOptics OpticsAtNM( const Scalar nm ) const;
@@ -534,13 +564,15 @@ namespace RISE
 			const Point3& worldPt,
 			Scalar& carbon,
 			Scalar& temperature,
-			Scalar& condensed
+			Scalar& condensed,
+			Scalar& steam
 			) const;
-		void FetchCarbonTemperatureCondensed(
+		void FetchCarbonTemperatureCondensedSteam(
 			const Point3& worldPt,
 			Scalar& carbon,
 			Scalar& temperature,
-			Scalar& condensed
+			Scalar& condensed,
+			Scalar& steam
 			) const;
 		bool FetchFlatChem(
 			const Point3& worldPt,
@@ -550,6 +582,7 @@ namespace RISE
 			const Scalar carbon,
 			const Scalar temperature,
 			const Scalar condensed,
+			const Scalar steam,
 			const Scalar nm
 			) const;
 		bool m_fireDerivedStructuresCurrent;
@@ -557,7 +590,7 @@ namespace RISE
 		bool m_valid;
 		bool m_sequenceBacked;
 		bool m_dynamicScalarSources = false;
-		const IScalarPainter* m_scalarSources[6]{};
+		const IScalarPainter* m_scalarSources[7]{};
 		std::vector<std::pair<const IScalarPainter*,std::uint64_t>> m_gridSourceGenerations;
 		bool ScalarSourcesChanged() const;
 		/// Inputs of RecomputeFireFidelity besides the frame's condensed
@@ -574,6 +607,10 @@ namespace RISE
 		virtual ~MultichannelHeterogeneousMedium();
 		Scalar SpectralTrackingMajorant( const Scalar nm ) const override;
 		Scalar PelTrackingMajorant() const override;
+		Scalar PelProposalScalar( const RISEPel& sigmaT ) const override
+		{
+			return PelProposalExtinction( sigmaT );
+		}
 		Scalar InterpolationAccessorOffset(
 			const unsigned int dimension
 			) const override;
@@ -660,7 +697,7 @@ namespace RISE
 			const int cx,
 			const int cy,
 			const int cz,
-			Scalar (&integrals)[3]
+			Scalar (&integrals)[4]
 			) const;
 		bool EvalDeterministicOpticalDepthNMFast(
 			const Ray& ray,
@@ -668,6 +705,12 @@ namespace RISE
 			const Scalar nm,
 			Scalar& tau
 			) const override;
+		bool EvalDeterministicOpticalDepthPelFast(
+			const Ray& ray,
+			const Scalar targetDist,
+			RISEPel& tauPerChannel,
+			Scalar& tauProposal
+			) const;
 		friend class Job;
 
 	public:
@@ -702,7 +745,9 @@ namespace RISE
 			const Scalar sceneUnitMeters,
 			const FireOpticsPreset& optics,
 			const IPhaseFunction& phase,
-			const std::string& sourceQualification = std::string()
+			const std::string& sourceQualification = std::string(),
+			const Scalar thermalCutoffKelvin = 0.0,
+			const bool useV2PelThermalEmission = false
 			);
 
 		MultichannelHeterogeneousMedium(
@@ -728,7 +773,10 @@ namespace RISE
 			const Point3& bboxMax,
 			const Scalar sceneUnitMeters,
 			const FireOpticsPreset& optics,
-			const IPhaseFunction& phase
+			const IPhaseFunction& phase,
+			const IScalarPainter* steamPainter = nullptr,
+			const Scalar thermalCutoffKelvin = 0.0,
+			const bool useV2PelThermalEmission = false
 			);
 
 		MultichannelHeterogeneousMedium(
@@ -877,6 +925,23 @@ namespace RISE
 		Scalar LookupCarbon( const Point3& worldPt ) const;
 		Scalar LookupTemperature( const Point3& worldPt ) const;
 		Scalar LookupCondensed( const Point3& worldPt ) const;
+		Scalar LookupSteam( const Point3& worldPt ) const;
+		Scalar GetThermalCutoffKelvin() const { return m_thermalCutoffKelvin; }
+		bool UsesV2PelThermalEmission() const { return m_useV2PelThermalEmission; }
+		bool HasNonZeroChemEmission() const { return m_hasAnyChemEmission; }
+		bool HasActiveVolumeEmission( const bool spectralDomain ) const override
+		{
+			return m_bound && (m_thermalEmissionImportance > 0.0 ||
+				(spectralDomain && m_hasAnyChemEmission));
+		}
+		/// Deterministic Pel per-channel optical depth tau_c and proposal optical
+		/// depth tau_prop along [0, dist] for log-domain <PelTag> weights.
+		bool EvalDeterministicOpticalDepthPel(
+			const Ray& ray,
+			const Scalar dist,
+			RISEPel& tauPerChannel,
+			Scalar& tauProposal
+			) const;
 		Scalar HotOpticsFraction( const Point3& worldPt ) const;
 		Scalar HotSootVolumeFraction( const Point3& worldPt ) const;
 		Scalar TrackingMajorantAt( const Point3& worldPt ) const;

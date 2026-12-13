@@ -66,6 +66,20 @@ namespace
 		PreparedInvocationScope() { ++gPreparedRenderDepth; }
 		~PreparedInvocationScope() { --gPreparedRenderDepth; }
 	};
+}
+
+PixelBasedRasterizerHelper::PreparedProbeScope::PreparedProbeScope()
+{
+	++gPreparedRenderDepth;
+}
+
+PixelBasedRasterizerHelper::PreparedProbeScope::~PreparedProbeScope()
+{
+	--gPreparedRenderDepth;
+}
+
+namespace
+{
 
 	class PreparedInternalTransformScope
 	{

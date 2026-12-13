@@ -220,7 +220,9 @@ namespace RISE
 		{
 		protected:
 			mutable std::atomic<bool> m_lastRenderCompleted{false};
+			virtual bool IsSpectralDomain() const { return false; }
 			virtual bool SupportsFireMediaTransport() const { return false; }
+			virtual bool SupportsFireMediaTransport( const IScene& scene ) const { return !SceneHasEmissiveFireMedium( scene, IsSpectralDomain() ); }
 
 			IRayCaster*				pCaster;
 			BDPTIntegrator*			pIntegrator;
