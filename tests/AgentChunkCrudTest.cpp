@@ -2471,6 +2471,39 @@ static void TestRejectedInsertDiagnostics()
 		std::remove( tmp.c_str() );
 	}
 
+	// (b2) a literal in a Reference slot that ACCEPTS one must not be blamed:
+	// pbr_metallic_roughness_material's metallic/roughness take a number (the
+	// builder synthesises a uniform painter).  When the insert fails because
+	// ANOTHER slot (`emissive`) names a painter that does not exist yet, the
+	// only issue is that slot -- an external agent was told metallic 0.15 /
+	// 0.35 "needs the NAME of a painter chunk" although they were valid.
+	{
+		const std::string tmp = TempPath( "agentcrud_r1b2.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "R1(b2) fixture loads" );
+		if( !pJob ) return;
+		std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pJob );
+
+		Agent::AgentChunkResult rPbr = sess->InsertChunk(
+			"pbr_metallic_roughness_material\n{\n\tname neon_mat\n\tbase_color pnt_albedo\n"
+			"\tmetallic 0.15\n\troughness 0.35\n\temissive pnt_not_defined_yet\n}" );
+		Check( !rPbr.applied && rPbr.status == "rejected", "R1(b2) the pbr insert is REJECTED (emissive names a missing painter)" );
+		bool blamesLiteral = false, blamesEmissive = false;
+		for( const Agent::AgentChunkIssue& u : rPbr.issues ) {
+			if( u.reason == "numeric_in_reference_slot" ) blamesLiteral = true;
+			if( u.reason == "unresolved_reference" && u.param == "emissive" ) blamesEmissive = true;
+		}
+		Check( !blamesLiteral, "R1(b2) MONEY: metallic 0.15 / roughness 0.35 (valid literals) are NOT reported as numeric_in_reference_slot" );
+		Check( blamesEmissive, "R1(b2) the real cause (unresolved emissive) is reported" );
+		Check( rPbr.message.find( "needs the NAME" ) == std::string::npos,
+		       "R1(b2) the message does not tell the agent to replace a valid literal" );
+		std::printf( "  R1(b2) message: %s\n", rPbr.message.c_str() );
+
+		sess.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
 	// (c) unknown_param: `constant` typed for the real param `value`.
 	{
 		const std::string tmp = TempPath( "agentcrud_r1c.RISEscene" );
