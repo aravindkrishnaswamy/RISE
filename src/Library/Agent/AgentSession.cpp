@@ -8987,6 +8987,10 @@ namespace RISE
 						const std::map<std::string, std::vector<std::string> >::const_iterator slotsIt =
 							ColorMaterialSlotsByKind_().find( pm.kind );
 						if( slotsIt == ColorMaterialSlotsByKind_().end() ) continue;   // no colour opinion: not this note's business
+						// A pure emitter (lambertian/phong luminaire: carries `exitance`) is
+						// a light source, not a surface to weather -- wear on its glow is
+						// meaningless, so it is neither a candidate nor a decline reason.
+						if( DescriptorIsEmissiveMaterial_( DescriptorForKeyword( String( pm.kind.c_str() ) ) ) ) continue;
 
 						// -- clause (a): spelled out, and every spelled-out colour
 						// slot classifies Constant.
@@ -16919,9 +16923,10 @@ namespace RISE
 			}
 
 			//! volume_bank: an elongated atmospheric volume, ready-wired --
-			//! ellipsoid_geometry container + a near-invisible dielectric
-			//! boundary material + a painter_heterogeneous_medium whose
-			//! density comes from a domain-warped 3D noise painter (so the
+			//! ellipsoid_geometry container + a null_boundary_material
+			//! (invisible boundary) + a painter_heterogeneous_medium whose
+			//! density comes from a domain-warped fbm expression_painter
+			//! with a radial falloff to zero at the container edge (so the
 			//! volume genuinely SWIRLS, unlike a uniform-density sphere --
 			//! see the media-surface finding in
 			//! docs/agentic-redesign/50-agentic-surface.md slice E3:
@@ -16974,8 +16979,6 @@ namespace RISE
 			{
 				GeoScaffoldGraph out;
 				const std::string nContainer = "tmpl_" + name + "_container";
-				const std::string nDenseLo   = "tmpl_" + name + "_denselo";
-				const std::string nDenseHi   = "tmpl_" + name + "_densehi";
 				const std::string nDensity   = "tmpl_" + name + "_density";
 				const std::string nShell     = "tmpl_" + name + "_shell";
 				const std::string nMedium    = "tmpl_" + name + "_medium";
@@ -16987,31 +16990,35 @@ namespace RISE
 				out.chunks.push_back( { "ellipsoid_geometry", nContainer, ScaffoldChunkText( "ellipsoid_geometry", {
 					{ "name", nContainer }, { "radii", ScaffoldVec3( rx, ry, rz ) } } ) } );
 
-				const double loV = ScaffoldJitterRange( name, "bank_lo", 0.01, 0.05 );
-				const double hiV = ScaffoldJitterRange( name, "bank_hi", 0.85, 1.0 );
-				out.chunks.push_back( { "uniformcolor_painter", nDenseLo, ScaffoldUniformColorText( nDenseLo, loV, loV, loV ) } );
-				out.chunks.push_back( { "uniformcolor_painter", nDenseHi, ScaffoldUniformColorText( nDenseHi, hiV, hiV, hiV ) } );
-
+				// Density: ONE expression_painter = domain-warped fbm wisps
+				// times a radial falloff that reaches ZERO at the container's
+				// ellipsoid surface (r2 = |P/radii|^2 = 1), so the bank fades
+				// out like mist instead of ending in a hard shell.  P is
+				// world-space (the object sits at the origin; see the header).
 				const double persistence   = ScaffoldJitterRange( name, "bank_persist", 0.45, 0.75 );
 				const unsigned int octaves = ScaffoldJitterUInt( name, "bank_octaves", 3, 5 );
 				const double warpAmp       = ScaffoldJitterRange( name, "bank_warpamp", 1.5, 4.0 ) * ( 0.4 + 1.2 * detail );
-				const unsigned int warpLevels = ScaffoldJitterUInt( name, "bank_warplevels", 1, 3 );
 				const double freqBase = ScaffoldJitterRange( name, "bank_freq", 1.5, 3.5 ) * ( 0.6 + 1.0 * detail ) / size;
 				const double shiftX = ScaffoldJitterRange( name, "bank_shiftx", 0.0, 100.0 );
 				const double shiftY = ScaffoldJitterRange( name, "bank_shifty", 0.0, 100.0 );
 				const double shiftZ = ScaffoldJitterRange( name, "bank_shiftz", 0.0, 100.0 );
-				out.chunks.push_back( { "domainwarp3d_painter", nDensity,
-					ScaffoldDomainWarp3DText( nDensity, nDenseLo, nDenseHi, persistence, octaves, warpAmp, warpLevels,
-						freqBase, freqBase, freqBase, shiftX, shiftY, shiftZ ) } );
-
-				const double iorEps = ScaffoldJitterRange( name, "bank_ior", 0.0005, 0.003 );
-				const double tauEps = ScaffoldJitterRange( name, "bank_tau", 0.0005, 0.003 );
-				out.chunks.push_back( { "dielectric_material", nShell, ScaffoldChunkText( "dielectric_material", {
-					{ "name", nShell },
-					{ "ior", ScaffoldFmt( 1.0 + iorEps ) },
-					{ "tau", ScaffoldFmt( 1.0 - tauEps ) },
-					{ "scattering", "100000.0" },
+				const std::string fbmArgs = ", " + std::to_string( octaves ) + ", " + ScaffoldFmt( persistence ) + ", 2.0)";
+				out.chunks.push_back( { "expression_painter", nDensity, ScaffoldChunkText( "expression_painter", {
+					{ "name", nDensity },
+					{ "def", "rel vec3(P.x / " + ScaffoldFmt( rx ) + ", P.y / " + ScaffoldFmt( ry ) + ", P.z / " + ScaffoldFmt( rz ) + ")" },
+					{ "def", "falloff smoothstep(0.92, 0.08, dot(rel, rel))" },
+					{ "def", "q P * " + ScaffoldFmt( freqBase ) + " + vec3(" + ScaffoldFmt( shiftX ) + ", " +
+					         ScaffoldFmt( shiftY ) + ", " + ScaffoldFmt( shiftZ ) + ")" },
+					{ "def", "w vec3(fbm(q" + fbmArgs + ", fbm(q + vec3(5.2, 1.7, 9.1)" + fbmArgs +
+					         ", fbm(q + vec3(11.4, 8.3, 2.6)" + fbmArgs + ") * " + ScaffoldFmt( warpAmp * 0.3 ) },
+					{ "def", "wisp clamp(fbm(q + w" + fbmArgs + " * 1.15 + 0.42, 0.0, 1.0)" },
+					{ "expr", "clamp(falloff * wisp, 0.0, 1.0)" },
 				} ) } );
+
+				// Null boundary: unit transmission, no optical response, so the
+				// container surface is invisible and only the medium shows.
+				out.chunks.push_back( { "null_boundary_material", nShell, ScaffoldChunkText( "null_boundary_material", {
+					{ "name", nShell } } ) } );
 
 				const double scatScale = ScaffoldJitterRange( name, "bank_scatscale", 0.25, 0.55 ) * ( 0.5 + 0.8 * detail );
 				const double absScale  = ScaffoldJitterRange( name, "bank_absscale", 0.01, 0.05 );
@@ -17041,7 +17048,7 @@ namespace RISE
 				out.geometryName = nContainer;
 				out.geometryKind = "ellipsoid_geometry";
 				out.materialName = nShell;
-				out.materialKind = "dielectric_material";
+				out.materialKind = "null_boundary_material";
 				out.mediumName   = nMedium;
 				out.mediumKind   = "painter_heterogeneous_medium";
 				out.objectName   = nObject;
