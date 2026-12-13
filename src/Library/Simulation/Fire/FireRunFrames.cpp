@@ -339,7 +339,8 @@ namespace RISE
 		const std::vector<std::pair<std::string,std::string> >& sequenceFrames,
 		const double authoredCaseDurationS,const double authoredCaseFramesPerS,
 		const bool prescribedProductionBurner,const bool r244LateralDouble,
-		const bool r246TopDouble,const std::string& fuelId,const FireRunConfig& config)
+		const bool r246TopDouble,const std::string& fuelId,const FireRunConfig& config,
+		const bool includeSteam)
 	{
 		using RISECBOR64::Value;
 		std::string error;
@@ -406,12 +407,15 @@ namespace RISE
 		if( hasCondensable ) {
 			channels.push_back(Channel("condensed","float32","g/m3","frozen_material_advection",{0.0},scalarDimensions,voxelSize));
 		}
+		if( includeSteam ) {
+			channels.push_back(Channel("steam","float32","g/m3","frozen_material_advection",{0.0},scalarDimensions,voxelSize));
+		}
 		if( syntheticChem ) {
 			channels.push_back(Channel("chem_CH","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 			channels.push_back(Channel("chem_C2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 			channels.push_back(Channel("chem_CO2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 		}
-		const bool preview=useProductionOptics || syntheticChem || hasCondensable || hasEnclosure;
+		const bool preview=useProductionOptics || syntheticChem || hasCondensable || hasEnclosure || includeSteam;
 		Value::Values encodedFrames;
 		std::uint64_t firstFrameIndex=4u,lastFrameIndex=5u;
 		if(sequenceFrames.empty()){
@@ -440,7 +444,7 @@ namespace RISE
 			{"end_policy",Value::String(endPolicy)},
 			{"first_frame_index",Value::Unsigned(firstFrameIndex)},
 			{"frame_count",Value::Unsigned(encodedFrames.size())},
-			{"frame_encoding",Value::String("openvdb-v1")},
+			{"frame_encoding",Value::String(includeSteam?"grid.v1":"openvdb-v1")},
 			{"frames",Value::ArrayValue(encodedFrames)},
 			{"fuel_record",Value::BytesValue(fuel)},
 			{"fuel_record_id",Value::String(RISECBOR64::SHA256Hex(fuel))},
@@ -463,10 +467,11 @@ namespace RISE
 			{"scene_translation_m",Value::ArrayValue({Value::Float(0),Value::Float(0),Value::Float(0)})},
 			{"qdot_ref_W",Value::Float(caseRecord.derived.referenceHeatReleaseRateW)},
 			{"scene_unit_meters",Value::Float(1.0)},
-			{"schema_version",Value::Unsigned(1)},
+			{"schema_version",Value::Unsigned(includeSteam?3u:1u)},
 			{"source_kind",Value::String("rise_simulation")},
 			{"source_qualification",Value::String(preview ? "preview_only" : "predictive_qualified")},
-			{"temperature_domain_K",Value::ArrayValue({Value::Float(300),Value::Float(2500)})},
+			{"temperature_domain_K",Value::ArrayValue({Value::Float(includeSteam?fuelRecord.TemperatureMinK():300.0),
+				Value::Float(includeSteam?std::min(fuelRecord.TemperatureMaxK(),5000.0):2500.0)})},
 			{"time_map",Value::MapValue({
 				{"alpha",Value::Float(sceneToSimulationScale)},
 				{"delta_t_frame",Value::Float(frameStepSeconds)},
@@ -727,6 +732,13 @@ namespace RISE
 			else if(d.name=="condensed"){
 				if(values.condensed.size()!=cells)return fail("condensed is declared but the solver has no condensed field");
 				voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameGramsPerM3(values.condensed[i]);};
+			}
+			else if(d.name=="steam"){
+				if(values.steam.size()!=cells)return fail("steam is declared but the solver has no steam field");
+				voxel=[&](std::size_t i,float* v){
+					const float q=values.steam[i];
+					v[0]=(q>0.0f)?ProductionFrameGramsPerM3(q):0.0f;
+				};
 			}
 			else if(d.name=="chem_CH")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameChemBand(0u,values.reaction[i]);};
 			else if(d.name=="chem_C2")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameChemBand(1u,values.reaction[i]);};

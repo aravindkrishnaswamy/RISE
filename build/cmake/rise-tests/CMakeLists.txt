@@ -283,6 +283,7 @@ endif()
 # FMA contraction. The production limiter comparison uses its conditioned output effect.
 set(RISE_STRICT_FP_TESTS
     CharBedColumnTest
+    FireWetCompanionTest
     SubstanceRecordTest
     ParcelKernelTest
     ParcelDepositionTest

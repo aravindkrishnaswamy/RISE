@@ -14,6 +14,7 @@
 #include "FireSolver.h"
 #include "../SimulationGrid.h"
 #include "../SimulationPortAdapters.h"
+#include "../Parcels/ParcelPorts.h"
 #include "../../Utilities/FireProductionCompute.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireSimulationRecords.h"
@@ -383,14 +384,14 @@ bool RestoreSupplement(const V& s,SolverFrameValues& v,std::string& error)
 // this case and frame clock, minus "frames", "frame_count", "first_frame_index"
 // and "last_frame_index" (FireSequenceManifest::LoadFrameTemplate).
 bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapstoneOptions& capstone,
-	double originS,double cadenceS,Bytes& envelope,std::string& error)
+	double originS,double cadenceS,bool includeSteam,Bytes& envelope,std::string& error)
 {
 	const auto& c=launch.launchCase;
 	const std::array<std::uint64_t,3> dimensions={{c.dimensions[0],c.dimensions[1],c.dimensions[2]}};
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
 		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
 		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
-		capstone.fuelId,capstone.config);
+		capstone.fuelId,capstone.config,includeSteam);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -403,6 +404,159 @@ bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapston
 	if (!RISECBOR64::Encode(V::MapValue(payload),payloadBytes,&error)) return false;
 	return RISECBOR64::Encode(V::MapValue({{"payload",V::MapValue(payload)},
 		{"sequence_id",V::String(RISECBOR64::SHA256Hex(payloadBytes))}}),envelope,&error);
+}
+
+std::uint32_t PackF32Word(float v)
+{
+	if (v==0.0f) v=0.0f;
+	std::uint32_t w=0u;
+	std::memcpy(&w,&v,4u);
+	return w;
+}
+
+float UnpackF32Word(std::uint32_t w)
+{
+	float v=0.0f;
+	std::memcpy(&v,&w,4u);
+	return v;
+}
+
+bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,Bytes& bytes,std::string& error)
+{
+	const std::size_t nx=ms.dimensions[0], ny=ms.dimensions[1], nz=ms.dimensions[2];
+	const std::size_t cells=nx*ny*nz;
+	if (cells==0u || !(ms.cellWidthM>0.0) || !std::isfinite(ms.cellWidthM) ||
+		ms.temperatureK.size()!=cells || ms.molarMassKGPerKMol.size()!=cells ||
+		ms.yFuel.size()!=cells || ms.yH2O.size()!=cells ||
+		ms.kG.size()!=cells || ms.muG.size()!=cells ||
+		ms.radiationG.size()!=cells || ms.rhoG.size()!=cells || ms.uG.size()!=cells)
+		return Fail(error,"fire medium_state snapshot is incomplete");
+	const double s=ms.cellWidthM;
+	const std::array<double,16> xform={{s,0.0,0.0,0.0, 0.0,s,0.0,0.0, 0.0,0.0,s,0.0, 0.0,0.0,0.0,1.0}};
+	const PortDeclaration port=Parcels::MediumStatePort(true);
+	constexpr float kAmbT=300.0f;
+	constexpr float kAmbG=static_cast<float>(4.0*5.670374419e-8*300.0*300.0*300.0*300.0);
+	GridFrame frame;
+	frame.channels.reserve(port.channels.size());
+	for (const PortChannel& pc : port.channels) {
+		GridChannel ch;
+		ch.name=pc.name;
+		ch.units=pc.units;
+		ch.components=pc.components;
+		ch.origin={{0,0,0}};
+		ch.dimensions={{static_cast<std::uint32_t>(nx),static_cast<std::uint32_t>(ny),static_cast<std::uint32_t>(nz)}};
+		ch.indexToWorld=xform;
+		if (pc.name=="T") ch.background[0]=PackF32Word(kAmbT);
+		else if (pc.name=="W_g") ch.background[0]=PackF32Word(28.97f);
+		else if (pc.name=="k_g") ch.background[0]=PackF32Word(0.02624f);
+		else if (pc.name=="mu_g") ch.background[0]=PackF32Word(1.846e-5f);
+		else if (pc.name=="radiation_G") ch.background[0]=PackF32Word(kAmbG);
+		else if (pc.name=="rho_g") ch.background[0]=PackF32Word(1.176f);
+		for (std::size_t lx=0u;lx<nx;lx+=8u)
+			for (std::size_t ly=0u;ly<ny;ly+=8u)
+				for (std::size_t lz=0u;lz<nz;lz+=8u) {
+					GridBlock b;
+					b.origin={{static_cast<std::int32_t>(lx),static_cast<std::int32_t>(ly),static_cast<std::int32_t>(lz)}};
+					b.dimensions={{static_cast<std::uint32_t>(std::min<std::size_t>(8u,nx-lx)),
+						static_cast<std::uint32_t>(std::min<std::size_t>(8u,ny-ly)),
+						static_cast<std::uint32_t>(std::min<std::size_t>(8u,nz-lz))}};
+					const std::size_t bc=std::size_t(b.dimensions[0])*b.dimensions[1]*b.dimensions[2];
+					b.constant=false;
+					b.active.assign((bc+7u)/8u,0u);
+					for (std::size_t o=0u;o<bc;++o) b.active[o/8u]|=static_cast<std::uint8_t>(1u<<(o%8u));
+					b.values.resize(bc*pc.components);
+					std::size_t o=0u;
+					for (std::uint32_t z=0u;z<b.dimensions[2];++z)
+						for (std::uint32_t y=0u;y<b.dimensions[1];++y)
+							for (std::uint32_t x=0u;x<b.dimensions[0];++x,++o) {
+								const std::size_t cell=((lz+z)*ny+(ly+y))*nx+(lx+x);
+								if (pc.name=="T") b.values[o]=PackF32Word(ms.temperatureK[cell]);
+								else if (pc.name=="W_g") b.values[o]=PackF32Word(ms.molarMassKGPerKMol[cell]);
+								else if (pc.name=="Y_FUEL") b.values[o]=PackF32Word(ms.yFuel[cell]);
+								else if (pc.name=="Y_H2O") b.values[o]=PackF32Word(ms.yH2O[cell]);
+								else if (pc.name=="k_g") b.values[o]=PackF32Word(ms.kG[cell]);
+								else if (pc.name=="mu_g") b.values[o]=PackF32Word(ms.muG[cell]);
+								else if (pc.name=="radiation_G") b.values[o]=PackF32Word(ms.radiationG[cell]);
+								else if (pc.name=="rho_g") b.values[o]=PackF32Word(ms.rhoG[cell]);
+								else if (pc.name=="u_g") {
+									for (unsigned a=0u;a<3u;++a)
+										b.values[o*3u+a]=PackF32Word(ms.uG[cell][a]);
+								}
+							}
+					ch.blocks.push_back(std::move(b));
+				}
+		std::sort(ch.blocks.begin(),ch.blocks.end(),
+			[](const GridBlock& a,const GridBlock& b){return a.origin<b.origin;});
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeGrid(frame,SimulationGridCodecBudget(),bytes,error);
+}
+
+bool DecodeContinuumSourcesGrid(const Bytes& bytes,const std::array<std::size_t,3>& dims,double cellWidthM,
+	FireSim::FireWetInterphaseInput& out,std::string& error)
+{
+	out.Clear();
+	GridFrame frame;
+	if (!DecodeGrid(bytes,SimulationGridCodecBudget(),frame,error)) return false;
+	const PortDeclaration expected=Parcels::ContinuumSourcesPort(false);
+	if (frame.channels.size()!=expected.channels.size())
+		return Fail(error,"continuum_sources channel count differs from declaration");
+	const std::size_t nx=dims[0], ny=dims[1], nz=dims[2], cells=nx*ny*nz;
+	const std::array<double,16> xform={{cellWidthM,0.0,0.0,0.0, 0.0,cellWidthM,0.0,0.0,
+		0.0,0.0,cellWidthM,0.0, 0.0,0.0,0.0,1.0}};
+	for (std::size_t ci=0u;ci<frame.channels.size();++ci) {
+		const GridChannel& ch=frame.channels[ci];
+		const PortChannel& pc=expected.channels[ci];
+		if (ch.name!=pc.name || ch.units!=pc.units || ch.components!=pc.components || ch.components!=1u)
+			return Fail(error,"continuum_sources channel schema mismatch on "+ch.name);
+		if (ch.dimensions[0]!=nx || ch.dimensions[1]!=ny || ch.dimensions[2]!=nz ||
+			ch.origin!=std::array<std::int32_t,3>{{0,0,0}} || ch.indexToWorld!=xform)
+			return Fail(error,"continuum_sources lattice differs from fire solver grid on "+ch.name);
+		const float bg=UnpackF32Word(ch.background[0]);
+		if (!std::isfinite(bg)) return Fail(error,"continuum_sources background is non-finite");
+		std::vector<double> dense(cells,bg==0.0f?0.0:static_cast<double>(bg));
+		bool anyNonZero=(bg!=0.0f);
+		for (const GridBlock& b : ch.blocks) {
+			for (std::uint32_t z=0u;z<b.dimensions[2];++z)
+				for (std::uint32_t y=0u;y<b.dimensions[1];++y)
+					for (std::uint32_t x=0u;x<b.dimensions[0];++x) {
+						const std::size_t local=x+std::size_t(b.dimensions[0])*(y+std::size_t(b.dimensions[1])*z);
+						const bool active=b.constant ? (b.active[0]!=0u)
+							: ((b.active[local/8u] & static_cast<std::uint8_t>(1u<<(local%8u)))!=0u);
+						const float v=active ? UnpackF32Word(b.values[b.constant?0u:local]) : bg;
+						if (!std::isfinite(v)) return Fail(error,"continuum_sources sample is non-finite");
+						const std::size_t gx=static_cast<std::size_t>(std::int64_t(b.origin[0])-ch.origin[0])+x;
+						const std::size_t gy=static_cast<std::size_t>(std::int64_t(b.origin[1])-ch.origin[1])+y;
+						const std::size_t gz=static_cast<std::size_t>(std::int64_t(b.origin[2])-ch.origin[2])+z;
+						if (gx>=nx || gy>=ny || gz>=nz)
+							return Fail(error,"continuum_sources voxel out of fire grid bounds");
+						const std::size_t cell=(gz*ny+gy)*nx+gx;
+						dense[cell]=(v==0.0f)?0.0:static_cast<double>(v);
+						anyNonZero=anyNonZero || (dense[cell]!=0.0);
+					}
+		}
+		if (!anyNonZero) continue;
+		out.active=true;
+		if (ch.name=="enthalpy_rate") out.enthalpyRateWPerM3=std::move(dense);
+		else if (ch.name=="mass_rate_fuel") out.massRateFuelKGPerM3S=std::move(dense);
+		else if (ch.name=="mass_rate_h2o") out.massRateH2OKGPerM3S=std::move(dense);
+		else if (ch.name=="momentum_rate_x") out.momentumRateKGPerM2S2[0]=std::move(dense);
+		else if (ch.name=="momentum_rate_y") out.momentumRateKGPerM2S2[1]=std::move(dense);
+		else if (ch.name=="momentum_rate_z") out.momentumRateKGPerM2S2[2]=std::move(dense);
+		else if (ch.name=="spray_kappa_abs") out.sprayKappaAbsPerM=std::move(dense);
+		else if (ch.name=="spray_rad_emit") out.sprayRadEmitWPerM3=std::move(dense);
+		else if (ch.name=="spray_rad_net_rate") out.sprayRadNetRateWPerM3=std::move(dense);
+	}
+	if (out.active) {
+		out.dimensions=dims;
+		out.cellWidthM=cellWidthM;
+		if (out.enthalpyRateWPerM3.empty()) out.enthalpyRateWPerM3.assign(cells,0.0);
+		if (out.massRateFuelKGPerM3S.empty()) out.massRateFuelKGPerM3S.assign(cells,0.0);
+		if (out.massRateH2OKGPerM3S.empty()) out.massRateH2OKGPerM3S.assign(cells,0.0);
+		for (unsigned a=0u;a<3u;++a)
+			if (out.momentumRateKGPerM2S2[a].empty()) out.momentumRateKGPerM2S2[a].assign(cells,0.0);
+	}
+	return true;
 }
 
 void RemoveWithSidecar(const fs::path& path)
@@ -446,11 +600,21 @@ public:
 	bool Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,
 		AdvanceResult& result,std::string& error) override;
 	bool Checkpoint(Bytes& state,std::string& error) override;
+	bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error) override;
+	bool RestoreState(const SolverStateToken& token,std::string& error) override;
+	bool HasCouplingVeto() const override;
 	SolverPosition Position() const override;
 	void RequestStop() override { stop_.store(true); }
 
 private:
 	enum class Phase { Unconfigured, Configured, Ready, Running, Parked, Returned, Finished, Failed };
+	struct FireStateToken final : public SolverStateToken {
+		const FireSolver* owner=nullptr;
+		std::uint64_t revision=0;
+		Bytes checkpoint;
+		FireRun::FireMediumStateSnapshot mediumState;
+		bool finished=false;
+	};
 
 	bool Startable(std::string& error) const;
 	//! The driver's run directory: the host's side-output directory, or the
@@ -458,7 +622,7 @@ private:
 	//! empties the private one; a host directory is never emptied here).
 	bool RunDirectory(fs::path& directory,std::string& error,bool reset=false);
 	//! The legacy OpenVDB export runs only into a host side-output directory.
-	bool LegacyExport() const { return !side_.empty() && FireRun::LegacyFrameExportAvailable(); }
+	bool LegacyExport() const { return !side_.empty() && !wetCompanion_ && FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
 	void JoinThread();
 	void WaitForDriverThread();
@@ -469,15 +633,18 @@ private:
 	bool LaunchThread(std::string& error);
 	bool PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
 		IFrameSink& sink,std::string& error);
+	bool OfferMediumState(IPortExchange* ports,double atTime,std::string& error);
 	FireRun::FireCapstoneOptions capstone_;
 	FireRun::ProductionTemporalLaunch launch_;
 	FireRun::SolverFrameValues returned_;
+	FireRun::FireCouplingBridge coupling_;
 	Implementation::FireSequenceManifest template_;
 	// configuration
 	std::unique_ptr<FireRun::FireStepRunner> runner_;   // the run (settings, state, working directory)
 	V effective_;
+	std::uint64_t configRevision_=0;
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
-	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false;
+	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false, wetCompanion_=false;
 	std::string metalDetail_;
 	std::uint64_t frames_=0;
 	fs::path side_;
@@ -489,7 +656,7 @@ private:
 	bool release_=false, abandon_=false, restored_=false;
 	std::atomic<bool> stop_{false};
 	const void* parked_=nullptr;     // the FireRunStepRendezvous the driver waits in
-	bool parkedFrame_=false;
+	bool parkedFrame_=false, parkedMacroBoundary_=false, parkedLastStep_=false;
 	std::uint64_t parkedFrameIndex_=0, steps_=0;
 	double time_=0;
 	std::int64_t next_=0;
@@ -558,11 +725,14 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	// Contract section 3: a failed Configure leaves the solver unconfigured.  The earlier
 	// configuration ends here, so no refusal below can leave it startable half replaced.
 	phase_=Phase::Unconfigured;
+	++configRevision_;
 	runner_.reset();
 	side_.clear();
+	coupling_=FireRun::FireCouplingBridge();
+	wetCompanion_=false;
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
-		"heat_release_rate_kw","mode","backend","fuel","workers"};
+		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -607,6 +777,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (v->GetType()!=V::Text || (v->GetText()!="metal" && v->GetText()!="cpu"))
 			return Fail(error,"parameter backend must be \"metal\" or \"cpu\"");
 		cpu_=v->GetText()=="cpu";
+	}
+	if (const V* v=given("wet_companion")) {
+		if (v->GetType()==V::Boolean) wetCompanion_=v->GetBoolean();
+		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
+			wetCompanion_=v->GetIntegerArgument()==1;
+		else return Fail(error,"parameter wet_companion must be true or false");
 	}
 	// Result-affecting options: explicit > v5/library default.  (The process
 	// environment no longer supplies defaults: it never changes a scene's fire.)
@@ -801,6 +977,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		{"tier",V::Unsigned(static_cast<std::uint64_t>(tier_))}};
 	if (cpu_) members.emplace_back("backend",V::String("cpu"));
 	if (fuelId!="methane") members.emplace_back("fuel",V::String(fuelId));
+	if (wetCompanion_) members.emplace_back("wet_companion",V::Bool(true));
 	// An option keyed only when set (pilot_duration) is left out unset, so every
 	// existing fire configuration keeps its effective parameters and key.
 	for (auto& m : options)
@@ -808,7 +985,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	effective_=V::MapValue(members);
 
 	Bytes envelope;
-	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,envelope,error)) return false;
+	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,wetCompanion_,envelope,error)) return false;
 	if (!template_.LoadFrameTemplate(envelope,error)) return Fail(error,"fire sequence record refused: "+error);
 
 	SolverDescription out;
@@ -827,6 +1004,10 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	for (const auto& ch : template_.Channels()) volume.channels.push_back({ch.name,ch.units,ch.valueType});
 	c.outputs={volume};
 	c.physicalRecords=envelope;
+	PortDeclaration continuumAccept=Parcels::ContinuumSourcesPort(false);
+	continuumAccept.doseTransfers.push_back({"mass_rate_fuel","momentum_rate_z",0,0,-9.80665});
+	continuumAccept.doseTransfers.push_back({"mass_rate_h2o","momentum_rate_z",0,0,-9.80665});
+	out.ports={Parcels::MediumStatePort(true),continuumAccept};
 	std::string cpuDetail;
 	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(runConfig,cpuDetail);
 	out.capabilities.backends={
@@ -839,7 +1020,10 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	// the same strict binary32 C++ in both modes, identical at any worker count (M8b).
 	out.capabilities.deterministic=cpu_ || !fast_;
 	out.capabilities.resumable=true;
-	out.capabilities.externalMacroStep=false;
+	out.capabilities.externalMacroStep=true;
+	out.capabilities.rollback=true;
+	out.capabilities.couplingVeto=true;
+	out.capabilities.threadCountInvariant=cpu_ || !fast_;
 	out.capabilities.modes={"certified","fast"};
 	out.capabilities.backend=cpu_ ? "cpu" : "metal";   // M4: the backend this configuration runs on (not keyed)
 	FireEstimateCapabilities(tier_,fast_,launch_.launchCase.dimensions,out.capabilities,cpu_);   // M5c: not keyed
@@ -913,6 +1097,7 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	// where this build can write it and the host keeps a side-output directory.
 	p.legacyFrameExport=LegacyExport();
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
+	p.coupling=wetCompanion_ ? &coupling_ : nullptr;
 	runner_->Bind(p);
 	std::error_code ec;
 	// The runner's private directory starts empty for a restore too: it holds only
@@ -1054,10 +1239,12 @@ bool FireSolver::OnStep(const FireRun::FireRunStepRendezvous& step)
 	}
 	if (abandon_) return false;
 	// Rebuilding from the seed recreates the legacy file. The cache already owns this frame.
-	if (step.framePublished && step.acceptedSteps==0 && next_==1) return true;
-	if (!step.framePublished && !(stop_.load() && !step.lastStep)) return true;
+	const bool frameToPublish=step.framePublished && !(step.acceptedSteps==0 && next_==1);
+	if (!frameToPublish && !step.macroBoundaryReached && !(stop_.load() && !step.lastStep)) return true;
 	parked_=&step;
-	parkedFrame_=step.framePublished;
+	parkedFrame_=frameToPublish;
+	parkedMacroBoundary_=step.macroBoundaryReached;
+	parkedLastStep_=step.lastStep;
 	parkedFrameIndex_=step.frameIndex;
 	phase_=Phase::Parked;
 	wake_.notify_all();
@@ -1065,6 +1252,8 @@ bool FireSolver::OnStep(const FireRun::FireRunStepRendezvous& step)
 	release_=false;
 	parked_=nullptr;
 	parkedFrame_=false;
+	parkedMacroBoundary_=false;
+	parkedLastStep_=false;
 	if (phase_==Phase::Parked) phase_=Phase::Running;
 	return !abandon_;
 }
@@ -1142,19 +1331,93 @@ bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const Fire
 		std::make_shared<const Bytes>(std::move(payload)),receipt,error);
 }
 
-bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange*,IProgress* progress,
+bool FireSolver::OfferMediumState(IPortExchange* ports,double atTime,std::string& error)
+{
+	if (!ports) return true;
+	auto payload=std::make_shared<Bytes>();
+	if (!EncodeMediumStateGrid(coupling_.mediumState,*payload,error)) return false;
+	return ports->Offer("medium_state",atTime,std::move(payload),error);
+}
+
+bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,
 	AdvanceResult& result,std::string& error)
 {
-	if (request.mode!=AdvanceRequest::Mode::NextOutput) return Fail(error,"the fire solver does not take an external macro step");
+	const bool macro=request.mode==AdvanceRequest::Mode::MacroStep;
+	if (!macro && request.mode!=AdvanceRequest::Mode::NextOutput)
+		return Fail(error,"unsupported fire solver advance mode");
 	std::unique_lock<std::mutex> lock(mutex_);
 	result=AdvanceResult();
-	if (phase_==Phase::Finished) { result.status=AdvanceResult::Status::Finished; result.position=PositionLocked(); return true; }
+	if (phase_==Phase::Finished) {
+		result.status=AdvanceResult::Status::Finished;
+		result.position=PositionLocked();
+		if (macro && ports && !coupling_.mediumState.temperatureK.empty()) {
+			const double offerTime=time_;
+			lock.unlock();
+			std::string why;
+			const bool offered=OfferMediumState(ports,offerTime,why);
+			lock.lock();
+			if (!offered) return Fail(error,why);
+		}
+		return true;
+	}
 	if (phase_!=Phase::Ready && phase_!=Phase::Parked) return Fail(error,"Advance needs Start or Restore (or follows a failure)");
+	if (macro && (!std::isfinite(request.macroEnd) || request.macroEnd<time_-1.0e-12))
+		return Fail(error,"fire macro step end time must be finite and >= current time");
 	if (side_.empty() && runner_) runner_->TouchScratch();   // a long run's private directory is never "stale"
 	// RequestStop is sticky: a request made between calls stops this one; it
 	// is cleared only where an Advance returns Stopped (below).
 	auto failed=[&](const std::string& message) { phase_=Phase::Failed; return Fail(error,message); };
+
+	if (macro) {
+		const double clampedEnd=std::min(request.macroEnd,endS_);
+		if (phase_==Phase::Parked && clampedEnd<=time_+1.0e-12) {
+			const double offerTime=time_;
+			lock.unlock();
+			std::string why;
+			const bool offered=OfferMediumState(ports,offerTime,why);
+			lock.lock();
+			if (!offered) return failed(why);
+			result.status=AdvanceResult::Status::Advanced;
+			result.position=PositionLocked();
+			return true;
+		}
+		coupling_.wetCompanionEnabled=wetCompanion_;
+		coupling_.couplingVeto=false;
+		coupling_.macroControl=true;
+		coupling_.macroEndTimeS=clampedEnd;
+		coupling_.interphase.Clear();
+		if (ports && clampedEnd>time_) {
+			const double acceptTime=time_;
+			const auto dims=launch_.launchCase.dimensions;
+			const double dx=launch_.launchCase.cellWidthM;
+			lock.unlock();
+			std::shared_ptr<const Bytes> bytes;
+			std::string why;
+			const PortStatus status=ports->Accept("continuum_sources",acceptTime,bytes,why);
+			bool decoded=true;
+			FireSim::FireWetInterphaseInput accepted;
+			if (status==PortStatus::Failed) {
+				decoded=false;
+			} else if (status==PortStatus::Ready) {
+				if (!bytes) { decoded=false; why="continuum_sources offered a null payload"; }
+				else decoded=DecodeContinuumSourcesGrid(*bytes,dims,dx,accepted,why);
+			}
+			lock.lock();
+			if (!decoded) return failed(why);
+			if (!wetCompanion_ && accepted.HasAnySource())
+				return failed("fire.methane received nonzero continuum_sources without wet_companion TRUE");
+			coupling_.interphase=std::move(accepted);
+		}
+	} else {
+		coupling_.wetCompanionEnabled=wetCompanion_;
+		coupling_.macroControl=false;
+		coupling_.macroEndTimeS=0.0;
+		coupling_.interphase.Clear();
+		coupling_.couplingVeto=false;
+	}
+
 	if (phase_==Phase::Ready) {
+		launch_.persistence.coupling=(macro || wetCompanion_) ? &coupling_ : nullptr;
 		phase_=Phase::Running;
 		lock.unlock();
 		std::string why;
@@ -1182,27 +1445,62 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 			continue;
 		}
 		if (phase_==Phase::Parked) {
-			if (!parkedFrame_) {
+			if (!parkedFrame_ && !parkedMacroBoundary_) {
 				stop_.store(false); // the stop request is consumed here
 				result.status=AdvanceResult::Status::Stopped;
 				result.position=PositionLocked();
 				return true;
 			}
-			const std::uint64_t index=parkedFrameIndex_, steps=steps_;
-			if (index!=static_cast<std::uint64_t>(next_) || index>=frames_)
-				return failed("the fire run published frame "+std::to_string(index)+" where frame "+std::to_string(next_)+
-					" of "+std::to_string(frames_)+" was due (an end time just before a frame time can produce one "
-					"frame past the window)");
-			// The driver stays blocked in OnStep until released: its step and fields may be read unlocked.
-			const auto* step=static_cast<const FireRun::FireRunStepRendezvous*>(parked_);
-			lock.unlock();
-			std::string why;
-			const bool published=PublishFrame(index,steps,*step,sink,why);
-			lock.lock();
-			if (!published) return failed(why);
-			parkedFrame_=false;
-			next_=static_cast<std::int64_t>(index+1);
-			++result.framesPublished;
+			const bool atMacro=parkedMacroBoundary_;
+			const bool atLast=parkedLastStep_;
+			if (parkedFrame_) {
+				const std::uint64_t index=parkedFrameIndex_, steps=steps_;
+				if (index!=static_cast<std::uint64_t>(next_) || index>=frames_)
+					return failed("the fire run published frame "+std::to_string(index)+" where frame "+std::to_string(next_)+
+						" of "+std::to_string(frames_)+" was due (an end time just before a frame time can produce one "
+						"frame past the window)");
+				// The driver stays blocked in OnStep until released: its step and fields may be read unlocked.
+				const auto* step=static_cast<const FireRun::FireRunStepRendezvous*>(parked_);
+				lock.unlock();
+				std::string why;
+				const bool published=PublishFrame(index,steps,*step,sink,why);
+				lock.lock();
+				if (!published) return failed(why);
+				parkedFrame_=false;
+				next_=static_cast<std::int64_t>(index+1);
+				++result.framesPublished;
+			}
+			if (macro) {
+				if (atMacro && !atLast && static_cast<std::uint64_t>(next_)<frames_) {
+					parkedMacroBoundary_=false;
+					const double offerTime=time_;
+					lock.unlock();
+					std::string why;
+					const bool offered=OfferMediumState(ports,offerTime,why);
+					lock.lock();
+					if (!offered) return failed(why);
+					result.status=AdvanceResult::Status::Advanced;
+					result.position=PositionLocked();
+					return true;
+				}
+				if (atMacro && !atLast && static_cast<std::uint64_t>(next_)>=frames_ && time_<endS_) {
+					parkedMacroBoundary_=false;
+					const double offerTime=time_;
+					lock.unlock();
+					std::string why;
+					const bool offered=OfferMediumState(ports,offerTime,why);
+					lock.lock();
+					if (!offered) return failed(why);
+					result.status=AdvanceResult::Status::Advanced;
+					result.position=PositionLocked();
+					return true;
+				}
+				// Either intermediate frame inside the macro step, or atLast: release driver.
+				release_=true;
+				phase_=Phase::Running;
+				wake_.notify_all();
+				continue;
+			}
 			if (static_cast<std::uint64_t>(next_)<frames_) {
 				result.status=AdvanceResult::Status::Advanced;
 				result.position=PositionLocked();
@@ -1230,6 +1528,14 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 		time_=returned_.simulatedTimeS;
 		finished_=true;
 		phase_=Phase::Finished;
+		if (macro && ports && !coupling_.mediumState.temperatureK.empty()) {
+			const double offerTime=time_;
+			lock.unlock();
+			std::string why;
+			const bool offered=OfferMediumState(ports,offerTime,why);
+			lock.lock();
+			if (!offered) return failed(why);
+		}
 		result.status=AdvanceResult::Status::Finished;
 		result.position=PositionLocked();
 		return true;
@@ -1278,6 +1584,68 @@ bool FireSolver::Checkpoint(Bytes& state,std::string& error)
 	return AppendTrailer(state,"running",supplement,size,error);
 }
 
+bool FireSolver::SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error)
+{
+	auto saved=std::make_shared<FireStateToken>();
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (phase_==Phase::Unconfigured || phase_==Phase::Configured || phase_==Phase::Failed)
+			return Fail(error,"fire SaveState requires an active solver state");
+		saved->owner=this;
+		saved->revision=configRevision_;
+		saved->mediumState=coupling_.mediumState;
+		if (phase_==Phase::Finished) {
+			saved->finished=true;
+			token=std::move(saved);
+			return true;
+		}
+	}
+	if (!Checkpoint(saved->checkpoint,error)) return false;
+	token=std::move(saved);
+	return true;
+}
+
+bool FireSolver::RestoreState(const SolverStateToken& token,std::string& error)
+{
+	const auto* saved=dynamic_cast<const FireStateToken*>(&token);
+	if (!saved || saved->owner!=this || saved->revision!=configRevision_)
+		return Fail(error,"fire state token belongs to another solver or configuration");
+	JoinThread();
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		abandon_=false;
+		release_=false;
+		stop_.store(false);
+		parked_=nullptr;
+		parkedFrame_=false;
+		parkedMacroBoundary_=false;
+		parkedLastStep_=false;
+		coupling_.couplingVeto=false;
+		coupling_.interphase.Clear();
+		coupling_.mediumState=saved->mediumState;
+		if (saved->finished) {
+			finished_=true;
+			phase_=Phase::Finished;
+			return true;
+		}
+		phase_=Phase::Configured;
+	}
+	if (side_.empty()) {
+		fs::path run;
+		if (RunDirectory(run,error)) {
+			std::error_code ec;
+			for (const auto& entry : fs::directory_iterator(run,ec)) fs::remove_all(entry.path(),ec);
+		}
+	}
+	return Restore(saved->checkpoint,error);
+}
+
+bool FireSolver::HasCouplingVeto() const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return coupling_.couplingVeto;
+}
+
 SolverPosition FireSolver::Position() const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1298,7 +1666,7 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
 	return parameter=="pilot_duration" || parameter=="condensable_yield" ||
-		parameter=="enclosure_skirt_m";
+		parameter=="enclosure_skirt_m" || parameter=="wet_companion";
 }
 
 bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,

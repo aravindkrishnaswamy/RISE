@@ -1974,7 +1974,9 @@ namespace RISE
 			const FireSimulationMethaneRecord& thermochemistry,
 			const FireStateProducerPrecision producerPrecision,
 			double* scaledDivergence = 0,
-			std::string* error = 0
+			std::string* error = 0,
+			const double extraScaledDivergence = 0.0,
+			const bool symmetricBound = false
 			)
 		{
 			ConservativeVector increment;
@@ -1985,9 +1987,10 @@ namespace RISE
 			double divergencePerS=0.0;
 			if(!DivergenceFromDiscreteIncrement(beginning,increment,beginningTemperatureK,
 				deltaTimeS,thermochemistry,producerPrecision,divergencePerS,error))return false;
-			const double scaled=deltaTimeS*divergencePerS+packet.pilotExpansionIntegral;
+			const double scaled=deltaTimeS*divergencePerS+packet.pilotExpansionIntegral+extraScaledDivergence;
 			if(scaledDivergence)*scaledDivergence=scaled;
-			if(!std::isfinite(scaled)||scaled>0.5){
+			const bool exceeds=symmetricBound?(std::fabs(scaled)>0.5):(scaled>0.5);
+			if(!std::isfinite(scaled)||exceeds){
 				std::ostringstream message;
 				message<<"fire solver frozen source packet exceeds the expansion bound: dt*S_div="
 					<<scaled<<" limit=0.5";
@@ -2039,7 +2042,9 @@ namespace RISE
 		inline bool StoichiometricParcelPassesCFT(
 			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel,
 			const FireSimulationMethaneRecord& thermochemistry,const double criticalTemperatureK,
-			bool& passes,std::string* error=0)
+			bool& passes,std::string* error=0,
+			const double companionWaterVaporKGPerM3=0.0,
+			const double companionWaterLiquidKGPerM3=0.0)
 		{
 			passes=false;
 			if(!fuel.IsValid()||!thermochemistry.IsValid()||!ValidateCellState(state,error)||
@@ -2065,6 +2070,27 @@ namespace RISE
 				available+=parcel*beginningEnthalpy[species];
 				required+=(parcel+extent*fuel.PrimaryReactionDelta()[species])*criticalEnthalpy[species];
 			}
+			if(companionWaterVaporKGPerM3>0.0||companionWaterLiquidKGPerM3>0.0){
+				const double qV=std::max(0.0,companionWaterVaporKGPerM3);
+				const double qL=std::max(0.0,companionWaterLiquidKGPerM3);
+				const double parcelV=qV*scale;
+				const double parcelL=qL*scale;
+				constexpr double kWaterRefLv=2438000.0;
+				constexpr double kWaterLiqCp=4180.0;
+				constexpr double kWaterBoilK=373.15;
+				constexpr double kWaterRefK=300.0;
+				double hLBegin=0.0;
+				if(state.temperatureK<=kWaterBoilK){
+					hLBegin=kWaterLiqCp*(state.temperatureK-kWaterRefK);
+				}else{
+					double hVBoil=0.0;
+					if(!thermochemistry.SensibleEnthalpyBySpeciesOrderJPerKG(
+						MethaneH2O,kWaterBoilK,hVBoil,error))return false;
+					hLBegin=kWaterLiqCp*(kWaterBoilK-kWaterRefK)+(beginningEnthalpy[MethaneH2O]-hVBoil);
+				}
+				available+=parcelV*beginningEnthalpy[MethaneH2O]+parcelL*hLBegin;
+				required+=parcelV*criticalEnthalpy[MethaneH2O]+parcelL*(kWaterRefLv+criticalEnthalpy[MethaneH2O]);
+			}
 			if(!std::isfinite(available)||!std::isfinite(required))
 				return Fail(error,"fire solver parcel CFT enthalpy is nonfinite");
 			passes=available>=required;return true;
@@ -2075,6 +2101,10 @@ namespace RISE
 			std::size_t nx, ny, nz;
 			std::vector<MethaneCellState> cells;
 			std::vector<bool> pilotMask;
+			//! Optional Phase 2 companion water vapor & condensed liquid densities [kg/m^3].
+			//! Empty on all dry V1 runs (bit-identical behavior).
+			std::vector<double> companionWaterVaporKGPerM3;
+			std::vector<double> companionWaterLiquidKGPerM3;
 		};
 
 		//! 6-connected BFS from piloted/autoigniting seeds over cells whose
@@ -2111,8 +2141,10 @@ namespace RISE
 					state.constituent[MethaneO2] <= 0.0 ||
 					state.temperatureK <= fuel.PilotTemperatureK() ) continue;
 				bool passes=false;
+				const double qV=index<grid.companionWaterVaporKGPerM3.size()?grid.companionWaterVaporKGPerM3[index]:0.0;
+				const double qL=index<grid.companionWaterLiquidKGPerM3.size()?grid.companionWaterLiquidKGPerM3[index]:0.0;
 				if(!StoichiometricParcelPassesCFT(state,fuel,thermochemistry,
-					transport.CriticalFlameTemperatureK(),passes,error))return false;
+					transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
 				vertex[index]=passes;
 				seed[index] = vertex[index] && (grid.pilotMask[index] ||
 					state.temperatureK > fuel.AutoignitionTemperatureK());
@@ -2132,8 +2164,10 @@ namespace RISE
 				for(const std::size_t neighbor:neighbors)
 					if(neighbor<count&&warm[neighbor]){touchesWarm=true;break;}
 				if(touchesWarm){bool passes=false;
+					const double qV=index<grid.companionWaterVaporKGPerM3.size()?grid.companionWaterVaporKGPerM3[index]:0.0;
+					const double qL=index<grid.companionWaterLiquidKGPerM3.size()?grid.companionWaterLiquidKGPerM3[index]:0.0;
 					if(!StoichiometricParcelPassesCFT(state,fuel,thermochemistry,
-						transport.CriticalFlameTemperatureK(),passes,error))return false;
+						transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
 					vertex[index]=passes;
 				}
 			}

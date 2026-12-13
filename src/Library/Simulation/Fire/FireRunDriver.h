@@ -22,6 +22,7 @@
 #define RISE_SIMULATION_FIRE_RUN_DRIVER_H
 
 #include "FireRunFrames.h"
+#include "FireWetCompanion.h"
 #include "../../Utilities/FireProductionTransport.h"
 #include "FireRunHostMemory.h"
 #include "FireProductionAcceptedStageBudget.h"
@@ -73,6 +74,36 @@ namespace RISE
 		std::uint64_t fastModeConservationChecks=0u;
 	};
 
+	//! Cell-centered medium_state snapshot offered by FireSolver on its
+	//! medium_state port (Phase 2 wet companion & two-way parcel coupling).
+	struct FireMediumStateSnapshot
+	{
+		std::array<std::size_t,3> dimensions={{0u,0u,0u}};
+		double cellWidthM=0.0;
+		std::vector<float> temperatureK;
+		std::vector<float> molarMassKGPerKMol;
+		std::vector<float> yFuel;
+		std::vector<float> yH2O;
+		std::vector<float> kG;
+		std::vector<float> muG;
+		std::vector<float> radiationG;
+		std::vector<float> rhoG;
+		std::vector<std::array<float,3> > uG;
+	};
+
+	//! Per-run Phase 2 coupling bridge between FireSolver and RunFireMethaneDriver.
+	//! Null on all uncoupled dry V1 runs (preserving 100% byte identity).
+	struct FireCouplingBridge
+	{
+		bool wetCompanionEnabled=false;
+		bool staggeredPolicy=true;
+		bool macroControl=false;
+		double macroEndTimeS=0.0;
+		FireSim::FireWetInterphaseInput interphase;
+		bool couplingVeto=false;
+		FireMediumStateSnapshot mediumState;
+	};
+
 	//! One accepted step (or the time-zero frame) seen by FireRunPersistenceOptions::acceptedStepRendezvous
 	//! (simulation M2 track C).  Valid only during the call; `values` and
 	//! `checkpoint` refer to the driver's live state.
@@ -84,6 +115,9 @@ namespace RISE
 		//! .time record are on disk and the frame observer has run).
 		bool framePublished=false;
 		std::uint64_t frameIndex=0u;
+		//! True when macro-step control reached the requested macroEndTimeS
+		//! (or the initial t = 0 offer).
+		bool macroBoundaryReached=false;
 		//! The loop ends after this step (target or window end reached).
 		bool lastStep=false;
 		const SolverFrameValues* values=nullptr;
@@ -237,6 +271,8 @@ namespace RISE
 		//! not carry (monitored histories, retry counts, ...), called once right
 		//! after the checkpoint was admitted.  False refuses the resume.
 		std::function<bool(SolverFrameValues&,std::string&)> restoreValues;
+		//! Phase 2 coupling bridge (null on all uncoupled dry V1 runs).
+		FireCouplingBridge* coupling=nullptr;
 		//! Test-only hooks; null in production.
 		const FireRunTestHooks* testHooks=nullptr;
 		const FireRunTestHooks& Test() const

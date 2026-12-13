@@ -215,6 +215,7 @@ namespace RISE
 			owner.projectionTolerancePerS=metal.projectionTolerancePerS;
 			owner.endpointVelocityToleranceMPerS=metal.endpointVelocityToleranceMPerS;
 			owner.maximumPicardIterations=metal.maximumPicardIterations;
+			owner.externalMomentumRateKGPerM2S2=metal.externalMomentumRateKGPerM2S2;
 			if(!flux.bottomFuelMassFluxKGPerM2S.empty()){
 				owner.scalarContract.bottomFuelMask=flux.transport.fuelInletBoundaryFace[4];
 				owner.physicalContract.bottomFuelMask=owner.scalarContract.bottomFuelMask;

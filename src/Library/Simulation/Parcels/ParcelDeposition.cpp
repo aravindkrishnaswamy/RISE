@@ -278,7 +278,7 @@ bool FiniteLedger(const CellLedger& v)
 }
 
 bool InitializeCellShadows(const SubstanceRecord& substance, std::vector<CellShadow>& cells, double headFloor,
-                           std::string& error)
+                           std::string& error, const bool fireCoupled)
 {
 	if (!substance.Validate(error)) return false;
 	if (!std::isfinite(headFloor) || headFloor < substance.minimumTemperature ||
@@ -286,10 +286,16 @@ bool InitializeCellShadows(const SubstanceRecord& substance, std::vector<CellSha
 		error = "parcel headroom floor is outside the substance temperature domain";
 		return false;
 	}
+	const double minCarrierW = fireCoupled ? 16.0 : 2.0;
+	const double maxCarrierW = fireCoupled ? 45.0 : 200.0;
 	auto candidate = cells;
 	for (auto& cell : candidate) {
 		if (!ValidMedium(cell.medium)) {
 			error = "parcel medium state is nonphysical or nonfinite";
+			return false;
+		}
+		if (fireCoupled && !(cell.medium.molarMass >= 16.0 && cell.medium.molarMass <= 45.0)) {
+			error = "fire-coupled parcel medium molar mass must lie in [16, 45] kg/kmol";
 			return false;
 		}
 		cell.anchorTemperature = std::min(cell.medium.temperature, headFloor);
@@ -302,11 +308,13 @@ bool InitializeCellShadows(const SubstanceRecord& substance, std::vector<CellSha
 			return false;
 		}
 		if (substance.hasVaporPhase)
-			cell.medium.carrierMolarMass =
-			    CarrierMolarMass(cell.medium.molarMass, cell.medium.vaporMassFraction, substance.molarMass);
+			cell.medium.carrierMolarMass = CarrierMolarMass(
+			    cell.medium.molarMass, cell.medium.vaporMassFraction, substance.molarMass,
+			    28.97, minCarrierW, maxCarrierW);
 		cell.anchorEnergy = ReferenceEnergy(substance, cell, cell.medium.temperature);
 		cell.headroom = cell.anchorEnergy;
 		cell.remainingThermalBudget = MacroBudgetFraction * cell.headroom;
+		cell.macroDivIntegral = 0;
 		cell.macroElapsed = 0;
 		cell.initialized = true;
 		if (!RefreshTemperature(substance, cell, error)) return false;
@@ -318,7 +326,7 @@ bool InitializeCellShadows(const SubstanceRecord& substance, std::vector<CellSha
 bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain& domain, ParcelState& state,
                              std::vector<CellShadow>& cells, double substep, double macroStep,
                              std::vector<CellLedger>& ledger, unsigned workers, std::string& error,
-                             const std::vector<double>& birthLag)
+                             const std::vector<double>& birthLag, const bool fireCoupled)
 {
 	std::size_t count = 0;
 	if (!DomainCells(domain, count, error) || !ValidState(state, error) || !substance.Validate(error)) return false;
@@ -481,16 +489,39 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 	std::vector<double> thermalScale(count, 1);
 	for (std::size_t c = 0; c < count; ++c) {
 		double demand = 0;
+		double posDivDemand = 0, negDivDemand = 0;
 		const double hv = substance.hasVaporPhase ? substance.VaporEnthalpy(cells[c].anchorTemperature) : 0;
+		const double hvGas = substance.hasVaporPhase ? substance.VaporEnthalpy(cells[c].medium.temperature) : 0;
+		const double ctGas = cells[c].medium.density * cells[c].medium.cp;
+		const double molarFactor =
+		    (substance.hasVaporPhase && cells[c].medium.density > 0 && substance.molarMass > 0)
+		        ? (cells[c].medium.molarMass / (cells[c].medium.density * substance.molarMass))
+		        : 0.0;
+		const double thermalDivDenom = ctGas * cells[c].medium.temperature;
 		for (std::size_t q = csr.offsets[c]; q < csr.offsets[c + 1]; ++q) {
 			const auto p = csr.pairs[q].parcel;
 			const double w = WeightFor(csr.stencils[p], static_cast<std::uint32_t>(c));
 			const double dm = -(trial[p].parcel.mass - state.mass[p]);
 			const double dh = -(trial[p].parcel.mass * trial[p].parcel.specificEnthalpy -
 			                    state.mass[p] * state.specificEnthalpy[p] - trial[p].radiationEnergy);
-			demand += state.multiplicity[p] * w * std::max(0.0, -(dh - dm * hv)) / volume;
+			const double nw = state.multiplicity[p] * w / volume;
+			demand += nw * std::max(0.0, -(dh - dm * hv));
+			if (fireCoupled) {
+				const double dRho = nw * dm;
+				const double dH = nw * dh;
+				const double divP = dRho * molarFactor +
+				                    (thermalDivDenom > 0 ? ((dH - dRho * hvGas) / thermalDivDenom) : 0.0);
+				if (divP > 0) posDivDemand += divP;
+				else if (divP < 0) negDivDemand -= divP;
+			}
 		}
 		if (demand > 0) thermalScale[c] = std::min(1.0, cells[c].remainingThermalBudget / demand);
+		if (fireCoupled) {
+			const double remPos = std::max(0.0, MacroBudgetFraction - cells[c].macroDivIntegral);
+			const double remNeg = std::max(0.0, MacroBudgetFraction + cells[c].macroDivIntegral);
+			if (posDivDemand > 0) thermalScale[c] = std::min(thermalScale[c], remPos / posDivDemand);
+			if (negDivDemand > 0) thermalScale[c] = std::min(thermalScale[c], remNeg / negDivDemand);
+		}
 	}
 	std::vector<double> floorScale(n, 1), effectiveDt(n, substep), dragRatio(n, 0);
 	std::vector<Vec3> gravity(n);
@@ -621,10 +652,25 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 		}
 		auto& cell = nextCells[c];
 		const double oldDensity = cell.medium.density;
+		const double oldTemp = cell.medium.temperature;
+		const double oldCt = oldDensity * cell.medium.cp;
+		const double oldMolarMass = cell.medium.molarMass;
 		const double newDensity = oldDensity + increment.mass;
 		if (!(newDensity > 0) || !std::isfinite(newDensity)) {
 			error = "parcel shadow gas density is invalid";
 			return false;
+		}
+		if (fireCoupled) {
+			const double hvGas = substance.hasVaporPhase ? substance.VaporEnthalpy(oldTemp) : 0;
+			const double molarFactor =
+			    (substance.hasVaporPhase && oldDensity > 0 && substance.molarMass > 0)
+			        ? (oldMolarMass / (oldDensity * substance.molarMass))
+			        : 0.0;
+			const double thermalDivDenom = oldCt * oldTemp;
+			const double deltaDiv =
+			    increment.mass * molarFactor +
+			    (thermalDivDenom > 0 ? ((increment.enthalpy - increment.mass * hvGas) / thermalDivDenom) : 0.0);
+			cell.macroDivIntegral = std::clamp(cell.macroDivIntegral + deltaDiv, -MacroBudgetFraction, MacroBudgetFraction);
 		}
 		if (substance.hasVaporPhase) cell.vaporDensity += increment.mass;
 		cell.medium.density = newDensity;

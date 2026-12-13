@@ -70,6 +70,11 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 				if (txt.empty() || txt == "off" || (end && *end == '\0' && sv == 0.0)) continue;
 			}
 		}
+		if (member.first == "wet_companion") {
+			if ((member.second.GetType() == V::Boolean && !member.second.GetBoolean()) ||
+				(member.second.GetType() == V::UnsignedInteger && member.second.GetIntegerArgument() == 0))
+				continue;
+		}
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
@@ -148,7 +153,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	if (!ResolveFireSootDefaults(soot))
 		return Fail(error, "parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 	for (const auto& p : schema.parameters) {
-		if (p.name == "backend" || p.name == "fuel" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
+		if (p.name == "backend" || p.name == "fuel" || p.name == "wet_companion" ||
+			FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
 		// Run control (workers): passed to Configure only when authored, never defaulted.
 		if (!p.keyed) continue;
 		if (p.name == "soot_lsp_prefactor") { if (!soot.hasSootLspPrefactor) m.emplace_back(p.name, V::String(soot.sootLspPrefactor)); continue; }
@@ -262,6 +268,10 @@ ParameterSchema Build()
 		"experimental CPU backend, docs/SIMULATION_SOLVER_CONTRACT.md sections 10-12; different bytes, its own cache). "
 		"Enters the cache key only as cpu");
 	  p.values = {"metal", "cpu"}; }
+	P("wet_companion", SchemaType::Bool, "FALSE", "",
+		"Phase 2 preview_only staggered wet companion adapter: advances water vapor (q_H2O,v) and re-condensed steam "
+		"mist (q_H2O,l) via FCT while keeping the V1 core manifold byte-frozen, exports the schema-3 `steam` channel "
+		"(g/m3), and couples two-way interphase sources from dispersed.parcels. Enters the cache key only when TRUE");
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

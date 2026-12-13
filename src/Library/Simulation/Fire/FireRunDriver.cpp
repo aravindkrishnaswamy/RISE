@@ -1937,13 +1937,17 @@ namespace RISE
 		shape.nz=caseRecord.derived.nz;shape.cellWidthM=caseRecord.derived.cellWidthM;
 		// Stage W2 companion condensable-organics state (allocated only when condensable_yield > 0).
 		FireCondensableFieldState condensableState;
+		FireWetCompanionState wetCompanionState;
 		std::array<double,6> invGasSpeciesMW={{0.0,0.0,0.0,0.0,0.0,0.0}};
+		for(std::size_t k=0u;k<6u;++k){
+			const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[k].c_str());
+			invGasSpeciesMW[k]=(sp&&sp->molecularWeightKGPerKMol>0.0)?(1.0/sp->molecularWeightKGPerKMol):0.0;
+		}
 		if(authored.hasCondensableYield&&authored.condensableYield>0.0){
 			condensableState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM,authored.condensableYield);
-			for(std::size_t k=0u;k<6u;++k){
-				const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[k].c_str());
-				invGasSpeciesMW[k]=(sp&&sp->molecularWeightKGPerKMol>0.0)?(1.0/sp->molecularWeightKGPerKMol):0.0;
-			}
+		}
+		if(persistence.coupling&&persistence.coupling->wetCompanionEnabled){
+			wetCompanionState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM);
 		}
 		const std::array<std::size_t,2> centerXIndex={{(shape.nx-1u)/2u,shape.nx/2u}},
 			centerYIndex={{(shape.ny-1u)/2u,shape.ny/2u}};
@@ -2304,6 +2308,15 @@ namespace RISE
 				values.structuredError="checkpoint_resume_failure:unexpected condensable organics state in checkpoint";
 				return values;
 			}
+			if(checkpoint.wetCompanionState.Active()){
+				if(checkpoint.wetCompanionState.dimensions!=std::array<std::size_t,3>{{shape.nx,shape.ny,shape.nz}}||
+					checkpoint.wetCompanionState.vaporKGPerM3.size()!=shape.CellCount()||
+					checkpoint.wetCompanionState.liquidKGPerM3.size()!=shape.CellCount()){
+					values.structuredError="checkpoint_resume_failure:wet companion state mismatch";
+					return values;
+				}
+				wetCompanionState=std::move(checkpoint.wetCompanionState);
+			}
 			states=std::move(checkpoint.states);momentum=std::move(checkpoint.momentum);
 			productionManifoldObservation=checkpoint.productionManifoldObservation;
 			config.transport.producerPrecision=checkpointPrecision;
@@ -2411,6 +2424,8 @@ namespace RISE
 			values.reaction.resize(shape.CellCount());values.carbon.resize(shape.CellCount());
 			if(condensableState.Active())values.condensed.resize(shape.CellCount());
 			else values.condensed.clear();
+			if(wetCompanionState.Active())values.steam.resize(shape.CellCount());
+			else values.steam.clear();
 			values.velocity.resize(shape.CellCount());
 			for(std::size_t cell=0u;cell<shape.CellCount();++cell){
 				values.temperature[cell]=static_cast<float>(states[cell].temperatureK);
@@ -2421,6 +2436,11 @@ namespace RISE
 				if(condensableState.Active())
 					values.condensed[cell]=static_cast<float>(std::max(0.0,
 						condensableState.condensedKGPerM3[cell]));
+				if(wetCompanionState.Active()){
+					const float qSteam=static_cast<float>(std::max(0.0,
+						wetCompanionState.liquidKGPerM3[cell]));
+					values.steam[cell]=(qSteam==0.0f)?0.0f:qSteam;
+				}
 				// The initial gas is at rest. The CPU path first produces MAC velocities on step one.
 				if(acceptedSteps==0u){values.velocity[cell]={};continue;}
 				for(unsigned int axis=0u;axis<3u;++axis){
@@ -2490,6 +2510,7 @@ namespace RISE
 			checkpoint.acceptedSteps=acceptedSteps;
 			checkpoint.productionManifoldObservation=productionManifoldObservation;
 			checkpoint.condensableState=std::move(condensableState);
+			checkpoint.wetCompanionState=std::move(wetCompanionState);
 			bool serialized=false;
 			try{
 				FireStateProducerPrecision precision=FireStateProducerPrecision::Unknown;
@@ -2502,6 +2523,7 @@ namespace RISE
 			advanced.velocityMPerS=std::move(checkpoint.velocity);
 			values=std::move(checkpoint.values);
 			condensableState=std::move(checkpoint.condensableState);
+			wetCompanionState=std::move(checkpoint.wetCompanionState);
 			centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 			centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 			planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);
@@ -2586,14 +2608,81 @@ namespace RISE
 		const double windowEndTimeS=persistence.windowEndTimeS>0.0?persistence.windowEndTimeS:
 			(persistence.windowS>0.0?simulationTimeS+persistence.windowS:
 			std::numeric_limits<double>::infinity());
+		auto captureMediumState=[&](const double escapeFactor){
+			if(!persistence.coupling)return;
+			constexpr double kSigma=5.670374419e-8;
+			const std::size_t cells=shape.CellCount();
+			auto& ms=persistence.coupling->mediumState;
+			ms.dimensions={{shape.nx,shape.ny,shape.nz}};
+			ms.cellWidthM=shape.cellWidthM;
+			ms.temperatureK.resize(cells);
+			ms.molarMassKGPerKMol.resize(cells);
+			ms.yFuel.resize(cells);
+			ms.yH2O.resize(cells);
+			ms.kG.resize(cells);
+			ms.muG.resize(cells);
+			ms.radiationG.resize(cells);
+			ms.rhoG.resize(cells);
+			ms.uG.resize(cells);
+			const double tAmb=caseRecord.derived.pilotAmbientTemperatureK;
+			const double gAmb=4.0*kSigma*tAmb*tAmb*tAmb*tAmb;
+			const double trapped=std::clamp(1.0-escapeFactor,0.0,1.0);
+			for(std::size_t c=0u;c<cells;++c){
+				const double qV=wetCompanionState.Active()?std::max(0.0,wetCompanionState.vaporKGPerM3[c]):0.0;
+				const double rhoCore=states[c].GasDensity();
+				const double rhoTot=std::max(1.0e-12,rhoCore+qV);
+				double nTot=qV*invGasSpeciesMW[MethaneH2O];
+				for(std::size_t s=0u;s<MethaneCarbon;++s)
+					nTot+=std::max(0.0,states[c].constituent[s])*invGasSpeciesMW[s];
+				const double wBar=(nTot>0.0)?std::clamp(rhoTot/nTot,16.0,45.0):28.97;
+				const double T=std::clamp(states[c].temperatureK,fuel.TemperatureMinK(),fuel.TemperatureMaxK());
+				std::array<double,MethaneCarbon> yGas{};
+				for(std::size_t s=0u;s<MethaneCarbon;++s){
+					double rhoS=std::max(0.0,states[c].constituent[s]);
+					if(s==MethaneH2O)rhoS+=qV;
+					yGas[s]=rhoS/rhoTot;
+				}
+				double mu=1.846e-5,kCond=0.02624;
+				std::string ignored;
+				transportRecord.MixturePropertiesBySpeciesOrder(yGas.data(),yGas.size(),fuel,T,mu,kCond,&ignored);
+				auto f32=[](const double v){float f=static_cast<float>(v);return f==0.0f?0.0f:f;};
+				ms.temperatureK[c]=f32(T);
+				ms.molarMassKGPerKMol[c]=f32(wBar);
+				ms.yFuel[c]=f32(std::clamp(yGas[MethaneCH4],0.0,1.0));
+				ms.yH2O[c]=f32(std::clamp(yGas[MethaneH2O],0.0,1.0));
+				ms.kG[c]=f32(std::max(1.0e-12,kCond));
+				ms.muG[c]=f32(std::max(1.0e-12,mu));
+				const double gLocal=4.0*kSigma*T*T*T*T;
+				ms.radiationG[c]=f32(gAmb+trapped*std::max(0.0,gLocal-gAmb));
+				ms.rhoG[c]=f32(rhoTot);
+				if(acceptedSteps==0u||advanced.velocityMPerS.component[0].empty()){
+					ms.uG[c]={{0.0f,0.0f,0.0f}};
+				}else{
+					for(unsigned int axis=0u;axis<3u;++axis){
+						const std::size_t lower=OpenLowerFaceForCell3D(shape,c,axis);
+						const std::size_t upper=OpenUpperFaceForCell3D(shape,c,axis);
+						ms.uG[c][axis]=f32(0.5*(advanced.velocityMPerS.component[axis][lower]+
+							advanced.velocityMPerS.component[axis][upper]));
+					}
+				}
+			}
+		};
 		// Frame zero at a zero origin is the initialized state, before ignition or transport.
-		if(!persistence.temporalSnapshotDirectory.empty()&&persistence.temporalSnapshotCadenceS>0.0&&
-			temporalSnapshotIndex==0u&&simulationTimeS==0.0&&nextTemporalSnapshotS==0.0){
-			if(!writeTemporalFrame()){values.structuredError=error;return values;}
-			nextTemporalSnapshotS=persistence.temporalSnapshotCadenceS;
+		const bool initialFrameDue=!persistence.temporalSnapshotDirectory.empty()&&persistence.temporalSnapshotCadenceS>0.0&&
+			temporalSnapshotIndex==0u&&simulationTimeS==0.0&&nextTemporalSnapshotS==0.0;
+		const bool initialMacroPark=persistence.coupling&&persistence.coupling->macroControl&&
+			acceptedSteps==0u&&persistence.coupling->macroEndTimeS<=simulationTimeS;
+		if(initialFrameDue||initialMacroPark){
+			if(persistence.coupling)captureMediumState(1.0);
+			if(initialFrameDue){
+				if(!writeTemporalFrame()){values.structuredError=error;return values;}
+				nextTemporalSnapshotS=persistence.temporalSnapshotCadenceS;
+			}
 			if(persistence.acceptedStepRendezvous){
 				FireRunStepRendezvous initial;
-				initial.framePublished=true;
+				initial.simulationTimeS=simulationTimeS;
+				initial.framePublished=initialFrameDue;
+				initial.macroBoundaryReached=initialMacroPark;
 				initial.values=&values;
 				if(!persistence.acceptedStepRendezvous(initial)){
 					values.structuredError="run abandoned by its host";return values;
@@ -2617,6 +2706,10 @@ namespace RISE
 			IgnitionGrid eligibilityGrid;
 			eligibilityGrid.nx=shape.nx;eligibilityGrid.ny=shape.ny;eligibilityGrid.nz=shape.nz;
 			eligibilityGrid.cells=states;eligibilityGrid.pilotMask.resize(shape.CellCount(),false);
+			if(wetCompanionState.Active()){
+				eligibilityGrid.companionWaterVaporKGPerM3=wetCompanionState.vaporKGPerM3;
+				eligibilityGrid.companionWaterLiquidKGPerM3=wetCompanionState.liquidKGPerM3;
+			}
 			for(std::size_t cell=0;cell<shape.CellCount();++cell){
 				eligibilityGrid.pilotMask[cell]=!persistence.Test().forceZeroSourceForTest&&
 					ProductionPilotCommandCell(cell,shape.nx,shape.ny,canonicalPilotMask,
@@ -2746,11 +2839,16 @@ namespace RISE
 				// If the frame and end differ by less than one represented time-step
 				// increment, land on both in one step. Otherwise an exactly hit frame
 				// can leave a sub-roundoff extra step before the window end.
-				if(persistence.windowEndTimeS>nextTemporalSnapshotS&&
+				if(!(persistence.coupling&&persistence.coupling->macroControl)&&
+					persistence.windowEndTimeS>nextTemporalSnapshotS&&
 					simulationTimeS+eventStep>=nextTemporalSnapshotS&&simulationTimeS+eventStep<windowEndTimeS&&
 					simulationTimeS+std::nextafter(static_cast<float>(eventStep),
 						std::numeric_limits<float>::infinity())>=windowEndTimeS)
 					eventStep=unconstrainedByFrame;
+			}
+			if(persistence.coupling&&persistence.coupling->macroControl&&
+				persistence.coupling->macroEndTimeS>simulationTimeS){
+				limitToEvent(persistence.coupling->macroEndTimeS);
 			}
 			if(persistence.windowEndTimeS>0.0)limitToEvent(windowEndTimeS);
 			limitToEvent(targetTimeS);
@@ -2775,6 +2873,13 @@ namespace RISE
 			double acceptedExternalFuelMassKG=0.0;
 			bool fatalOnsetAuditFailure=false;
 			bool mandatoryEvidenceFailure=false,observationEvidencePublished=false;
+			const bool hasInterphaseSources=persistence.coupling&&
+				persistence.coupling->interphase.HasData(shape.CellCount());
+			if(hasInterphaseSources&&!wetCompanionState.Active()){
+				wetCompanionState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM);
+			}
+			const bool wetCompanionStepActive=wetCompanionState.Active();
+			WetCompanionSubstepResult acceptedWetSubstep;
 			if(persistence.Test().burnerLauncherFixture)values.burnerFixtureQ0SHA=ProductionBeginningFieldSHA256(
 				caseRecord.caseRecordId,shape,states,momentum,advanced.velocityMPerS);
 			solverPhase="resident step attempt";
@@ -2901,6 +3006,7 @@ namespace RISE
 						productionMomentum,productionVelocity));
 				bool packetOK=true;profileStageStart=std::chrono::steady_clock::now();
 				RISE::FireProductionFrozenSourcePacketSeal projectedHeunSource;
+				WetCompanionSubstepResult trialWetSubstep;
 				double floorInterceptedW=-1.0,floorConvectedW=0.0,floorMaximumWallK=0.0;
 				// First-layer gas temperature rise outside the burner, r bands 0.15-0.3,
 				// 0.3-0.5, 0.5-0.7 and 0.7-1.0 m from the domain centre (r269 comparison).
@@ -2980,6 +3086,47 @@ namespace RISE
 							sourceRequest.floorTangentialSpeedMPerS[face]=
 								static_cast<float>(std::sqrt(u*u+v*v));
 						}
+					}
+					if(wetCompanionStepActive){
+						sourceRequest.externalWaterVaporKGPerM3=&wetCompanionState.vaporKGPerM3;
+						sourceRequest.externalWaterLiquidKGPerM3=&wetCompanionState.liquidKGPerM3;
+						sourceRequest.symmetricExpansionBound=true;
+						std::array<FireCondensableBoundaryKind,6> wetBoundary;
+						for(unsigned int side=0u;side<6u;++side)
+							wetBoundary[side]=(config.openBoundary.kind[side]==AdiabaticWallBoundary3D)?
+								FireCondensableBoundaryAdiabaticWall:FireCondensableBoundaryPressureOpen;
+						std::vector<std::array<double,3> > cellVel(shape.CellCount(),{{0.0,0.0,0.0}});
+						if(!productionVelocity.component[0].empty()){
+							for(std::size_t c=0u;c<shape.CellCount();++c){
+								for(unsigned int axis=0u;axis<3u;++axis){
+									const std::size_t lo=OpenLowerFaceForCell3D(shape,c,axis);
+									const std::size_t hi=OpenUpperFaceForCell3D(shape,c,axis);
+									cellVel[c][axis]=0.5*(productionVelocity.component[axis][lo]+
+										productionVelocity.component[axis][hi]);
+								}
+							}
+						}
+						const bool staggeredPol=!persistence.coupling||persistence.coupling->staggeredPolicy;
+						const FireWetInterphaseInput* interphasePtr=hasInterphaseSources?
+							&persistence.coupling->interphase:nullptr;
+						sourceRequest.postReactionAugment=[&,wetBoundary,cellVel=std::move(cellVel),staggeredPol,interphasePtr](
+							const std::vector<MethaneCellState>& beginningCore,
+							std::vector<MethaneSourcePacket>& augPackets,
+							std::vector<double>& fuelZ0Delta,
+							std::vector<double>& companionScaledDiv,
+							std::string* augError)->bool{
+							if(!EvaluateWetCompanionSubstep(
+								{{shape.nx,shape.ny,shape.nz}},shape.cellWidthM,wetBoundary,
+								config.openBoundary.sideWallMinZ,beginningCore,cellVel,fuel,
+								caseRecord.derived.pilotAmbientTemperatureK,
+								caseRecord.derived.maximumAcceptedTemperatureK,
+								trialStep,staggeredPol,wetCompanionState,interphasePtr,
+								nullptr,nullptr,nullptr,nullptr,
+								augPackets,fuelZ0Delta,trialWetSubstep,augError))
+								return false;
+							companionScaledDiv=trialWetSubstep.companionScaledDivDelta;
+							return true;
+						};
 					}
 					packetOK=!persistence.Test().forceZeroSourceForTest&&
 						FireSim::FireProductionCanonicalSourceAuthority::Build(sourceRequest,projectedHeunSource,&error)&&
@@ -3084,7 +3231,7 @@ namespace RISE
 					std::vector<double> divergenceTarget;
 					// Fast mode: the projected-Heun owner derives its divergence target on the device and never
 					// reads this host target (BuildProductionProjectedHeunOwnerRequest does not carry it).
-					if(packetOK&&RISE::FireSim::FireFastMode(runConfig)&&persistence.UsesProjectedHeunOwner())
+					if(packetOK&&(RISE::FireSim::FireFastMode(runConfig)||wetCompanionStepActive)&&persistence.UsesProjectedHeunOwner())
 						divergenceTarget.assign(packetBeginning.size(),0.0);
 					else
 					packetOK=packetOK&&MonitoredProductionTangentDivergenceTarget3D(shape,stagedConservative,
@@ -3197,6 +3344,10 @@ namespace RISE
 										&config.openBoundary:nullptr);
 								projectedHeunRequest.captureAcceptedBudgetFlux=persistence.r245AcceptedBudget||persistence.Test().r245ObservationFixture||
 									FastModeConservationDue(runConfig,acceptedSteps);
+								if(wetCompanionStepActive){
+									projectedHeunRequest.externalMomentumRateKGPerM2S2=
+										trialWetSubstep.externalMomentumRateKGPerM2S2;
+								}
 								attemptComputed=attemptComputed&&(persistence.cpuBackend?
 									RISE::AttemptFireProductionProjectedHeunResidentStepCPU(projectedHeunRequest,
 										production,&projectedHeunDiagnostics,workerCount,&error):
@@ -4010,6 +4161,7 @@ namespace RISE
 											projectedHeunSource.BeginningTemperatureK()[cell];
 								acceptedExternalFuelMassKG=persistence.portedProductionTransport?
 									ProductionBurnerFuelDoseKG(projectedHeunRequest):externalFuelMassKG;
+								if(wetCompanionStepActive)acceptedWetSubstep=std::move(trialWetSubstep);
 							}
 						}else{
 							advancedOK=false;
@@ -4034,7 +4186,8 @@ namespace RISE
 								production.projection.maximumPostProjectionResidualPerS,
 								production.projection.validationBandPerS,error.c_str());
 							if(error.empty())error="production resident attempt was rejected";
-							lastAdvanceError=error;break;
+							lastAdvanceError=error;
+							if(!wetCompanionStepActive)break;
 						}
 						profileResidentMS=std::chrono::duration<double,std::milli>(
 							std::chrono::steady_clock::now()-profileStageStart).count();
@@ -4317,6 +4470,32 @@ namespace RISE
 								irBoundW);
 						}
 					}
+					if(wetCompanionStepActive){
+						const std::size_t cellCount=shape.CellCount();
+						std::vector<double> wetDiff(cellCount,0.0),wetRhoG(cellCount,0.0);
+						for(std::size_t c=0u;c<cellCount;++c){
+							wetDiff[c]=cellTransportEvaluations[c].totalDiffusivityM2PerS;
+							wetRhoG[c]=states[c].GasDensity();
+						}
+						FireWetCompanionTransportInput wetTrans;
+						wetTrans.dimensions={{shape.nx,shape.ny,shape.nz}};
+						wetTrans.cellWidthM=shape.cellWidthM;
+						for(unsigned int side=0u;side<6u;++side)
+							wetTrans.boundary[side]=(config.openBoundary.kind[side]==AdiabaticWallBoundary3D)?
+								FireCondensableBoundaryAdiabaticWall:FireCondensableBoundaryPressureOpen;
+						wetTrans.sideWallMinZ=config.openBoundary.sideWallMinZ;
+						for(unsigned int axis=0u;axis<3u;++axis)
+							wetTrans.faceVelocityMPerS[axis]=&advanced.velocityMPerS.component[axis];
+						wetTrans.diffusivityM2PerS=&wetDiff;
+						wetTrans.carrierGasDensityKGPerM3=&wetRhoG;
+						wetTrans.dtS=reaction.deltaTimeS;
+						if(!CommitAndAdvanceWetCompanionFCT(wetCompanionState,acceptedWetSubstep,wetTrans,&error)){
+							advancedOK=false;break;
+						}
+						if(persistence.coupling&&!persistence.coupling->staggeredPolicy&&acceptedWetSubstep.couplingClipped){
+							persistence.coupling->couplingVeto=true;
+						}
+					}
 					config.transport.producerPrecision=advanceOutputPrecision;
 					values.maximumAcceptedEOSResidual=std::max(
 						values.maximumAcceptedEOSResidual,stepAcceptedEOSMaximum);
@@ -4537,11 +4716,17 @@ namespace RISE
 						persistence.temporalSnapshotCadenceS;
 				}
 				// M2 track C: the solver adapter's rendezvous (may block; see FireRunDriver.h).
+				const bool macroBoundaryReached=persistence.coupling&&persistence.coupling->macroControl&&
+					simulationTimeS>=persistence.coupling->macroEndTimeS;
+				if(persistence.coupling&&(temporalSnapshotDue||macroBoundaryReached||!moreWork||simulationTimeS>=windowEndTimeS)){
+					captureMediumState(escape.accepted);
+				}
 				if(persistence.acceptedStepRendezvous){
 					FireRunStepRendezvous rendezvous;
 					rendezvous.acceptedSteps=acceptedSteps;rendezvous.simulationTimeS=simulationTimeS;
 					rendezvous.framePublished=temporalSnapshotDue;
 					rendezvous.frameIndex=temporalSnapshotDue?temporalSnapshotIndex-1u:0u;
+					rendezvous.macroBoundaryReached=macroBoundaryReached;
 					rendezvous.lastStep=!moreWork||simulationTimeS>=windowEndTimeS;
 					rendezvous.values=&values;rendezvous.checkpoint=&serializeAcceptedState;
 					if(!persistence.acceptedStepRendezvous(rendezvous)){
@@ -4576,6 +4761,7 @@ namespace RISE
 					checkpoint.acceptedSteps=acceptedSteps;
 					checkpoint.productionManifoldObservation=productionManifoldObservation;
 					checkpoint.condensableState=std::move(condensableState);
+					checkpoint.wetCompanionState=std::move(wetCompanionState);
 					std::filesystem::path checkpointOutput=finalCheckpointDue?
 						persistence.finalCheckpointPath:persistence.checkpointPath;
 					if(equivalenceSnapshotDue){
@@ -4640,6 +4826,7 @@ namespace RISE
 					advanced.velocityMPerS=std::move(checkpoint.velocity);
 					values=std::move(checkpoint.values);
 					condensableState=std::move(checkpoint.condensableState);
+					wetCompanionState=std::move(checkpoint.wetCompanionState);
 					centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 					centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 					planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);

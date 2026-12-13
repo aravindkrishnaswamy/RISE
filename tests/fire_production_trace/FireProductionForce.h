@@ -196,6 +196,9 @@ namespace RISEFireProductionTrace
 		//! the cell gather, inhomogeneous wall ghost and phase-source restriction.
 		//! Empty keeps the historical homogeneous-wall stencil.
 		std::vector<unsigned char> bottomFuelMask;
+		//! Optional Phase 2 MAC-face external momentum rate [kg/(m^2*s^2)] from
+		//! dispersed parcels / companion coupling. Empty on all dry V1 runs.
+		std::array<std::vector<FireProductionRoundoffTrace::TraceFloat>,3> externalMomentumRateKGPerM2S2;
 	};
 
 	struct FireProductionNonpressureMomentumRHSResult
@@ -308,6 +311,8 @@ namespace RISEFireProductionTrace
 		//! M8c: fast mode's early V-cycle stop on the resident projection schedule
 		//! (FireProductionProjectionRequest::fastAdaptiveVCycles).
 		bool fastAdaptiveVCycles=false;
+		//! Optional Phase 2 MAC-face external momentum rate [kg/(m^2*s^2)]. Empty on dry V1 runs.
+		std::array<std::vector<FireProductionRoundoffTrace::TraceFloat>,3> externalMomentumRateKGPerM2S2;
 
 		FireProductionProjectedHeunOwnerRequest() : attemptIdentity(0u),
 			projectionTolerancePerS(0.0f),endpointVelocityToleranceMPerS(0.0f),
@@ -617,6 +622,8 @@ namespace RISEFireProductionTrace
 		//! Zero uses the certified cap.  A nonzero smaller cap proves that the
 		//! complete-owner working set is refused before Metal work begins.
 		std::uint64_t qualificationWorkingSetLimitBytes;
+		//! Optional Phase 2 MAC-face external momentum rate [kg/(m^2*s^2)]. Empty on dry V1 runs.
+		std::array<std::vector<FireProductionRoundoffTrace::TraceFloat>,3> externalMomentumRateKGPerM2S2;
 
 		FireProductionProjectedHeunMetalOwnerRequest() : ambientDensityKGPerM3(1.0f),
 			vremanCoefficient(0.07f),projectionTolerancePerS(0.0f),

@@ -71,6 +71,9 @@ ParameterSchema BuildSchema()
 	    "Ambient pressure; currently the substance record reference pressure", 1, 1e9);
 	add("head_floor", SchemaType::Real, "200", "K",
 	    "Macro-step thermal headroom floor. Defaults to the substance minimum.", 200, 5000);
+	add("fire_coupled", SchemaType::Bool, "FALSE", "",
+	    "Enable fire-manifold carrier molar-mass bounds [16, 45] kg/kmol and |dt_macro * S_div| <= 0.45 macro divergence cap when two-way coupled to fire.methane",
+	    0, 0);
 	s.chunkFields.push_back(
 	    {"emitter",
 		 SchemaChunkField::Kind::ObjectReference,

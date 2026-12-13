@@ -345,6 +345,10 @@ namespace RISE
 				ignition.pilotMask.resize(cells,false);
 				for(std::size_t cell=0u;cell<cells;++cell)
 					ignition.pilotMask[cell]=request.pilotCommandMask[cell]!=0u;
+				if(request.externalWaterVaporKGPerM3&&request.externalWaterVaporKGPerM3->size()==cells)
+					ignition.companionWaterVaporKGPerM3=*request.externalWaterVaporKGPerM3;
+				if(request.externalWaterLiquidKGPerM3&&request.externalWaterLiquidKGPerM3->size()==cells)
+					ignition.companionWaterLiquidKGPerM3=*request.externalWaterLiquidKGPerM3;
 				std::vector<bool> eligible;
 				if(!BuildIgnitionEligibility(ignition,fuel,fuel,transport,eligible,error))return false;
 				if(!request.sourceBoundaryContactMask.empty()){
@@ -364,8 +368,12 @@ namespace RISE
 							(candidate.constituent[MethaneCO2]+candidate.constituent[MethaneH2O])/
 								gasDensity<productWitness)continue;
 						bool passes=false;
+						const double qV=cell<ignition.companionWaterVaporKGPerM3.size()?
+							ignition.companionWaterVaporKGPerM3[cell]:0.0;
+						const double qL=cell<ignition.companionWaterLiquidKGPerM3.size()?
+							ignition.companionWaterLiquidKGPerM3[cell]:0.0;
 						if(!StoichiometricParcelPassesCFT(candidate,fuel,fuel,
-							transport.CriticalFlameTemperatureK(),passes,error))return false;
+							transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
 						if(passes)eligible[cell]=true;
 					}
 				}
@@ -504,6 +512,22 @@ namespace RISE
 						}
 					}
 				}
+				std::vector<float> chemGasSourceRate;
+				std::vector<double> fuelZ0Delta,companionScaledDiv;
+				if(request.postReactionAugment){
+					chemGasSourceRate.assign(cells,0.0f);
+					const double invDt=1.0/static_cast<double>(request.timeStepS);
+					for(std::size_t cell=0u;cell<cells;++cell){
+						double sumGas=0.0;
+						for(std::size_t s=0u;s<MethaneCarbon;++s)
+							sumGas+=packets[cell].constituentDelta[s];
+						float r=static_cast<float>(sumGas*invDt);
+						if(r==0.0f)r=0.0f;
+						chemGasSourceRate[cell]=r;
+					}
+					if(!request.postReactionAugment(sourceBeginning,packets,fuelZ0Delta,
+						companionScaledDiv,error))return false;
+				}
 				FireProductionFrozenSourcePacketSeal candidate;
 				candidate.shape_=request.shape;candidate.timeStepS_=request.timeStepS;
 				candidate.beginningTimeS_=request.beginningTimeS;
@@ -524,12 +548,18 @@ namespace RISE
 				candidate.radiativeCoolingWPerM3_.resize(cells);
 				candidate.maximumScaledExpansion_=-std::numeric_limits<double>::infinity();
 				std::vector<double> scaledExpansion(cells,0.0);
+				auto canonicalF32=[](const double v){
+					float f=static_cast<float>(v);
+					return (f==0.0f)?0.0f:f;
+				};
 				auto packetCell=[&](const std::size_t cell,std::string* cellError)->bool{
+					if(cell<fuelZ0Delta.size())
+						candidate.sourceDelta_[cell]=canonicalF32(fuelZ0Delta[cell]);
 					for(std::size_t species=0u;species<MethaneSpeciesCount;++species)
 						candidate.sourceDelta_[(1u+species)*cells+cell]=
-							static_cast<float>(packets[cell].constituentDelta[species]);
+							canonicalF32(packets[cell].constituentDelta[species]);
 					candidate.sourceDelta_[8u*cells+cell]=
-						static_cast<float>(packets[cell].sensibleEnergyDeltaJPerM3);
+						canonicalF32(packets[cell].sensibleEnergyDeltaJPerM3);
 					candidate.reactedFuelKGPerM3_[cell]=packets[cell].reactedFuelKGPerM3;
 					candidate.oxidizedCarbonKGPerM3_[cell]=packets[cell].oxidizedCarbonKGPerM3;
 					candidate.grossCarbonFormedKGPerM3_[cell]=packets[cell].grossCarbonFormedKGPerM3;
@@ -538,15 +568,17 @@ namespace RISE
 					candidate.pilotEnergyDeltaJPerM3_[cell]=packets[cell].pilotEnergyDeltaJPerM3;
 					candidate.pilotExpansionIntegral_[cell]=packets[cell].pilotExpansionIntegral;
 					candidate.radiativeCoolingWPerM3_[cell]=packets[cell].radiativeCoolingWPerM3;
+					const double extraDiv=cell<companionScaledDiv.size()?companionScaledDiv[cell]:0.0;
 					double scaled=0.0;
 					if(!FrozenSourcePacketExpansionAdmissible(ToConservativeVector(sourceBeginning[cell]),
 						sourceBeginning[cell].temperatureK,packets[cell],request.timeStepS,fuel,
-						FireStateProducerPrecision::Binary32,&scaled,cellError))return false;
+						FireStateProducerPrecision::Binary32,&scaled,cellError,extraDiv,
+						request.symmetricExpansionBound))return false;
 					scaledExpansion[cell]=scaled;
-					const float divergenceTargetPerS=static_cast<float>(scaled/
+					float divergenceTargetPerS=static_cast<float>(scaled/
 						static_cast<double>(request.timeStepS));
-					if(!std::isfinite(divergenceTargetPerS)||
-						(divergenceTargetPerS==0.0f&&std::signbit(divergenceTargetPerS)))
+					if(divergenceTargetPerS==0.0f)divergenceTargetPerS=0.0f;
+					if(!std::isfinite(divergenceTargetPerS))
 						return Fail(cellError,
 							"production canonical source divergence target is noncanonical");
 					candidate.divergenceTargetPerS_[cell]=divergenceTargetPerS;
@@ -561,6 +593,7 @@ namespace RISE
 				candidate.floorIrradianceWPerM2_=std::move(floorIrradiance);
 				candidate.floorWallTemperatureK_=std::move(floorWall);
 				candidate.floorConvectiveFluxWPerM2_=std::move(floorFlux);
+				candidate.chemGasSourceRateKGPerM3S_=std::move(chemGasSourceRate);
 				candidate.radiationBeta_=factor.beta;candidate.radiationGamma_=factor.gamma;
 				candidate.radiationEscapeFactor_=factor.accepted;
 				candidate.beginningStateIdentity_=UINT64_C(14695981039346656037);

@@ -25,6 +25,7 @@
 #include "../../Utilities/FireProductionProjection.h"
 #include "../../../../tools/fire_simulator_core.h"
 #include "FireCondensableStream.h"
+#include "FireWetCompanion.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -77,6 +78,7 @@ namespace RISE
 		float temperatureK=900.0f,reactionWPerM3=0.0f;
 		std::vector<float> temperature, reaction, carbon; // K, W/m3, kg/m3 (carbon converts at VDB export)
 		std::vector<float> condensed;                     // kg/m3 (Stage W2 condensed organics; empty when off)
+		std::vector<float> steam;                         // kg/m3 (Phase 2 condensed water mist; empty when off)
 		std::vector<std::array<float,3> > velocity;
 		double realizedHeatReleaseW=0.0, fuelConsumptionKGPerS=0.0;
 		double realizedRadiativeFraction=0.0, acceptedEscapeFactor=0.0;
@@ -342,6 +344,7 @@ namespace RISE
 		std::string fuelId="methane";
 		//! Stage W2 companion condensable-organics state (serialized only in v14 when active).
 		FireCondensableFieldState condensableState;
+		FireWetCompanionState wetCompanionState;
 	};
 
 	template<typename Field> bool WriteMACField(CheckpointWriter& writer,const Field& field)

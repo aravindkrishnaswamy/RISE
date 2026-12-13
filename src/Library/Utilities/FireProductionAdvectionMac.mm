@@ -8281,6 +8281,39 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			std::vector<unsigned char>&,std::vector<unsigned char>&,
 			std::vector<float>&,std::string*,bool allowPrescribedQualification=false);
 
+		// Phase 2 auxiliary Metal library for optional external MAC-face momentum
+		// rate addition (separate MTLLibrary so all 5 hashed V1 MSL kernel strings
+		// and R216KernelAccepted / R220KernelSHA stay 100% byte-identical).
+		id<MTLComputePipelineState> AcquireExternalMomentumAddPipeline(id<MTLDevice> device)
+		{
+			if(!device)return nil;
+			static std::mutex cacheMutex;
+			static std::vector<std::pair<id<MTLDevice>,id<MTLComputePipelineState>>> cache;
+			std::lock_guard<std::mutex> lock(cacheMutex);
+			for(const auto& entry:cache)if(entry.first==device)return entry.second;
+			static const char* kSource=
+				"#include <metal_stdlib>\n"
+				"using namespace metal;\n"
+				"kernel void add_external_momentum_rate(\n"
+				"    device float* combined [[buffer(0)]],\n"
+				"    device const float* ext [[buffer(1)]],\n"
+				"    constant uint& count [[buffer(2)]],\n"
+				"    uint gid [[thread_position_in_grid]]) {\n"
+				"    if(gid<count) combined[gid]+=ext[gid];\n"
+				"}\n";
+			MTLCompileOptions* options=[[MTLCompileOptions alloc] init];
+			if(@available(macOS 15.0,*)) options.mathMode=MTLMathModeSafe;
+			NSError* compileError=nil;
+			id<MTLLibrary> lib=[device newLibraryWithSource:[NSString stringWithUTF8String:kSource]
+				options:options error:&compileError];
+			if(!lib)return nil;
+			id<MTLFunction> fn=[lib newFunctionWithName:@"add_external_momentum_rate"];
+			if(!fn)return nil;
+			id<MTLComputePipelineState> pso=[device newComputePipelineStateWithFunction:fn error:&compileError];
+			if(pso)cache.push_back({device,pso});
+			return pso;
+		}
+
 		// R201_RESIDENT_OWNER_TRANSFER_SURFACE_BEGIN
 		class ResidentProjectedHeunMetalOwner
 		{
@@ -8349,6 +8382,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				targetObligations_,zeroTarget_,zeroTargetIdentity_,zeroTargetConsumerIdentity_,rootCandidateIdentity_,
 				integratedOpenHead_;
 			id<MTLBuffer> inletProjectionOperand_=nil,inletForceMask_=nil;
+			id<MTLBuffer> chemGasSourceRate_=nil,externalMomentumRate_=nil,externalMomentumCount_=nil;
 			id<MTLBuffer> refusalLowState_=nil;
 			float injectedGasDensity_=0.0f;
 			std::unique_ptr<ResidentProjectionTargetMetalAuthority> bootstrapTarget_;
@@ -9437,7 +9471,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				rhs.boundary=request_.lineage.eos.physicalFlux.transport.boundary;
 				rhs.commandBuffer=command;rhs.cellGasDensityKGPerM3=output.gasDensity;
 				rhs.molecularKinematicViscosityM2PerS=output.transport->coefficients;
-				rhs.cellGasPhaseSourceRateKGPerM3S=output.gasSource;
+				rhs.cellGasPhaseSourceRateKGPerM3S=chemGasSourceRate_?chemGasSourceRate_:output.gasSource;
 				rhs.packedFaceDensityKGPerM3=output.packedDensity;
 				rhs.packedMomentumKGPerM2S=output.packedMomentum;
 				rhs.bottomFuelMask=inletForceMask_;
@@ -9471,7 +9505,13 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				// rho_face*v + physical carrier, so momentum and the face density see the same continuity.
 				const bool limitedCarrier=FireSim::FireLimitedMomentumCarrier(runConfig_);
 				if(!EvaluateFireProductionNonpressureMomentumRHSMetalResident(rhs,output.nonpressure,
-					rhsDiagnostics,error)||!Encode(command,fct_.compatibleStageRate,
+					rhsDiagnostics,error))return false;
+				if(externalMomentumRate_&&externalMomentumCount_){
+					id<MTLComputePipelineState> addExt=AcquireExternalMomentumAddPipeline(context_.device);
+					if(!addExt||!Encode(command,addExt,{output.nonpressure.combinedMomentumRateKGPerM2S2,
+						externalMomentumRate_,externalMomentumCount_},allFaces_))return false;
+				}
+				if(!Encode(command,fct_.compatibleStageRate,
 					{limitedCarrier?output.physical->lowComposite:central,limitedCarrier?output.physical->advectiveDelta:zero,
 					 output.candidate->faceAlpha,output.projection.velocityMPerS[0],
 					 output.projection.velocityMPerS[1],output.projection.velocityMPerS[2],
@@ -9959,6 +9999,26 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				copyIn(&injectedGasDensity_,sizeof(injectedGasDensity_));
 				if(!inletProjectionOperand_||!inletForceMask_)return false;
 			}
+			std::size_t phase2CompanionInputBytes=0u;
+			if(!sourceSnapshot_.ChemGasSourceRateKGPerM3S().empty()){
+				if(sourceSnapshot_.ChemGasSourceRateKGPerM3S().size()!=cells_)return false;
+				chemGasSourceRate_=copyIn(sourceSnapshot_.ChemGasSourceRateKGPerM3S().data(),fieldBytes);
+				if(!chemGasSourceRate_)return false;
+				phase2CompanionInputBytes+=fieldBytes;
+			}
+			if(!request_.externalMomentumRateKGPerM2S2[0].empty()||
+				!request_.externalMomentumRateKGPerM2S2[1].empty()||
+				!request_.externalMomentumRateKGPerM2S2[2].empty()){
+				std::vector<float> packedExt;packedExt.reserve(allFaces_);
+				for(const auto& axis:request_.externalMomentumRateKGPerM2S2)
+					packedExt.insert(packedExt.end(),axis.begin(),axis.end());
+				if(packedExt.size()!=allFaces_)return false;
+				externalMomentumRate_=copyIn(packedExt.data(),allFaces_*sizeof(float));
+				const std::uint32_t faceCount32=static_cast<std::uint32_t>(allFaces_);
+				externalMomentumCount_=copyIn(&faceCount32,sizeof(faceCount32));
+				if(!externalMomentumRate_||!externalMomentumCount_)return false;
+				phase2CompanionInputBytes+=allFaces_*sizeof(float)+sizeof(faceCount32);
+			}
 			// These authored controls enter separately compiled force/projection
 			// adapters later. Bind their exact bit representations at ingress too.
 			const std::array<float,7> adapterControls={{request_.ambientDensityKGPerM3,
@@ -10017,7 +10077,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			const std::size_t inletInputBytes=physicalMetadata_.burnerFaces!=0u?
 				17u*shape_.nx*shape_.ny+10u*sizeof(float):0u;
 			const std::size_t inputBound=80u*cells_+4u*allFaces_+2u*boundaryFaces_+
-				(std::size_t(1u)<<20u)+inletInputBytes;
+				(std::size_t(1u)<<20u)+inletInputBytes+phase2CompanionInputBytes;
 			if(inputBytes>inputBound||descriptor.size()>(std::size_t(1u)<<20u)){
 				if(error)*error="owner input digest exceeds its working-set certificate";return false;}
 			id<MTLBuffer> inputPayload=Private(inputBytes);

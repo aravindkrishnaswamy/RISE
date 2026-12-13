@@ -237,6 +237,11 @@ namespace RISE
 				HashSourceDoubleValues(hash,seal.FloorWallTemperatureK());
 				HashSourceDoubleValues(hash,seal.FloorConvectiveFluxWPerM2());
 			}
+			if(!seal.ChemGasSourceRateKGPerM3S().empty()){
+				static const char chemGasDomain[]="RISE canonical frozen source chem gas rate v1";
+				for(const unsigned char byte:chemGasDomain)HashEOSByte(hash,byte);
+				HashFluxValues(hash,seal.ChemGasSourceRateKGPerM3S());
+			}
 			return hash;
 		}
 
@@ -244,14 +249,14 @@ namespace RISE
 			const FireProductionFrozenSourcePacketSeal& seal, ExactContentHashMemo* memo )
 		{
 			if (!memo) return SourcePacketContentIdentityUncached(seal);
-			const std::array<RISE::FireContentHash::Span,14> spans={{MemoSpan(seal.SourceDelta()),
+			const std::array<RISE::FireContentHash::Span,15> spans={{MemoSpan(seal.SourceDelta()),
 				MemoSpan(seal.DivergenceTargetPerS()),MemoSpan(seal.ReactedFuelKGPerM3()),
 				MemoSpan(seal.OxidizedCarbonKGPerM3()),MemoSpan(seal.GrossCarbonFormedKGPerM3()),
 				MemoSpan(seal.GasHeatReleaseWPerM3()),MemoSpan(seal.SootHeatReleaseWPerM3()),
 				MemoSpan(seal.PilotEnergyDeltaJPerM3()),MemoSpan(seal.PilotExpansionIntegral()),
 				MemoSpan(seal.RadiativeCoolingWPerM3()),MemoSpan(seal.FloorHeatingWPerM3()),
 				MemoSpan(seal.FloorIrradianceWPerM2()),MemoSpan(seal.FloorWallTemperatureK()),
-				MemoSpan(seal.FloorConvectiveFluxWPerM2())}};
+				MemoSpan(seal.FloorConvectiveFluxWPerM2()),MemoSpan(seal.ChemGasSourceRateKGPerM3S())}};
 			return memo->Evaluate(spans,[&](){return SourcePacketContentIdentityUncached(seal);});
 		}
 
@@ -1211,6 +1216,7 @@ namespace RISE
 				floorConvectiveFluxWPerM2_.size()!=shape_.nx*shape_.ny))||
 			(floorHeatingWPerM3_.empty()&&(!floorIrradianceWPerM2_.empty()||
 				!floorWallTemperatureK_.empty()||!floorConvectiveFluxWPerM2_.empty()))||
+			(!chemGasSourceRateKGPerM3S_.empty()&&chemGasSourceRateKGPerM3S_.size()!=cells)||
 			!std::isfinite(radiationBeta_)||radiationBeta_<0.0||
 			!std::isfinite(radiationGamma_)||radiationGamma_<0.0||radiationGamma_>1.0||
 			!std::isfinite(radiationEscapeFactor_)||radiationEscapeFactor_<0.0||
@@ -1232,6 +1238,9 @@ namespace RISE
 		for(const float value:divergenceTargetPerS_)if(!std::isfinite(value)||
 			(value==0.0f&&std::signbit(static_cast<double>(value))))return Fail(error,
 				"canonical frozen source-packet divergence target is noncanonical");
+		for(const float value:chemGasSourceRateKGPerM3S_)if(!std::isfinite(value)||
+			(value==0.0f&&std::signbit(static_cast<double>(value))))return Fail(error,
+				"canonical frozen source-packet chem gas source rate is noncanonical");
 		const std::vector<double>* diagnostic[]={&reactedFuelKGPerM3_,
 			&oxidizedCarbonKGPerM3_,&grossCarbonFormedKGPerM3_,&gasHeatReleaseWPerM3_,
 			&sootHeatReleaseWPerM3_,&pilotEnergyDeltaJPerM3_,&pilotExpansionIntegral_,

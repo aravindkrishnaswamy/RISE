@@ -159,6 +159,7 @@ set(RISE_STRICT_FP_LIB_SRCS
     "${RISE_LIB}/Simulation/Fire/FireRunDriver.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunFrames.cpp"
     "${RISE_LIB}/Simulation/Fire/FireSolver.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireWetCompanion.cpp"
     "${RISE_LIB}/Simulation/Liquid/LiquidBodies.cpp"
     "${RISE_LIB}/Simulation/Liquid/LiquidFlow.cpp"
     "${RISE_LIB}/Simulation/Liquid/LiquidGrid.cpp"

@@ -143,7 +143,8 @@ namespace RISE
 		const double authoredCaseDurationS=0.0,const double authoredCaseFramesPerS=0.0,
 		const bool prescribedProductionBurner=false,const bool r244LateralDouble=false,
 		const bool r246TopDouble=false,const std::string& fuelId="methane",
-		const FireRunConfig& config=FireRunConfig::Default() );
+		const FireRunConfig& config=FireRunConfig::Default(),
+		const bool includeSteam=false );
 	bool PartialTemporalManifestEnabled(const FireRunConfig& config);
 	//! The observer keeps its own copy of `config`.
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(

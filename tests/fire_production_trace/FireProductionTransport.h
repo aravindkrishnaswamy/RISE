@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -454,6 +455,11 @@ namespace RISEFireProductionTrace
 		}
 	};
 
+	namespace FireSim {
+		struct MethaneCellState;
+		struct MethaneSourcePacket;
+	}
+
 	//! Raw, authenticated inputs to the existing canonical methane source-map
 	//! producer.  The request contains no caller-authored source dose.  Ignition,
 	//! pilot, reaction, radiation, ledger, and expansion results are derived by
@@ -501,6 +507,21 @@ namespace RISEFireProductionTrace
 		FireProductionNoncanonicalDetail* noncanonicalDetail=nullptr;
 		//! Optional run-owned acceleration. Standalone callers can hash directly.
 		std::weak_ptr<FireProductionSourceMemos> sourceMemos;
+		//! Optional Phase 2 wet companion water vapor & condensed liquid densities
+		//! [kg/m^3] for CFT extinction burden (null/empty on dry V1 runs).
+		const std::vector<double>* externalWaterVaporKGPerM3=nullptr;
+		const std::vector<double>* externalWaterLiquidKGPerM3=nullptr;
+		//! Optional Phase 2 post-reaction augmentation hook (interphase + wet companion
+		//! + char-bed volumetric sources). Null on all dry V1 runs.
+		std::function<bool(
+			const std::vector<FireSim::MethaneCellState>& beginningCore,
+			std::vector<FireSim::MethaneSourcePacket>& packets,
+			std::vector<double>& fuelZ0DeltaKGPerM3,
+			std::vector<double>& companionScaledDivDelta,
+			std::string* error)> postReactionAugment;
+		//! When true (Phase 2 coupled/companion runs), enforce symmetric |dt*S_div| <= 0.5
+		//! instead of V1's one-sided dt*S_div <= 0.5. False on all dry V1 runs.
+		bool symmetricExpansionBound=false;
 
 		FireProductionFrozenMethaneSourceRequest() : timeStepS(0.0f),
 			beginningTimeS(0.0),attemptIdentity(0u),pilotEstablished(false),predictiveRadiation(false),
@@ -533,6 +554,10 @@ namespace RISEFireProductionTrace
 		// per cell (nonzero only in the first layer); the rest are per floor face.
 		std::vector<double> floorHeatingWPerM3_,floorIrradianceWPerM2_;
 		std::vector<double> floorWallTemperatureK_,floorConvectiveFluxWPerM2_;
+		// Phase 2: strictly chemical/soot gas-phase mass source rate [kg/(m^3*s)]
+		// (empty on dry V1 runs) so interphase fuel evaporation in sourceDelta_[1]
+		// never double-counts interphase carrier momentum in owner_gas_source.
+		std::vector<FireProductionRoundoffTrace::TraceFloat> chemGasSourceRateKGPerM3S_;
 		double radiationBeta_,radiationGamma_,radiationEscapeFactor_;
 		double maximumScaledExpansion_;
 		std::uint64_t beginningStateIdentity_,reactionControlIdentity_;
@@ -584,6 +609,8 @@ namespace RISEFireProductionTrace
 		const std::vector<double>& FloorWallTemperatureK() const { return floorWallTemperatureK_; }
 		const std::vector<double>& FloorConvectiveFluxWPerM2() const
 			{ return floorConvectiveFluxWPerM2_; }
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& ChemGasSourceRateKGPerM3S() const
+			{ return chemGasSourceRateKGPerM3S_; }
 		double RadiationBeta() const { return radiationBeta_; }
 		double RadiationGamma() const { return radiationGamma_; }
 		double RadiationEscapeFactor() const { return radiationEscapeFactor_; }

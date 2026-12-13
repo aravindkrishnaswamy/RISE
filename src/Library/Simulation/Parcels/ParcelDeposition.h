@@ -58,8 +58,10 @@ struct CellShadow {
 	MediumSample medium;
 	double anchorTemperature = 300, headroom = 0, anchorEnergy = 0, secantCapacity = 0, minimumCapacity = 0;
 	double remainingThermalBudget = 0;
+	double macroDivIntegral = 0;
 };
-bool InitializeCellShadows(const SubstanceRecord&, std::vector<CellShadow>&, double headFloor, std::string& error);
+bool InitializeCellShadows(const SubstanceRecord&, std::vector<CellShadow>&, double headFloor, std::string& error,
+                           bool fireCoupled = false);
 bool CellStencil(const GridDomain&, const Vec3&, ParcelStencil&, std::string& error);
 bool BuildDepositionCSR(const GridDomain&, const ParcelState&, DepositionCSR&, std::string& error);
 // Fixed cell/parcel order, binary64 accumulation, independent of worker count.
@@ -67,7 +69,8 @@ bool BuildDepositionCSR(const GridDomain&, const ParcelState&, DepositionCSR&, s
 // substep: parcel p advances substep - birthLag[p], with 0 <= birthLag[p] < substep.
 bool AdvanceDepositedParcels(const SubstanceRecord&, const GridDomain&, ParcelState&, std::vector<CellShadow>&,
                              double substep, double macroStep, std::vector<CellLedger>&, unsigned workers,
-                             std::string& error, const std::vector<double>& birthLag = {});
+                             std::string& error, const std::vector<double>& birthLag = {},
+                             bool fireCoupled = false);
 Vec3 CommitParcelMomentum(const Parcel& before, double finalMass, const MediumSample&, double dt,
                           const DragFactors&, double momentumTheta, const Vec3& gravityImpulse);
 }

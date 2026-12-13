@@ -274,6 +274,7 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/Fire/FireRunDriver.cpp \
 	Simulation/Fire/FireRunFrames.cpp \
 	Simulation/Fire/FireSolver.cpp \
+	Simulation/Fire/FireWetCompanion.cpp \
 	Simulation/Fire/PremixedBurnerSolver.cpp \
 	Simulation/Fire/PremixedChemistry.cpp \
 	Simulation/Fire/PremixedProjection.cpp \
@@ -544,7 +545,7 @@ $(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp
 # FireSimulationSolverTest (and SSSNearUnityFresnelTest) are deliberately NOT here: their gates hold only
 # for fast-math code with FMA contraction (see TESTS_LINK_LTO).
 # The shared limiter test compares the conditioned output effect under strict FP.
-STRICT_FP_TESTS = CharBedColumnTest FireProductionSolverTest SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
+STRICT_FP_TESTS = CharBedColumnTest FireWetCompanionTest FireProductionSolverTest SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
 	PremixedStoveCrownTest HyLIoSGeometrySumTest HyLIoSParticleGeometrySuiteTest HyLIoSAdjointAndSourceSuiteTest \
 	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
 	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \

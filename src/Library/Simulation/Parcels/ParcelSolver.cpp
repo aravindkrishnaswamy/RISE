@@ -181,6 +181,7 @@ struct Config {
 	}
 	unsigned workers = 1;
 	std::uint8_t producerTag = 0;
+	bool fireCoupled = false;
 	double interval = 1.0 / 30, radius = 1e-4, multiplicity = 1, temperature = 300, liquidFraction = 1,
 	       headFloor = 200, carrierCp = 1006;
 	std::size_t Cells() const
@@ -347,6 +348,9 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 				values.push_back(V::Float(x));
 			}
 			canonical = V::ArrayValue(values);
+		} else if (p.type == SchemaType::Bool) {
+			if (v.GetType() != V::Boolean) return Fail(error, "invalid parcel bool: " + p.name);
+			canonical = v;
 		} else {
 			if (v.GetType() != V::Text ||
 			    std::find(p.values.begin(), p.values.end(), v.GetText()) == p.values.end())
@@ -355,7 +359,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		}
 		all.emplace_back(p.name, canonical);
 		if (p.keyed && !(p.name == "emission_rate" && canonical.GetFloat() == 0) &&
-		    !(p.name == "target_species" && canonical.GetText() == "native"))
+		    !(p.name == "target_species" && canonical.GetText() == "native") &&
+		    !(p.name == "fire_coupled" && !canonical.GetBoolean()))
 			effective.emplace_back(p.name, canonical);
 	}
 	if (const auto* emitter = authored.Find("emitter_input")) {
@@ -415,7 +420,15 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	c.ambient.diffusivity = real("ambient_diffusivity");
 	c.ambient.radiationG = real("radiation_G");
 	c.ambient.pressure = real("pressure");
+	c.fireCoupled = values.Find("fire_coupled")->GetBoolean();
 	c.headFloor = real("head_floor");
+	if (c.fireCoupled && !authored.Find("head_floor")) {
+		c.headFloor = 300.0;
+		for (auto& entry : effective)
+			if (entry.first == "head_floor") entry.second = V::Float(300.0);
+	}
+	if (c.fireCoupled && !(c.ambient.molarMass >= 16.0 && c.ambient.molarMass <= 45.0))
+		return Fail(error, "fire_coupled parcels require ambient_molar_mass in [16, 45] kg/kmol");
 	if (c.ambient.pressure != c.substance.referencePressure)
 		return Fail(
 		    error,
@@ -434,7 +447,9 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	if (!c.substance.hasVaporPhase && c.ambient.vaporMassFraction != 0)
 		return Fail(error, "inert parcels have no vapor fraction");
 	c.ambient.cp = (1 - y) * c.carrierCp + y * c.substance.VaporCp(c.ambient.temperature);
-	c.ambient.carrierMolarMass = CarrierMolarMass(c.ambient.molarMass, y, c.substance.molarMass);
+	c.ambient.carrierMolarMass = CarrierMolarMass(
+	    c.ambient.molarMass, y, c.substance.molarMass, 28.97,
+	    c.fireCoupled ? 16.0 : 2.0, c.fireCoupled ? 45.0 : 200.0);
 	c.effective = V::MapValue(effective);
 	return MakeCacheKey(ParcelSolverId, "1", c.effective, {}, c.key, error);
 }
@@ -786,17 +801,19 @@ bool ParcelSolver::BeginMacro(double end, IPortExchange* ports, std::string& err
 						if (!install(cell, tuple)) return Fail(error, "nonfinite medium_state sample");
 					}
 	}
+	const double minW = c_.fireCoupled ? 16.0 : 2.0;
+	const double maxW = c_.fireCoupled ? 45.0 : 200.0;
 	for (auto& cell : s_.cells) {
 		auto& m = cell.medium;
-		if (!(m.temperature >= 200 && m.temperature <= 5000 && m.density > 0 && m.molarMass >= 2 &&
-		      m.molarMass <= 200 && m.vaporMassFraction >= 0 && m.vaporMassFraction <= 1 && m.viscosity > 0 &&
+		if (!(m.temperature >= 200 && m.temperature <= 5000 && m.density > 0 && m.molarMass >= minW &&
+		      m.molarMass <= maxW && m.vaporMassFraction >= 0 && m.vaporMassFraction <= 1 && m.viscosity > 0 &&
 		      m.conductivity > 0 && m.radiationG >= 0))
 			return Fail(error, "medium_state has a nonphysical sample");
 		const double y = c_.substance.hasVaporPhase ? m.vaporMassFraction : 0;
 		m.cp = (1 - y) * c_.carrierCp + y * c_.substance.VaporCp(m.temperature);
-		m.carrierMolarMass = CarrierMolarMass(m.molarMass, y, c_.substance.molarMass);
+		m.carrierMolarMass = CarrierMolarMass(m.molarMass, y, c_.substance.molarMass, 28.97, minW, maxW);
 	}
-	if (!InitializeCellShadows(c_.substance, s_.cells, c_.headFloor, error)) return false;
+	if (!InitializeCellShadows(c_.substance, s_.cells, c_.headFloor, error, c_.fireCoupled)) return false;
 	s_.macroStart = s_.time;
 	s_.macroEnd = end;
 	s_.macroActive = true;
@@ -937,7 +954,7 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 			lag.back() = b - s_.time;
 		}
 		if (!AdvanceDepositedParcels(c_.substance, s_.domain, s_.parcels, s_.cells, dt, macroDt, increment,
-		                             c_.workers, error, lag))
+		                             c_.workers, error, lag, c_.fireCoupled))
 			return false;
 		// A birth at the substep end (or within rounding of it) starts at rest there.
 		for (double b = birth(); b <= next; b = birth())
@@ -1130,33 +1147,40 @@ bool ReadLedger(const Bytes& bytes, const GridDomain& c, std::vector<CellLedger>
 bool ParcelSolver::Checkpoint(Bytes& state, std::string& error)
 {
 	if (!started_) return Fail(error, "no parcel state to checkpoint");
-	return RISECBOR64::Encode(V::MapValue({{"format", V::String(StateFormat)},
-	                                       {"configuration", V::String(c_.key)},
-	                                       {"time", V::Float(s_.time)},
-	                                       {"next", V::Unsigned(s_.next)},
-	                                       {"finished", V::Bool(s_.finished)},
-	                                       {"macro_active", V::Bool(s_.macroActive)},
-	                                       {"macro_start", V::Float(s_.macroStart)},
-	                                       {"macro_end", V::Float(s_.macroEnd)},
-	                                       {"segment_start", V::Float(s_.segmentStart)},
-	                                       {"segment_end", V::Float(s_.segmentEnd)},
-	                                       {"segment_count", V::Unsigned(s_.segmentCount)},
-	                                       {"segment_index", V::Unsigned(s_.segmentIndex)},
-	                                       {"parcels", V::BytesValue(PackParcels(s_.parcels))},
-	                                       {"cells", V::BytesValue(PackCells(s_.cells))},
-	                                       {"ledger", V::BytesValue(PackLedger(s_.ledger))},
-	                                       {"output_ledger", V::BytesValue(PackLedger(s_.outputLedger))},
-	                                       {"last_sources", V::BytesValue(s_.lastSources)}}),
-	                          state, &error);
+	V::Members fields = {{"format", V::String(StateFormat)},
+	                     {"configuration", V::String(c_.key)},
+	                     {"time", V::Float(s_.time)},
+	                     {"next", V::Unsigned(s_.next)},
+	                     {"finished", V::Bool(s_.finished)},
+	                     {"macro_active", V::Bool(s_.macroActive)},
+	                     {"macro_start", V::Float(s_.macroStart)},
+	                     {"macro_end", V::Float(s_.macroEnd)},
+	                     {"segment_start", V::Float(s_.segmentStart)},
+	                     {"segment_end", V::Float(s_.segmentEnd)},
+	                     {"segment_count", V::Unsigned(s_.segmentCount)},
+	                     {"segment_index", V::Unsigned(s_.segmentIndex)},
+	                     {"parcels", V::BytesValue(PackParcels(s_.parcels))},
+	                     {"cells", V::BytesValue(PackCells(s_.cells))},
+	                     {"ledger", V::BytesValue(PackLedger(s_.ledger))},
+	                     {"output_ledger", V::BytesValue(PackLedger(s_.outputLedger))},
+	                     {"last_sources", V::BytesValue(s_.lastSources)}};
+	if (c_.fireCoupled) {
+		Bytes divBytes;
+		PackWord(divBytes, s_.cells.size());
+		for (const auto& cell : s_.cells) PackDouble(divBytes, cell.macroDivIntegral);
+		fields.emplace_back("macro_div", V::BytesValue(std::move(divBytes)));
+	}
+	return RISECBOR64::Encode(V::MapValue(std::move(fields)), state, &error);
 }
 bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 {
 	started_ = false;
 	if (!configured_) return Fail(error, "configure parcels before Restore");
 	V value;
+	const std::size_t expectedFields = c_.fireCoupled ? 18u : 17u;
 	if (!CanDecodeCanonicalRecord(bytes, SimulationGridCodecBudget()) ||
 	    !RISECBOR64::DecodeCanonical(bytes, value, &error) || value.GetType() != V::Map ||
-	    value.GetMap().size() != 17)
+	    value.GetMap().size() != expectedFields)
 		return Fail(error, "invalid parcel checkpoint");
 	auto field = [&](const char* name, V::Type type) -> const V* {
 		const V* v = value.Find(name);
@@ -1219,6 +1243,15 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 	    candidate.outputLedger.size() != c_.Cells() || candidate.cells.size() != candidate.ledger.size() ||
 	    (candidate.macroActive && candidate.cells.size() != candidate.domain.Cells()))
 		return Fail(error, "invalid parcel checkpoint physics state");
+	if (c_.fireCoupled) {
+		const auto* divField = field("macro_div", V::ByteString);
+		if (!divField) return Fail(error, "missing fire_coupled macro_div checkpoint field");
+		Reader r{divField->GetBytes()};
+		const auto n = r.Word();
+		if (n != candidate.cells.size()) return Fail(error, "invalid fire_coupled macro_div length");
+		for (std::size_t i = 0; i < candidate.cells.size(); ++i) candidate.cells[i].macroDivIntegral = r.Real();
+		if (!r.Done()) return Fail(error, "malformed fire_coupled macro_div payload");
+	}
 	candidate.lastSources = sources->GetBytes();
 	s_ = std::move(candidate);
 	started_ = true;

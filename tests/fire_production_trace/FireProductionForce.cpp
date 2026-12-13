@@ -145,7 +145,7 @@ namespace RISEFireProductionTrace
 	{
 		result.Clear();
 		constexpr std::uint64_t RecordBytes=41u;
-		if((version!=12u&&version!=13u&&version!=14u)||payloadBytes<RecordBytes||
+		if((version!=12u&&version!=13u&&version!=14u&&version!=15u)||payloadBytes<RecordBytes||
 			!lifecycle.acceptedTimeStepHistoryS||
 			(lifecycle.productionState&&lifecycle.acceptedSteps>0u&&
 				(!state.conservativeValues||!state.momentum||!state.velocity)))
@@ -1320,8 +1320,11 @@ namespace RISEFireProductionTrace
 								request.force.beginningMomentumKGPerM2S[axis][face]/
 								request.force.faceDensityKGPerM3[axis][face];
 							const FireProductionRoundoffTrace::TraceFloat phaseRate=velocity*restrictedSource;
+							const FireProductionRoundoffTrace::TraceFloat extRate=(!prescribedWall&&
+								face<request.externalMomentumRateKGPerM2S2[axis].size())?
+								request.externalMomentumRateKGPerM2S2[axis][face]:0.0f;
 							const FireProductionRoundoffTrace::TraceFloat combined=computed.buoyancyMomentumRateKGPerM2S2[axis][face]+
-								computed.stressMomentumRateKGPerM2S2[axis][face]+phaseRate;
+								computed.stressMomentumRateKGPerM2S2[axis][face]+phaseRate+extRate;
 							if( !std::isfinite(phaseRate)||!std::isfinite(combined) ) return Fail(error,
 								"production nonpressure momentum rate overflowed");
 							computed.phaseSourceMomentumRateKGPerM2S2[axis][face]=phaseRate;
@@ -2480,13 +2483,18 @@ namespace RISEFireProductionTrace
 					coefficients.molecularKinematicViscosityM2PerS;
 				force.force.faceDensityKGPerM3=projection.faceDensityKGPerM3;
 				force.force.beginningMomentumKGPerM2S=projection.momentumKGPerM2S;
-				force.cellGasPhaseSourceRateKGPerM3S.assign(cells,0.0f);
-				for(std::size_t cell=0u;cell<cells;++cell){
-					FireProductionRoundoffTrace::TraceFloat rate=0.0f;for(std::size_t component=1u;component<=6u;++component)
-						rate+=request_.source.SourceDelta()[component*cells+cell]/
-							request_.source.TimeStepS();
-					force.cellGasPhaseSourceRateKGPerM3S[cell]=rate;
+				if(!request_.source.ChemGasSourceRateKGPerM3S().empty()){
+					force.cellGasPhaseSourceRateKGPerM3S=request_.source.ChemGasSourceRateKGPerM3S();
+				}else{
+					force.cellGasPhaseSourceRateKGPerM3S.assign(cells,0.0f);
+					for(std::size_t cell=0u;cell<cells;++cell){
+						FireProductionRoundoffTrace::TraceFloat rate=0.0f;for(std::size_t component=1u;component<=6u;++component)
+							rate+=request_.source.SourceDelta()[component*cells+cell]/
+								request_.source.TimeStepS();
+						force.cellGasPhaseSourceRateKGPerM3S[cell]=rate;
+					}
 				}
+				force.externalMomentumRateKGPerM2S2=request_.externalMomentumRateKGPerM2S2;
 				return EvaluateFireProductionNonpressureMomentumRHSCPU(force,nonpressure,error);
 			};
 
@@ -3715,10 +3723,15 @@ namespace RISEFireProductionTrace
 				acceptedCoefficients.molecularKinematicViscosityM2PerS;
 			force.force.faceDensityKGPerM3=r2.projection.faceDensityKGPerM3;
 			force.force.beginningMomentumKGPerM2S=r2.projection.momentumKGPerM2S;
-			force.cellGasPhaseSourceRateKGPerM3S.assign(cells,0.0f);
-			for(std::size_t cell=0u;cell<cells;++cell)for(std::size_t component=1u;
-				component<=6u;++component)force.cellGasPhaseSourceRateKGPerM3S[cell]+=
-					request_.source.SourceDelta()[component*cells+cell]/request_.source.TimeStepS();
+			if(!request_.source.ChemGasSourceRateKGPerM3S().empty()){
+				force.cellGasPhaseSourceRateKGPerM3S=request_.source.ChemGasSourceRateKGPerM3S();
+			}else{
+				force.cellGasPhaseSourceRateKGPerM3S.assign(cells,0.0f);
+				for(std::size_t cell=0u;cell<cells;++cell)for(std::size_t component=1u;
+					component<=6u;++component)force.cellGasPhaseSourceRateKGPerM3S[cell]+=
+						request_.source.SourceDelta()[component*cells+cell]/request_.source.TimeStepS();
+			}
+			force.externalMomentumRateKGPerM2S2=request_.externalMomentumRateKGPerM2S2;
 			FireProductionNonpressureMomentumRHSResult endpointRHS;
 			if(!EvaluateFireProductionNonpressureMomentumRHSCPU(force,endpointRHS,error))return false;
 			r2.nonpressure=std::move(endpointRHS);

@@ -98,6 +98,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/FireCase.cpp			\
 	$(PATHLIBRARY)Utilities/FireSequence.cpp			\
 	$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp	\
+	$(PATHLIBRARY)Simulation/Fire/FireWetCompanion.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedProjection.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp		\
