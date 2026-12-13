@@ -7579,9 +7579,9 @@ static void TestGeometryScaffoldBlendedChainMissingParamsWire()
 	std::remove( tmp.c_str() );
 }
 
-//! GS13: volume_bank -- basic expansion.  SEVEN chunks (container,
-//! two tone painters, the domain-warped density painter, the
-//! dielectric shell, the medium, the standard_object); the object's
+//! GS13: volume_bank -- basic expansion.  FIVE chunks (container,
+//! the expression density painter with radial edge falloff, the
+//! null_boundary_material shell, the medium, the standard_object); the object's
 //! own text correctly WIRES geometry/material/interior_medium to the
 //! other emitted chunks; the success `message` carries the factual
 //! bbox-coupling note; and -- E1 gate interplay -- deriving the
@@ -7601,10 +7601,19 @@ static void TestGeometryScaffoldVolumeBankBasic()
 		"volume_bank", "bankA", 1.2, 0.5, 1.8, std::string(), 0.0, "0.7 0.75 0.9" );
 
 	Check( sr.ok, std::string( "GS13 call itself is well-formed: " ) + sr.message );
-	Check( sr.chunkResults.size() == 7,
-	       "GS13 exactly SEVEN chunks generated (container, 2 tone painters, density, shell, medium, object)" );
+	Check( sr.chunkResults.size() == 5,
+	       "GS13 exactly FIVE chunks generated (container, density, shell, medium, object)" );
 	Check( sr.geometryKind == "ellipsoid_geometry", "GS13 geometry chunk kind is ellipsoid_geometry" );
-	Check( sr.materialKind == "dielectric_material", "GS13 material chunk kind is dielectric_material" );
+	Check( sr.materialKind == "null_boundary_material", "GS13 material chunk kind is null_boundary_material (no glass-bubble shell)" );
+	{
+		const std::string d0 = sess->ReadDocument();
+		Check( d0.find( "tmpl_bankA_shell" ) != std::string::npos && d0.find( "dielectric_material" ) == std::string::npos,
+		       "GS13 no dielectric_material is emitted" );
+		// Edge falloff: the density painter is an expression_painter whose
+		// falloff term reaches zero at the ellipsoid surface (|P/radii|^2 = 1).
+		Check( d0.find( "expression_painter" ) != std::string::npos && d0.find( "smoothstep(0.92, 0.08, dot(rel, rel))" ) != std::string::npos,
+		       "GS13 density carries a radial falloff to zero at the container edge" );
+	}
 	Check( sr.mediumKind == "painter_heterogeneous_medium", "GS13 medium chunk kind is painter_heterogeneous_medium" );
 	Check( sr.objectKind == "standard_object", "GS13 object chunk kind is standard_object" );
 	Check( !sr.message.empty(), "GS13 an ok==true volume_bank result carries a non-empty `message`" );
@@ -7619,7 +7628,7 @@ static void TestGeometryScaffoldVolumeBankBasic()
 	Check( ExtractParamAfter( doc, sr.objectName, "geometry" ) == sr.geometryName,
 	       "GS13 the emitted object's `geometry` references the emitted container" );
 	Check( ExtractParamAfter( doc, sr.objectName, "material" ) == sr.materialName,
-	       "GS13 the emitted object's `material` references the emitted dielectric shell" );
+	       "GS13 the emitted object's `material` references the emitted null-boundary shell" );
 	Check( ExtractParamAfter( doc, sr.objectName, "interior_medium" ) == sr.mediumName,
 	       "GS13 the emitted object's `interior_medium` references the emitted medium" );
 
@@ -7719,7 +7728,7 @@ static void TestGeometryScaffoldVolumeBankDetailFlow()
 			Check( wired == TmplName( "bankDet", "density" ),
 			       "GS16 the medium's `density_painter` is WIRED to the emitted density painter (not an orphan)" );
 			if( wired == TmplName( "bankDet", "density" ) ) {
-				warpAmp = ExtractParamAfter( doc, wired, "warp_amplitude" );
+				warpAmp = doc.substr( doc.find( wired ), 900 );
 			}
 		}
 		sess.reset();
@@ -7730,8 +7739,8 @@ static void TestGeometryScaffoldVolumeBankDetailFlow()
 
 	const std::string ampLow  = expandWarpAmp( 0.0 );
 	const std::string ampHigh = expandWarpAmp( 1.0 );
-	Check( !ampLow.empty() && !ampHigh.empty(), "GS16 both detail variants produced a `warp_amplitude` value" );
-	Check( ampLow != ampHigh, "GS16 a DIFFERENT `detail` produces a DIFFERENT density-painter `warp_amplitude`" );
+	Check( !ampLow.empty() && !ampHigh.empty(), "GS16 both detail variants produced a density expression" );
+	Check( ampLow != ampHigh, "GS16 a DIFFERENT `detail` produces a DIFFERENT density expression (warp amplitude / frequency)" );
 }
 
 //! GS17: hostile `tone` strings -- empty, wrong arity (2, 4), out of
@@ -7848,8 +7857,9 @@ static void TestGeometryScaffoldVolumeBankDeterminism()
 	Check( !docB.empty(), "GS19 `bankDetmB` fixture produced a document" );
 	Check( docA1 != docB, "GS19 a DIFFERENT name produces a different document" );
 
-	const std::string persA = ExtractParamAfter( docA1, TmplName( "bankDetmA", "density" ), "persistence" );
-	const std::string persB = ExtractParamAfter( docB,  TmplName( "bankDetmB", "density" ), "persistence" );
+	// The density is an expression_painter now: persistence lives inside the fbm() calls.
+	const std::string persA = docA1.substr( docA1.find( TmplName( "bankDetmA", "density" ) ), 900 );
+	const std::string persB = docB.substr( docB.find( TmplName( "bankDetmB", "density" ) ), 900 );
 	Check( !persA.empty() && !persB.empty(), "GS19 extracted a `persistence` value from both fixtures' density painter" );
 	Check( persA != persB, "GS19 a DIFFERENT name jitters a DIFFERENT `persistence` value" );
 }

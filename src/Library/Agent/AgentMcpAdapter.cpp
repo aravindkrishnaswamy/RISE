@@ -2043,7 +2043,7 @@ namespace RISE
 						"when the generic topology is the wrong starting shape). The FIRST SIX families emit "
 						"GEOMETRY ONLY -- YOU wire the standard_object (and any material) yourself, referencing "
 						"the returned `geometry.name`. volume_bank is the SOLE exception -- it ALSO emits a "
-						"dielectric material, a medium, and a standard_object (a bare volume graph does nothing "
+						"null-boundary material, a medium, and a standard_object (a bare volume graph does nothing "
 						"until an object binds it, and the medium's density-field bbox must match that object's "
 						"placement -- the returned `message` on success carries the one wiring caveat this "
 						"implies if you reposition it). Families cover common forms; anything else is "

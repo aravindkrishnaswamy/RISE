@@ -3950,7 +3950,7 @@ namespace RISE
 			//!     coordinate as an endpoint).  See BuildBlendedChain's own
 			//!     comment for the interpolation + jitter details.
 			//!   - volume_bank (E3): an elongated atmospheric volume --
-			//!     container geometry + a near-invisible dielectric
+			//!     container geometry + a null_boundary_material
 			//!     boundary material + a painter-driven heterogeneous
 			//!     medium, ready-wired.  REQUIRES `family`, `name`, `size`
 			//!     (>0, overall scale), `aspect` (>0: elongation), `detail`
