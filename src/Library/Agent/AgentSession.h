@@ -1330,6 +1330,16 @@ namespace RISE
 			bool                       agentResolutionCapped = false;
 			unsigned int               filmWidth = 0;
 			unsigned int               filmHeight = 0;
+			//! The LIVE Film's dims the capped render scaled down from, set
+			//! iff `agentResolutionCapped` AND they differ from
+			//! `filmWidth`/`filmHeight`.  They differ in the GUI window, where
+			//! Job::SetViewportFit shrinks the live Film to the viewport (the
+			//! authored 1280x720 is a live 800x450 there); `filmWidth`/
+			//! `filmHeight` stay the AUTHORED dims (read from the head
+			//! document's `film` chunk) so they agree with read_document.
+			//! 0 = not applicable.  Same aspect as the authored Film.
+			unsigned int               liveFilmWidth = 0;
+			unsigned int               liveFilmHeight = 0;
 			bool                       agentSamplesCapped = false;
 			//! G1 (2026-08-10): the measured facts about an `isolate` render.
 			//! ALL default to the "no isolation happened" values and stay

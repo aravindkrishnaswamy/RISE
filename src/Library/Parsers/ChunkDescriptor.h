@@ -693,6 +693,14 @@ namespace RISE
 		// can show the shorthand is legal here specifically, rather than a
 		// reader having to know to special-case these two params by name.
 		bool                         allowsUniformScalarBroadcast = false;
+		// True for a Reference-kind parameter whose builder ALSO accepts an
+		// inline numeric literal in place of a chunk name (`metallic 0.5`,
+		// `ior 1.5`, `facets 0.1 0.1 0.1`: the Add* routine tries the named
+		// painter and otherwise synthesises a uniform painter from the
+		// numbers).  Additive metadata: the parser is unchanged; the
+		// agent surface's rejected-edit analyser reads it so it does not
+		// call such a literal a "numeric_in_reference_slot" error.
+		bool                         acceptsInlineNumeric = false;
 		// DL-164 (docs/DEBT_LEDGER.md): true for a ValueKind::String parameter
 		// whose value is texture-expression-VM BODY TEXT that may embed a
 		// `sample(name)` / `sample_scalar(name)` painter reference -- today
