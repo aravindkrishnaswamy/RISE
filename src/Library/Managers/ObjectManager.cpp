@@ -3192,18 +3192,12 @@ void ObjectManager::PrepareForRendering() const
             }
         }
     }
-    if(smsHasComposite) {
-        GlobalLog()->PrintEx(eLog_Warning,
-            "Extended SMS is inert for this prepared scene: composite object '%s'; using legacy SMS and suppression.",
-            smsFirstCompositeObject.c_str());
-    }
-    else if(smsHasObjectMedium) {
-        // DL-419: extended SMS has no participating-medium segment laws;
-        // legacy SMS prices the chain's medium transmittance.
-        GlobalLog()->PrintEx(eLog_Warning,
-            "Extended SMS is inert for this prepared scene: object '%s' has an interior medium; using legacy SMS and suppression.",
-            smsFirstMediumObject.c_str());
-    }
+    // The "Extended SMS is inert" warnings (composite object / interior
+    // medium) are NOT emitted here: preparation does not know whether
+    // extended SMS was requested, and a scene that never set sms_extended
+    // would log a warning about a feature it never enabled.
+    // ManifoldSolver::ExtendedModeActive emits them, gated on
+    // config.extendedMode, from the policy recorded above.
     // Part 0 (docs/MIX_MATERIAL_PATH_STATE_AO_DESIGN.md): warn once per scene
     // when any world-visible object uses non-physical path/view-dependent inputs
     // or spatially varying subsurface mix weights (PT-only).

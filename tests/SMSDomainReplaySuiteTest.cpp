@@ -667,12 +667,23 @@ static void EmptyCompositeNameCases()
         const size_t before=log->messages.size();
         loaded.Scene().GetObjects()->PrepareForRendering();
         GlobalLog()->FlushPrinters();
-        Check(log->messages.size()==before+1,"empty-named composite still emits one preparation warning");
-        Check(log->messages.size()>before&&log->messages.back().find("composite object ''")!=std::string::npos,
-            "empty-named first composite is represented in the warning");
+        Check(log->messages.size()==before,"preparation alone logs no extended-SMS warning (extended SMS not requested)");
+        {
+            ManifoldSolverConfig off; off.enabled=true; off.extendedMode=false;
+            auto* quiet=new ManifoldSolver(off);
+            Check(!quiet->ExtendedModeActive(loaded.Scene()),"extended SMS not requested -> inactive");
+            GlobalLog()->FlushPrinters();
+            Check(log->messages.size()==before,"a solver that did not request extended SMS stays silent about composites");
+            quiet->release();
+        }
         ManifoldSolverConfig config; config.enabled=true; config.extendedMode=true;
         auto* solver=new ManifoldSolver(config);
         Check(!solver->ExtendedModeActive(loaded.Scene()),"empty object name cannot make a composite scene active");
+        Check(!solver->ExtendedModeActive(loaded.Scene()),"second query still inactive");
+        GlobalLog()->FlushPrinters();
+        Check(log->messages.size()==before+1,"a solver that requested extended SMS emits exactly one composite warning");
+        Check(log->messages.size()>before&&log->messages.back().find("composite object ''")!=std::string::npos,
+            "empty-named first composite is represented in the warning");
         IORStack missing(1); SMSStartingMedia capture;
         Check(!SMSDomainReplay::Capture(loaded.Scene(),Point3(0,0,3),missing,capture),
             "empty-named composite still declines uncertain starting capture");
@@ -692,14 +703,17 @@ static void PreparedCompositePolicyCases()
         const size_t warningsBefore=log->messages.size();
         LoadedScene loaded(DispatchScene(-1,wrapper));
         GlobalLog()->FlushPrinters();
-        Check(log->messages.size()==warningsBefore+1,
-            "scene preparation logs exactly one composite policy warning");
-        Check(!log->messages.empty()&&log->messages.back().find("'remote_composite'")!=std::string::npos,
-            "policy warning names the first composite object");
+        Check(log->messages.size()==warningsBefore,
+            "scene preparation alone logs no composite policy warning (extended SMS not requested)");
         ManifoldSolverConfig config; config.enabled=true; config.extendedMode=true;
         auto* solver=new ManifoldSolver(config);
 #ifdef RISE_SMS_SCENE_POLICY
         Check(!solver->ExtendedModeActive(loaded.Scene()),"prepared wrapped composite disables extended mode scene-wide");
+        GlobalLog()->FlushPrinters();
+        Check(log->messages.size()==warningsBefore+1,
+            "a solver that requested extended SMS logs exactly one composite policy warning");
+        Check(!log->messages.empty()&&log->messages.back().find("'remote_composite'")!=std::string::npos,
+            "policy warning names the first composite object");
         const auto* objects=dynamic_cast<const ObjectManager*>(loaded.Scene().GetObjects());
         Check(objects&&objects->FirstCompositeObject()=="remote_composite","prepared policy names first composite object");
 #endif
@@ -769,6 +783,7 @@ static void PreparedCompositePolicyCases()
 
 static void ParticipatingMediumCases()
 {
+    auto* policyLog=new CompositePolicyLog(); GlobalLogPriv()->AddPrinter(policyLog);
     for(bool global : {false,true}) for(bool closed : {false,true})
         for(bool reverse : {false,true}) for(bool transformed : {false,true}) {
         const double offset=transformed?3:0;
@@ -794,6 +809,23 @@ static void ParticipatingMediumCases()
         // legacy SMS scene-wide, so all three coupled extended switches are
         // off for every anchor (ExtendedAnchorEligible then means "legacy
         // SMS may run" and returns true).
+        if(!global) {
+            // The "inert" warning is for a requester only: preparation (the
+            // LoadedScene above) and a solver with extendedMode off are silent.
+            GlobalLog()->FlushPrinters();
+            const size_t base=policyLog->messages.size();
+            ManifoldSolverConfig off; off.enabled=true; off.extendedMode=false;
+            ManifoldSolver* quiet=new ManifoldSolver(off);
+            Check(!quiet->ExtendedModeActive(loaded.Scene()),"extended SMS not requested -> inactive");
+            GlobalLog()->FlushPrinters();
+            Check(policyLog->messages.size()==base,"no interior-medium warning when extended SMS was not requested");
+            quiet->release();
+            Check(!solver->ExtendedModeActive(loaded.Scene()),"requested extended SMS is inert on an interior medium");
+            Check(!solver->ExtendedModeActive(loaded.Scene()),"second query still inert");
+            GlobalLog()->FlushPrinters();
+            Check(policyLog->messages.size()==base+1&&policyLog->messages.back().find("interior medium")!=std::string::npos,
+                "requested extended SMS warns exactly once about the interior medium");
+        }
         Check(!solver->ExtendedModeActive(loaded.Scene()),
             "participating medium routes the scene to legacy SMS (coupled extended switches off)");
         Check(solver->ExtendedAnchorEligible(loaded.Scene(),*caster,Point3(offset,0,0),live),
@@ -814,6 +846,7 @@ static void ParticipatingMediumCases()
             }
         }
     }
+    policyLog->release();
 }
 static void PolishedEventCases()
 {

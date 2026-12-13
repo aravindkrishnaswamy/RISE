@@ -659,6 +659,11 @@ namespace RISE
 			// Prepared static-scene policy; read-only during worker execution.
 			bool ExtendedSMSAllowed() const { return smsPolicyPrepared && !smsHasComposite && !smsHasObjectMedium; }
 			const std::string& FirstCompositeObject() const { return smsFirstCompositeObject; }
+			//! Why ExtendedSMSAllowed() is false, for the solver to name when (and
+			//! only when) extended SMS was actually requested.  Empty name = no such object.
+			bool HasSMSComposite() const { return smsPolicyPrepared && smsHasComposite; }
+			bool HasSMSObjectMedium() const { return smsPolicyPrepared && smsHasObjectMedium; }
+			const std::string& FirstMediumObject() const { return smsFirstMediumObject; }
             const std::vector<const IObject*>& ExtendedSMSCasters() const { return smsExtendedCasters; }
             bool HasUncertainSMSNormalOrientation() const { return smsUncertainNormalOrientation; }
             bool HasRejectedTransmissiveCaster() const { return smsRejectedTransmissiveCaster || smsUncertainNormalOrientation; }

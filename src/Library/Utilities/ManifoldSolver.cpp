@@ -2060,6 +2060,7 @@ void ManifoldSolver::SetSpecularCasters( std::vector<const IObject*> list )
 {
     hwssExtendedWarningEmitted.store(false, std::memory_order_relaxed);
     mediumExtendedWarningEmitted.store(false, std::memory_order_relaxed);
+    policyExtendedWarningEmitted.store(false, std::memory_order_relaxed);
 	mSpecularCasters = std::move( list );
 	mHasPureMirrorCaster = false;
 	for( const IObject* pCaster : mSpecularCasters ) {
@@ -6320,7 +6321,25 @@ bool ManifoldSolver::ExtendedModeActive(const IScene& scene) const
         return false;
     }
     const auto* objects = SMSDynamicCast<ObjectManager>(scene.GetObjects());
-    return objects && objects->ExtendedSMSAllowed();
+    if(!objects) return false;
+    if(objects->ExtendedSMSAllowed()) return true;
+    // Inert because of a prepared-scene property (recorded by
+    // ObjectManager::PrepareForRendering).  Say so once per solver -- and only
+    // here, i.e. only when extended SMS was actually requested.
+    if(!policyExtendedWarningEmitted.load(std::memory_order_relaxed)
+        && !policyExtendedWarningEmitted.exchange(true, std::memory_order_relaxed)) {
+        if(objects->HasSMSComposite())
+            GlobalLog()->PrintEx(eLog_Warning,
+                "Extended SMS is inert for this prepared scene: composite object '%s'; using legacy SMS and suppression.",
+                objects->FirstCompositeObject().c_str());
+        else if(objects->HasSMSObjectMedium())
+            // DL-419: extended SMS has no participating-medium segment laws;
+            // legacy SMS prices the chain's medium transmittance.
+            GlobalLog()->PrintEx(eLog_Warning,
+                "Extended SMS is inert for this prepared scene: object '%s' has an interior medium; using legacy SMS and suppression.",
+                objects->FirstMediumObject().c_str());
+    }
+    return false;
 }
 
 bool ManifoldSolver::ExtendedAnchorEligible(const IScene& scene, const IRayCaster& caster,
