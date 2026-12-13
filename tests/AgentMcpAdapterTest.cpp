@@ -2131,6 +2131,31 @@ int main()
 				       ann.get( "destructiveHint" ).asBool( false ) == ( kExpectDestructive.count( n ) != 0 ),
 				       std::string( "S3 " ) + c.label + " '" + n + "' annotations match the literal lists" );
 			}
+			// Gemini-family harnesses (Gemini CLI, Antigravity) reject a nested OBJECT with no properties and
+			// an ARRAY with no items; every argument schema below the root must say what it holds.
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				std::vector<std::pair<std::string, const JsonValue*> > stack;
+				stack.push_back( std::make_pair( std::string(), &tools.at( i ).get( "inputSchema" ) ) );
+				while( !stack.empty() ) {
+					const std::string path = stack.back().first;
+					const JsonValue* node = stack.back().second;
+					stack.pop_back();
+					const std::string type = node->get( "type" ).asString();
+					const JsonValue* props = node->find( "properties" );
+					if( !path.empty() && type == "object" )
+						Check( props && props->members().size() > 0,
+						       std::string( "Gemini " ) + c.label + " '" + n + "." + path + "' object declares its properties" );
+					if( type == "array" )
+						Check( node->find( "items" ) != nullptr,
+						       std::string( "Gemini " ) + c.label + " '" + n + "." + path + "' array declares its items" );
+					if( props )
+						for( const auto& m : props->members() )
+							stack.push_back( std::make_pair( path.empty() ? m.first : path + "." + m.first, &m.second ) );
+					if( const JsonValue* items = node->find( "items" ) )
+						stack.push_back( std::make_pair( path + "[]", items ) );
+				}
+			}
 			if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Propose ) {
 				for( const char* h : { "propose_patch", "propose_patches", "insert_chunk", "insert_chunks", "remove_chunk", "remove_chunks" } )
 					Check( listed.count( h ) == 0, std::string( "S3 Headless/Propose hides '" ) + h + "' (no queue to stage into)" );

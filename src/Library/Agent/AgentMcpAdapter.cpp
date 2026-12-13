@@ -3056,7 +3056,7 @@ namespace RISE
 					props.set( "param", StringProp( "A parameter or chunk field of its solver (see sim_param_get)." ) );
 					props.set( "value", StringProp( "The new value in scene syntax (a number or boolean is accepted too: TRUE / FALSE). Checked against the schema's type, range and enum before anything changes." ) );
 					props.set( "occurrence", NumberProp( "OPTIONAL, 0-based. Which line of a REPEATABLE field (pin, collider_object, follow_object, ...) to edit; it must exist." ) );
-					props.set( "baseHeadVersion", ObjectProp( "OPTIONAL. The head version you last read (propose_patch's precondition).", JsonValue::MakeObject(), std::vector<std::string>() ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );   // {uuid,revision}: Gemini rejects an OBJECT with no properties
 					std::vector<std::string> required; required.push_back( "simulation" ); required.push_back( "param" ); required.push_back( "value" );
 					tools.push_back( MakeTool( "sim_param_set",
 						simControlNote( "sim_param_set" ) + "Set one simulation parameter. The value is validated against the solver's "
@@ -3560,7 +3560,8 @@ namespace RISE
 						if( m.first != "minItems" ) elements.set( m.first, m.second );
 					props.set( "elements", elements );
 				} else {
-					JsonValue base = ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() );
+					// {uuid,revision}, as every edit verb declares it: Gemini rejects an OBJECT with no properties.
+					JsonValue base = BaseHeadVersionSchema();
 					base.set( "description", JsonValue::MakeString( FindCompactPropDoc( name, "baseHeadVersion" ) ) );
 					props.set( "baseHeadVersion", base );
 				}
