@@ -12890,6 +12890,12 @@ namespace RISE
 					}
 
 					if( AllTokensNumeric( valueTokens ) ) {
+						// A slot whose builder accepts an inline literal (e.g.
+						// pbr_metallic_roughness_material.metallic) is not the
+						// cause of the reject -- blaming it would send the agent
+						// to "fix" a valid value while the real fault (another
+						// slot) goes unreported.
+						if( pd->acceptsInlineNumeric ) continue;
 						AgentChunkIssue issue;
 						issue.param  = pname;
 						issue.value  = joined;
@@ -13143,6 +13149,7 @@ namespace RISE
 				if( pd->kind == ValueKind::Reference ) {
 					const std::vector<std::string> toks = SplitWhitespace( value );
 					if( AllTokensNumeric( toks ) ) {
+						if( pd->acceptsInlineNumeric ) return out;   // literal is valid here; not the cause (see AnalyzeRejectedInsert)
 						AgentChunkIssue issue;
 						issue.param  = param;
 						issue.value  = value;
@@ -28894,9 +28901,36 @@ namespace RISE
 						overrideH = static_cast<unsigned int>( origFilmH * scale + 0.5 );
 						if( overrideW < 1 ) overrideW = 1;
 						if( overrideH < 1 ) overrideH = 1;
+						// The AUTHORED Film dims, from the head document's `film`
+						// chunk, for the `agentRenderCap.filmWidth/filmHeight`
+						// echo.  The live Film read above is NOT the authored one
+						// in the GUI window: Job::SetViewportFit screen-fits it to
+						// the viewport (authored 1280x720 -> live 800x450), so
+						// echoing the live dims contradicted read_document.  Read
+						// straight off the Job (we run under the park, like the
+						// SetFilm below) -- NOT through the controller's mutex,
+						// which a render in flight may hold.  0 = unknown (no
+						// retained document / no film chunk): fall back to live.
+						unsigned int authoredFilmW = 0, authoredFilmH = 0;
+						{
+							RISE::Cst::Document headCopy;
+							if( mJob->CopyCstDocument( headCopy ) ) {
+								const RISE::Cst::NodeRef filmChunk = FindChunkByRoleAndName_( headCopy, "film", std::string() );
+								const unsigned long w = std::strtoul( ChunkParamString_( filmChunk, "width"  ).c_str(), nullptr, 10 );
+								const unsigned long h = std::strtoul( ChunkParamString_( filmChunk, "height" ).c_str(), nullptr, 10 );
+								if( w > 0 && h > 0 && w <= 0xFFFFFFFFul && h <= 0xFFFFFFFFul ) {
+									authoredFilmW = static_cast<unsigned int>( w );
+									authoredFilmH = static_cast<unsigned int>( h );
+								}
+							}
+						}
 						res.agentResolutionCapped = true;
-						res.filmWidth  = origFilmW;
-						res.filmHeight = origFilmH;
+						res.filmWidth  = authoredFilmW ? authoredFilmW : origFilmW;
+						res.filmHeight = authoredFilmH ? authoredFilmH : origFilmH;
+						if( res.filmWidth != origFilmW || res.filmHeight != origFilmH ) {
+							res.liveFilmWidth  = origFilmW;
+							res.liveFilmHeight = origFilmH;
+						}
 					} else {
 						// Already within the cap -- render at the Film's own
 						// dims, unchanged (SetFilm below is then a same-dims
@@ -31589,6 +31623,13 @@ namespace RISE
 					"exceeds the %upx agent surface max edge -- rendered at %ux%u)",
 					res.filmWidth, res.filmHeight, kAgentSurfaceMaxRenderEdge, res.width, res.height );
 				res.message += resNote;
+				if( res.liveFilmWidth ) {
+					char liveNote[160];
+					std::snprintf( liveNote, sizeof( liveNote ),
+						" (the window's viewport holds the live Film at %ux%u; the preview was scaled from that, same aspect)",
+						res.liveFilmWidth, res.liveFilmHeight );
+					res.message += liveNote;
+				}
 			}
 
 			// Model-B F2 slice S3 (production) / Toolkit slice 2 (draft):

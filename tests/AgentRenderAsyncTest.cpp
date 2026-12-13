@@ -6526,6 +6526,40 @@ static void RunAgentSurfaceRenderCapTest()
 		std::remove( scenePath.c_str() );
 	}
 
+	// --- (b2) GUI-window case: the LIVE Film is screen-fit by SetViewportFit
+	//     (authored 2048x1024 -> live 800x400), yet agentRenderCap.filmWidth/
+	//     filmHeight must name the AUTHORED dims (what read_document shows),
+	//     with the live dims reported separately -- an external agent saw
+	//     "800x450" after patching its film to 1280x720.
+	{
+		const std::string scenePath = WriteTemp( "rise_r1b_viewport_fit.RISEscene", kWideBigFilmScene );
+		Job* pJob = new Job();
+		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "R1b(b2): scene loads" );
+		Check( pJob->SetViewportFit( 1024, 1024, 800 ), "R1b(b2): SetViewportFit(1024,1024,800) succeeds" );
+		{
+			const IFilm* f = pJob->GetScene() ? pJob->GetScene()->GetFilm() : nullptr;
+			Check( f && f->GetWidth() == 800 && f->GetHeight() == 400, "R1b(b2): the live Film is screen-fit to 800x400" );
+		}
+		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
+		Check( session != nullptr, "R1b(b2): session wraps" );
+		if( session )
+		{
+			AgentRpcDispatcher rpc( std::move( session ) );
+			const std::string resp = rpc.HandleLine( MakeR1bRenderReq( 1.0, "render", JsonValue::MakeObject() ) );
+			JsonValue env; std::string err;
+			Check( JsonParse( resp, env, err ), "R1b(b2): response parses" );
+			const JsonValue& result = env.get( "result" );
+			Check( result.get( "ok" ).asBool(), "R1b(b2): render succeeded" );
+			const JsonValue& cap = result.get( "agentRenderCap" );
+			Check( cap.get( "filmWidth" ).asNumber( -1 ) == 2048.0 && cap.get( "filmHeight" ).asNumber( -1 ) == 1024.0,
+			       "R1b(b2) MONEY: filmWidth/filmHeight are the AUTHORED 2048x1024, not the viewport-fit live 800x400" );
+			Check( cap.get( "liveFilmWidth" ).asNumber( -1 ) == 800.0 && cap.get( "liveFilmHeight" ).asNumber( -1 ) == 400.0,
+			       "R1b(b2): the live (screen-fit) Film the preview was scaled from is reported separately" );
+		}
+		pJob->release();
+		std::remove( scenePath.c_str() );
+	}
+
 	// --- (c) explicit samples:64 -> clamped to 16, fact reported ---
 	{
 		const std::string scenePath = WriteTemp( "rise_r1b_explicit_samples.RISEscene", SceneText() );

@@ -1918,14 +1918,22 @@ namespace RISE
 				out.set( "maxSamples", JsonValue::MakeNumber(
 					static_cast<double>( kAgentSurfaceMaxSamples ) ) );
 				out.set( "resolutionCapped", JsonValue::MakeBool( resolutionCapped ) );
-				// `filmWidth`/`filmHeight` (the scene's authored Film dims --
-				// what an UNCAPPED absent-dims render would have produced)
+				// `filmWidth`/`filmHeight` (the scene's AUTHORED Film dims, as
+				// read_document shows them -- what an UNCAPPED render of the
+				// file would produce)
 				// are populated ONLY for the implicit-default case; an
 				// explicit over-request needs no such echo -- the caller
 				// already knows exactly what it asked for.
 				if( rr.agentResolutionCapped ) {
 					out.set( "filmWidth",  JsonValue::MakeNumber( static_cast<double>( rr.filmWidth ) ) );
 					out.set( "filmHeight", JsonValue::MakeNumber( static_cast<double>( rr.filmHeight ) ) );
+					// Only when the live Film differs from the authored one (the GUI
+					// window screen-fits it to the viewport): what the preview
+					// was actually scaled from.
+					if( rr.liveFilmWidth ) {
+						out.set( "liveFilmWidth",  JsonValue::MakeNumber( static_cast<double>( rr.liveFilmWidth ) ) );
+						out.set( "liveFilmHeight", JsonValue::MakeNumber( static_cast<double>( rr.liveFilmHeight ) ) );
+					}
 				}
 				if( facts.explicitWidthClamped || facts.explicitHeightClamped ) {
 					out.set( "requestedWidth",  JsonValue::MakeNumber( static_cast<double>( facts.rawWidthRequested ) ) );
