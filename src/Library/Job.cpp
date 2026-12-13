@@ -11037,7 +11037,7 @@ bool Job::AddFireMediumBoundImpl(
 		!std::isfinite(resolvedSootDensityKGPerM3) || resolvedSootDensityKGPerM3<=0.0 ) {
 		return invalid( "fuel/optics soot-density binding: " + error );
 	}
-	if( manifest->SchemaVersion() < 3u ) {
+	if( manifest->SchemaVersion() < 3u || m_firePredictiveRequested || !bound(channelSteam) ) {
 		const double commonMinimum = std::max({fuel.TemperatureMinK(),
 			thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
 			opacity.TemperatureMinK()});
@@ -11049,6 +11049,9 @@ bool Job::AddFireMediumBoundImpl(
 			return invalid( "declared common temperature domain is not the embedded-record intersection" );
 		}
 	} else {
+		// Phase 2 preview_only wet-companion caches declare the fuel/gas-thermo
+		// intersection ([250, 5000] K) while Phase 3 clamped V2 transport/opacity
+		// records wait for Phase 3; predictive mode stays strictly gated above.
 		const double commonMinimum = std::max(fuel.TemperatureMinK(), thermochemistry.TemperatureMinK());
 		const double commonMaximum = std::min(fuel.TemperatureMaxK(), thermochemistry.TemperatureMaxK());
 		if( manifest->TemperatureDomainMinimumK() < commonMinimum ||

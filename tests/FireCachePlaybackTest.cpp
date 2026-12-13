@@ -7,6 +7,7 @@
 #include "../src/Library/Simulation/Fire/FireRunFrames.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "../src/Library/RISE_API.h"
+#include "../src/Library/Interfaces/FireMediumV2Options.h"
 #include "../src/Library/Interfaces/IJob.h"
 #include "../src/Library/Interfaces/ILogPriv.h"
 #include "../src/Library/Interfaces/ILogPrinter.h"
@@ -625,6 +626,23 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 		log=capture->text;
 		return ok;
 	};
+	const auto addMediumV2Steam=[capture](bool predictiveMode,const fs::path& directory,std::string& log) {
+		capture->text.clear();
+		IJob* job=nullptr;
+		FireMediumV2Options opts;
+		opts.channelCarbon="carbon";
+		opts.channelTemperature="temperature";
+		opts.channelReaction="reaction";
+		opts.channelVelocity="velocity";
+		opts.channelSteam="steam";
+		opts.chemModelNone=true;
+		opts.thermalCutoffKelvin=500.0;
+		const bool ok=RISE_CreateJob(&job) && job && (!predictiveMode || job->SetFireFidelityMode("predictive")) &&
+			job->AddFireMediumBoundV2("fire",(directory/"manifest.cbor").string().c_str(),opts);
+		if(job) job->release();
+		log=capture->text;
+		return ok;
+	};
 	const auto refused=[&](bool predictiveMode,const fs::path& directory,const char* reason,std::string& why) {
 		std::string log;
 		if(addMedium(predictiveMode,directory,log)){why="fire_medium was bound";return false;}
@@ -632,6 +650,7 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 		return true;
 	};
 	const char* unqualified="fire producer is unqualified";
+	const char* unboundSteam="the cache carries channel `steam`, which the medium does not bind";
 	const char* domain="declared common temperature domain is not the embedded-record intersection";
 	bool ok=true;
 	SolverCache predictive;
@@ -646,15 +665,22 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 			std::string log;
 			return loaded && addMedium(false,directory,log) && refused(true,directory,unqualified,why);
 		},error);
-	// Until Phase 3 relaxes Job::AddFireMedium's domain check for clamped V2 records, a schema 3
-	// record (declared domain = fuel/gas/aerosol intersection, wider than transport and opacity
-	// with today's V1 records) loads but does not bind a medium.
+	// Phase 2: schema 3 preview steam caches require explicit channel_steam binding
+	// (AddFireMediumBoundV2); omitting channel_steam is refused, while binding it
+	// succeeds in preview mode and refuses in predictive mode as unqualified.
+	// Dry / predictive schema 3 caches still refuse the wider domain until Phase 3
+	// clamped V2 records land.
 	TemplateEdit steam; steam.schema=3u; steam.steam=true;
 	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
-	ok=ok && WithSolverCache(multiphase,"a schema 3 preview cache loads but fire_medium refuses its domain (until Phase 3)",
+	ok=ok && WithSolverCache(multiphase,"a schema 3 preview steam cache refuses unbound steam, binds via V2 in preview, and refuses predictive",
 		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
-			return loaded && f.SchemaVersion()==3u && refused(false,directory,domain,why) &&
-				refused(true,directory,unqualified,why);
+			std::string log;
+			if(!(loaded && f.SchemaVersion()==3u)) return false;
+			if(!refused(false,directory,unboundSteam,why)) return false;
+			if(!addMediumV2Steam(false,directory,log)){why="V2 steam preview bind failed: "+log;return false;}
+			if(addMediumV2Steam(true,directory,log)){why="V2 steam predictive unexpectedly bound";return false;}
+			if(!Contains(log,unqualified)){why="V2 steam predictive refused for another reason: "+log;return false;}
+			return true;
 		},error);
 	SolverCache dry; dry.edit.schema=3u;
 	ok=ok && WithSolverCache(dry,"a predictive schema 3 cache passes the preflight but fire_medium refuses its domain "
