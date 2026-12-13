@@ -7644,14 +7644,21 @@ static void TestGeometryScaffoldVolumeBankBasic()
 		       "GS13 no dielectric_material is emitted" );
 		// Edge falloff: the density painter is an expression_painter whose
 		// falloff term reaches zero at the ellipsoid surface (|P/radii|^2 = 1).
-		Check( d0.find( "expression_painter" ) != std::string::npos && d0.find( "smoothstep(0.92, 0.08, dot(rel, rel))" ) != std::string::npos,
+		Check( d0.find( "expression_painter" ) != std::string::npos && d0.find( "smoothstep(0.98, 0.5, dot(rel, rel))" ) != std::string::npos,
 		       "GS13 density carries a radial falloff to zero at the container edge" );
+		// The falloff is world-space (a medium's painter sees world points), so it is
+		// centred on an explicit `center` def the agent moves with the object.
+		Check( d0.find( "center vec3(0.0, 0.0, 0.0)" ) != std::string::npos && d0.find( "(P.x - center.x)" ) != std::string::npos,
+		       "GS13 the falloff is centred on an explicit `center` def" );
 	}
 	Check( sr.mediumKind == "painter_heterogeneous_medium", "GS13 medium chunk kind is painter_heterogeneous_medium" );
 	Check( sr.objectKind == "standard_object", "GS13 object chunk kind is standard_object" );
 	Check( !sr.message.empty(), "GS13 an ok==true volume_bank result carries a non-empty `message`" );
 	Check( sr.message.find( "bbox" ) != std::string::npos,
 	       "GS13 the message actually mentions the bbox coupling caveat" );
+	Check( sr.message.find( "`center`" ) != std::string::npos && sr.message.find( "tmpl_" ) != std::string::npos &&
+	       sr.message.find( "_density" ) != std::string::npos,
+	       "GS13 the message says moving the object also moves the density's `center`" );
 
 	bool allApplied = true;
 	for( const auto& cr : sr.chunkResults ) if( !cr.applied ) allApplied = false;

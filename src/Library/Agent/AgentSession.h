@@ -3741,8 +3741,8 @@ namespace RISE
 			//! sphere chain swept along a model-authored path -- the
 			//! family whose "creative essence" is the path, so it takes
 			//! `points`/`taper` instead of `aspect`) and VolumeBank (an
-			//! elongated atmospheric volume -- container + near-invisible
-			//! dielectric shell + painter-driven heterogeneous medium,
+			//! elongated atmospheric volume -- container + invisible
+			//! null boundary + painter-driven heterogeneous medium,
 			//! ready-wired -- the one family that DOES emit a material and
 			//! a standard_object; see InsertGeometryScaffold's doc for
 			//! why).  See docs/agentic-redesign/50-agentic-surface.md

@@ -516,12 +516,12 @@ binding geometry + material + `interior_medium` together (returned as
 graph would otherwise do nothing, and the medium's density field is
 anchored in WORLD SPACE at creation time, so the scaffold has to place
 the object itself to keep the density aligned with the container.  The
-call's result carries a factual `message`: if you reposition or
-rescale the emitted object afterward, the medium's `bbox_min`/
-`bbox_max` need a matching hand-edit or the swirl will drift out of
-alignment with the container's new position.  The density
-expression's falloff divides `P` by the container radii, so a rescale
-needs that edit too.
+call's result carries a factual `message`.  The density fades to
+zero at the container surface around its `center` def (the origin as
+emitted), in WORLD space: if you MOVE the object, shift the medium's
+`bbox_min`/`bbox_max` and the density's `center` by the same offset;
+if you RESCALE it, scale the bbox and the radii in the `rel` def.
+Skip that and the volume renders empty or cut off.
 
 ## Power / units guidance
 

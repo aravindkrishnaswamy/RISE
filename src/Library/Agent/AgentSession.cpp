@@ -16537,6 +16537,7 @@ namespace RISE
 				std::string materialKind;
 				std::string mediumName;
 				std::string mediumKind;
+				std::string densityName;	//!< volume_bank: the density expression_painter (its `center` def)
 				std::string objectName;
 				std::string objectKind;
 			};
@@ -17001,7 +17002,10 @@ namespace RISE
 				// times a radial falloff that reaches ZERO at the container's
 				// ellipsoid surface (r2 = |P/radii|^2 = 1), so the bank fades
 				// out like mist instead of ending in a hard shell.  P is
-				// world-space (the object sits at the origin; see the header).
+				// world-space (a medium's painter sees world points), so the
+				// falloff names its centre: `center` is the object's position
+				// (the origin as emitted), and moving the object means moving
+				// `center` with the medium's bbox (the success message says so).
 				const double persistence   = ScaffoldJitterRange( name, "bank_persist", 0.45, 0.75 );
 				const unsigned int octaves = ScaffoldJitterUInt( name, "bank_octaves", 3, 5 );
 				const double warpAmp       = ScaffoldJitterRange( name, "bank_warpamp", 1.5, 4.0 ) * ( 0.4 + 1.2 * detail );
@@ -17012,8 +17016,10 @@ namespace RISE
 				const std::string fbmArgs = ", " + std::to_string( octaves ) + ", " + ScaffoldFmt( persistence ) + ", 2.0)";
 				out.chunks.push_back( { "expression_painter", nDensity, ScaffoldChunkText( "expression_painter", {
 					{ "name", nDensity },
-					{ "def", "rel vec3(P.x / " + ScaffoldFmt( rx ) + ", P.y / " + ScaffoldFmt( ry ) + ", P.z / " + ScaffoldFmt( rz ) + ")" },
-					{ "def", "falloff smoothstep(0.92, 0.08, dot(rel, rel))" },
+					{ "def", "center vec3(0.0, 0.0, 0.0)" },
+					{ "def", "rel vec3((P.x - center.x) / " + ScaffoldFmt( rx ) + ", (P.y - center.y) / " + ScaffoldFmt( ry ) +
+					         ", (P.z - center.z) / " + ScaffoldFmt( rz ) + ")" },
+					{ "def", "falloff smoothstep(0.98, 0.5, dot(rel, rel))" },
 					{ "def", "q P * " + ScaffoldFmt( freqBase ) + " + vec3(" + ScaffoldFmt( shiftX ) + ", " +
 					         ScaffoldFmt( shiftY ) + ", " + ScaffoldFmt( shiftZ ) + ")" },
 					{ "def", "w vec3(fbm(q" + fbmArgs + ", fbm(q + vec3(5.2, 1.7, 9.1)" + fbmArgs +
@@ -17057,6 +17063,7 @@ namespace RISE
 				out.materialName = nShell;
 				out.materialKind = "null_boundary_material";
 				out.mediumName   = nMedium;
+				out.densityName  = nDensity;
 				out.mediumKind   = "painter_heterogeneous_medium";
 				out.objectName   = nObject;
 				out.objectKind   = "standard_object";
@@ -17703,8 +17710,11 @@ namespace RISE
 				// an ok==true result for every OTHER family, unchanged.
 				out.message = "volume_bank emitted its own `" + graph.objectKind + "` (`" + graph.objectName +
 					"`) because painter_heterogeneous_medium's bbox_min/bbox_max are WORLD-SPACE and fixed at "
-					"creation time -- if you reposition or rescale that object, also update `" + graph.mediumName +
-					"`'s bbox_min/bbox_max to match, or the density field will no longer align with the container.";
+					"creation time, and its density `" + graph.densityName + "` fades to zero at the container's surface "
+					"around `center` (the origin as emitted) with the container's radii. If you MOVE that object, "
+					"shift `" + graph.mediumName + "`'s bbox_min/bbox_max AND the density's `center` def by the same "
+					"offset; if you RESCALE it, scale the bbox and the three radii in the `rel` def too. Otherwise "
+					"the volume renders empty or cut off.";
 			}
 			return out;
 		}
@@ -17810,7 +17820,7 @@ namespace RISE
 			// can never equal "volume_bank", so this cannot intercept the "valid families are ..." message.
 			if( family == "volume_bank" ) {
 				out.message = "replace_geometry_scaffold refused: family `volume_bank` emits its OWN "
-					"standard_object (plus a dielectric material and a medium, wired to a WORLD-SPACE density "
+					"standard_object (plus a null_boundary_material and a medium, wired to a WORLD-SPACE density "
 					"bbox), so there is no existing object's `geometry` slot to rebind -- use "
 					"insert_geometry_scaffold for volume_bank, then remove the object you were replacing if "
 					"you no longer want it -- document unchanged";
