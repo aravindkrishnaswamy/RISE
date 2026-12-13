@@ -60,6 +60,7 @@
 #include <optional>
 #include "BDPTIntegrator.h"
 #include "../Materials/HeterogeneousMedium.h"
+#include "../Materials/NullBoundaryMaterial.h"
 #include "../Materials/RoughDielectricMaterial.h"
 #include "../Utilities/FiniteMath.h"
 #include "../Interfaces/IMaterial.h"
@@ -2177,14 +2178,23 @@ namespace {
 		const IObject* pWalkContactTarget = 0;		// DL-408: pending contact launch
 		const IObject* pWalkContactSource = 0;
 		Point3 walkContactPoint;
-		for( unsigned int depth = 0; depth < maxEyeTotalDepth; depth++ )
+		Scalar nullAccumDist = 0;
+		bool rejectZeroDistanceBoundary = false;
+		bool continueSameNullSegment = false;
+		unsigned int nullPasses = 0;
+		unsigned int depthIncrement = 1;
+		for( unsigned int depth = 0; depth < maxEyeTotalDepth; depth += depthIncrement )
 		{
+			depthIncrement = 1;
 			// Per-bounce stream on the eye subpath: 16 + depth for the
 			// first 31 iterations, a block of its own past that (DL-286:
 			// 16 + depth used to reach the light walk's, the strategy
 			// select's and VCM NEE's streams) -- BDPTUtilities::
 			// EyeWalkStream.  The light walk has the twin mapping.
-			sampler.StartStream( BDPTUtilities::EyeWalkStream( depth, sampler.HasFixedDimensionBudget() ) );
+			if( !continueSameNullSegment ) {
+				sampler.StartStream( BDPTUtilities::EyeWalkStream( depth, sampler.HasFixedDimensionBudget() ) );
+			}
+			continueSameNullSegment = false;
 
 			// Intersect the scene
 			// DL-408: a pending contact launch is cast against its target alone
@@ -2217,9 +2227,12 @@ namespace {
 			} else {
 				ri.geometric.bIsCameraRay = ( depth == 0 );
 				ri.geometric.pCamera = scene.GetCamera();
-				scene.GetObjects()->IntersectRaySampled( ri, sampler );
+				scene.GetObjects()->IntersectRaySampled( ri, sampler, true, true, rejectZeroDistanceBoundary );
 			}
-			if( depth == 0 ) CaptureBDPTPrimaryAOV( rc, ri, pPrimaryAOV );
+			rejectZeroDistanceBoundary = false;
+			if( depth == 0 && !( ri.geometric.bHit && IsExactNullBoundaryMaterial( ri.pMaterial ) ) ) {
+				CaptureBDPTPrimaryAOV( rc, ri, pPrimaryAOV );
+			}
 
 			// ----------------------------------------------------------------
 			// Participating media: free-flight distance sampling.
@@ -2255,7 +2268,10 @@ namespace {
 
 				if( pMed )
 				{
-					const Scalar maxDist = ri.geometric.bHit ? ri.geometric.range : RISE_INFINITY;
+					const Scalar maxDist = ri.geometric.bHit
+						? ( IsExactNullBoundaryMaterial( ri.pMaterial )
+							? ri.geometric.surfaceRange : ri.geometric.range )
+						: RISE_INFINITY;
 					// DL-247 RULING -- `max_volume_bounce` N truncates the
 					// medium's Neumann series at N scatter vertices PER FULL
 					// PATH for every integrator, every medium segment
@@ -2438,9 +2454,12 @@ namespace {
 						// Option A near_clip: when vertices.back() is the unclipped CAMERA
 						// vertex, compute squared distance from eyeVerts[0].position rather
 						// than clipped t_m so mv.pdfFwd and eyeVerts[0].pdfRev match t==1.
+						const Scalar totalDistMed = nullAccumDist + t_m;
+						nullAccumDist = 0;
+						nullPasses = 0;
 						const Scalar distSqMed = ( !vertices.empty() && vertices.back().type == BDPTVertex::CAMERA )
 							? Vector3Ops::SquaredModulus( Vector3Ops::mkVector3( mv.position, vertices.back().position ) )
-							: ( t_m * t_m );
+							: ( totalDistMed * totalDistMed );
 						mv.pdfFwd = BDPTUtilities::SolidAngleToAreaMedium(
 							pdfFwdPrev, mv.sigma_t_scalar, distSqMed );
 						mv.pdfRev = 0;
@@ -2561,12 +2580,29 @@ namespace {
 					}
 					else if( ri.geometric.bHit )
 					{
-						beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, ri.geometric.range, tag );
+						beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, maxDist, tag );
 					}
 				}
 			}
 
+			// Exact null medium boundary: transition enclosure state and keep
+			// marching on the same subpath segment with zero vertex/depth cost.
+			if( ri.geometric.bHit && IsExactNullBoundaryMaterial( ri.pMaterial ) ) {
+				if( ++nullPasses > 64u ) {
+					break;
+				}
+				nullAccumDist += ri.geometric.surfaceRange;
+				ApplyExactNullBoundaryTransition( ri.pMaterial, ri.pObject, iorStack );
+				currentRay = ContinueExactNullBoundaryRay( ri.geometric.ray, ri.geometric.surfaceRange );
+				rejectZeroDistanceBoundary = true;
+				continueSameNullSegment = true;
+				depthIncrement = 0;
+				continue;
+			}
+
 			if( !ri.geometric.bHit ) {
+				nullAccumDist = 0;
+				nullPasses = 0;
 				// Path B: eye-subpath escape to environment.  Without this
 				// branch, BDPT misses the s=0 contribution of camera rays
 				// that escape the scene through env-IBL — every env-only
@@ -2839,9 +2875,12 @@ namespace {
 			// Option A near_clip: when vertices.back() is the unclipped CAMERA
 			// vertex, use the unclipped distance from eyeVerts[0].position so
 			// eyeVerts[1].pdfFwd and eyeVerts[0].pdfRev match t==1 and VCM.
+			const Scalar totalDistSurface = nullAccumDist + ri.geometric.range;
+			nullAccumDist = 0;
+			nullPasses = 0;
 			const Scalar distSq = ( !vertices.empty() && vertices.back().type == BDPTVertex::CAMERA )
 				? Vector3Ops::SquaredModulus( Vector3Ops::mkVector3( v.position, vertices.back().position ) )
-				: ( ri.geometric.range * ri.geometric.range );
+				: ( totalDistSurface * totalDistSurface );
 			// Solid-angle <-> area Jacobian uses the GEOMETRIC normal —
 			// the area-element parameterisation depends on the actual face
 			// orientation, not the Phong-perturbed shading normal
@@ -7597,13 +7636,22 @@ unsigned int GenerateLightSubpathImpl(
 			walkContactPoint = ls.position;
 		}
 	}
-	for( unsigned int depth = 0; depth < maxLightTotalDepth; depth++ )
+	Scalar nullAccumDist = 0;
+	bool rejectZeroDistanceBoundary = false;
+	bool continueSameNullSegment = false;
+	unsigned int nullPasses = 0;
+	unsigned int depthIncrement = 1;
+	for( unsigned int depth = 0; depth < maxLightTotalDepth; depth += depthIncrement )
 	{
+		depthIncrement = 1;
 		// Per-bounce stream on the light subpath: 1 + depth for the
 		// first 15 iterations, a block of its own past that (DL-286:
 		// 1 + depth used to run into the eye walk's streams from
 		// iteration 15) -- BDPTUtilities::LightWalkStream.
-		sampler.StartStream( BDPTUtilities::LightWalkStream( depth, sampler.HasFixedDimensionBudget() ) );
+		if( !continueSameNullSegment ) {
+			sampler.StartStream( BDPTUtilities::LightWalkStream( depth, sampler.HasFixedDimensionBudget() ) );
+		}
+		continueSameNullSegment = false;
 
 		// Intersect the scene
 		// DL-408: a pending contact launch is cast against its target alone
@@ -7635,8 +7683,9 @@ unsigned int GenerateLightSubpathImpl(
 			}
 		} else {
 			ri.geometric.pCamera = scene.GetCamera();
-			scene.GetObjects()->IntersectRaySampled( ri, sampler );
+			scene.GetObjects()->IntersectRaySampled( ri, sampler, true, true, rejectZeroDistanceBoundary );
 		}
+		rejectZeroDistanceBoundary = false;
 
 		// ----------------------------------------------------------------
 		// Participating media: free-flight distance sampling (light subpath).
@@ -7666,7 +7715,10 @@ unsigned int GenerateLightSubpathImpl(
 
 			if( pMed )
 			{
-				const Scalar maxDist = ri.geometric.bHit ? ri.geometric.range : RISE_INFINITY;
+				const Scalar maxDist = ri.geometric.bHit
+					? ( IsExactNullBoundaryMaterial( ri.pMaterial )
+						? ri.geometric.surfaceRange : ri.geometric.range )
+					: RISE_INFINITY;
 				// DL-247 ruling -- see the eye subpath's twin: past the cap
 				// the segment is not sampled and carries deterministic Tr.
 				const bool bAtCap = volumeBounces >= stabilityConfig.maxVolumeBounce;
@@ -7732,7 +7784,10 @@ unsigned int GenerateLightSubpathImpl(
 					mv.isConnectible = true;
 					StoreThroughput<Tag>( mv, beta );
 
-					const Scalar distSqMed = t_m * t_m;
+					const Scalar totalDistMed = nullAccumDist + t_m;
+					nullAccumDist = 0;
+					nullPasses = 0;
+					const Scalar distSqMed = totalDistMed * totalDistMed;
 					mv.pdfFwd = vertices.size() == 1 && ls.pEnvLight
 						? ls.pdfPosition * mv.sigma_t_scalar
 						: BDPTUtilities::SolidAngleToAreaMedium( pdfFwdPrev, mv.sigma_t_scalar, distSqMed );
@@ -7825,12 +7880,31 @@ unsigned int GenerateLightSubpathImpl(
 				}
 				else if( ri.geometric.bHit )
 				{
-					beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, ri.geometric.range, tag );
+					const Scalar survDist = IsExactNullBoundaryMaterial( ri.pMaterial )
+						? ri.geometric.surfaceRange : ri.geometric.range;
+					beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, survDist, tag );
 				}
 			}
 		}
 
+		// Exact null medium boundary: transition enclosure state and keep
+		// marching on the same light subpath segment with zero vertex/depth cost.
+		if( ri.geometric.bHit && IsExactNullBoundaryMaterial( ri.pMaterial ) ) {
+			if( ++nullPasses > 64u ) {
+				break;
+			}
+			nullAccumDist += ri.geometric.surfaceRange;
+			ApplyExactNullBoundaryTransition( ri.pMaterial, ri.pObject, iorStack );
+			currentRay = ContinueExactNullBoundaryRay( ri.geometric.ray, ri.geometric.surfaceRange );
+			rejectZeroDistanceBoundary = true;
+			continueSameNullSegment = true;
+			depthIncrement = 0;
+			continue;
+		}
+
 		if( !ri.geometric.bHit ) {
+			nullAccumDist = 0;
+			nullPasses = 0;
 			break;
 		}
 
@@ -7932,7 +8006,11 @@ unsigned int GenerateLightSubpathImpl(
 		GradedIndexMedium::RecordVertex( iorStack, v.pGradedMedium, v.gradedIOR );
 
 		// Convert pdfFwdPrev from solid angle to area measure
-		const Scalar distSq = ri.geometric.range * ri.geometric.range;
+		const Scalar totalDistSurface = nullAccumDist + ri.geometric.range;
+		nullAccumDist = 0;
+		nullPasses = 0;
+		v.scatterIncomingDistance = totalDistSurface;
+		const Scalar distSq = totalDistSurface * totalDistSurface;
 		// Solid-angle <-> area Jacobian uses the GEOMETRIC normal —
 		// the area-element parameterisation depends on the actual face
 		// orientation, not the Phong-perturbed shading normal

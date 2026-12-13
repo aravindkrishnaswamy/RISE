@@ -108,15 +108,24 @@ struct BlackBodyTables {
 };
 static_assert(sizeof(BlackBodyTables)==192u*1024u,"two binary64 log-XYZ tables occupy192KiB");
 RISEPel Project2019(double T,bool source) {
- if(T<200 || T>15000) return ColorUtils::XYZtoRec709RGB(Integrate2019XYZ(T,source));
- static const BlackBodyTables tables;
- const auto& table=source?tables.source:tables.reflectance;
- const double x=std::log(T/200)/std::log(75.0)*(BlackBodyTableSize-1);
- const unsigned index=std::min(unsigned(x),BlackBodyTableSize-2);
- const double fraction=x-index;
- const auto& a=table[index];const auto& b=table[index+1];
- return ColorUtils::XYZtoRec709RGB(XYZPel(
-  std::exp(a[0]+fraction*(b[0]-a[0])),std::exp(a[1]+fraction*(b[1]-a[1])),std::exp(a[2]+fraction*(b[2]-a[2]))));
+ RISEPel rgb;
+ if(T<200 || T>15000) {
+  rgb = ColorUtils::XYZtoRec709RGB(Integrate2019XYZ(T,source));
+ } else {
+  static const BlackBodyTables tables;
+  const auto& table=source?tables.source:tables.reflectance;
+  const double x=std::log(T/200)/std::log(75.0)*(BlackBodyTableSize-1);
+  const unsigned index=std::min(unsigned(x),BlackBodyTableSize-2);
+  const double fraction=x-index;
+  const auto& a=table[index];const auto& b=table[index+1];
+  rgb = ColorUtils::XYZtoRec709RGB(XYZPel(
+   std::exp(a[0]+fraction*(b[0]-a[0])),std::exp(a[1]+fraction*(b[1]-a[1])),std::exp(a[2]+fraction*(b[2]-a[2]))));
+ }
+ // MoveXYZIntoRec709RGBGamut projects onto the Rec.709 gamut edge where
+ // matrix roundoff can leave ~-1e-9 in blue at low Planckian temperatures
+ // (e.g. 1200 K).  Clamp strictly non-negative so V2 blackbodies and V2
+ // Kirchhoff thermal emission never emit negative Pel channels.
+ return RISEPel( std::max( Scalar(0.0), rgb[0] ), std::max( Scalar(0.0), rgb[1] ), std::max( Scalar(0.0), rgb[2] ) );
 }
 }
 RISEPel BlackBodyPainter::EvaluateRadianceColorV2( const Scalar T, const bool perNM, const Scalar cutoff )

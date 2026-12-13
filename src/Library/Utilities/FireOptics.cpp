@@ -2252,7 +2252,7 @@ namespace RISE
 				});
 			};
 			const Value waterMist = Value::MapValue({
-				{ "certified_wavelength_domain_nm", Value::ArrayValue({ Value::Float(380.0), Value::Float(780.0) }) },
+				{ "domain_nm", Value::ArrayValue({ Value::Float(380.0), Value::Float(780.0) }) },
 				{ "extinction_angstrom_exponent_450_633", Value::Float(0.0) },
 				{ "g_interpolation", interpMap() },
 				{ "k_ext_interpolation", interpMap() },

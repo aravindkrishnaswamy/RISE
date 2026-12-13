@@ -3291,9 +3291,17 @@ namespace RISE
 		std::string* error
 		) const
 	{
+		const bool matchesPinned =
+			optics.RecordName() == m_sootDensityOpticsRecordName &&
+			optics.RecordId() == m_sootDensityOpticsRecordId;
+		const bool matchesQualifiedV2Superset =
+			FireOpticsPreset::IsQualifiedPredictiveRecordId( optics.RecordId() ) &&
+			optics.HasWaterMistOptics() &&
+			FireOpticsPreset::PredictiveV1().RecordName() == m_sootDensityOpticsRecordName &&
+			FireOpticsPreset::PredictiveV1().RecordId() == m_sootDensityOpticsRecordId &&
+			optics.SootDensityKgM3() == FireOpticsPreset::PredictiveV1().SootDensityKgM3();
 		if( !m_valid || !optics.IsValid() || optics.IsSynthetic() ||
-			optics.RecordName() != m_sootDensityOpticsRecordName ||
-			optics.RecordId() != m_sootDensityOpticsRecordId ) {
+			(!matchesPinned && !matchesQualifiedV2Superset) ) {
 			return Fail(error,"methane soot density reference does not resolve to the adopted optics record");
 		}
 		result = optics.SootDensityKgM3();
