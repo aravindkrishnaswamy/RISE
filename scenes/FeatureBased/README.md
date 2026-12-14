@@ -23,6 +23,19 @@ printf "render\nquit\n" | ./bin/rise scenes/FeatureBased/Geometry/teapot.RISEsce
 - `HyLIoS/`: hyperspectral radiometric skin sweep showcase (`hylios_radiometric_sweep.RISEscene`)
 - `Combined/`: scenes that intentionally exercise several subsystems together
 
+  `cyberpunk_city.RISEscene` is a Blade Runner-inspired cyberpunk night street canyon stress-test
+  combining procedural geometry (`displaced_geometry` via 3D `height` scalar field, `csg_object`
+  subtraction of 6-part `sdf_geometry` archways from `box_geometry`, multi-part `sdf_geometry`
+  hover-spinner / buttresses / stepped Neo-Tyrell pyramid, `sweep_geometry` skybridge / cables /
+  conduits / neon tubes, `path_instances_geometry` ribs / clamps / grates, `lathe_geometry`
+  bollards / turbine pods / cooling stacks, and `source`/`mirror`/`count_u` instancing),
+  layered materials (`coated_material` rain-wet asphalt & concrete with `proximity()` grime,
+  `ggx_material` `thinfilm` oil slicks with `alpha_mode blend`, `mix_material` `convexity()`
+  edge wear over `gabor3d_painter` brushed titanium, `modifier_stack` combining `relief_modifier`
+  and `glint_modifier`, `dielectric_material` with `ar_layer`, and `blackbody_painter` /
+  `expression_painter` procedural windows & cyber-glyph neon signage), and two static
+  `painter_heterogeneous_medium` mist/steam volumes bounded by `null_boundary_material`.
+
   `pavilion_colonnade.RISEscene` is the Phase 3 CSG-neighbour showcase for cross-object
   `proximity(r)` (docs/CROSS_OBJECT_PROXIMITY_DESIGN.md Sec 8, docs/PROXIMITY_SHOWCASES.md Sec 1) --
   a foot study of the fluted column that `glass_pavilion`'s own camera never frames (none of its

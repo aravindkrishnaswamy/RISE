@@ -48,13 +48,27 @@
 //    width/height) -- so an MCP vision-capable client sees the rendered
 //    frame inline, not just a base64 string it has to know to decode.
 //
-//    Protocol version: this adapter implements the 2025-03-26 MCP
-//    revision (the last version before batch JSON-RPC requests were
-//    removed from the spec -- and this adapter also does not support
-//    batching, so this is the natural baseline).  `initialize` echoes
-//    the client's requested protocolVersion when RECOGNIZED (currently
-//    only "2025-03-26"); otherwise it reports this adapter's own
-//    baseline version so the client can decide whether to proceed.
+//    Protocol version: `initialize` echoes the client's requested
+//    protocolVersion when it is one of {2025-06-18, 2025-03-26,
+//    2024-11-05}; any other value is answered with 2025-06-18.  JSON-RPC
+//    batching (ADDED by 2025-03-26, REMOVED by 2025-06-18) is rejected
+//    under every version: a top-level array would bypass the HTTP
+//    transport's mutating-call rate limit (IsMutatingMcpToolCall reads
+//    object bodies only), and no target harness batches.
+//
+//    Session class: the constructor's McpSessionClass (REQUIRED since doc
+//    92 S7; InProcess is today's behaviour) selects the `instructions` text returned by
+//    `initialize` (<= kMaxInstructionsBytes).  Nothing on the wire can
+//    change it.  Every tool in tools/list carries MCP `annotations`
+//    (readOnlyHint == AgentRpcVerbIsReadSafe except session-state
+//    mutators such as set_render_anchor / file_build_plan, destructiveHint on the
+//    removal / revert verbs, idempotentHint on read verbs, openWorldHint
+//    false).  RISE_MCP_TRACE=1 logs each initialize's
+//    protocolVersion/clientInfo/capabilities to stderr (never headers).
+//    Doc 92 S7: every class except InProcess ARMS the session's
+//    output-path containment (AgentSession::ArmOutputPathContainment,
+//    rooted at the loaded scene's directory) in this constructor, before
+//    the dispatcher ever sees the session -- see ProjectRootJail.h.
 //
 //    Ownership: constructed FROM a unique_ptr<AgentSession> (mirroring
 //    AgentRpcDispatcher's own ownership style) and OWNS an internal
@@ -97,7 +111,11 @@
 #define RISE_AGENT_AGENTMCPADAPTER_
 
 #include "AgentRpc.h"   // AgentAutonomy (small header; the enum + dispatcher decl only)
+#include "ChatTrajectory.h"   // McpTrajectoryRecorder (doc 92 S14)
+#include "Json.h"             // doc 94 Q2: ScenelessAppState
 
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -107,6 +125,20 @@ namespace RISE
 	{
 		class AgentSession;
 
+		//! Which kind of host an adapter serves.  One predicate for the
+		//! `instructions` text now and (later slices) tool visibility and
+		//! limits.  InProcess = tests and in-app (today's behaviour).
+		enum class McpSessionClass
+		{
+			InProcess,
+			Headless,    //!< `--agent-stdio --mcp`, `--agent-http`
+			GuiReview,   //!< GUI-hosted endpoint, External/Propose
+			GuiFull      //!< GUI-hosted endpoint, trusted commit posture
+		};
+
+		//! Upper bound (bytes) on the `instructions` string, test-gated.
+		const std::size_t kMcpMaxInstructionsBytes = 1200;
+
 		//! An MCP-over-stdio envelope adapter wrapping an AgentRpcDispatcher.
 		//! See the file header above for the full method mapping.
 		class AgentMcpAdapter
@@ -115,13 +147,15 @@ namespace RISE
 			//! Take ownership of `session` (may be null -- exactly like
 			//! AgentRpcDispatcher, a malformed launch still speaks valid
 			//! MCP/JSON-RPC; every session-backed tool call reports a
-			//! tool-execution error until a head exists).  `autonomy`
-			//! defaults to Commit -- SAME back-compat rationale as
-			//! AgentRpcDispatcher's own constructor (see AgentRpc.h): every
-			//! existing call site keeps today's unrestricted behaviour
-			//! without an edit.
-			explicit AgentMcpAdapter( std::unique_ptr<AgentSession> session,
-			                          AgentAutonomy autonomy = AgentAutonomy::Commit );
+			//! tool-execution error until a head exists).  Doc 92 S7: BOTH
+			//! `autonomy` and `sessionClass` are REQUIRED -- there is no
+			//! default, so a new host has to say what it is.  A default of
+			//! InProcess would silently skip output-path containment for a
+			//! host that forgot to name its class; with no default, it fails
+			//! to compile instead (fail closed).
+			AgentMcpAdapter( std::unique_ptr<AgentSession> session,
+			                 AgentAutonomy autonomy,
+			                 McpSessionClass sessionClass );
 			~AgentMcpAdapter();
 
 			//! Handle ONE line of MCP JSON-RPC input.  Returns the response
@@ -132,14 +166,76 @@ namespace RISE
 			//! response.  The caller (the `--mcp` stdio loop) must skip
 			//! writing a line when this returns empty.
 			//!
-			//! NEVER throws: malformed JSON -> -32700; a non-object /
-			//! batch-array envelope -> a clean rejection (MCP 2025-03-26
-			//! dropped batching); an unknown method -> -32601; a bad
+			//! NEVER throws: malformed JSON -> -32700; a non-object / batch-array
+			//! envelope -> a clean rejection (batching is never accepted); an unknown method -> -32601; a bad
 			//! `tools/call` shape -> -32602; an internal failure / escaped
 			//! exception -> -32603.
 			std::string HandleLine( const std::string& mcpRequestLine );
 
+			//! The `instructions` text `initialize` returns for `cls`
+			//! (<= kMcpMaxInstructionsBytes).  Exposed for tests.
+			static std::string InstructionsFor( McpSessionClass cls );
+
+			//! Doc 92 S8: the `instructions` the `rise mcp` proxy answers while
+			//! no RISE window is reachable -- posture-neutral, because the
+			//! window it later attaches to decides (Review in S8).
+			static std::string WaitingProxyInstructions();
+
+			//! Doc 92 S6: true iff `v` is an MCP protocol version this server
+			//! speaks (the HTTP transport 400s an unsupported MCP-Protocol-Version).
+			static bool SupportsProtocolVersion( const std::string& v );
+
+			//! Doc 92 S6: borrowed wrapped session (may be null) and the fixed class,
+			//! for the HTTP transport's per-client label and rate-limit sizing.
+			AgentSession* Session() { return mDispatcher->Session(); }
+			McpSessionClass SessionClass() const { return mSessionClass; }
+
+			//! Doc 92 S6: cap (ms) on blocking waits (render_wait, sim_wait).  The
+			//! constructor picks it from the class; the HTTP transport lowers it.
+			void SetWaitCapMs( unsigned int ms ) { mDispatcher->SetWaitCapMs( ms ); }
+			unsigned int WaitCapMs() const { return mDispatcher->WaitCapMs(); }
+
+			//! Doc 92 S8: with no wrapped session, every `tools/call` answers
+			//! this text as an isError result instead of dispatching (the GUI
+			//! endpoint with no scene open; `rise mcp --scene` when the scene
+			//! failed to load).  Empty (the default) keeps the dispatcher's own
+			//! "no session loaded" errors and the stateless verbs.
+			void SetReadOnlyFlagWording( bool on ) { mDispatcher->SetReadOnlyFlagWording( on ); }
+			void SetNoSessionMessage( const std::string& text ) { mNoSessionMessage = text; }
+
+			//! Doc 94 Q2: a Full-control window with NO scene open still takes open_scene and new_scene
+			//! (and read_skill, which needs no scene).  The host answers them; every other tool keeps
+			//! answering the no-scene message.  `kind` is 0 for open_scene, 1 for new_scene.
+			struct ScenelessSceneAnswer
+			{
+				bool        ok = false;
+				bool        retriable = false;
+				std::string status;
+				std::string message;
+				std::string path;
+			};
+			//! `path` relative to the root or absolute, `rootArg` the optional `root` argument (doc 94 root approval).
+			typedef std::function<ScenelessSceneAnswer( int kind, const std::string& path, const std::string& rootArg,
+			                                            const std::string& label )> ScenelessWindowHost;
+			void SetScenelessWindowHost( ScenelessWindowHost host ) { mScenelessWindow = std::move( host ); }
+			//! Doc 94 Q2 + Q1: what app_state answers in such a window (the host knows the root and why there is
+			//! no scene); read_log needs no scene and goes through the dispatcher.
+			typedef std::function<JsonValue()> ScenelessAppState;
+			void SetScenelessAppState( ScenelessAppState fn ) { mScenelessAppState = std::move( fn ); }
+			//! The transport's label for this client session (`harness:<name>#k`), kept for a sessionless adapter.
+			void SetHostLabel( const std::string& label ) { mHostLabel = label; }
+
+			//! Doc 92 S14: share a server-side trajectory recorder with this
+			//! adapter.  HandleLine then reports every exchange to it (initialize
+			//! and tools/call produce records).  Null (the default) records
+			//! nothing and costs nothing.  The caller owns lifetime/Finish.
+			void SetTrajectory( std::shared_ptr<McpTrajectoryRecorder> rec ) { mTrajectory = std::move( rec ); }
+
 		private:
+
+			//! The un-recorded envelope translation HandleLine wraps.
+			std::string HandleLineImpl( const std::string& mcpRequestLine );
+
 			AgentMcpAdapter( const AgentMcpAdapter& );             // deleted
 			AgentMcpAdapter& operator=( const AgentMcpAdapter& );  // deleted
 
@@ -149,6 +245,12 @@ namespace RISE
 			// is already deleted below, so this adds no new restriction,
 			// only forecloses a future setter reintroducing mutability.
 			const AgentAutonomy                 mAutonomy;
+			const McpSessionClass               mSessionClass;
+			std::string                         mNoSessionMessage;   //!< doc 92 S8; see SetNoSessionMessage
+			ScenelessWindowHost                 mScenelessWindow;    //!< doc 94 Q2; see SetScenelessWindowHost
+			ScenelessAppState                   mScenelessAppState;  //!< doc 94 Q2 + Q1; see SetScenelessAppState
+			std::string                         mHostLabel;
+			std::shared_ptr<McpTrajectoryRecorder> mTrajectory;      //!< doc 92 S14; null = not recording
 		};
 	}
 }

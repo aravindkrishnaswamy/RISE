@@ -72,6 +72,7 @@ unsigned int Animator::EnsureAnimation( const String& name )
 	na.num_frames = 30;
 	na.do_fields = false;
 	na.invert_fields = false;
+	na.declared = false;
 	animations.push_back( na );
 
 	// The first animation created becomes active unless an explicit active
@@ -311,6 +312,7 @@ bool Animator::DeclareAnimation(
 	animations[idx].num_frames = num_frames;
 	animations[idx].do_fields = do_fields;
 	animations[idx].invert_fields = invert_fields;
+	animations[idx].declared = true;
 
 	if( make_active ) {
 		activeAnimation = n;
@@ -374,6 +376,15 @@ String Animator::GetActiveAnimationName() const
 		return String();
 	}
 	return ResolveActiveName();
+}
+
+bool Animator::IsActiveAnimationDeclared() const
+{
+	const String n = ResolveActiveName();
+	for( unsigned int i=0; i<animations.size(); i++ ) {
+		if( animations[i].name == n.c_str() ) return animations[i].declared;
+	}
+	return false;
 }
 
 bool Animator::GetActiveAnimationOptions(

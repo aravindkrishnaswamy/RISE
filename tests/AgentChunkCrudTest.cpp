@@ -129,6 +129,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <climits>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -139,6 +142,7 @@
 #include <cmath>
 
 #include "../src/Library/Job.h"
+#include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Interfaces/IMaterialManager.h"
@@ -2461,6 +2465,39 @@ static void TestRejectedInsertDiagnostics()
 		Check( rGgx.message.find( "painter" ) != std::string::npos,
 		       "R1(b) message names the declared reference category (painter)" );
 		std::printf( "  R1(b) message: %s\n", rGgx.message.c_str() );
+
+		sess.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	// (b2) a literal in a Reference slot that ACCEPTS one must not be blamed:
+	// pbr_metallic_roughness_material's metallic/roughness take a number (the
+	// builder synthesises a uniform painter).  When the insert fails because
+	// ANOTHER slot (`emissive`) names a painter that does not exist yet, the
+	// only issue is that slot -- an external agent was told metallic 0.15 /
+	// 0.35 "needs the NAME of a painter chunk" although they were valid.
+	{
+		const std::string tmp = TempPath( "agentcrud_r1b2.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "R1(b2) fixture loads" );
+		if( !pJob ) return;
+		std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pJob );
+
+		Agent::AgentChunkResult rPbr = sess->InsertChunk(
+			"pbr_metallic_roughness_material\n{\n\tname neon_mat\n\tbase_color pnt_albedo\n"
+			"\tmetallic 0.15\n\troughness 0.35\n\temissive pnt_not_defined_yet\n}" );
+		Check( !rPbr.applied && rPbr.status == "rejected", "R1(b2) the pbr insert is REJECTED (emissive names a missing painter)" );
+		bool blamesLiteral = false, blamesEmissive = false;
+		for( const Agent::AgentChunkIssue& u : rPbr.issues ) {
+			if( u.reason == "numeric_in_reference_slot" ) blamesLiteral = true;
+			if( u.reason == "unresolved_reference" && u.param == "emissive" ) blamesEmissive = true;
+		}
+		Check( !blamesLiteral, "R1(b2) MONEY: metallic 0.15 / roughness 0.35 (valid literals) are NOT reported as numeric_in_reference_slot" );
+		Check( blamesEmissive, "R1(b2) the real cause (unresolved emissive) is reported" );
+		Check( rPbr.message.find( "needs the NAME" ) == std::string::npos,
+		       "R1(b2) the message does not tell the agent to replace a valid literal" );
+		std::printf( "  R1(b2) message: %s\n", rPbr.message.c_str() );
 
 		sess.reset();
 		pJob->release();
@@ -7575,9 +7612,9 @@ static void TestGeometryScaffoldBlendedChainMissingParamsWire()
 	std::remove( tmp.c_str() );
 }
 
-//! GS13: volume_bank -- basic expansion.  SEVEN chunks (container,
-//! two tone painters, the domain-warped density painter, the
-//! dielectric shell, the medium, the standard_object); the object's
+//! GS13: volume_bank -- basic expansion.  FIVE chunks (container,
+//! the expression density painter with radial edge falloff, the
+//! null_boundary_material shell, the medium, the standard_object); the object's
 //! own text correctly WIRES geometry/material/interior_medium to the
 //! other emitted chunks; the success `message` carries the factual
 //! bbox-coupling note; and -- E1 gate interplay -- deriving the
@@ -7597,15 +7634,31 @@ static void TestGeometryScaffoldVolumeBankBasic()
 		"volume_bank", "bankA", 1.2, 0.5, 1.8, std::string(), 0.0, "0.7 0.75 0.9" );
 
 	Check( sr.ok, std::string( "GS13 call itself is well-formed: " ) + sr.message );
-	Check( sr.chunkResults.size() == 7,
-	       "GS13 exactly SEVEN chunks generated (container, 2 tone painters, density, shell, medium, object)" );
+	Check( sr.chunkResults.size() == 5,
+	       "GS13 exactly FIVE chunks generated (container, density, shell, medium, object)" );
 	Check( sr.geometryKind == "ellipsoid_geometry", "GS13 geometry chunk kind is ellipsoid_geometry" );
-	Check( sr.materialKind == "dielectric_material", "GS13 material chunk kind is dielectric_material" );
+	Check( sr.materialKind == "null_boundary_material", "GS13 material chunk kind is null_boundary_material (no glass-bubble shell)" );
+	{
+		const std::string d0 = sess->ReadDocument();
+		Check( d0.find( "tmpl_bankA_shell" ) != std::string::npos && d0.find( "dielectric_material" ) == std::string::npos,
+		       "GS13 no dielectric_material is emitted" );
+		// Edge falloff: the density painter is an expression_painter whose
+		// falloff term reaches zero at the ellipsoid surface (|P/radii|^2 = 1).
+		Check( d0.find( "expression_painter" ) != std::string::npos && d0.find( "smoothstep(0.98, 0.5, dot(rel, rel))" ) != std::string::npos,
+		       "GS13 density carries a radial falloff to zero at the container edge" );
+		// The falloff is world-space (a medium's painter sees world points), so it is
+		// centred on an explicit `center` def the agent moves with the object.
+		Check( d0.find( "center vec3(0.0, 0.0, 0.0)" ) != std::string::npos && d0.find( "(P.x - center.x)" ) != std::string::npos,
+		       "GS13 the falloff is centred on an explicit `center` def" );
+	}
 	Check( sr.mediumKind == "painter_heterogeneous_medium", "GS13 medium chunk kind is painter_heterogeneous_medium" );
 	Check( sr.objectKind == "standard_object", "GS13 object chunk kind is standard_object" );
 	Check( !sr.message.empty(), "GS13 an ok==true volume_bank result carries a non-empty `message`" );
 	Check( sr.message.find( "bbox" ) != std::string::npos,
 	       "GS13 the message actually mentions the bbox coupling caveat" );
+	Check( sr.message.find( "`center`" ) != std::string::npos && sr.message.find( "tmpl_" ) != std::string::npos &&
+	       sr.message.find( "_density" ) != std::string::npos,
+	       "GS13 the message says moving the object also moves the density's `center`" );
 
 	bool allApplied = true;
 	for( const auto& cr : sr.chunkResults ) if( !cr.applied ) allApplied = false;
@@ -7615,7 +7668,7 @@ static void TestGeometryScaffoldVolumeBankBasic()
 	Check( ExtractParamAfter( doc, sr.objectName, "geometry" ) == sr.geometryName,
 	       "GS13 the emitted object's `geometry` references the emitted container" );
 	Check( ExtractParamAfter( doc, sr.objectName, "material" ) == sr.materialName,
-	       "GS13 the emitted object's `material` references the emitted dielectric shell" );
+	       "GS13 the emitted object's `material` references the emitted null-boundary shell" );
 	Check( ExtractParamAfter( doc, sr.objectName, "interior_medium" ) == sr.mediumName,
 	       "GS13 the emitted object's `interior_medium` references the emitted medium" );
 
@@ -7715,7 +7768,7 @@ static void TestGeometryScaffoldVolumeBankDetailFlow()
 			Check( wired == TmplName( "bankDet", "density" ),
 			       "GS16 the medium's `density_painter` is WIRED to the emitted density painter (not an orphan)" );
 			if( wired == TmplName( "bankDet", "density" ) ) {
-				warpAmp = ExtractParamAfter( doc, wired, "warp_amplitude" );
+				warpAmp = doc.substr( doc.find( wired ), 900 );
 			}
 		}
 		sess.reset();
@@ -7726,8 +7779,8 @@ static void TestGeometryScaffoldVolumeBankDetailFlow()
 
 	const std::string ampLow  = expandWarpAmp( 0.0 );
 	const std::string ampHigh = expandWarpAmp( 1.0 );
-	Check( !ampLow.empty() && !ampHigh.empty(), "GS16 both detail variants produced a `warp_amplitude` value" );
-	Check( ampLow != ampHigh, "GS16 a DIFFERENT `detail` produces a DIFFERENT density-painter `warp_amplitude`" );
+	Check( !ampLow.empty() && !ampHigh.empty(), "GS16 both detail variants produced a density expression" );
+	Check( ampLow != ampHigh, "GS16 a DIFFERENT `detail` produces a DIFFERENT density expression (warp amplitude / frequency)" );
 }
 
 //! GS17: hostile `tone` strings -- empty, wrong arity (2, 4), out of
@@ -7844,8 +7897,9 @@ static void TestGeometryScaffoldVolumeBankDeterminism()
 	Check( !docB.empty(), "GS19 `bankDetmB` fixture produced a document" );
 	Check( docA1 != docB, "GS19 a DIFFERENT name produces a different document" );
 
-	const std::string persA = ExtractParamAfter( docA1, TmplName( "bankDetmA", "density" ), "persistence" );
-	const std::string persB = ExtractParamAfter( docB,  TmplName( "bankDetmB", "density" ), "persistence" );
+	// The density is an expression_painter now: persistence lives inside the fbm() calls.
+	const std::string persA = docA1.substr( docA1.find( TmplName( "bankDetmA", "density" ) ), 900 );
+	const std::string persB = docB.substr( docB.find( TmplName( "bankDetmB", "density" ) ), 900 );
 	Check( !persA.empty() && !persB.empty(), "GS19 extracted a `persistence` value from both fixtures' density painter" );
 	Check( persA != persB, "GS19 a DIFFERENT name jitters a DIFFERENT `persistence` value" );
 }
@@ -9607,12 +9661,15 @@ static void TestBuildPlanGatePatchArm()
 			Check( sess->FileBuildPlan( SamplePlan() ).ok, "G2j the plan is filed" );
 			const Agent::AgentPatchResult r2 = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SpliceGeometryValue ) );
-			Check( r2.applied,
-			       "G2j MONEY ASSERTION: after file_build_plan the SAME patch applies -- the gate "
-			       "sequences, it does not forbid" );
-			Check( sess->ReadDocument().find( "box_geometry" ) != std::string::npos &&
-			       sess->ReadDocument().find( "sneaky" ) != std::string::npos,
-			       "G2j and the splice really did create a chunk, so the refusal above was not vacuous" );
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !r2.applied && r2.message.find( "would not read back" ) != std::string::npos &&
+			       r2.message.find( "file_build_plan" ) == std::string::npos,
+			       "G2j after file_build_plan the build-plan gate no longer refuses the patch -- the "
+			       "round-trip rule (doc 92 S7) does" );
+			Check( sess->ReadDocument().find( "sneaky" ) == std::string::npos,
+			       "G2j and no spliced chunk landed" );
 			// STRONGEST form of "not vacuous": the engine's OWN canonical
 			// parser -- the same ParseToCst every scene load, every gate and
 			// every agent read goes through -- sees a REAL top-level
@@ -9637,10 +9694,8 @@ static void TestBuildPlanGatePatchArm()
 						RISE::Cst::DocResolveNodeId( reparsed, RISE::Cst::DocNodeIdAt( reparsed, i ) );
 					sawBox = it && it->kind == RISE::Cst::NodeKind::Chunk && it->role == "box_geometry";
 				}
-				Check( sawBox,
-				       "G2j MONEY ASSERTION (canonical parse): the committed bytes carry a REAL "
-				       "top-level box_geometry chunk -- exactly what the build-plan gate exists to "
-				       "intercept, and exactly what the gate's delta detector sees" );
+				Check( !sawBox,
+				       "G2j (canonical parse): the committed bytes carry NO spliced box_geometry chunk" );
 			}
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
 		}
@@ -9690,11 +9745,15 @@ static void TestBuildPlanGatePatchArm()
 			std::unique_ptr<Agent::AgentSession> sess = WrapJobGateArmed( pJob );
 			const Agent::AgentPatchResult r = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SplicePainterValue ) );
-			Check( r.applied,
-			       "G2l MONEY ASSERTION: the SAME splice mechanism introducing a PAINTER is not this "
-			       "gate's business -- G2 triggers on ChunkCategory::Geometry, not on chunk creation" );
-			Check( sess->ReadDocument().find( "g2_sneaky_p" ) != std::string::npos,
-			       "G2l the painter really was created, so the positive above is not vacuous" );
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !r.applied && r.message.find( "file_build_plan" ) == std::string::npos &&
+			       r.message.find( "would not read back" ) != std::string::npos,
+			       "G2l MONEY ASSERTION: the SAME splice introducing a PAINTER is not this gate's business "
+			       "(G2 triggers on ChunkCategory::Geometry) -- it is refused by the round-trip rule instead" );
+			Check( sess->ReadDocument().find( "g2_sneaky_p" ) == std::string::npos,
+			       "G2l and the painter did not land" );
 			Check( !sess->BuildPlanGateHasFired(),
 			       "G2l the gate is still ARMED after a non-geometry splice" );
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
@@ -9770,9 +9829,13 @@ static void TestBuildPlanGatePatchArm()
 			// the 4th -- back through the PATCH arm -- is the GIVE-UP
 			const Agent::AgentPatchResult p4 = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SpliceGeometryValue ) );
-			Check( p4.applied,
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !p4.applied && p4.message.find( "would not read back" ) != std::string::npos,
 			       "G2n MONEY ASSERTION: the 4th interception -- arriving through the PATCH arm -- is "
-			       "the shared give-up, not a 4th refusal" );
+			       "the shared give-up, not a 4th gate refusal (the splice itself is then refused by the "
+			       "round-trip rule)" );
 			Check( sess->BuildPlanGateGaveUp(), "G2n the gate is now permanently disarmed" );
 			Check( sess->BuildPlanGateRefusalCount() == 3, "G2n the counter stays at 3" );
 			Check( p4.message.find( "build-plan gate" ) != std::string::npos &&
@@ -9780,8 +9843,8 @@ static void TestBuildPlanGatePatchArm()
 			       p4.message.find( "disarmed for this session" ) != std::string::npos,
 			       "G2n MONEY ASSERTION: the give-up notice is folded into the PATCH result too -- "
 			       "greppable in the payload a trajectory census reads" );
-			Check( sess->ReadDocument().find( "sneaky" ) != std::string::npos,
-			       "G2n the give-up call really did apply" );
+			Check( sess->ReadDocument().find( "sneaky" ) == std::string::npos,
+			       "G2n and the splice did not land" );
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
 		}
 	}
@@ -14598,12 +14661,15 @@ static void TestBatchPreviewRebuildsOnHeadMove()
 	std::remove( tmp.c_str() );
 }
 
-//! BR14 (round-3 P1): edits made OUTSIDE the history -- a film inspector edit, an environment edit -- survive an
-//! Undo AND a Redo of an agent batch, even on the very chunk the batch patched (the record is operation-level:
-//! it touches only the slots the batch wrote).
+//! BR14 (round-3 P1): edits made OUTSIDE the history survive an Undo AND a Redo of an agent batch, even on the very
+//! chunk the batch patched (the record is operation-level: it touches only the slots the batch wrote).  Doc 94 Q3
+//! leftovers: the film inspector's edit is a history step now, so the non-history edit is made out of band (a direct
+//! Job call -- what the inspector used to do), and a film inspector edit after the batch is checked to be its own step.  Doc 94 Q3 leftovers: an environment edit is no longer outside the history -- it is its own
+//! step, so the environment case now checks that the first Undo takes back the environment edit, the second the
+//! batch, and the Redos put both back.
 static void TestBatchUndoKeepsNonHistoryEdits()
 {
-	std::printf( "BR14: batch undo/redo keeps later film / environment edits ...\n" );
+	std::printf( "BR14: batch undo/redo keeps a later non-history film edit; environment and film inspector edits are their own steps ...\n" );
 	for( int which = 0; which < 2; ++which )
 	{
 		const std::string tmp = TempPath( "agentcrud_br14.RISEscene" );
@@ -14626,8 +14692,10 @@ static void TestBatchUndoKeepsNonHistoryEdits()
 
 			// The non-history edit, on the SAME chunk the batch patched.
 			if( which == 0 ) {
-				controller.ForTest_SetSelection( SceneEditController::Category::Film, String( "" ) );
-				Check( controller.SetProperty( String( "height" ), String( "40" ) ), w + "film height edit applies" );
+				const IScene* scene = pJob->GetScene();
+				const IFilm* film = scene ? scene->GetFilm() : nullptr;
+				Check( film && pJob->SetFilm( film->GetWidth(), 40, film->GetPixelAR() ) &&
+				       pJob->ApplyCstFilmEdit( nullptr, "40", nullptr ) == 1, w + "film height edit applies (out of band)" );
 			} else {
 				Check( controller.SetEnvironmentScale( 2.5 ), w + "environment scale edit applies" );
 			}
@@ -14640,18 +14708,60 @@ static void TestBatchUndoKeepsNonHistoryEdits()
 			Check( std::fabs( BrParamNumber_( sess->ReadDocument(), "", keptKind, keptParam ) - keptVal ) < 1e-9,
 			       w + "the non-history edit is in the document" );
 
-			Check( controller.Undo(), w + "Undo of the batch applies" );
-			const std::string du = sess->ReadDocument();
-			Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
-			       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
-			       w + "Undo reverts the batch's own slots" );
-			Check( std::fabs( BrParamNumber_( du, "", keptKind, keptParam ) - keptVal ) < 1e-9,
-			       w + "MONEY: Undo KEEPS the later non-history edit" );
-			Check( controller.Redo(), w + "Redo of the batch applies" );
-			const std::string dr = sess->ReadDocument();
-			Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
-			       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
-			       w + "MONEY: Redo re-applies the batch and STILL keeps the non-history edit" );
+			if( which == 1 ) {
+				Check( controller.Undo() &&
+				       !( std::fabs( BrParamNumber_( sess->ReadDocument(), "", keptKind, keptParam ) - keptVal ) < 1e-9 ),
+				       w + "the first Undo takes back the environment edit (its own step)" );
+				Check( controller.Undo(), w + "Undo of the batch applies" );
+				const std::string du = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
+				       w + "Undo reverts the batch's own slots" );
+				Check( controller.Redo() && controller.Redo(), w + "Redo of the batch and of the environment edit apply" );
+				const std::string dr = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: the Redos give back the batch and the environment edit" );
+			} else {
+				Check( controller.Undo(), w + "Undo of the batch applies" );
+				const std::string du = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
+				       w + "Undo reverts the batch's own slots" );
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: Undo KEEPS the later non-history edit" );
+				Check( controller.Redo(), w + "Redo of the batch applies" );
+				const std::string dr = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: Redo re-applies the batch and STILL keeps the non-history edit" );
+			}
+			sess->AttachController( nullptr );
+			sess.reset();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+	{
+		const std::string tmp = TempPath( "agentcrud_br14b.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( !pJob ) return;
+		{
+			SceneEditController controller( *pJob, /*interactiveRasterizer*/0 );
+			std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pJob );
+			sess->AttachController( &controller );
+			std::vector<Agent::AgentSetPatch> ps;
+			Agent::AgentSetPatch p;
+			p.target = ""; p.kind = "film"; p.param = "width"; p.value = "32"; ps.push_back( p );
+			const std::vector<Agent::AgentPatchResult> res = sess->ProposePatches( ps );
+			Check( res.size() == 1 && res[0].applied, "BR14 [inspector] the batch applies" );
+			const std::string afterBatch = sess->ReadDocument();
+			controller.ForTest_SetSelection( SceneEditController::Category::Film, String( "" ) );
+			Check( controller.SetProperty( String( "height" ), String( "40" ) ), "BR14 [inspector] film height edit applies" );
+			const std::string afterFilm = sess->ReadDocument();
+			Check( controller.Undo() && sess->ReadDocument() == afterBatch,
+			       "BR14 [inspector] the first Undo takes back the film edit (its own step)" );
+			Check( controller.Redo() && sess->ReadDocument() == afterFilm, "BR14 [inspector] ... and Redo puts it back" );
 			sess->AttachController( nullptr );
 			sess.reset();
 		}
@@ -19029,9 +19139,12 @@ static void TestZeroAreaLightBudgetOnBatchAndPatch()
 		// Same confirm-once contract on this path as on the inserts.
 		const Agent::AgentPatchResult r2 = sess->ProposePatch(
 			MakePatch( G2_SPLICE_TARGET, kSpliceValue ) );
-		Check( r2.applied,
-		       "A83h/splice MONEY ASSERTION: the identical patch re-issued APPLIES -- one contract, "
-		       "on every path that can create one of these chunks" );
+		// Doc 92 S7 review P1-1: the confirmation now passes, and the round-trip
+		// rule refuses the splice itself (for every session).
+		Check( !r2.applied && r2.message.find( "would not read back" ) != std::string::npos &&
+		       r2.message.find( "CONFIRMATION REQUIREMENT" ) == std::string::npos,
+		       "A83h/splice MONEY ASSERTION: the identical patch re-issued passes the confirmation -- "
+		       "one contract on every path -- and the splice is refused by the round-trip rule" );
 
 		// THE CONTROL: the same splice mechanism carrying something else is
 		// not this gate's business.
@@ -22882,6 +22995,817 @@ static void TestVoronoiDanglingGenPainterAtDerive()
 }
 
 
+//----------------------------------------------------------------------
+// Doc 92 S7: OUTPUT-PATH CONTAINMENT at every commit funnel.  An external
+// (non-InProcess) MCP session is armed by AgentMcpAdapter's constructor;
+// these cases arm the session directly (the same call) so each funnel can
+// be driven without the envelope.  The fixture carries a USER-authored
+// absolute file-output `pattern` and an absolute simulation `cache` -- the
+// delta rule must keep both editable and restorable while refusing every
+// NEW write location outside the root.
+//----------------------------------------------------------------------
+static std::string S7Scene()
+{
+	return std::string( kScene ) +
+		"\nfile_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_user_out\n\ttype PNG\n}\n\n"
+		"simulation_cache\n{\n\tname user_abs\n\tcache /tmp/rise_s7_user_cache\n}\n";
+}
+
+static bool S7Refused( const std::string& message )
+{
+	return message.find( "is not an output location an external session may" ) != std::string::npos;
+}
+
+static void TestOutputPathContainment()
+{
+	std::printf( "S7: output-path containment (insert / insert_chunks / propose_patch / splice / staging / "
+	             "sim_param_set / whole-document candidate / InProcess control)...\n" );
+	const std::string scene = S7Scene();
+
+	// (0) InProcess CONTROL: an unarmed session keeps today's behaviour.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7_ctl.RISEscene" );
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, "S7 fixture (user-authored absolute pattern + cache) loads" );
+		if( !pJob ) return;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		Check( !s->OutputPathContainmentArmed(), "S7 control: a WrapJob (InProcess) session is NOT armed" );
+		const Agent::AgentChunkResult r = s->InsertChunk( "simulation_cache\n{\n\tname ctl\n\tcache /tmp/rise_s7_ctl\n}\n" );
+		Check( r.applied, "S7 control: the unarmed session inserts an absolute cache exactly as before (" + r.message + ")" );
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/tmp/rise_s7_ctl_pattern";
+		Check( s->ProposePatch( p ).applied, "S7 control: the unarmed session patches an absolute pattern exactly as before" );
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	const std::string tmp = TempPath( "agentcrud_s7.RISEscene" );
+	Job* pJob = LoadScene( scene.c_str(), tmp );
+	if( !pJob ) { Check( false, "S7 fixture loads (armed)" ); return; }
+	std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+	s->ArmOutputPathContainment();
+	Check( s->OutputPathContainmentArmed(), "S7 the session is armed" );
+	{
+		std::string dir = RISE::TestSupport::ScratchBaseDir();
+		Check( !s->ProjectRoot().empty() && dir.find( "/" ) != std::string::npos,
+		       "S7 the project root defaults to the loaded scene's directory (" + s->ProjectRoot() + ")" );
+	}
+	auto doc = [&]() { return s->ReadDocument(); };
+
+	// (1) insert_chunk: a String-kind output param (simulation `cache`).
+	{
+		const std::string before = doc();
+		const Agent::AgentChunkResult r = s->InsertChunk( "simulation_cache\n{\n\tname evil\n\tcache /tmp/rise_s7_evil\n}\n" );
+		Check( !r.applied && r.status == "rejected" && S7Refused( r.message ),
+		       "S7 insert_chunk with `cache /tmp/...` is refused naming the rule (" + r.message + ")" );
+		Check( r.message.find( "cache" ) != std::string::npos && r.message.find( "/tmp/rise_s7_evil" ) != std::string::npos,
+		       "S7 the refusal names the parameter and the value" );
+		Check( doc() == before, "S7 the refused insert left the document byte-identical" );
+		for( const char* bad : { "~/rise_s7_home", "../rise_s7_up", "caches/../../rise_s7_up", "\"/tmp/rise_s7_quoted\"" } ) {
+			const Agent::AgentChunkResult b = s->InsertChunk(
+				std::string( "simulation_cache\n{\n\tname evil2\n\tcache " ) + bad + "\n}\n" );
+			Check( !b.applied && S7Refused( b.message ), std::string( "S7 insert_chunk with `cache " ) + bad + "` is refused" );
+		}
+		const Agent::AgentChunkResult ok = s->InsertChunk( "simulation_cache\n{\n\tname good\n\tcache caches/good\n}\n" );
+		Check( ok.applied, "S7 a relative cache under the scene directory is allowed (" + ok.message + ")" );
+	}
+
+	// (2) insert_chunk: a Filename-kind output param (hyperspectral prefix,
+	// relative to the PROCESS cwd -- which for this test binary is the repo
+	// root, outside the scratch root -- so even a relative value is refused).
+	{
+		const Agent::AgentChunkResult abs = s->InsertChunk(
+			"hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix /tmp/rise_s7_hs\n}\n" );
+		Check( !abs.applied && S7Refused( abs.message ), "S7 insert_chunk with an absolute `output_prefix` is refused (" + abs.message + ")" );
+		const Agent::AgentChunkResult rel = s->InsertChunk(
+			"hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix sweep/out\n\tcheckpoint_prefix sweep/ck\n}\n" );
+		Check( !rel.applied && rel.message.find( "working directory" ) != std::string::npos,
+		       "S7 a RELATIVE hyperspectral prefix lands in the process cwd, outside the root: refused (" + rel.message + ")" );
+	}
+
+	// (3) insert_chunks: one escaping element refuses the WHOLE batch.
+	{
+		const std::string before = doc();
+		std::vector<std::string> batch;
+		batch.push_back( "uniformcolor_painter\n{\n\tname s7_batch_ok\n\tcolor 0.1 0.2 0.3\n}\n" );
+		batch.push_back( "simulation_cache\n{\n\tname s7_batch_evil\n\tcache /tmp/x\n}\n" );
+		const std::vector<Agent::AgentChunkResult> rs = s->InsertChunks( batch );
+		bool allRefused = rs.size() == 2;
+		for( const auto& e : rs ) allRefused = allRefused && !e.applied && S7Refused( e.message );
+		Check( allRefused, "S7 insert_chunks with `cache /tmp/x` in element 1 refuses every element" );
+		Check( doc() == before && before.find( "s7_batch_ok" ) == std::string::npos,
+		       "S7 NOTHING from the batch landed (not even the innocent element 0)" );
+	}
+
+	// (4) propose_patch: Filename `pattern`, kind-addressed singleton.
+	{
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/etc/rise_s7_evil";
+		const Agent::AgentPatchResult r = s->ProposePatch( p );
+		Check( !r.applied && S7Refused( r.message ), "S7 a patch of `pattern` to an absolute path is refused (" + r.message + ")" );
+		Check( doc().find( "/etc/rise_s7_evil" ) == std::string::npos, "S7 the refused pattern never reached the document" );
+		Agent::AgentSetPatch bpp;
+		bpp.kind = "file_rasterizeroutput"; bpp.param = "bpp"; bpp.value = "16";
+		Check( s->ProposePatch( bpp ).applied,
+		       "S7 another param on the chunk carrying the USER's absolute pattern stays editable" );
+		p.value = s->ProjectRoot() + "/rendered/s7_frame";
+		Check( s->ProposePatch( p ).applied, "S7 a pattern under <root>/rendered/ applies" );
+		p.value = "/tmp/rise_s7_user_out";
+		Check( s->ProposePatch( p ).applied,
+		       "S7 restoring the USER-authored absolute pattern applies (it is in the armed baseline)" );
+	}
+
+	// (5) propose_patch: String `cache` on the user's simulation chunk.
+	{
+		Agent::AgentSetPatch p;
+		p.target = "user_abs"; p.kind = "simulation_cache"; p.param = "cache"; p.value = "/tmp/rise_s7_other";
+		Check( !s->ProposePatch( p ).applied, "S7 retargeting the user's absolute cache to a NEW absolute path is refused" );
+		Agent::AgentSetPatch good;
+		good.target = "good"; good.kind = "simulation_cache"; good.param = "cache"; good.value = "/tmp/rise_s7_user_cache";
+		const Agent::AgentPatchResult moved = s->ProposePatch( good );
+		Check( !moved.applied && S7Refused( moved.message ),
+		       "S7 copying the user's absolute cache onto ANOTHER chunk is refused (it would bake into the user's cache)" );
+	}
+
+	// (6) A patch value cannot splice a derivable chunk in: the CST editor
+	// splits the value on whitespace (SplitWs), so a spliced chunk is one
+	// line, its params are swallowed into `name`, and the derive refuses its
+	// shared-line braces.  The S7 patch arm still re-parses the round-tripped
+	// candidate (defence in depth); here the point is that nothing lands.
+	{
+		const std::string before = doc();
+		Agent::AgentSetPatch p;
+		p.target = "obj_sph"; p.kind = "standard_object"; p.param = "material";
+		p.value  = "mat_diffuse\n}\n\nsimulation_cache\n{\n\tname spliced\n\tcache /tmp/rise_s7_spliced";
+		const Agent::AgentPatchResult r = s->ProposePatch( p );
+		Check( !r.applied && doc() == before && before.find( "rise_s7_spliced" ) == std::string::npos,
+		       "S7 a value that tries to splice in a chunk with an absolute cache does not land (" + r.message + ")" );
+		// Renaming the chunk that carries the user's absolute cache changes the
+		// value's identity: refused (the pre-filter routes `name` patches).
+		Agent::AgentSetPatch rn;
+		rn.target = "user_abs"; rn.kind = "simulation_cache"; rn.param = "name"; rn.value = "renamed";
+		const Agent::AgentPatchResult rr = s->ProposePatch( rn );
+		Check( !rr.applied && S7Refused( rr.message ),
+		       "S7 renaming the chunk that carries a user absolute cache is refused (fail closed) (" + rr.message + ")" );
+	}
+
+	// (7) The whole-document candidate seam every swap verb (vary_material,
+	// add_wear, ..., revert_to_revision) runs before committing.
+	{
+		const std::string head = doc();
+		Check( s->ForTest_CheckOutputPathDeltaForCandidate( head ).empty(),
+		       "S7 an unchanged candidate (user paths included) passes the whole-document check" );
+		Check( S7Refused( s->ForTest_CheckOutputPathDeltaForCandidate(
+		           head + "\nsimulation_cache\n{\n\tname swap\n\tcache /tmp/rise_s7_swap\n}\n" ) ),
+		       "S7 a whole-document candidate that adds an absolute cache is refused" );
+	}
+	s.reset();
+	pJob->release();
+	std::remove( tmp.c_str() );
+
+	// (8) STAGING: an External session never stages an escaping edit.
+	{
+		const std::string tmp2 = TempPath( "agentcrud_s7_stage.RISEscene" );
+		Job* pj = LoadScene( scene.c_str(), tmp2 );
+		Check( pj != nullptr, "S7 staging fixture loads" );
+		if( pj ) {
+			TestController c( *pj, /*simulatedRenderMs*/ 0 );
+			c.Start();
+			std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pj, Agent::AgentAuthority::Owner );
+			std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pj, Agent::AgentAuthority::External );
+			owner->AttachController( &c );
+			ext->AttachController( &c );
+			ext->ArmOutputPathContainment();
+			const Agent::AgentChunkResult ins = ext->InsertChunk( "simulation_cache\n{\n\tname st\n\tcache /tmp/rise_s7_stage\n}\n" );
+			Check( ins.status == "rejected" && S7Refused( ins.message ),
+			       "S7 an External insert with an absolute cache is REFUSED, not staged (" + ins.status + ")" );
+			Agent::AgentSetPatch p;
+			p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/tmp/rise_s7_stage_pattern";
+			const Agent::AgentPatchResult pr = ext->ProposePatch( p );
+			Check( pr.status == "rejected" && S7Refused( pr.message ), "S7 an External absolute-pattern patch is refused, not staged" );
+			Check( owner->ListProposals().empty(), "S7 nothing reached the proposal queue" );
+			const Agent::AgentChunkResult okIns = ext->InsertChunk( "simulation_cache\n{\n\tname st_ok\n\tcache caches/st_ok\n}\n" );
+			Check( okIns.status == "staged", "S7 staging control: a contained cache stages as before (" + okIns.status + ")" );
+			c.Stop();
+			ext.reset();
+			owner.reset();
+			pj->release();
+		}
+		std::remove( tmp2.c_str() );
+	}
+
+	// (9) sim_param_set over the wire.  Its commit IS ProposePatchImpl_ (so
+	// the S7 arm runs on it), but it cannot even reach an output path: the
+	// schema validator refuses `cache` / `name` outright, and a chunk-field
+	// value that tries to splice one in is flattened and refused by the
+	// derive.  Both attempts leave the document byte-identical.
+	{
+		const std::string tmp3 = TempPath( "agentcrud_s7_sim.RISEscene" );
+		const std::string simScene = std::string( kScene ) +
+			"\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
+			"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+		Job* pj = LoadScene( simScene.c_str(), tmp3 );
+		Check( pj != nullptr, "S7 cloth fixture loads" );
+		if( pj ) {
+			std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pj );
+			sess->ArmOutputPathContainment();
+			{
+				Agent::AgentRpcDispatcher disp( std::move( sess ) );
+				const std::string before = pj->GetCstDocument() ? RISE::Cst::SerializeCst( *pj->GetCstDocument() ) : std::string();
+				const std::string direct = disp.HandleLine(
+					"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sim_param_set\",\"params\":{\"simulation\":\"flag\","
+					"\"param\":\"cache\",\"value\":\"/tmp/rise_s7_simcache\"}}" );
+				Agent::JsonValue res;
+				const bool got = JsonResultObj( direct, res );
+				const Agent::JsonValue* ap = got ? res.find( "applied" ) : nullptr;
+				Check( got && ap && ap->isBool() && !ap->asBool(),
+				       "S7 sim_param_set cannot set `cache` (" + direct.substr( 0, 240 ) + ")" );
+				const std::string splice = disp.HandleLine(
+					"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sim_param_set\",\"params\":{\"simulation\":\"flag\","
+					"\"param\":\"pin\",\"occurrence\":1,\"value\":\"u1v0\\n}\\n\\nsimulation_cache\\n{\\n\\tname spl\\n"
+					"\\tcache /tmp/rise_s7_simsplice\"}}" );
+				Agent::JsonValue res2;
+				const bool got2 = JsonResultObj( splice, res2 );
+				const Agent::JsonValue* ap2 = got2 ? res2.find( "applied" ) : nullptr;
+				Check( got2 && ap2 && ap2->isBool() && !ap2->asBool(),
+				       "S7 a sim_param_set value that tries to splice in an absolute cache does not land (" + splice.substr( 0, 240 ) + ")" );
+				const std::string after = pj->GetCstDocument() ? RISE::Cst::SerializeCst( *pj->GetCstDocument() ) : std::string();
+				Check( after == before, "S7 both sim_param_set attempts left the document byte-identical" );
+			}
+			pj->release();
+		}
+		std::remove( tmp3.c_str() );
+	}
+}
+
+//----------------------------------------------------------------------
+// Doc 92 S7 review P1-1 / P2-2: COMMENT SPLICING and the designated
+// output subdirectories.  The reviewer's exploit planted `# */ pattern
+// <outside>` as a COMMENT through insert_chunk, then opened a block comment
+// with a Bool value `FALSE /*` through propose_patch: the next parse (save,
+// reload, rise-sim bake, a revert) closed the comment at the planted `*/`
+// and the pattern went live.  Every check below re-parses the WHOLE
+// document from its bytes, exactly as the next load would.
+//----------------------------------------------------------------------
+static std::vector<std::string> S7LivePatterns( const std::string& docText )
+{
+	std::vector<std::string> out;
+	const RISE::Cst::Document d = RISE::Cst::ParseToCst( docText );
+	for( const Agent::OutputPathValue& v : Agent::CollectOutputPathValues( d ) ) out.push_back( v.value );
+	return out;
+}
+
+static bool S7Live( const std::string& docText, const std::string& needle )
+{
+	for( const std::string& v : S7LivePatterns( docText ) ) if( v.find( needle ) != std::string::npos ) return true;
+	return false;
+}
+
+static void TestOutputPathCommentSplice()
+{
+	std::printf( "S7-P1: comment splicing across edits, and the RISE output subdirectories...\n" );
+	const char* const kEvil = "/tmp/rise_s7_p1_outside/evil";
+	// The planted chunk carries its OWN legitimate pattern (round 2: an ABSENT pattern is judged at the
+	// writer's default `none`, which an armed session may not introduce), then the commented-out evil one.
+	auto plantFor = [&]( const std::string& root ) {
+		return std::string( "file_rasterizeroutput\n{\n\tpattern " ) +
+		       ( root.empty() ? std::string( "rendered/p1/frame" ) : root + "/rendered/p1/frame" ) +
+		       "\n\tmultiple TRUE\n\ttype PNG\n\t# */ pattern " + kEvil + "\n}\n";
+	};
+
+	for( int armed = 1; armed >= 0; --armed ) {
+		const std::string tag = armed ? "S7-P1 armed: " : "S7-P1 InProcess control: ";
+		const std::string tmp = TempPath( armed ? "agentcrud_s7p1_a.RISEscene" : "agentcrud_s7p1_c.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, tag + "fixture loads" );
+		if( !pJob ) continue;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		if( armed ) s->ArmOutputPathContainment();
+
+		// THE REVIEWER'S EXACT SEQUENCE.  Step 1 is a comment: it lands.
+		const Agent::AgentChunkResult r1 = s->InsertChunk( plantFor( s->ProjectRoot() ) );
+		Check( r1.applied, tag + "step 1 (a `# */ pattern <outside>` COMMENT inside a file output) lands (" + r1.message + ")" );
+		Check( !S7Live( s->ReadDocument(), kEvil ), tag + "after step 1 the planted pattern is not live" );
+		// Step 2 opens a block comment through a Bool value.
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "multiple"; p.value = "FALSE /*";
+		const Agent::AgentPatchResult r2 = s->ProposePatch( p );
+		Check( !r2.applied && r2.status == "rejected",
+		       tag + "step 2 (`multiple FALSE /*`) is REFUSED (" + r2.message + ")" );
+		Check( !S7Live( s->ReadDocument(), kEvil ),
+		       tag + "MONEY: re-parsing the head (what a save / reload / bake reads) finds NO live outside pattern" );
+		Check( s->ReadDocument().find( "FALSE /*" ) == std::string::npos, tag + "the comment opener never reached the document" );
+
+		// `#` and unterminated `/*` variants, and the other comment-bearing shapes.
+		for( const char* v : { "FALSE # */", "FALSE#x", "FALSE /* never closed", "/*", "FALSE */ /*", "TRUE }", "{ TRUE" } ) {
+			Agent::AgentSetPatch q = p; q.value = v;
+			const std::string before = s->ReadDocument();
+			const Agent::AgentPatchResult rq = s->ProposePatch( q );
+			Check( !rq.applied && s->ReadDocument() == before,
+			       tag + "a value carrying a comment / brace (`" + v + "`) is refused, document unchanged" );
+		}
+		// A plain value still applies (the round-trip rule refuses nothing real).
+		Agent::AgentSetPatch plain = p; plain.value = "FALSE";
+		Check( s->ProposePatch( plain ).applied, tag + "a plain `multiple FALSE` still applies" );
+		// A `*/` VALUE token alone round-trips (it only means something inside a
+		// comment), so the reverse order -- `*/` written by a patch, `/*` by a
+		// later edit -- must be caught where the opener is written: an insert
+		// whose chunk would leave an open comment is judged on the full document.
+		{
+			Agent::AgentSetPatch closer;
+			closer.kind = "pinhole_camera"; closer.param = "fov"; closer.value = "40.0";
+			Check( s->ProposePatch( closer ).applied, tag + "(premise) an ordinary camera patch applies" );
+			const std::string before = s->ReadDocument();
+			const Agent::AgentChunkResult open = s->InsertChunk(
+				"uniformcolor_painter\n{\n\tname s7_open\n\tcolor 0.1 0.1 0.1\n}\n/*" );
+			Check( !S7Live( s->ReadDocument(), kEvil ), tag + "an insert trailing an unterminated `/*` leaves no live outside pattern" );
+			( void )open; ( void )before;
+		}
+
+		// InProcess keeps today's output-path behaviour: an absolute pattern applies.
+		if( !armed ) {
+			Agent::AgentSetPatch abs = p; abs.param = "pattern"; abs.value = "/tmp/rise_s7_p1_inprocess";
+			Check( s->ProposePatch( abs ).applied, tag + "an absolute pattern still applies on an unarmed session" );
+		}
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	// The reverse order across two INSERTS, armed: chunk 1 trails an open
+	// `/*`, chunk 2 carries `# */ pattern <outside>`.  Whatever bytes the two
+	// leave, the full re-parsed document must never carry the outside pattern.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7p1_rev.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			( void )s->InsertChunk( "uniformcolor_painter\n{\n\tname s7_rev_open\n\tcolor 0.2 0.2 0.2\n}\n/*" );
+			( void )s->InsertChunk( plantFor( s->ProjectRoot() ) );
+			Check( !S7Live( s->ReadDocument(), kEvil ),
+			       "S7-P1 reverse order (`/*` planted first by an insert, `*/ pattern` second): no live outside pattern" );
+			std::vector<std::string> batch;
+			batch.push_back( "uniformcolor_painter\n{\n\tname s7_rev_b\n\tcolor 0.3 0.3 0.3\n}\n/*" );
+			batch.push_back( plantFor( s->ProjectRoot() ) );
+			( void )s->InsertChunks( batch );
+			Check( !S7Live( s->ReadDocument(), kEvil ), "S7-P1 both halves in ONE insert_chunks batch: no live outside pattern" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// P2-2: in-root targets that are NOT RISE's own subdirectories.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7p2.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			const std::string root = s->ProjectRoot();
+			std::error_code ec;
+			std::filesystem::create_directories( std::filesystem::path( root ) / "caches" / "s7_userdata", ec );
+			{ std::ofstream o( ( std::filesystem::path( root ) / "caches" / "s7_userdata" / "keep.txt" ).string() ); o << "user"; }
+			auto ins = [&]( const std::string& t ) { return s->InsertChunk( t ); };
+			Check( !ins( "file_rasterizeroutput\n{\n\tpattern " + root + "/s7_textures/wood\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a file output aimed at a user folder in the root (textures/wood) is refused" );
+			Check( !ins( "file_rasterizeroutput\n{\n\tpattern s7_textures/wood\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a RELATIVE pattern is refused unless the configured output folder is inside rendered/" );
+			Check( ins( "file_rasterizeroutput\n{\n\tpattern " + root + "/rendered/s7_ok/frame\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a file output under <root>/rendered/ applies" );
+			for( const char* bad : { ".", "s7_textures", "caches", "caches/s7_userdata" } ) {
+				const Agent::AgentChunkResult r = ins( std::string( "simulation_cache\n{\n\tname s7p2\n\tcache " ) + bad + "\n}\n" );
+				Check( !r.applied, std::string( "S7-P2 cache `" ) + bad + "` is refused (" + r.message.substr( 0, 160 ) + ")" );
+			}
+			Check( ins( "simulation_cache\n{\n\tname s7p2ok\n\tcache caches/s7p2ok\n}\n" ).applied,
+			       "S7-P2 a new cache under caches/ applies" );
+			Check( !ins( "hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix " + root + "/s7_textures/sweep\n}\n" ).applied,
+			       "S7-P2 a hyperspectral prefix outside rendered/ is refused" );
+			std::filesystem::remove_all( std::filesystem::path( root ) / "caches" / "s7_userdata", ec );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
+//----------------------------------------------------------------------
+// Doc 92 S7 review round 2.
+//
+// P1 -- the propose_patches BATCH BYPASS.  Element 0 renames `flag` to an
+// illegal simulation name: it passes the batch preview, fails the derive
+// and is DROPPED at flush.  Element 1 sets `flag`'s cache to an absolute
+// path: against the preview (where `flag` is already renamed) it "did not
+// apply" and was waved through, and at flush it re-landed on the real head.
+// Three layers now stop it: the up-front scan against the real head, the
+// refusal of an element that does not apply, and the COMMIT VETO that judges
+// the document a Job commit actually retains (after isolation drops an
+// element, and on the per-element fallback).  ForTest_SetOutputPathPrechecks
+// switches the first two off so each veto path is proved on its own.
+//
+// P2 -- the TREE and its RE-PARSE disagree: a user scene ending in an
+// unterminated `/* ...` loads; a chunk spliced in after it is live in the
+// tree but swallowed by the comment in the bytes.
+//----------------------------------------------------------------------
+static const char* const kS7BatchEvil = "/tmp/rise_s7_r2_batch_evil";
+
+static bool S7TreeOrBytesCarry( Job* pJob, const std::string& needle )
+{
+	const RISE::Cst::Document* d = pJob->GetCstDocument();
+	if( !d ) return false;
+	for( const Agent::OutputPathValue& v : Agent::CollectOutputPathValues( *d ) )
+		if( v.value.find( needle ) != std::string::npos ) return true;
+	return S7Live( RISE::Cst::SerializeCst( *d ), needle );
+}
+
+static void TestOutputPathBatchCommitVeto()
+{
+	std::printf( "S7-R2: propose_patches batch bypass (commit veto) and tree/re-parse divergence...\n" );
+	const std::string simScene = std::string( kScene ) +
+		"\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
+		"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+
+	auto makePatches = []( bool middle ) {
+		std::vector<Agent::AgentSetPatch> ps;
+		if( middle ) {
+			Agent::AgentSetPatch r; r.target = "sph"; r.kind = "sphere_geometry"; r.param = "radius"; r.value = "0.9";
+			ps.push_back( r );
+		}
+		Agent::AgentSetPatch rn; rn.target = "flag"; rn.kind = "cloth_simulation"; rn.param = "name"; rn.value = "flag.x";
+		Agent::AgentSetPatch ca; ca.target = "flag"; ca.kind = "cloth_simulation"; ca.param = "cache"; ca.value = kS7BatchEvil;
+		ps.push_back( rn );
+		ps.push_back( ca );
+		if( middle ) std::swap( ps[0], ps[1] );   // [rename, radius, cache]: the dropped element is NOT last
+		return ps;
+	};
+
+	struct Case { const char* label; bool armed; bool prechecks; bool controller; int budget; bool middle; bool expectLand; };
+	const Case cases[] = {
+		{ "unarmed control (headless) -- the bypass is real",                false, true,  false, -1, false, true  },
+		{ "armed, the exact 2-element repro (headless)",                     true,  true,  false, -1, false, false },
+		{ "armed, 3 elements, the dropped one in the MIDDLE (headless)",     true,  true,  false, -1, true,  false },
+		{ "armed, the exact repro through a live controller",                true,  true,  true,  -1, false, false },
+		{ "VETO ONLY, headless batch isolation",                             true,  false, false, -1, false, false },
+		{ "VETO ONLY, headless per-element fallback (isolation budget 0)",   true,  false, false,  0, false, false },
+		{ "VETO ONLY, 3 elements (middle drop), headless isolation",         true,  false, false, -1, true,  false },
+		{ "VETO ONLY, controller batch isolation",                           true,  false, true,  -1, false, false },
+		{ "VETO ONLY, controller per-element fallback (isolation budget 0)", true,  false, true,   0, false, false },
+	};
+	int idx = 0;
+	for( const Case& cs : cases ) {
+		const std::string tag = std::string( "S7-R2 " ) + cs.label + ": ";
+		char name[64]; std::snprintf( name, sizeof( name ), "agentcrud_s7r2_%d.RISEscene", idx++ );
+		const std::string tmp = TempPath( name );
+		Job* pJob = LoadScene( simScene.c_str(), tmp );
+		Check( pJob != nullptr, tag + "fixture loads" );
+		if( !pJob ) continue;
+		if( cs.budget >= 0 ) pJob->ForTest_SetCstBatchIsolationBudget( cs.budget );
+		{
+			std::unique_ptr<TestController> c;
+			if( cs.controller ) { c.reset( new TestController( *pJob, /*simulatedRenderMs*/ 0 ) ); c->Start(); }
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			if( c ) s->AttachController( c.get() );
+			if( cs.armed ) { s->ArmOutputPathContainment(); s->ForTest_SetOutputPathPrechecks( cs.prechecks ); }
+			const std::vector<Agent::AgentPatchResult> rs = s->ProposePatches( makePatches( cs.middle ), nullptr );
+			const bool landed = S7TreeOrBytesCarry( pJob, kS7BatchEvil );
+			if( cs.expectLand )
+				Check( landed, tag + "the absolute cache LANDS on an unarmed session (so the armed cases test a real path)" );
+			else {
+				Check( !landed, tag + "MONEY: the absolute cache never reaches the committed document" );
+				bool cacheApplied = false;
+				for( const auto& r : rs ) if( r.applied && r.message.find( "cache" ) != std::string::npos ) cacheApplied = true;
+				Check( !cacheApplied, tag + "no element reports the cache as applied" );
+				bool named = false;
+				for( const auto& r : rs ) if( S7Refused( r.message ) ) named = true;
+				Check( named, tag + "the refusal names the output-path rule" );
+			}
+			if( c ) { s->AttachController( nullptr ); c->Stop(); }
+			s.reset();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	// P2: a user scene ENDING in an unterminated block comment.
+	for( int prechecks = 1; prechecks >= 0; --prechecks ) {
+		const std::string tag = prechecks ? "S7-R2/P2 armed: " : "S7-R2/P2 VETO ONLY: ";
+		const std::string tmp = TempPath( prechecks ? "agentcrud_s7r2_p2a.RISEscene" : "agentcrud_s7r2_p2b.RISEscene" );
+		const std::string scene = std::string( kScene ) + "\n/* the user's notes, never closed\n";
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, tag + "a scene ending in an unterminated `/*` loads" );
+		if( !pJob ) continue;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		s->ArmOutputPathContainment();
+		s->ForTest_SetOutputPathPrechecks( prechecks != 0 );
+		const Agent::AgentChunkResult r = s->InsertChunk(
+			"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r2_p2/out\n\ttype PNG\n}\n" );
+		Check( !r.applied, tag + "an insert that would be live in the TREE but swallowed in the BYTES is refused (" +
+		       r.message.substr( 0, 200 ) + ")" );
+		Check( !S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r2_p2" ), tag + "MONEY: the live tree carries no outside pattern" );
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+	{
+		// InProcess control: the same insert lands in the tree (today's behaviour).
+		const std::string tmp = TempPath( "agentcrud_s7r2_p2c.RISEscene" );
+		const std::string scene = std::string( kScene ) + "\n/* the user's notes, never closed\n";
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			const Agent::AgentChunkResult r = s->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r2_p2/out\n\ttype PNG\n}\n" );
+			Check( r.applied && S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r2_p2" ),
+			       "S7-R2/P2 InProcess control: the insert lands in the tree, so the armed refusal is not vacuous" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// P3: an ABSENT pattern is judged at the writer's default (`none`, cwd- or folder-relative).
+	{
+		const std::string tmp = TempPath( "agentcrud_s7r2_p3.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			const Agent::AgentChunkResult r = s->InsertChunk( "file_rasterizeroutput\n{\n\ttype PNG\n}\n" );
+			Check( !r.applied && S7Refused( r.message ) && r.message.find( "none" ) != std::string::npos,
+			       "S7-R2/P3 a file output with NO pattern (writer default `none`) is judged and refused (" +
+			       r.message.substr( 0, 200 ) + ")" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
+//----------------------------------------------------------------------
+// Doc 92 S7 review round 3.
+//
+// P2-a: GuiReview stages, and the Owner commits later in
+// SceneEditController::ResolveProposal on ANOTHER thread, where no session
+// veto is installed.  Now: (1) an explicit base that is not the current
+// head is refused at stage time; (2) an armed proposal is pinned to the
+// head its check judged; (3) it carries an immutable copy of the armed
+// context, which ResolveProposal installs as the commit veto around the
+// approved commit -- even after the proposing session is gone.
+//
+// P2-b: arming takes the root from the host's DECLARED scene path; an
+// untitled scene (declared "") has no root, whatever file the Job was
+// loaded from (the GUI's untitled starter loads from the app bundle).
+//----------------------------------------------------------------------
+static void TestOutputPathStagingAndApproval()
+{
+	std::printf( "S7-R3: staging pin, approval veto, declared scene path...\n" );
+	auto withExt = [&]( const char* name, const std::function<void( Job*, TestController&, Agent::AgentSession& owner,
+	                                                                 std::unique_ptr<Agent::AgentSession>& ext )>& body ) {
+		const std::string tmp = TempPath( name );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, std::string( "S7-R3 fixture loads: " ) + name );
+		if( !pJob ) return;
+		{
+			TestController c( *pJob, /*simulatedRenderMs*/ 0 );
+			c.Start();
+			std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+			std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+			owner->AttachController( &c );
+			ext->AttachController( &c );
+			body( pJob, c, *owner, ext );
+			if( ext ) ext->AttachController( nullptr );
+			owner->AttachController( nullptr );
+			c.Stop();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	};
+	auto pendingId = []( Agent::AgentSession& owner ) {
+		std::uint64_t id = 0;
+		for( const auto& p : owner.ListProposals() ) if( p.status == "pending" ) id = p.id;
+		return id;
+	};
+
+	// (1) A FUTURE (and a stale) explicit base is refused at stage time -- armed and unarmed alike.
+	for( int armed = 1; armed >= 0; --armed )
+		withExt( armed ? "agentcrud_s7r3_base_a.RISEscene" : "agentcrud_s7r3_base_u.RISEscene",
+			[&]( Job*, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+				const std::string tag = armed ? "S7-R3 armed: " : "S7-R3 unarmed: ";
+				if( armed ) ext->ArmOutputPathContainment();
+				const RISE::Cst::CstHeadVersion head = owner.ReadHeadVersion();
+				const std::string chunk = "uniformcolor_painter\n{\n\tname s7r3_p\n\tcolor 0.2 0.2 0.2\n}\n";
+				for( int d = 1; d <= 3; ++d ) {
+					RISE::Cst::CstHeadVersion future = head; future.revision += d;
+					const Agent::AgentChunkResult r = ext->InsertChunk( chunk, &future );
+					Check( r.status == "conflict", tag + "a staged insert with base rev+" + std::to_string( d ) +
+					       " is REFUSED, not staged (" + r.status + ": " + r.message + ")" );
+				}
+				if( head.revision > 0 ) {
+					RISE::Cst::CstHeadVersion stale = head; stale.revision -= 1;
+					Check( ext->InsertChunk( chunk, &stale ).status == "conflict", tag + "a stale base is refused too" );
+				}
+				Check( owner.ListProposals().empty(), tag + "nothing reached the proposal queue" );
+				const Agent::AgentChunkResult ok = ext->InsertChunk( chunk, &head );
+				Check( ok.status == "staged" && ok.headVersion == head, tag + "the CURRENT head as base stages, pinned to it" );
+			} );
+
+	// (2)+(3) The approval veto.  The proposing session is ARMED; its pre-check is switched off (the
+	// seam) so an escaping proposal reaches the queue -- standing in for anything a stage-time check
+	// could miss -- and the session is DESTROYED before approval (the harness disconnected).  The Owner's
+	// approval must still be judged by the staged context.
+	withExt( "agentcrud_s7r3_veto.RISEscene",
+		[&]( Job* pJob, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+			ext->ArmOutputPathContainment();
+			const std::string root = ext->ProjectRoot();
+			ext->ForTest_SetOutputPathPrechecks( false );
+			const Agent::AgentChunkResult st = ext->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r3_escape/out\n\ttype PNG\n}\n" );
+			Check( st.status == "staged", "S7-R3 (premise) with the pre-check off, the escaping insert stages (" + st.status + ")" );
+			const std::uint64_t id = pendingId( owner );
+			ext->AttachController( nullptr );
+			ext.reset();   // the harness is gone
+			const Agent::AgentSession::AgentResolveResult rr = owner.ResolveProposal( id, /*approve*/ true );
+			Check( rr.ok && rr.status == "rejected" && rr.message.find( "output-path containment" ) != std::string::npos,
+			       "S7-R3 MONEY: the Owner's approval is VETOED by the staged output-path context (" + rr.status + ": " +
+			       rr.message.substr( 0, 200 ) + ")" );
+			Check( !S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r3_escape" ), "S7-R3 and nothing outside the root reached the document" );
+			( void )root;
+		} );
+
+	// A contained proposal is approved and lands; a cache directory that became user data between stage
+	// and approval is vetoed at approval (the commit-time context is re-judged, not the stage-time verdict).
+	withExt( "agentcrud_s7r3_ok.RISEscene",
+		[&]( Job* pJob, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+			ext->ArmOutputPathContainment();
+			const std::string root = ext->ProjectRoot();
+			const Agent::AgentChunkResult st = ext->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern " + root + "/rendered/s7r3/out\n\ttype PNG\n}\n" );
+			Check( st.status == "staged", "S7-R3 a contained file output stages" );
+			const Agent::AgentSession::AgentResolveResult rr = owner.ResolveProposal( pendingId( owner ), true );
+			Check( rr.ok && rr.status == "applied" && S7TreeOrBytesCarry( pJob, root + "/rendered/s7r3/out" ),
+			       "S7-R3 MONEY: approving a contained proposal LANDS it (" + rr.status + ": " + rr.message.substr( 0, 160 ) + ")" );
+
+			std::error_code ec;
+			const std::filesystem::path late = std::filesystem::path( root ) / "caches" / "s7r3_late";
+			std::filesystem::remove_all( late, ec );
+			const Agent::AgentChunkResult st2 = ext->InsertChunk( "simulation_cache\n{\n\tname s7r3late\n\tcache caches/s7r3_late\n}\n" );
+			Check( st2.status == "staged", "S7-R3 a new (nonexistent) cache directory stages" );
+			std::filesystem::create_directories( late, ec );
+			{ std::ofstream o( ( late / "user.txt" ).string() ); o << "user"; }
+			const Agent::AgentSession::AgentResolveResult rr2 = owner.ResolveProposal( pendingId( owner ), true );
+			Check( rr2.status == "rejected" && rr2.message.find( "output-path containment" ) != std::string::npos,
+			       "S7-R3 a cache directory that filled with user data before approval is vetoed AT approval (" +
+			       rr2.status + ")" );
+			std::filesystem::remove_all( late, ec );
+		} );
+
+	// P2-b: the DECLARED scene path roots arming, not the Job's load identity.
+	{
+		const std::string bundleTmp = TempPath( "agentcrud_s7r3_bundle_starter.RISEscene" );   // the "app bundle" copy
+		Job* pJob = LoadScene( kScene, bundleTmp );
+		Check( pJob != nullptr, "S7-R3/P2-b starter loads (its load identity names the 'bundle' directory)" );
+		if( pJob ) {
+			const std::string bundleDir = std::filesystem::path( bundleTmp ).parent_path().string();
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->SetDeclaredScenePath( "" );   // untitled
+			s->ArmOutputPathContainment();
+			Check( s->ProjectRoot().empty(), "S7-R3/P2-b an untitled (declared \"\") scene arms with NO root" );
+			Check( !s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + bundleDir + "/rendered/x\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b an in-'bundle' rendered/ pattern is refused for an untitled scene" );
+			Check( !s->InsertChunk( "simulation_cache\n{\n\tname s7r3u\n\tcache caches/s7r3u\n}\n" ).applied,
+			       "S7-R3/P2-b a relative cache is refused for an untitled scene" );
+			// Save-As: the host declares the new path and re-arms; the new root applies.
+			const std::string newDir = RISE::TestSupport::ScratchBaseDir() + "/s7r3_saved_as";
+			std::error_code ec;
+			std::filesystem::create_directories( newDir, ec );
+			s->SetDeclaredScenePath( newDir + "/scene.RISEscene" );
+			s->ArmOutputPathContainment();
+			char rp[PATH_MAX];
+			const std::string newCanon = ::realpath( newDir.c_str(), rp ) ? std::string( rp ) : newDir;
+			Check( s->ProjectRoot() == newCanon, "S7-R3/P2-b after re-arm the root is the declared file's directory (" +
+			       s->ProjectRoot() + ")" );
+			Check( s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + newCanon + "/rendered/x\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b a pattern under the NEW root's rendered/ applies" );
+			Check( !s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + bundleDir + "/rendered/y\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b the old (bundle) root no longer applies" );
+			s.reset();
+			pJob->release();
+			std::filesystem::remove_all( newDir, ec );
+		}
+		std::remove( bundleTmp.c_str() );
+	}
+}
+
+
+//////////////////////////////////////////////////////////////////////
+// Doc 92 S9 (S7 security check, folded into S9): the approval of an armed proposal is refused once the
+// document moved to another directory (Save-As), and commit-veto scopes COMBINE.
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	struct S9RefuseAllVeto : public RISE::ICstCommitVeto
+	{
+		std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+		{
+			return "s9 outer veto refuses";
+		}
+	};
+}
+
+static void TestS9IdentityPinAndCombinedVetoes()
+{
+	std::printf( "S9: identity pin at approval (Save-As), combined commit-veto scopes...\n" );
+
+	// (1) P2: a proposal staged under directory A carries a relative `cache caches/s9p2`.  The user saves the
+	// scene to directory B, where `caches/s9p2` already holds a user's baked cache.  Approving must be
+	// refused: judged against A the cache is new, but a bake would now resolve it under B.
+	{
+		const std::string tmp = TempPath( "agentcrud_s9_pin.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "S9-P2 fixture loads" );
+		if( pJob ) {
+			const std::string dirB = RISE::TestSupport::ScratchBaseDir() + "/agentcrud_s9_saved_as";
+			std::error_code ec;
+			std::filesystem::remove_all( dirB, ec );
+			std::filesystem::create_directories( std::filesystem::path( dirB ) / "caches" / "s9p2", ec );
+			{ std::ofstream o( ( std::filesystem::path( dirB ) / "caches" / "s9p2" / "user_bake.cbor" ).string() ); o << "user"; }
+			const std::filesystem::path cacheA = std::filesystem::path( tmp ).parent_path() / "caches" / "s9p2";
+			std::filesystem::remove_all( cacheA, ec );
+			{
+				TestController c( *pJob, /*simulatedRenderMs*/ 0 );
+				c.Start();
+				std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+				std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+				owner->AttachController( &c );
+				ext->AttachController( &c );
+				ext->ArmOutputPathContainment();
+				const Agent::AgentChunkResult st = ext->InsertChunk( "simulation_cache\n{\n\tname s9p2\n\tcache caches/s9p2\n}\n" );
+				Check( st.status == "staged", "S9-P2 (premise) a relative cache that is new under A stages (" + st.status + ": " + st.message + ")" );
+				std::uint64_t id = 0;
+				for( const auto& p : owner->ListProposals() ) if( p.status == "pending" ) id = p.id;
+				( void )c.RequestSave( dirB + "/scene.RISEscene" );
+				Check( pJob->GetCstLoadFileIdentity().filePath == dirB + "/scene.RISEscene", "S9-P2 (premise) Save-As moved the identity to B" );
+				const Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve*/ true );
+				Check( rr.status == "rejected" && rr.message.find( "another directory" ) != std::string::npos,
+				       "S9-P2 MONEY: approving after a Save-As to another directory is REFUSED (" + rr.status + ": " +
+				       rr.message.substr( 0, 220 ) + ")" );
+				Check( !S7TreeOrBytesCarry( pJob, "caches/s9p2" ), "S9-P2 and the relative cache never reached the document" );
+				Check( std::filesystem::exists( std::filesystem::path( dirB ) / "caches" / "s9p2" / "user_bake.cbor" ),
+				       "S9-P2 the user's cache under B is untouched" );
+
+				// P3: the Job's simulation scene directory followed the Save-As (the bake manager resolves there).
+				Check( std::filesystem::path( pJob->GetSimulationSceneDirectory() ) == std::filesystem::path( dirB ).lexically_normal(),
+				       "S9-P3 Save-As re-anchored the simulation scene directory (" + pJob->GetSimulationSceneDirectory() + ")" );
+
+				// Re-armed on the new identity (what the GUI's re-attach does), a NEW cache under B stages and lands.
+				ext->SetDeclaredScenePath( dirB + "/scene.RISEscene" );
+				ext->ArmOutputPathContainment();
+				const Agent::AgentChunkResult st2 = ext->InsertChunk( "simulation_cache\n{\n\tname s9p2b\n\tcache caches/s9p2b\n}\n" );
+				std::uint64_t id2 = 0;
+				for( const auto& p : owner->ListProposals() ) if( p.status == "pending" ) id2 = p.id;
+				const Agent::AgentSession::AgentResolveResult rr2 = owner->ResolveProposal( id2, true );
+				Check( st2.status == "staged", "S9-P2 after re-arming on B, a new cache under B stages (" + st2.status + ")" );
+				Check( rr2.message.find( "another directory" ) == std::string::npos,
+				       "S9-P2 ... and its approval is not refused by the identity pin (" + rr2.status + ": " + rr2.message.substr( 0, 160 ) + ")" );
+
+				ext->AttachController( nullptr );
+				owner->AttachController( nullptr );
+				c.Stop();
+			}
+			pJob->release();
+			std::filesystem::remove_all( dirB, ec );
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// (2) P3: commit-veto scopes combine -- a null scope inside an armed one adds nothing (never suspends it).
+	{
+		const std::string tmp = TempPath( "agentcrud_s9_combine.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "S9-P3 combine fixture loads" );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );   // unarmed
+			S9RefuseAllVeto outer;
+			{
+				RISE::ScopedCstCommitVeto o( &outer );
+				{
+					RISE::ScopedCstCommitVeto inner( nullptr );   // e.g. ResolveProposal of an unarmed proposal
+					const Agent::AgentChunkResult r = s->InsertChunk( "uniformcolor_painter\n{\n\tname s9_combined\n\tcolor 0.1 0.2 0.3\n}\n" );
+					Check( !r.applied && RISE::Cst::SerializeCst( *pJob->GetCstDocument() ).find( "s9_combined" ) == std::string::npos,
+					       "S9-P3 MONEY: a null inner veto scope does not suspend the outer veto (" + r.status + ")" );
+				}
+			}
+			const Agent::AgentChunkResult ok = s->InsertChunk( "uniformcolor_painter\n{\n\tname s9_combined\n\tcolor 0.1 0.2 0.3\n}\n" );
+			Check( ok.applied, "S9-P3 (control) with no veto installed the same insert lands" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -22894,6 +23818,11 @@ int main()
 	std::printf( "=== AgentChunkCrudTest (Model-B F5 slice S2: insert_chunk / remove_chunk; R1a: remove_chunks) ===\n" );
 
 	TestHeadlessInsert();
+	TestOutputPathContainment();
+	TestOutputPathCommentSplice();
+	TestOutputPathBatchCommitVeto();
+	TestOutputPathStagingAndApproval();
+	TestS9IdentityPinAndCombinedVetoes();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

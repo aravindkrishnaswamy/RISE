@@ -198,6 +198,7 @@ namespace RISE
 			o.set( "system_prompt", JsonValue::MakeString( r.systemPrompt ) );
 			o.set( "system_prompt_hash", JsonValue::MakeString( r.systemPromptHash ) );
 			o.set( "tool_defs_hash", JsonValue::MakeString( r.toolDefsHash ) );
+			if( !r.mcpClientJson.empty() ) o.set( "mcp.client", ParseObjOr( r.mcpClientJson ) );
 			o.set( "scene_path", JsonValue::MakeString( r.scenePath ) );
 			o.set( "scene_head_version", Num( static_cast<double>( r.sceneHeadVersion ) ) );
 			return JsonSerialize( o );
@@ -270,6 +271,7 @@ namespace RISE
 			o.set( "latency_ms", Num( static_cast<double>( r.latencyMs ) ) );
 			o.set( "head_version_after", Num( static_cast<double>( r.headVersionAfter ) ) );
 			o.set( "error", JsonValue::MakeBool( r.error ) );
+			if( r.mcpResponseBytes >= 0 ) o.set( "mcp.response_bytes", Num( static_cast<double>( r.mcpResponseBytes ) ) );
 			return JsonSerialize( o );
 		}
 
@@ -589,6 +591,265 @@ namespace RISE
 			if( r.wallMs < 0 ) r.wallMs = 0;
 			r.status = status;
 			return Emit( SerializeTrajectoryRecord( r, mTraceId, NextDottedOrder() ) );
+		}
+
+		//==============================================================
+		// Doc 92 S14: server-side MCP trajectory.
+		//==============================================================
+		namespace
+		{
+			bool IsBase64Char( char c )
+			{
+				return ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) ||
+				       ( c >= '0' && c <= '9' ) || c == '+' || c == '/' || c == '=';
+			}
+
+			//! True when `s` is wholly base64, tolerating the CR/LF a line-wrapped
+			//! (MIME / `base64` CLI) encoding adds.  `payload` counts the base64 chars.
+			bool IsBase64Run( const std::string& s, std::size_t& payload )
+			{
+				payload = 0;
+				for( char c : s ) {
+					if( c == '\n' || c == '\r' ) continue;
+					if( !IsBase64Char( c ) ) return false;
+					++payload;
+				}
+				return true;
+			}
+
+			const std::size_t kMinElidedBase64 = 1024;
+
+			//! Elide the base64 payload of a data URI (`;base64,` followed by a run of
+			//! base64 chars and line breaks) inside a larger string, keeping the prefix.
+			std::string ElideDataUriPayloads( const std::string& s )
+			{
+				static const std::string kMark = ";base64,";
+				std::string out;
+				std::size_t pos = 0;
+				for( ;; ) {
+					const std::size_t at = s.find( kMark, pos );
+					if( at == std::string::npos ) break;
+					const std::size_t start = at + kMark.size();
+					std::size_t end = start, payload = 0;
+					while( end < s.size() && ( IsBase64Char( s[end] ) || s[end] == '\n' || s[end] == '\r' ) ) {
+						if( s[end] != '\n' && s[end] != '\r' ) ++payload;
+						++end;
+					}
+					if( payload < kMinElidedBase64 ) {
+						out.append( s, pos, start - pos );
+						pos = start;
+						continue;
+					}
+					out.append( s, pos, start - pos );
+					out += "<elided " + std::to_string( payload ) + " bytes base64>";
+					pos = end;
+				}
+				out.append( s, pos, std::string::npos );
+				return out;
+			}
+
+			JsonValue ElideBase64Value( const JsonValue& v )
+			{
+				if( v.isString() ) {
+					const std::string& s = v.asString();
+					std::size_t payload = 0;
+					if( s.size() >= kMinElidedBase64 && IsBase64Run( s, payload ) && payload >= kMinElidedBase64 )
+						return JsonValue::MakeString( "<elided " + std::to_string( payload ) + " bytes base64>" );
+					if( s.find( ";base64," ) != std::string::npos ) return JsonValue::MakeString( ElideDataUriPayloads( s ) );
+					return v;
+				}
+				if( v.isArray() ) {
+					JsonValue a = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < v.size(); ++i ) a.push_back( ElideBase64Value( v.at( i ) ) );
+					return a;
+				}
+				if( v.isObject() ) {
+					JsonValue o = JsonValue::MakeObject();
+					for( const auto& kv : v.members() ) o.set( kv.first, ElideBase64Value( kv.second ) );
+					return o;
+				}
+				return v;
+			}
+
+			std::string ScrubSecrets( std::string line, const std::vector<std::string>& secrets )
+			{
+				for( const std::string& sec : secrets ) {
+					if( sec.size() < 4 ) continue;   // a trivially short "secret" would shred the line
+					std::size_t pos = 0;
+					while( ( pos = line.find( sec, pos ) ) != std::string::npos ) {
+						line.replace( pos, sec.size(), "[REDACTED]" );
+						pos += 10;
+					}
+				}
+				return line;
+			}
+		}
+
+		std::string ElideBase64InJson( const std::string& json )
+		{
+			JsonValue v; std::string err;
+			if( !JsonParse( json, v, err ) ) return json;
+			return JsonSerialize( ElideBase64Value( v ) );
+		}
+
+		struct McpTrajectoryRecorder::Impl
+		{
+			std::unique_ptr<ChatTrajectoryRecorder> rec;
+			std::function<int64_t()> clock;
+			std::string scenePath;
+			long long   sceneHeadVersion;
+			std::string clientJson;
+			std::string clientModel;
+			bool sessionEmitted;
+			bool finished;
+
+			Impl() : sceneHeadVersion( -1 ), sessionEmitted( false ), finished( false ) {}
+
+			void EnsureSession()
+			{
+				if( sessionEmitted ) return;
+				sessionEmitted = true;
+				TrajectorySessionRecord s;
+				s.provider = "mcp";
+				s.requestModel = clientModel.empty() ? std::string( "unknown-mcp-client" ) : clientModel;
+				s.scenePath = scenePath;
+				s.sceneHeadVersion = sceneHeadVersion;
+				s.mcpClientJson = clientJson;
+				rec->EmitSession( s );
+			}
+		};
+
+		McpTrajectoryRecorder::McpTrajectoryRecorder( std::function<void(const std::string&)> sink,
+		                                              const ChatTrajectoryConfig& config,
+		                                              const std::vector<std::string>& secrets )
+			: mImpl( new Impl )
+		{
+			mImpl->clock = config.clock;
+			mImpl->scenePath = config.scenePath;
+			mImpl->sceneHeadVersion = config.sceneHeadVersion;
+			const std::vector<std::string> secretsCopy = secrets;
+			std::function<void(const std::string&)> inner = std::move( sink );
+			// The scrub runs AFTER the recorder's own unconditional redaction, on
+			// the line that is about to leave the process.
+			std::function<void(const std::string&)> scrubbed = [inner, secretsCopy]( const std::string& line ) {
+				if( inner ) inner( ScrubSecrets( line, secretsCopy ) );
+			};
+			mImpl->rec.reset( new ChatTrajectoryRecorder( scrubbed, config ) );
+		}
+
+		McpTrajectoryRecorder::~McpTrajectoryRecorder() { delete mImpl; }
+
+		int64_t McpTrajectoryRecorder::NowMs() const
+		{
+			return mImpl->clock ? mImpl->clock() : TrajectoryNowMs();
+		}
+
+		int McpTrajectoryRecorder::NToolCalls() const { return mImpl->rec->NToolCalls(); }
+		const std::string& McpTrajectoryRecorder::TraceId() const { return mImpl->rec->TraceId(); }
+
+		void McpTrajectoryRecorder::Observe( const std::string& requestLine, const std::string& responseLine, int64_t startMs )
+		{
+			try {
+				if( mImpl->finished ) return;
+				JsonValue req; std::string perr;
+				if( !JsonParse( requestLine, req, perr ) || !req.isObject() ) return;
+				if( !req.get( "method" ).isString() ) return;
+				const std::string method = req.get( "method" ).asString();
+				const JsonValue& params = req.get( "params" );
+
+				if( method == "initialize" ) {
+					if( mImpl->sessionEmitted ) return;
+					JsonValue c = JsonValue::MakeObject();
+					if( params.has( "protocolVersion" ) ) c.set( "protocolVersion", params.get( "protocolVersion" ) );
+					if( params.has( "clientInfo" ) ) c.set( "clientInfo", params.get( "clientInfo" ) );
+					mImpl->clientJson = JsonSerialize( c );
+					const JsonValue& ci = params.get( "clientInfo" );
+					if( ci.isObject() && ci.get( "name" ).isString() ) {
+						mImpl->clientModel = ci.get( "name" ).asString();
+						if( ci.get( "version" ).isString() ) mImpl->clientModel += "/" + ci.get( "version" ).asString();
+					}
+					mImpl->EnsureSession();
+					return;
+				}
+				if( method != "tools/call" || !req.has( "id" ) ) return;
+				mImpl->EnsureSession();
+
+				TrajectoryToolRecord t;
+				t.name = params.get( "name" ).asString();
+				t.callId = JsonSerialize( req.get( "id" ) );
+				{
+					const JsonValue& a = params.get( "arguments" );
+					t.argsJson = a.isObject() ? JsonSerialize( ElideBase64Value( a ) ) : std::string( "{}" );
+				}
+				t.mcpResponseBytes = static_cast<long long>( responseLine.size() );
+				const int64_t now = NowMs();
+				t.latencyMs = now >= startMs ? now - startMs : 0;
+
+				// Re-shape the MCP result into the in-app {result|error} envelope.
+				JsonValue env = JsonValue::MakeObject();
+				env.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
+				env.set( "id", req.get( "id" ) );
+				JsonValue resp;
+				if( !JsonParse( responseLine, resp, perr ) || !resp.isObject() ) {
+					t.error = true;
+					JsonValue e = JsonValue::MakeObject();
+					e.set( "message", JsonValue::MakeString( "unparseable MCP response" ) );
+					env.set( "error", e );
+				} else if( resp.has( "error" ) ) {
+					t.error = true;
+					env.set( "error", resp.get( "error" ) );
+				} else {
+					const JsonValue& result = resp.get( "result" );
+					const bool isError = result.get( "isError" ).asBool( false );
+					std::string text;
+					const JsonValue& content = result.get( "content" );
+					for( std::size_t i = 0; i < content.size(); ++i ) {
+						const JsonValue& b = content.at( i );
+						if( b.get( "type" ).asString() == "text" ) { text = b.get( "text" ).asString(); break; }
+					}
+					JsonValue inner; std::string ierr;
+					const bool parsed = JsonParse( text, inner, ierr );
+					if( !parsed ) {
+						inner = JsonValue::MakeObject();
+						inner.set( isError ? "message" : "text", JsonValue::MakeString( text ) );
+					}
+					if( isError ) {
+						t.error = true;
+						env.set( "error", inner );
+					} else {
+						env.set( "result", inner );
+						const JsonValue& hv = inner.get( "headVersion" );
+						if( hv.isObject() && hv.get( "revision" ).isNumber() )
+							t.headVersionAfter = static_cast<long long>( hv.get( "revision" ).asNumber() );
+						else if( hv.isNumber() )
+							t.headVersionAfter = static_cast<long long>( hv.asNumber() );
+					}
+				}
+				t.jsonRpcResponse = JsonSerialize( ElideBase64Value( env ) );
+				mImpl->rec->EmitTool( t );
+			}
+			catch( ... ) {}   // recording never disrupts the session
+		}
+
+		void McpTrajectoryRecorder::Finish( const std::string& status, bool haveDocument,
+		                                    const std::string& documentText, uint64_t headUuid, uint64_t headRevision )
+		{
+			try {
+				if( mImpl->finished ) return;
+				mImpl->finished = true;
+				mImpl->EnsureSession();
+				if( haveDocument ) {
+					TrajectoryDocumentSnapshotRecord d;
+					d.reason = "session_end";
+					d.headVersionUuid = headUuid;
+					d.headVersionRevision = headRevision;
+					d.documentText = documentText;
+					d.documentBytes = static_cast<long long>( documentText.size() );
+					mImpl->rec->EmitDocumentSnapshot( d );
+				}
+				mImpl->rec->EmitSummary( status );
+			}
+			catch( ... ) {}
 		}
 
 		//==============================================================

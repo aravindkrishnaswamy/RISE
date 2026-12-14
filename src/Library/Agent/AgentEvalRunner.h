@@ -1,5 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 //
+//  FROZEN (owner decision 2026-12-10, docs/agentic-redesign/92-external-harness-surface.md S13):
+//    the LIVE-PROVIDER paths of the in-app harness keep compiling, keeps its tests green and stays
+//    available to GUI users, but is no longer grown: crash, security and
+//    regression fixes only (the S14 --agent-eval-grade path is ACTIVE) -- no provider quirks, context-lifetime rules, new
+//    phases/gates or provider-calling verbs.  New capability lands as an MCP
+//    verb + skills/tools/ guidance + observation tools (AgentMcpAdapter).
+//    AbiAndCodeInvariantsTest (14) pins the in-app tool table (kToolDefs).
+//
 //  AgentEvalRunner.h - replay backend, scenario runner, provider matrix,
 //    and checkpoint engine for the agent eval harness
 //    (docs/agentic-redesign/70-agent-eval-harness.md §2.4).
@@ -333,6 +341,45 @@ namespace RISE
 		//! AgentSession (bypassing RPC autonomy) and trajectory file, appending one
 		//! JSON line to `<runDir>/results.jsonl`. Never throws.
 		AgentEvalCheckResult CheckScenario( const AgentEvalRunHandle& handle, const AgentEvalScenario& scenario );
+
+		//----------------------------------------------------------------
+		// 5. Grading without a model (doc 92 S14).
+		//----------------------------------------------------------------
+
+		//! Outcome of GradeScenario.
+		struct AgentEvalGradeResult
+		{
+			bool        ok = false;       //!< false => `error` says why nothing was graded
+			std::string error;
+			//! Where the graded scene came from: "file", "trajectory:document_snapshot"
+			//! or "trajectory:read_document".
+			std::string sceneSource;
+			int         toolCalls = 0;    //!< "tool" records in the trajectory (0 without one)
+			AgentEvalCheckResult check;   //!< graded checkpoints only (finalText excluded)
+			//! What could not be graded without a model transcript, reported and not
+			//! scored: "<index>:finalText" (a whole checkpoint), and for a
+			//! "trajectory" checkpoint each LLM-/user-turn-only field as
+			//! "<index>:trajectory.<field>" (maxLlmCalls, terminalStatus,
+			//! toolCallAfterUserTurn, askUser*).  A trajectory checkpoint with only
+			//! such fields is also listed whole as "<index>:trajectory" and does not
+			//! count; one that mixes them with real fields is scored on the real ones.
+			std::vector<std::string> notApplicable;
+			//! Non-empty when grading did something the caller should know about,
+			//! e.g. the scene file would not load and the trajectory's copy was graded.
+			std::string note;
+		};
+
+		//! Grade a FINAL scene against `scenario`'s existing checkpoints, running
+		//! no model: the same CheckScenario code `--agent-eval` uses, over a
+		//! session loaded from `finalScenePath` (or, when empty, from the
+		//! trajectory's last document_snapshot, else its last complete
+		//! read_document result with no later head advance).  The scenario's own
+		//! scene is loaded as the "untouched" baseline.  `trajectoryPath` may be
+		//! empty; trajectory checkpoints then fail as "trajectory file unavailable".
+		//! "finalText" checkpoints are n/a (there is no model text).  Never throws.
+		AgentEvalGradeResult GradeScenario( const AgentEvalScenario& scenario,
+		                                    const std::string& finalScenePath,
+		                                    const std::string& trajectoryPath );
 
 	}
 }

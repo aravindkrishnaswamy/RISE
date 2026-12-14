@@ -702,7 +702,7 @@ static void CaseH( const std::string& scenePath )
 		Job* pJob = LoadJob( scenePath );
 		Check( pJob != nullptr, "H: the MCP fixture loads" );
 		if( pJob ) {
-			AgentMcpAdapter mcp( AgentSession::WrapJob( pJob ), AgentAutonomy::Commit );
+			AgentMcpAdapter mcp( AgentSession::WrapJob( pJob ), AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 			const std::string list = mcp.HandleLine(
 				"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" );
 			Check( list.find( "\"revert_to_revision\"" ) != std::string::npos,
@@ -984,6 +984,72 @@ static void CaseK( const std::string& scenePath )
 }
 
 //----------------------------------------------------------------------
+//======================================================================
+// S7. Doc 92 S7: revert_to_revision is a commit funnel for output-path
+// containment.  A revision the ring captured can carry an absolute output
+// path a CO-EDITOR (the GUI user, here a direct Job edit) wrote and later
+// removed; restoring it is the agent INTRODUCING that path, so an armed
+// session refuses it.  A path the user authored before the session was
+// armed (the baseline) is restored freely, and an unarmed session (the
+// in-app chat) reverts exactly as before.
+//======================================================================
+static const char* const kS7Extra =
+	"\nsimulation_cache\n{\n\tname c\n\tcache caches/c\n}\n\n"
+	"simulation_cache\n{\n\tname u\n\tcache /tmp/rise_s7_rev_user\n}\n";
+
+//! A co-editor's edit: straight on the Job, bypassing the agent session.
+static bool CoEditCache( AgentSession& s, const char* name, const char* value )
+{
+	IJobPriv* job = s.SimulationJob();
+	return job && job->ApplyCstParamEditChecked( name, "simulation_cache", "cache", 0, value ) != 0;
+}
+
+static void CaseS7( const std::string& scenePath )
+{
+	std::printf( "[S7] revert_to_revision is checked for output paths (armed), unchanged when unarmed\n" );
+	const std::string s7Path = WriteTemp( "rise_agent_revert_s7.RISEscene", std::string( kScene ) + kS7Extra );
+	(void)scenePath;
+	for( int armed = 1; armed >= 0; --armed ) {
+		const std::string tag = armed ? "S7 armed: " : "S7 unarmed control: ";
+		std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( s7Path );
+		Check( s != nullptr, tag + "the fixture loads" );
+		if( !s ) return;
+		if( armed ) s->ArmOutputPathContainment();
+
+		const std::uint64_t rev0 = s->ReadHeadVersion().revision;
+		Check( CoEditCache( *s, "c", "/tmp/rise_s7_rev_coeditor" ), tag + "the co-editor sets an absolute cache" );
+		const std::uint64_t revWithAbs = s->ReadHeadVersion().revision;
+		Check( BumpRevision( *s, 0.61 ), tag + "an agent edit captures that head in the ring" );
+		Check( s->HasRecordedRevision( revWithAbs ), tag + "the co-edited head is a recorded revision" );
+		Check( CoEditCache( *s, "c", "caches/c2" ), tag + "the co-editor puts the cache back to a relative path" );
+		Check( BumpRevision( *s, 0.62 ), tag + "another agent edit" );
+
+		const std::string before = s->ReadDocument();
+		const AgentSession::AgentRevertResult rr = s->RevertToRevision( revWithAbs );
+		if( armed ) {
+			Check( !rr.applied && rr.message.find( "is not an output location an external session may" ) != std::string::npos,
+			       tag + "restoring a revision with an absolute cache that is in neither the head nor the "
+			       "baseline is REFUSED (" + rr.message + ")" );
+			Check( s->ReadDocument() == before, tag + "the refused revert left the document byte-identical" );
+		}
+		else {
+			Check( rr.applied, tag + "the same revert applies on an unarmed session (" + rr.message + ")" );
+		}
+
+		// The user-authored (baseline) absolute cache: changed by the agent
+		// to a relative one, then restored by reverting -- allowed either way.
+		AgentSetPatch p;
+		p.target = "u"; p.kind = "simulation_cache"; p.param = "cache"; p.value = "caches/u";
+		const std::uint64_t revBeforeU = s->ReadHeadVersion().revision;
+		Check( s->ProposePatch( p ).applied, tag + "the agent makes the user's cache relative" );
+		const AgentSession::AgentRevertResult back = s->RevertToRevision( revBeforeU );
+		Check( back.applied && s->ReadDocument().find( "/tmp/rise_s7_rev_user" ) != std::string::npos,
+		       tag + "reverting restores the USER-authored absolute cache (baseline) (" + back.message + ")" );
+		(void)rev0;
+	}
+	std::remove( s7Path.c_str() );
+}
+
 int main()
 {
 	std::printf( "=== AgentRevertRevisionTest (doc 90 slice R2: the way back) ===\n" );
@@ -1010,6 +1076,7 @@ int main()
 	CaseI( scenePath );
 	CaseJ( scenePath );
 	CaseK( scenePath );
+	CaseS7( scenePath );
 
 	std::remove( scenePath.c_str() );
 	std::printf( "=== AgentRevertRevisionTest: %d passed, %d failed ===\n", g_pass, g_fail );

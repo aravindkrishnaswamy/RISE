@@ -330,8 +330,25 @@ final class RenderViewModel: ObservableObject {
     // nil while the ETA is still warming up or otherwise unavailable.
     @Published var remainingTime: TimeInterval? = nil
     @Published var logMessages: [LogMessage] = []
-    @Published var editorText: String = ""
-    @Published var editorOriginalText: String = ""
+    @Published var editorText: String = "" {
+        didSet { pushHarnessEditorTextDirty() }
+    }
+    @Published var editorOriginalText: String = "" {
+        didSet { pushHarnessEditorTextDirty() }
+    }
+    /// Doc 94 Q1 fix round: what the controller was last told about the scene
+    /// editor's unapplied text (nil = nothing yet, or a new bridge).
+    private var pushedHarnessEditorTextDirty: Bool? = nil
+
+    /// Doc 94 Q1 fix round: tell the controller the moment the scene editor
+    /// gains or loses unapplied text, so a harness's `app_state` reports the
+    /// unsaved work the window's own close prompt would.  Not @Published.
+    private func pushHarnessEditorTextDirty() {
+        let dirty = isEditorDirty
+        guard pushedHarnessEditorTextDirty != dirty, let vb = viewportBridge else { return }
+        pushedHarnessEditorTextDirty = dirty
+        vb.setHarnessEditorTextDirty(dirty)
+    }
     /// CST <-> scene-file live sync (item 1): true when the live CST has
     /// moved on (`getSceneTextVersionUuid:revision:` differs from the
     /// last-synced version) while the editor buffer has unsaved text
@@ -753,6 +770,14 @@ final class RenderViewModel: ObservableObject {
     /// this counter.
     @Published var entityListEpoch: Int = 0
 
+    /// Doc 94 Q5: bumped when a Full-control harness changed the view (a
+    /// pane's camera or mode, x-ray, named views, the selection, the active
+    /// camera), or the view it borrowed was given back.  The panels and the
+    /// pane chrome re-read what they show of the view when it moves.
+    @Published var harnessViewEpoch: Int = 0
+    /// The controller's harness-view serial this window last showed.
+    private var shownHarnessViewSerial: UInt64 = 0
+
     /// Reverse source traceability (text -> UI select): bumped when a
     /// right-click "Select in Inspector" in the scene-file editor resolves
     /// to an entity and selects it on the bridge.  ContentView observes this
@@ -810,6 +835,9 @@ final class RenderViewModel: ObservableObject {
     /// have silently staled the menu bar.  Publish it directly.
     @Published private(set) var viewportBridge: RISEViewportBridge? = nil {
         didSet {
+            // Doc 94 Q1 fix round: a new scene's controller starts not knowing the editor's state.
+            pushedHarnessEditorTextDirty = nil
+            pushHarnessEditorTextDirty()
             if manualTimelineScrubActive {
                 _ = oldValue?.scrubTimeEnd()
                 manualTimelineScrubActive = false
@@ -1095,6 +1123,118 @@ final class RenderViewModel: ObservableObject {
                 self.chat.appWillTerminate()
             }
         }
+
+        // Doc 94 Q2: a Full-control harness's open_scene / new_scene /
+        // close_scene arrive here (main queue) and are answered at once.
+        RISEHarnessEndpointBridge.shared.setSceneRequestHandler { [weak self] requestId in
+            MainActor.assumeIsolated {
+                self?.handleHarnessSceneRequest(requestId)
+            }
+        }
+        // Doc 94 root approval: a Full-control harness asked for a folder
+        // outside the project root; the banner shows it for the user to answer.
+        RISEHarnessEndpointBridge.shared.setRootRequestHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.chat.refreshHarnessRootRequest()
+            }
+        }
+        // Doc 94 Q5: a Full-control harness's view / select calls arrive here
+        // (main queue) and are carried out at once with the user's own setters.
+        RISEHarnessEndpointBridge.shared.setViewRequestHandler { [weak self] requestId in
+            MainActor.assumeIsolated {
+                self?.handleHarnessViewRequest(requestId)
+            }
+        }
+    }
+
+    // MARK: - Doc 94 Q2: the harness opens, creates and closes the scene
+
+    /// Why the window refuses a harness's scene change right now ("" =
+    /// it does not; the library adds its own checks: unsaved live edits, a
+    /// render owning the scene, the user's playback, scrub, gesture or
+    /// live run, another harness's live run).  Never a prompt: the user's
+    /// unsaved work is never discarded for a harness, and no dialog is
+    /// shown on its behalf.  Returns (reason, retriable).
+    private func harnessSceneRefusal() -> (String, Bool) {
+        // (Unsaved work -- the scene's edits and the scene editor's unapplied text -- is the library's check,
+        // SceneEditController::UnsavedReasons, the same definition app_state reports; this window pushes the
+        // editor's state the moment it changes: pushHarnessEditorTextDirty.)
+        if NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            return ("the user is answering a dialog in the RISE window", true)
+        }
+        switch renderState {
+        case .rendering, .cancelling:
+            return ("a production render is running in the window", true)
+        case .loading:
+            return ("the window is loading a scene", true)
+        default:
+            break
+        }
+        if isPreviewPlaying { return ("the user is playing the timeline", true) }
+        if chat.isBusy { return ("RISE's own agent is working in the window", true) }
+        // Review P2: a switch resets the in-app chat (as the user's own Open does).  Its transcript may go, but
+        // not work the user has not sent or approved yet: refuse, and let the user decide.
+        if !chat.inputText.isEmpty || !chat.pendingAttachments.isEmpty {
+            return ("the user has an unsent message or attachment in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
+        if !chat.pendingProposals.isEmpty {
+            return ("proposals are waiting for the user's review in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
+        // An empty window takes open_scene / new_scene (the library refuses close_scene there).
+        return ("", false)
+    }
+
+    /// Doc 94 Q2 follow-up P2: the file a harness asked the window to load, until
+    /// that load ends -- a failed one is never read again by path for the editor.
+    private var harnessLoadPath: String? = nil
+
+    private func handleHarnessSceneRequest(_ requestId: UInt64) {
+        let (refusal, retriable) = harnessSceneRefusal()
+        var kind = RISEHarnessSceneRequestKind.open
+        var path: NSString? = nil
+        guard RISEHarnessEndpointBridge.shared.decideSceneRequest(
+            requestId, refusal: refusal, retriable: retriable, kind: &kind, path: &path) else { return }
+        switch kind {
+        case .close:
+            chat.refreshHarnessActivity()   // the close entry is in the scene being cleared
+            performClearScene()
+        default:
+            guard let p = path as String?, !p.isEmpty else { return }
+            harnessLoadPath = p
+            // As the user's Open: Clear & Load when a scene is open, minus the
+            // prompts (the library refused unsaved work and a render above, so
+            // neither branch is needed); a plain load into an empty window.
+            if loadedFilePath != nil || viewportBridge != nil {
+                continueClearAndLoad(at: p)
+            } else {
+                loadScene(at: p)
+            }
+        }
+    }
+
+    // MARK: - Doc 94 Q5: the harness changes the view
+
+    /// Carry out a harness's view / select call on this (the main) thread, as
+    /// the user's own view controls would, and show the result.  The library
+    /// refuses a render owning the scene and the user's gestures; the window
+    /// adds what only it knows.  Never a prompt.
+    private func handleHarnessViewRequest(_ requestId: UInt64) {
+        var refusal = ""
+        var retriable = true
+        if NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            refusal = "the user is answering a dialog in the RISE window"
+        } else if viewportBridge == nil {
+            refusal = "the RISE window shows no scene"
+            retriable = false
+        } else if !canUseSceneTransport {
+            refusal = "the RISE window's viewport is busy (a render owns the scene)"
+        }
+        let changed = RISEHarnessEndpointBridge.shared.runViewRequest(
+            requestId, refusal: refusal, retriable: retriable)
+        if changed, let vb = viewportBridge {
+            refreshHarnessViewIfMoved(vb)
+            chat.refreshHarnessActivity()
+        }
     }
 
     deinit {
@@ -1286,6 +1426,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
 
         loadScene(at: path)
     }
@@ -1500,6 +1641,8 @@ final class RenderViewModel: ObservableObject {
                     }
                 } else {
                     self.renderState = .error("Failed to load scene")
+                    // Doc 94 Q2: if a harness asked for this load, it is told (no-op otherwise).
+                    RISEHarnessEndpointBridge.shared.sceneLoadFailed()
                     // A failed STARTER load must not leave its create-prompt
                     // staged (sceneOpened never fired to consume it) — the
                     // next successful open would auto-send it into an
@@ -2089,6 +2232,24 @@ final class RenderViewModel: ObservableObject {
         pollPlaybackStatus()
     }
 
+    /// Doc 93 P5: what happens to the playhead without the window's doing -- a
+    /// harness under Full control plays or seeks, an edit moves the timeline's
+    /// end -- shows on the transport.  The library decides (PollPlayhead); this
+    /// only displays, so nothing here is a user action or an undo step.
+    private func pollPlayhead(_ vb: RISEViewportBridge) {
+        guard !isPreviewPlaying, !manualTimelineScrubActive else { return }
+        var time: Double = 0
+        var harnessPlays: ObjCBool = false
+        if vb.pollPlayhead(shown: sceneTime, time: &time, harnessPlays: &harnessPlays) {
+            adoptDisplayedSceneTime(time)
+        }
+        if harnessPlays.boolValue {
+            isPreviewPlaying = true
+            startPlaybackPoll()
+            simulations.refresh()   // its row, with Stop live
+        }
+    }
+
     /// One playhead update from the library clock.  `outTime` is the last
     /// time it showed; `playing` goes false when the library stopped it
     /// (a manual scrub from another caller, the scene going away).
@@ -2154,7 +2315,7 @@ final class RenderViewModel: ObservableObject {
     /// performed synchronously between Begin and End, before SwiftUI later
     /// observes the published binding change.
     func jumpTimelineSceneTime(to time: Double, using vb: RISEViewportBridge) {
-        reconcileSceneTime(to: time, using: vb, force: true)
+        reconcileSceneTime(to: time, using: vb)
     }
 
     /// Consume a scene-time write that `reconcileSceneTime` already applied
@@ -2166,13 +2327,11 @@ final class RenderViewModel: ObservableObject {
         return applied == time
     }
 
-    /// Park an out-of-range playhead through the same native composite used
-    /// by an explicit timeline jump.  Failed admission leaves both the UI
-    /// value and marker untouched so the next 2 Hz poll retries safely.
-    private func reconcileSceneTime(to time: Double, using vb: RISEViewportBridge,
-                                    force: Bool = false) {
-        guard !manualTimelineScrubActive, (force || sceneTime != time),
-              vb.scrubTimeBegin() else { return }
+    /// The user's jump, through the same native composite a drag uses (one
+    /// undo step).  Failed admission leaves the UI value and marker untouched.
+    /// An edited timeline's clamp is not this: see pollPlayhead.
+    private func reconcileSceneTime(to time: Double, using vb: RISEViewportBridge) {
+        guard !manualTimelineScrubActive, vb.scrubTimeBegin() else { return }
         let applied = vb.scrubTime(time)
         _ = vb.scrubTimeEnd()
         guard applied else { return }
@@ -2260,12 +2419,14 @@ final class RenderViewModel: ObservableObject {
                     // it.  Removal below cannot defer because the control is
                     // about to disappear, so it explicitly finalizes first.
                     if !optionsChanged || !manualTimelineScrubActive {
-                        if optionsChanged { stopPreviewPlay() }
+                        // A harness's live run brings its own range with it: its
+                        // clock already plays that one, and stopping it here
+                        // would hand the run to the user unasked (doc 93 P5).
+                        if optionsChanged && !vb.harnessDrivesPlayback { stopPreviewPlay() }
                         if animationTimeStart != liveStart { animationTimeStart = liveStart }
                         if animationTimeEnd != liveEnd { animationTimeEnd = liveEnd }
                         if animationNumFrames != liveFrames { animationNumFrames = liveFrames }
-                        let clampedTime = min(max(sceneTime, liveStart), liveEnd)
-                        reconcileSceneTime(to: clampedTime, using: vb)
+                        pollPlayhead(vb)
                     }
                 }
             } else {
@@ -2332,6 +2493,81 @@ final class RenderViewModel: ObservableObject {
                 // buffer; just flag that it's stale.
                 if !editorBehindLiveScene { editorBehindLiveScene = true }
             }
+        }
+
+        // Doc 94 Q1: what only this window knows, pushed for a Full-control
+        // harness's `app_state` (the endpoint never calls back into the app).
+        publishHarnessWindowState(vb)
+        // Doc 94 Q5: the push above may have given back a view a harness
+        // borrowed (its session ended); show what the controller now shows.
+        refreshHarnessViewIfMoved(vb)
+    }
+
+    /// Doc 94 Q5: re-read what the window shows of the view after a harness
+    /// changed it (or the controller gave a borrowed view back).
+    private func refreshHarnessViewIfMoved(_ vb: RISEViewportBridge) {
+        let serial = vb.harnessViewSerial()
+        guard serial != shownHarnessViewSerial else { return }
+        shownHarnessViewSerial = serial
+        let engineMode = vb.viewportRenderMode
+        if viewportRenderMode != engineMode { viewportRenderMode = engineMode }
+        let engineXray = vb.viewportXray()
+        if viewportXray != engineXray { viewportXray = engineXray }
+        harnessViewEpoch &+= 1
+    }
+
+    /// Doc 94 Q1: push the window's own state -- its production render as the
+    /// top bar shows it, recent files, the alert and panel messages on screen
+    /// -- to the controller, which keeps it for `app_state`.  The controller
+    /// also records the selection and the navigation tool here, on the main
+    /// thread that writes them.  Writes no @Published property.
+    private func publishHarnessWindowState(_ vb: RISEViewportBridge) {
+        var stateName = "idle"
+        var renderError = ""
+        switch renderState {
+        case .idle:        stateName = "idle"
+        case .loading:     stateName = "loading"
+        case .sceneLoaded: stateName = "scene_loaded"
+        case .rendering:   stateName = "rendering"
+        case .cancelling:  stateName = "cancelling"
+        case .completed:   stateName = "completed"
+        case .cancelled:   stateName = "cancelled"
+        case .error(let message):
+            stateName = "error"
+            renderError = message
+        }
+        let showsProgress = stateName == "rendering" || stateName == "cancelling"
+        let issues: [[String: String]] = simulations.rows.compactMap { row in
+            guard !row.errorMessage.isEmpty || !row.liveNotice.isEmpty else { return nil }
+            return ["name": row.name, "state": Self.simulationStateName(row.state),
+                    "error": row.errorMessage, "liveNotice": row.liveNotice]
+        }
+        vb.publishHarnessWindowState([
+            "renderState": stateName,
+            "renderError": renderError,
+            "renderTitle": progressTitle,
+            "renderProgress": showsProgress ? progress : -1.0,
+            "renderElapsedSeconds": elapsedTime,
+            "renderEtaSeconds": showsProgress ? (remainingTime ?? -1.0) : -1.0,
+            "renderPaused": isProductionRenderPaused,
+            "renderRegion": isRegionProductionRender,
+            "recentFiles": recentFiles,
+            "historyNotice": historyNotice ?? "",
+            "editorTextDirty": isEditorDirty,
+            "simulationsMessage": simulations.lastMessage,
+            "simulationIssues": issues,
+        ])
+    }
+
+    private static func simulationStateName(_ state: SimulationState) -> String {
+        switch state {
+        case .missing:   return "missing"
+        case .baking:    return "baking"
+        case .partial:   return "partial"
+        case .complete:  return "complete"
+        case .stale:     return "stale"
+        case .failed:    return "failed"
+        case .unchecked: return "unchecked"
         }
     }
 
@@ -2475,6 +2711,21 @@ final class RenderViewModel: ObservableObject {
         return true
     }
 
+    /// Doc 92 S7 round 3 / S9 "re-arm on identity change": the scene's
+    /// identity moved (Save-As re-anchored `loadedFilePath`), so push it to
+    /// the harness endpoint again.  AttachScene drops the endpoint's
+    /// sessions and rebuilds them on the new path, re-arming output-path
+    /// containment with the new root, scene directory and baseline
+    /// (harness clients re-initialize).  Proposals staged before the move
+    /// keep the context they were staged under, and that context pins the
+    /// old scene directory: approving one after a Save-As to another
+    /// directory is refused (doc 92 S9).  Scene switches and reloads reach
+    /// the endpoint through ChatViewModel's sceneClosed/sceneOpened.
+    func reattachHarnessScene() {
+        guard let vb = viewportBridge else { return }
+        RISEHarnessEndpointBridge.shared.attachScene(viewportBridge: vb, scenePath: loadedFilePath ?? "")
+    }
+
     /// Save the scene to a user-chosen path (NSSavePanel).  Also the Save
     /// fallback for UNTITLED scenes (start-screen create path): the first
     /// Save becomes Save-As.  On success the scene gains the chosen path
@@ -2504,6 +2755,7 @@ final class RenderViewModel: ObservableObject {
             // a normal named scene (title, recents, in-place Save).
             if path != loadedFilePath {
                 loadedFilePath = path
+                reattachHarnessScene()   // doc 92 S7: root + baseline follow the new file
                 addToRecentFiles(path)
                 // Media paths follow the scene to its new home — vital for
                 // the untitled create path, whose bundle load registered
@@ -3060,6 +3312,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
 
         // Reload the scene from disk
         loadScene(at: path)
@@ -3211,6 +3464,28 @@ final class RenderViewModel: ObservableObject {
     /// pattern; adversarial-review round 2 P3).
     func refreshEditorContents() {
         guard let path = loadedFilePath else { return }
+        // Doc 94 Q2 follow-up P2: the editor shows the bytes the scene was LOADED
+        // from (the retained document, which a save also writes), never a second
+        // read of the path -- a folder swapped in for that read would put outside
+        // bytes into the editor, one Save & Reload away from the scene file.
+        if let vb = viewportBridge {
+            guard isSceneEditableForAgents else { return }   // serializedSceneText's render caveat
+            harnessLoadPath = nil
+            let content = vb.serializedSceneText()
+            editorText = content
+            editorOriginalText = content
+            return
+        }
+        // No scene is loaded (the load failed).  A load a harness asked for is
+        // never read again by path: the editor stays empty and the error shows.
+        if harnessLoadPath == path {
+            harnessLoadPath = nil
+            editorText = ""
+            editorOriginalText = ""
+            return
+        }
+        // The user's own failed open: show the file so they can fix it (P1-6),
+        // as before -- the path is the one they chose.
         do {
             let content = try String(contentsOfFile: path, encoding: .utf8)
             editorText = content
@@ -3236,7 +3511,12 @@ final class RenderViewModel: ObservableObject {
         // case — see promptToSaveUnsavedWork).  A cancelled prompt/panel
         // or a refused save aborts the close.
         guard promptToSaveUnsavedWork(before: "closing") else { return }
+        performClearScene()
+    }
 
+    /// Clear Scene after its unsaved-work gate (the user's prompt above, or
+    /// doc 94 Q2's refusal of a harness's close_scene).
+    private func performClearScene() {
         // Viewport bridge borrows the underlying job — tear it down
         // BEFORE bridge.clearAll() so the controller's render thread
         // is joined before the scene is destroyed.
@@ -3257,6 +3537,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
         hasAnimation = false
         editorText = ""
         editorOriginalText = ""
@@ -3267,6 +3548,8 @@ final class RenderViewModel: ObservableObject {
 
     func clearLog() {
         logMessages.removeAll()
+        // Doc 94 Q1: `read_log` without a cursor shows what the drawer shows.
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()
     }
 
     // MARK: - Helpers

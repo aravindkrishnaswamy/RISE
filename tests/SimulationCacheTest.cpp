@@ -474,6 +474,82 @@ void LocationPolicy(const fs::path& root)
 		Check(!w.Begin(shared/"api2",d,"",false,budget,error),"clearing the API roots restores the refusal");
 	}
 }
+
+// Doc 94 Q6: a writer told the directory it must open (a harness's live Record, judged inside the
+// project's caches/) writes no other, also when the judged path leads elsewhere by the time it opens.
+void RequiredDirectory(const fs::path& root)
+{
+	std::string error;
+	const auto base=root/"required";
+	fs::create_directories(base/"caches");
+	fs::permissions(base,fs::perms::owner_all,fs::perm_options::replace);
+	fs::permissions(base/"caches",fs::perms::owner_all,fs::perm_options::replace);
+	const fs::path real=fs::weakly_canonical(base), literal=real/"caches"/"flag";
+	auto d=Description(); d.fidelity="preview"; d.evidence.clear();
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(w.Begin(literal,d,"",false,budget,error) && fs::exists(literal/"manifest.cbor"),"a writer bound to the literal writes it",error);
+	}
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(!w.Begin(real/"caches"/"other",d,"",false,budget,error) && !fs::exists(real/"caches"/"other"/"manifest.cbor"),
+			"a writer bound to one directory refuses another",error);
+	}
+	// The judged path now leads elsewhere: caches/ was replaced by a link to another private directory.
+	fs::create_directories(real/"elsewhere"/"flag");
+	fs::permissions(real/"elsewhere",fs::perms::owner_all,fs::perm_options::replace);
+	fs::permissions(real/"elsewhere"/"flag",fs::perms::owner_all,fs::perm_options::replace);
+	fs::rename(real/"caches",real/"caches_was");
+	fs::create_directory_symlink(real/"elsewhere",real/"caches");
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(!w.Begin(literal,d,"",false,budget,error) && !fs::exists(real/"elsewhere"/"flag"/"manifest.cbor"),
+			"MONEY: the judged path swapped to lead elsewhere is refused, nothing written there",error);
+	}
+	{
+		CacheWriter w;
+		Check(w.Begin(literal,d,"",false,budget,error) && fs::exists(real/"elsewhere"/"flag"/"manifest.cbor"),
+			"(premise) an unbound writer would have followed it",error);
+	}
+}
+
+// Doc 94 Q6 review P1: a deferred writer publishes nothing until ReleasePublication, so one that is dropped
+// leaves the previous generation as it was.
+void DeferredPublication(const fs::path& root)
+{
+	std::string error;
+	const auto dir=root/"deferred";
+	auto d=Description(); d.fidelity="preview"; d.evidence.clear();
+	std::string parent;
+	{
+		CacheWriter w;
+		Check(w.Begin(dir,d,"",false,budget,error),"(premise) a first generation",error);
+		parent=w.Snapshot().Digest();
+	}
+	const auto read=[&]() {
+		std::ifstream f(dir/"manifest.cbor",std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+	};
+	const std::string before=read();
+	auto next=d; next.epoch=std::string(64,'3');
+	{
+		CacheWriter w;
+		w.DeferPublication();
+		Check(w.Begin(dir,next,parent,false,budget,error) && w.Deferred(),"a deferred writer begins a new generation",error);
+		Check(w.Append(next.firstIndex,next.outputs.front().name,next.startTime,Bytes{7,7},error) && read()==before,
+			"MONEY: neither its begin nor its frames touch the manifest on disk",error);
+	}
+	Check(read()==before,"MONEY: a deferred writer that is dropped leaves the previous generation as it was");
+	{
+		CacheWriter w;
+		w.DeferPublication();
+		Check(w.Begin(dir,next,parent,false,budget,error),"a second deferred writer",error);
+		Check(w.ReleasePublication(error) && !w.Deferred() && read()!=before,"released, it publishes the new generation",error);
+	}
+}
 #endif
 } // namespace
 
@@ -499,6 +575,8 @@ int main()
 		EvidenceManifest(root);
 #ifndef _WIN32
 		LocationPolicy(root);
+		RequiredDirectory(root);
+		DeferredPublication(root);
 #endif
 		LimitsAndAdmission(root);
 		ConcurrentDemand(root);

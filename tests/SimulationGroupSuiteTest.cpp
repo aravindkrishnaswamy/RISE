@@ -560,6 +560,23 @@ int Run()
 			Check(sheet && sheet->expectedKey.empty() && sheet->state == SceneSimulationState::Failed &&
 				sheet->error.find("member of simulation_group tramp cannot have port_source lines") != std::string::npos,
 				"and the member shows why, with no key of its own", sheet ? sheet->error : "");
+			// Doc 93 P5's limits of a status: over them nothing is configured, and what is too large is left
+			// `unchecked`.  The refusal does not depend on a size, so it stays the state of the member and
+			// of the group.  (A fresh load: the first one's graph serves what it configured.)
+			Scene t2;
+			Check(Load(dir/"twice.RISEscene", t2) && t2.J(), "the twice-coupled scene loads again");
+			if (t2.J()) {
+				t2.J()->SimulationGraph().ForTest_SetInteractiveLimits(0, 0);
+				const auto over = Statuses(t2);
+				const SceneSimulationStatus *oTramp = Find(over, "tramp"), *oSheet = Find(over, "sheet"), *oDrop = Find(over, "drop");
+				Check(oDrop && oDrop->notEvaluated, "(premise) over the limits the member drop is not evaluated", oDrop ? oDrop->error : "");
+				Check(oSheet && !oSheet->notEvaluated && oSheet->state == SceneSimulationState::Failed &&
+					oSheet->error.find("member of simulation_group tramp cannot have port_source lines") != std::string::npos,
+					"over the limits the twice-coupled member still shows its refusal, not `unchecked`", oSheet ? oSheet->error : "");
+				Check(oTramp && !oTramp->notEvaluated && oTramp->expectedKey.empty() &&
+					oTramp->error.find("member sheet has port_source lines") != std::string::npos,
+					"and so does its group", oTramp ? oTramp->error : "");
+			}
 		}
 		std::string out;
 		Check(Worker({"bake", (dir/"twice.RISEscene").string(), "tramp"}, &out) == WorkerFailed &&

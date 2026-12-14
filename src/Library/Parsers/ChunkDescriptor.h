@@ -647,6 +647,21 @@ namespace RISE
 		std::string value;        // parser-acceptable literal, e.g. "36"
 	};
 
+	//! Doc 92 S7 (docs/agentic-redesign/92-external-harness-surface.md §3.4):
+	//! a parameter whose value names a location the renderer or a simulation
+	//! worker WRITES to, and where a RELATIVE value lands.  `None` means the
+	//! parameter is not a write location (every read path, e.g. a texture
+	//! `file`, stays None: reads are not jailed).  The base is what makes the
+	//! containment check honest per parameter -- "relative" only means
+	//! "inside the project root" when the base is.
+	enum class OutputPathBase
+	{
+		None,
+		SceneDirectory,     //!< relative to the scene file's directory (a simulation `cache`)
+		OutputFolder,       //!< relative to the user-configured output base (`file_rasterizeroutput.pattern`)
+		WorkingDirectory    //!< relative to the PROCESS working directory, used as written (hyperspectral prefixes)
+	};
+
 	struct ParameterDescriptor
 	{
 		std::string                  name;
@@ -678,6 +693,14 @@ namespace RISE
 		// can show the shorthand is legal here specifically, rather than a
 		// reader having to know to special-case these two params by name.
 		bool                         allowsUniformScalarBroadcast = false;
+		// True for a Reference-kind parameter whose builder ALSO accepts an
+		// inline numeric literal in place of a chunk name (`metallic 0.5`,
+		// `ior 1.5`, `facets 0.1 0.1 0.1`: the Add* routine tries the named
+		// painter and otherwise synthesises a uniform painter from the
+		// numbers).  Additive metadata: the parser is unchanged; the
+		// agent surface's rejected-edit analyser reads it so it does not
+		// call such a literal a "numeric_in_reference_slot" error.
+		bool                         acceptsInlineNumeric = false;
 		// DL-164 (docs/DEBT_LEDGER.md): true for a ValueKind::String parameter
 		// whose value is texture-expression-VM BODY TEXT that may embed a
 		// `sample(name)` / `sample_scalar(name)` painter reference -- today
@@ -707,6 +730,14 @@ namespace RISE
 		//! reports `"deprecated":true`, and the agent refuses to insert/patch it.
 		bool                         deprecated = false;
 		std::string                  replacement;                            //!< human-readable replacement hint
+
+		//! Doc 92 S7: the `outputPath` flag -- non-None iff the value is a WRITE
+		//! location (see OutputPathBase).  An external (non-InProcess) MCP session
+		//! refuses any commit that introduces or changes such a value unless it
+		//! stays inside the project root (Agent/ProjectRootJail.h,
+		//! CheckOutputPathDelta).  AbiAndCodeInvariantsTest trips when a
+		//! `Filename` parameter described as an output / prefix lacks it.
+		OutputPathBase               outputPath = OutputPathBase::None;
 
 		//! Optional presentation soft range for the Properties panel slider
 		//! (docs/gui/MATERIAL_EDITOR.md §6.3, docs/GUI_ROADMAP.md §4.1).

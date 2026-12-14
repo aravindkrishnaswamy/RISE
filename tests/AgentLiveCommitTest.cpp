@@ -2487,7 +2487,7 @@ static void TestConflictGateAfterUndo()
 //////////////////////////////////////////////////////////////////////
 static void TestUndoToCleanDirtyState()
 {
-	std::cout << "Test 16: HasUnsavedChanges across an agent-edit undo-to-clean round trip..." << std::endl;
+	std::cout << "Test 16: HasUnsavedChanges across undo/redo to the save point..." << std::endl;
 
 	const char* tmp = "agentlive_undoclean.RISEscene";
 	Job* pJob = LoadScene( kBaseScene, tmp );
@@ -2507,17 +2507,73 @@ static void TestUndoToCleanDirtyState()
 		Check( c.HasUnsavedChanges(), "dirty after the agent edit" );
 
 		c.Undo();
-		// Observed behaviour (matches the existing GUI undo path): Undo
-		// re-marks the SAME entity dirty via MarkEditEntityDirty inside
-		// SceneEditor::Undo, so HasUnsavedChanges() stays true rather than
-		// clearing -- the per-entity channel is a SET (Material,"lum"), not a
-		// counter, so undoing the edit that dirtied it does not remove it.
-		// This test PINS that observed behaviour rather than asserting an
-		// idealized "undo fully un-dirties" contract this codebase doesn't
-		// implement anywhere (GUI undo has the identical property).
-		Check( c.HasUnsavedChanges(), "still reports dirty after Undo (matches existing GUI undo-to-clean behaviour: "
-		                              "the per-entity dirty SET is not cleared by an Undo re-mark)" );
+		// Standard document behaviour: undoing back to the state that was loaded clears "edits" (the history's
+		// save point), though the per-entity dirty SET still holds (Material,"lum") until the reconcile clears it.
+		Check( !c.HasUnsavedChanges(), "Undo back to the loaded state reports CLEAN (the save point)" );
+		Check( c.Editor().Dirty().EntityCount() == 0, "the dirty channels were cleared with it" );
+		c.Redo();
+		Check( c.HasUnsavedChanges(), "Redo away from the loaded state is dirty again" );
+		c.Undo();
+		Check( !c.HasUnsavedChanges(), "and Undo back is clean again" );
 
+		// A save moves the save point: undo past it is dirty, redo back onto it is clean.
+		c.Redo();
+		const char* saveAs = "agentlive_undoclean_save.RISEscene";
+		std::remove( saveAs );
+		Check( Succeeded( c.RequestSave( std::string( saveAs ) ).status ), "Save As at the edited state" );
+		Check( !c.HasUnsavedChanges(), "clean after the save" );
+		c.Undo();
+		Check( c.HasUnsavedChanges(), "undo past the save point is dirty" );
+		c.Redo();
+		Check( !c.HasUnsavedChanges(), "redo back onto the save point is clean" );
+
+		// An edit after undoing past the save point discards the redo branch: the save point is unreachable.
+		c.Undo();
+		const SceneEditController::AgentCommitResult other =
+			c.ApplyAgentParamEdit( String( "lum" ), String( "lambertian_luminaire_material" ),
+			                       String( "scale" ), String( "9.0" ), nullptr );
+		Check( other.applied && c.HasUnsavedChanges(), "a new edit after undoing past the save point is dirty" );
+		c.Undo();
+		Check( c.HasUnsavedChanges(), "its undo lands on the pre-edit state, which is NOT the saved one: still dirty" );
+		std::remove( saveAs );
+
+		c.Stop();
+	}
+	pJob->release();
+	std::remove( tmp );
+}
+
+//////////////////////////////////////////////////////////////////////
+// Test 16b: the save point's hash guard.  The Document changes WITHOUT a history record (a Job-level CST param
+// edit, as a panel path that does not push history would make), then an edit and its undo bring the HISTORY back
+// to the save point's position -- but the Document is not the saved one, so it must stay dirty.  RED-PROVE: a
+// reconcile that compares history position only clears it.
+//////////////////////////////////////////////////////////////////////
+static void TestUndoHashGuard()
+{
+	std::cout << "Test 16b: undo to the save-point position with a non-history Document change stays dirty..." << std::endl;
+
+	const char* tmp = "agentlive_hashguard.RISEscene";
+	Job* pJob = LoadScene( kBaseScene, tmp );
+	Check( pJob != nullptr, "base scene loads via the CST path" );
+	if( !pJob ) return;
+	{
+		TestController c( *pJob, /*simulatedRenderMs*/2 );
+		c.Start();
+		Check( c.ForTest_WaitForRenders( 1, 2000 ), "initial render fires" );
+		Check( !c.HasUnsavedChanges(), "clean before any edit" );
+
+		const int code = pJob->ApplyCstParamEdit( "lum", "lambertian_luminaire_material", "scale", 0, "3.0" );
+		Check( code != 0, "(premise) a Job-level CST edit lands without a history record" );
+		Check( c.Editor().History().UndoDepth() == 0, "(premise) the history is still empty" );
+
+		const SceneEditController::AgentCommitResult applied =
+			c.ApplyAgentParamEdit( String( "lum" ), String( "lambertian_luminaire_material" ),
+			                       String( "scale" ), String( "7.0" ), nullptr );
+		Check( applied.applied && c.HasUnsavedChanges(), "an agent edit is dirty" );
+		c.Undo();
+		Check( c.Editor().History().UndoDepth() == 0, "(premise) the history is back at the save point's position" );
+		Check( c.HasUnsavedChanges(), "MONEY: ... but the Document is not the saved one, so it stays DIRTY" );
 		c.Stop();
 	}
 	pJob->release();
@@ -4202,10 +4258,10 @@ static void TestGlueSafeRestoreAfterOutOfBandShiftP1B()
 // well-formed, still-derivable) content -- specifically, deletes an
 // UNREFERENCED painter chunk positioned such that the deletion shifts the
 // inserted chunk's triple to start exactly where a DIFFERENT, unrelated
-// chunk (`matC`) now sits -> Undo must HONESTLY REFUSE (Document
-// byte-unchanged, the entry stays on the undo stack, the controller remains
-// usable) instead of silently deleting whatever three items now occupy that
-// position.  Pre-fix, ApplyCstRemoveItemsAt is a pure positional splice with
+// chunk (`matC`) now sits -> Undo must never delete whatever three items now
+// occupy that position.  (Doc 94 Q3 fix round: it now finds matZ by its exact
+// bytes and removes only it; with matZ gone too, it refuses honestly --
+// Document byte-unchanged, the entry stays on the undo stack, a notice.)  Pre-fix, ApplyCstRemoveItemsAt is a pure positional splice with
 // NO identity check -- since the wrong triple at the shifted position is
 // itself well-formed and unreferenced, its own dry-run derives CLEANLY, so
 // the pre-fix primitive would silently commit deleting matC (the WRONG
@@ -4283,20 +4339,49 @@ static void TestStaleIndexIdentityCheckRefusesP2()
 		Check( docBeforeUndoAttempt.find( "name matZ" ) != std::string::npos, "matZ is still present (Undo hasn't run yet)" );
 
 		// Attempt Undo of the matZ insert: `agentChunkIndex` is now STALE (matA's removal shifted
-		// every later index).  The identity check must catch that whatever now sits at the
-		// recorded position is NOT matZ's chunk bytes, and refuse honestly -- Document
-		// byte-unchanged, entry stays on the undo stack, controller stays usable.
-		c.Undo();
-		const std::string docAfterUndoAttempt = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
-		Check( docAfterUndoAttempt == docBeforeUndoAttempt,
-		       "RED-PROVE: the refused Undo left the Document BYTE-IDENTICAL (no partial/silent mutation, and specifically "
-		       "matZ was NOT wrongly deleted alongside whatever now occupies its old recorded index)" );
-		Check( docAfterUndoAttempt.find( "name matZ" ) != std::string::npos,
-		       "RED-PROVE: matZ (the chunk the agent actually inserted) is STILL present -- the identity-checked Undo "
-		       "refused rather than deleting whatever now sits at the stale index" );
-		Check( c.Editor().History().UndoDepth() == undoDepthAfterInsert,
+		// every later index).  Doc 94 Q3 fix round: the inverse no longer refuses a stale index -- it
+		// finds the chunk it inserted by its EXACT bytes, as the batch inverse does -- and the round-1
+		// P2 guarantee this test exists for still holds: whatever now sits at the recorded position is
+		// never deleted.  Only matZ goes, with its own separators; matB, matC and the rest stay.
+		Check( c.Undo(), "the Undo of the matZ insert lands at its STALE index (found by its bytes)" );
+		const std::string docAfterUndo = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
+		Check( docAfterUndo.find( "name matZ" ) == std::string::npos, "matZ (the chunk the agent actually inserted) is gone" );
+		Check( docAfterUndo.find( "name matB" ) != std::string::npos && docAfterUndo.find( "name matC" ) != std::string::npos &&
+		       docAfterUndo.find( "name lum" ) != std::string::npos && docAfterUndo.find( "name white" ) != std::string::npos,
+		       "RED-PROVE: nothing else was deleted -- not whatever now occupies matZ's old recorded index" );
+		{
+			std::string expect = docBeforeUndoAttempt;
+			const std::string chunk = "\nlambertian_material\n{\nname matZ\nreflectance white\n}\n";
+			const std::size_t at = expect.find( chunk );
+			Check( at != std::string::npos, "(premise) matZ sits in the document with its own separators" );
+			if( at != std::string::npos ) expect.erase( at, chunk.size() );
+			Check( docAfterUndo == expect, "the Undo removed exactly matZ and the separators its insert added" );
+		}
+		Check( c.Editor().History().UndoDepth() == undoDepthAfterInsert - 1 && c.Editor().History().RedoDepth() == 1,
+		       "the insert's entry moved to the redo stack" );
+
+		// Redo puts it back; an out-of-band REMOVAL of matZ then leaves nothing with the recorded bytes, and the
+		// Undo refuses honestly: Document byte-unchanged, the entry stays on the undo stack.
+		Check( c.Redo() && RISE::Cst::SerializeCst( *pJob->GetCstDocument() ).find( "name matZ" ) != std::string::npos, "Redo re-inserts matZ" );
+		Check( c.RunPreviewRenderParked( [&]{
+			char kw[64]; char diag[256];
+			const int rmCode = pJob->ApplyCstRemoveChunk( "matZ", "material", kw, sizeof( kw ), diag, sizeof( diag ) );
+			Check( rmCode == 2 || rmCode == 3, "the out-of-band removal of `matZ` succeeds (no history pushed)" );
+			c.Editor().RebindScene( *pJob->GetScene() );
+			c.Editor().SetMaterialManager( pJob->GetMaterials() );
+			c.Editor().SetShaderManager( pJob->GetShaders() );
+			c.Editor().SetPainterManager( pJob->GetPainters() );
+			c.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+			c.Editor().SetJob( pJob );
+		} ), "the parked out-of-band removal of `matZ` + manual rebind ran" );
+		const std::string docBeforeRefusal = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
+		const unsigned int depthBeforeRefusal = c.Editor().History().UndoDepth();
+		Check( !c.Undo(), "the Undo of an insert whose chunk no longer exists refuses" );
+		Check( RISE::Cst::SerializeCst( *pJob->GetCstDocument() ) == docBeforeRefusal,
+		       "RED-PROVE: the refused Undo left the Document BYTE-IDENTICAL (no partial/silent mutation)" );
+		Check( c.Editor().History().UndoDepth() == depthBeforeRefusal && c.Editor().History().RedoDepth() == 0,
 		       "RED-PROVE: the insert's entry is STILL on the undo stack (honest bookkeeping -- not silently dropped)" );
-		Check( c.Editor().History().RedoDepth() == 0, "the refused Undo did NOT move anything onto the redo stack" );
+		Check( !c.ConsumeHistoryNotice().empty(), "the user is told (a notice), not left with a dead Cmd-Z" );
 
 		// Controller usable after: an unrelated edit still applies cleanly.
 		const SceneEditController::AgentCommitResult after =
@@ -4828,17 +4913,16 @@ static void TestReloadInvalidatesStaleProposal()
 		p.value  = "8.0";
 		p.hasBaseVersion = true;
 		p.baseVersion = otherJob ? otherJob->GetCstHeadVersion() : RISE::Cst::CstHeadVersion{};
+		// Doc 92 S7 round 3 (P2-a): an explicit base that is not the CURRENT head -- here a foreign uuid --
+		// is now refused at STAGE time (it used to stage and conflict only on approval).  The approval-side
+		// head check is still exercised by Test 36 (a base that went stale after staging).
+		const double before = LumR( *pJob );
 		Agent::AgentPatchResult pr = ext->ProposePatch( p );
-		Check( pr.status == "staged", "external propose stages even against a foreign baseVersion (staging never checks it)" );
+		Check( pr.status == "conflict", "external propose against a foreign (reload-simulating) baseVersion is REFUSED at stage time" );
 		std::uint64_t id = 0;
 		for( const auto& e : owner->ListProposals() ) if( e.status == "pending" ) id = e.id;
-		Check( id != 0, "the proposal is pending" );
-
-		const double before = LumR( *pJob );
-		Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve=*/true );
-		Check( rr.ok, "resolve runs" );
-		Check( rr.status == "conflict", "RED-PROVE: approving against a foreign (reload-simulating) uuid resolves to \"conflict\" (would be \"applied\" without the uuid check)" );
-		Check( LumR( *pJob ) == before, "the live scene is unchanged after the reload-invalidated conflict" );
+		Check( id == 0, "nothing is pending" );
+		Check( LumR( *pJob ) == before, "the live scene is unchanged" );
 
 		c.Stop();
 	}
@@ -4900,6 +4984,64 @@ static void TestTwoProposalsSameParamSecondIsStale()
 		Check( rrB.status == "conflict", "RED-PROVE: approve B -> conflict (B's base is now stale -- A's apply moved the head)" );
 		Check( LumR( *pJob ) > 2.5 && LumR( *pJob ) < 3.5, "the live scene is UNCHANGED by B's conflict (still ~3.0, not 4.0)" );
 
+		c.Stop();
+	}
+	pJob->release();
+	std::remove( tmp );
+}
+
+
+//////////////////////////////////////////////////////////////////////
+// Doc 92 S9 (S7 security check P3): the UUID half of the approval-side head check.  Test 36 covers a base
+// whose REVISION went stale under the same uuid; this one keeps the revision and changes only the uuid: the
+// Job is reloaded in place (ClearAll + load, as a GUI reopen does) while the controller's render is parked,
+// which mints a fresh uuid at revision 1 -- the very revision the proposal was staged against.
+//////////////////////////////////////////////////////////////////////
+static void TestApprovalConflictsOnUuidAlone()
+{
+	std::cout << "Test 36b: approval after an in-place reload (same revision, new uuid) -> conflict..." << std::endl;
+
+	const char* tmp = "agentlive_proposal_uuid_only.RISEscene";
+	Job* pJob = LoadScene( kBaseScene, tmp );
+	Check( pJob != nullptr, "base scene loads via the CST path" );
+	if( !pJob ) return;
+	{
+		TestController c( *pJob, /*simulatedRenderMs*/2 );
+		c.Start();
+		Check( c.ForTest_WaitForRenders( 1, 2000 ), "initial render fires" );
+
+		std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+		std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+		owner->AttachController( &c );
+		ext->AttachController( &c );
+
+		const RISE::Cst::CstHeadVersion staged = pJob->GetCstHeadVersion();
+		Agent::AgentSetPatch pa;
+		pa.target = "lum";
+		pa.kind   = "lambertian_luminaire_material";
+		pa.param  = "scale";
+		pa.value  = "6.0";
+		Check( ext->ProposePatch( pa ).status == "staged", "the proposal stages" );
+		std::uint64_t id = 0;
+		for( const auto& e : owner->ListProposals() ) if( e.status == "pending" ) id = e.id;
+
+		bool reloaded = false;
+		c.RunPreviewRenderParked( [&]() {
+			pJob->ClearAll();
+			reloaded = pJob->LoadAsciiSceneViaCst( tmp );
+		} );
+		const RISE::Cst::CstHeadVersion now = pJob->GetCstHeadVersion();
+		Check( reloaded && now.uuid != staged.uuid && now.revision == staged.revision,
+		       "(premise) the in-place reload kept the revision and minted a new uuid" );
+		const double before = LumR( *pJob );
+
+		Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve=*/true );
+		Check( rr.ok && rr.status == "conflict",
+		       "RED-PROVE: approving a proposal whose base differs ONLY in uuid is a conflict" );
+		Check( LumR( *pJob ) == before, "the reloaded scene is unchanged" );
+
+		ext->AttachController( nullptr );
+		owner->AttachController( nullptr );
 		c.Stop();
 	}
 	pJob->release();
@@ -6697,6 +6839,7 @@ int main()
 	TestCodeThreeUndo();
 	TestConflictGateAfterUndo();
 	TestUndoToCleanDirtyState();
+	TestUndoHashGuard();
 	TestMultiTokenParamUndo();
 	TestOccAwareParamRemoveUndo();
 	TestArmedCodeThreeRevert();
@@ -6722,6 +6865,7 @@ int main()
 	TestStaleApproveConflict();
 	TestReloadInvalidatesStaleProposal();
 	TestTwoProposalsSameParamSecondIsStale();
+	TestApprovalConflictsOnUuidAlone();
 	TestAuthorityMatrixRefusals();
 	TestChunkCrudStaging();
 	TestExternalStageBaseVersionCoherentUnderConcurrency();

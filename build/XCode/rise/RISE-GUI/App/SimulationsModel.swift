@@ -19,9 +19,11 @@ import SwiftUI
 
 // MARK: - Value types (plain copies of one bridge read)
 
-/// RISE_API GetSimulation state (0 missing .. 5 failed).
+/// RISE_API GetSimulation state (0 missing .. 6 unchecked).
 enum SimulationState: Int {
     case missing = 0, baking = 1, partial = 2, complete = 3, stale = 4, failed = 5
+    /// There is a cache, and the simulation is too large for this process to tell whether it is current.
+    case unchecked = 6
 
     var label: String {
         switch self {
@@ -31,6 +33,7 @@ enum SimulationState: Int {
         case .complete: return "complete"
         case .stale:    return "stale"
         case .failed:   return "failed"
+        case .unchecked: return "unchecked"
         }
     }
 }
@@ -89,6 +92,10 @@ struct SimulationRow: Identifiable, Equatable {
     let evidenceScope: String
     let evidenceCases: Int
     let fidelityLimit: String
+    /// Doc 93 P5: why its live run stopped by itself; "" when it did not.
+    let liveNotice: String
+    /// Its key is worked out a little later: the panel reads again (`needsPolling`).
+    let pending: Bool
     /// A group's `connect` / `owned` lines and any `port_source` lines, one per entry.
     let connections: [String]
 
@@ -117,6 +124,8 @@ struct SimulationRow: Identifiable, Equatable {
         evidenceScope = info.evidenceScope
         evidenceCases = Int(info.evidenceCases)
         fidelityLimit = info.fidelityLimit
+        liveNotice = info.liveNotice
+        pending = info.pending
         connections = info.connections.split(separator: "\n").map(String.init)
     }
 
@@ -451,6 +460,8 @@ final class SimulationsModel: ObservableObject {
             }
         }
         if bridge.liveSimulationCount == 0 { newLive = [:] }
+        // A run that went away by itself left its reason after this refresh read the rows: read them again.
+        settleTicks = newLive.count < liveRuns.count ? 2 : max(0, settleTicks - 1)
         if liveRuns != newLive { liveRuns = newLive }
         if let jobs = bridge.simulationBakeJobs() {
             var latest: [String: BakeJobRow] = [:]
@@ -481,12 +492,15 @@ final class SimulationsModel: ObservableObject {
         updatePolling()
     }
 
+    private var settleTicks = 0
+
     /// Poll at 1 Hz only while something grows: a bake, a live run, or a call
-    /// in flight.  Otherwise the panel refreshes on events.
+    /// in flight; or while a row is still to be worked out.  Otherwise the panel refreshes on events.
     private var needsPolling: Bool {
         !busy.isEmpty || !liveRuns.isEmpty
             || bakeJobs.values.contains { $0.isActive }
-            || rows.contains { $0.state == .baking }
+            || rows.contains { $0.state == .baking || $0.pending }
+            || settleTicks > 0
             || ranges.contains { $0.style == .baking || $0.style == .live }
     }
 

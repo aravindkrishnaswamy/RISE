@@ -1779,6 +1779,13 @@ static void TestUndoFailsWhenDependencyRemoved()
 	Check( ctrl.SetPropertyForCategory( SceneEditController::Category::Object, String("material"), String("mat2") ), "[p1dep] rebind obj->mat2" );
 	Check( pJob->RemoveMaterial("mat1"), "[p1dep] prior material mat1 removed after the edit" );
 	Check( !ctrl.Editor().Undo(), "[p1dep] undo reports FAILURE when the prior material vanished, not silent success (P1)" );
+	{
+		// Doc 94 Q3 fix round: a refused step is never a silent no-op -- the user is told which step (and why, when
+		// the refusal logged a reason; this one logs none).
+		const std::string notice = ctrl.Editor().ConsumeHistoryNotice();
+		Check( notice.find( "Undo of \"Set Material\" was refused and nothing changed" ) != std::string::npos,
+		       ( "[p1dep] ... and leaves a notice naming the step: " + notice ).c_str() );
+	}
 	pJob->release();
 }
 

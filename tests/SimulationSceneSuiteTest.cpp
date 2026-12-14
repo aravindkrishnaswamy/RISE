@@ -317,6 +317,47 @@ void TestBakeEquivalence(const fs::path& root)
 			all[0].cacheKey == all[0].expectedKey, "describe: complete with the current key");
 		auto* mesh = Mesh(scene, "geo_flag");
 		Check(mesh && mesh->HasSource() && mesh->Source().VertexCount() == 81, "the consumer binds the producer's cache");
+		// The timeline a scene with no animation_options shows: the animation options a frame render reads
+		// (RasterizeAnimationUsingOptions, the harness render job) are that span and frame count, not the defaults.
+		std::vector<Simulation::TimelineRange> ranges;
+		scene.job->DescribeTimeVaryingAssets(ranges, false);
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		Check(ranges.size() == 1 && ranges[0].end > ranges[0].start && ts == ranges[0].start && te == ranges[0].end && nf == 6,
+			"no animation_options: the Job's animation options are the simulation's span and its 6 frames",
+			std::to_string(ts) + " " + std::to_string(te) + " " + std::to_string(nf));
+	}
+	// A keyframe creates an implicit `(default)` animation (0-1, 30 frames).  That is not a declaration: the
+	// simulation span still applies.
+	{
+		Scene scene;
+		Check(Load(scenePath, scene), "the baked scene loads again for a keyframed variant");
+		const bool keyed = scene.job->AddKeyframe("camera", "", "location", "0 1 3", 0.0, 0, 0) &&
+			scene.job->AddKeyframe("camera", "", "location", "0 1 4", 0.5, 0, 0);
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		std::vector<Simulation::TimelineRange> ranges;
+		scene.job->DescribeTimeVaryingAssets(ranges, false);
+		Check(keyed && ranges.size() == 1 && ts == ranges[0].start && te == ranges[0].end && nf == 6,
+			"a keyframe's implicit default animation does not hide the simulation span",
+			std::to_string(keyed) + " " + std::to_string(ts) + " " + std::to_string(te) + " " + std::to_string(nf));
+	}
+	// A scene that declares its animation keeps it.
+	{
+		const fs::path declared = dir/"flag_declared.RISEscene";
+		WriteText(declared, std::string(Header) + Camera() + Cloth("flag", "\tcache\t" + DefaultCache(scenePath, "flag").string() + "\n") +
+			Consumer("geo_flag", "flag.surface") + "animation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n");
+		Scene scene;
+		Check(Load(declared, scene), "a scene with animation_options and a simulation loads");
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		Check(ts == 0 && te == 10 && nf == 101, "a declared animation is unchanged by the simulation span", std::to_string(te) + " " + std::to_string(nf));
 	}
 	// Stale: another gravity; the old cache still loads and plays, marked.
 	const fs::path stalePath = dir/"flag_stale.RISEscene";
@@ -370,7 +411,8 @@ public:
 		std::string&) const override { return std::make_shared<NoSceneInputs>(); }
 };
 
-std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters)
+std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters, SimulationEffort effort = SimulationEffort::Full,
+	SolverDescription* description = nullptr)
 {
 	SceneSimulationSpec spec;
 	spec.keyword = "cloth_simulation";
@@ -382,11 +424,140 @@ std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters)
 	std::string error;
 	NoInputs provider;
 	const std::vector<SceneSimulationSpec> specs{spec};
-	if (!graph.Plan(specs, provider, plans, error) || plans.size() != 1 || !plans[0].configured) {
+	if (!graph.Plan(specs, provider, plans, error, effort) || plans.size() != 1 || !plans[0].configured) {
 		Check(false, "key computation configures", error + (plans.empty() ? "" : plans[0].error));
 		return std::string();
 	}
+	if (description) *description = plans[0].description;
 	return plans[0].description.cache.key;
+}
+
+// Doc 93 P5: a status runs no validation case (minutes, for some settings) and has the bake's key.
+void TestEvidenceDeferral()
+{
+	std::printf("E2: a status in an application leaves the evidence out, not the key\n");
+	SceneSimulationGraph graph;
+	V::Members m{{"vertices_u", V::Unsigned(5)}, {"vertices_v", V::Unsigned(5)}, {"frames", V::Unsigned(3)}, {"air_model", V::String("normal")},
+		{"air_density", V::Float(0.1234567890123 + 1e-9*static_cast<double>(std::chrono::system_clock::now().time_since_epoch().count() % 1000000))}};
+	SolverDescription quick, full, again;
+	const std::string key = KeyOf(graph, m, SimulationEffort::Interactive, &quick);
+	Check(!key.empty() && quick.evidenceDeferred, "the validation cases of settings seen for the first time are not run");
+	Check(KeyOf(graph, m, SimulationEffort::Full, &full) == key && !full.evidenceDeferred && full.evidence.cases.size() > quick.evidence.cases.size(),
+		"MONEY: the full configuration has the same key, runs them, and is not served the one without");
+	Check(full.cache.outputs.size() == quick.cache.outputs.size() && full.cache.count == quick.cache.count && full.cache.interval == quick.cache.interval,
+		"and the same outputs and time support");
+	KeyOf(graph, m, SimulationEffort::Interactive, &again);
+	Check(!again.evidenceDeferred, "once run, a status has them too");
+}
+
+// Doc 93 P5: what a liquid keeps in memory is mostly its particles and fields when it publishes them.  The
+// sizes are measured ones (a run of the first frames, its payloads added up).
+void TestLiquidEstimate()
+{
+	std::printf("E4: the estimate of a liquid's live run counts what it publishes\n");
+	const ParameterSchema* schema = FindSolverSchema("liquid.mac");
+	const auto bytes = [&](std::uint64_t n, std::uint64_t frames, V::Members more) {
+		more.emplace_back("domain_size", V::ArrayValue({V::Float(1), V::Float(1), V::Float(1)}));
+		more.emplace_back("resolution", V::Unsigned(n));
+		more.emplace_back("frames", V::Unsigned(frames));
+		return static_cast<double>(schema->estimateSetup(V::MapValue(more), 0).bytes);
+	};
+	const double GiB = 1073741824;
+	const auto particles = std::make_pair(std::string("publish_particles"), V::Bool(true));
+	const auto fields = std::make_pair(std::string("publish_fields"), V::Bool(true));
+	Check(bytes(32, 121, {particles}) > GiB, "32^3, 121 frames with particles (used 3.2 GB) is over a harness's limit", std::to_string(bytes(32, 121, {particles})/GiB));
+	Check(bytes(24, 2900, {particles, fields}) > 7.6e9, "24^3, 2,900 frames with particles and fields (7.6 GB and growing)", std::to_string(bytes(24, 2900, {particles, fields})/GiB));
+	Check(bytes(20, 121, {particles, {"particles_per_cell", V::Unsigned(256)}}) > 5.8e9, "20^3 with 256 particles a cell (5.8 GB and growing)");
+	Check(bytes(24, 1001, {fields}) - bytes(24, 1001, {}) > 0.27e9, "fields count (282 kB a frame)");
+	Check(bytes(32, 121, {}) > 121*744e3, "a broken-up surface without particles (745 kB a frame)", std::to_string(bytes(32, 121, {})/1e6));
+	Check(bytes(24, 121, {}) < 0.2*GiB && bytes(32, 121, {}) < 0.3*GiB, "and an ordinary small liquid is far under the limit", std::to_string(bytes(32, 121, {})/GiB));
+}
+
+// Doc 93 P5: what a status configures in this process is bounded for several simulations together, and
+// for a coupled run as a whole.
+void TestInteractiveLimits()
+{
+	std::printf("E3: several simulations, and a coupled run, against the limits of a status\n");
+	{
+		SceneSimulationGraph graph;
+		std::vector<SceneSimulationSpec> specs(3);
+		for (std::size_t i = 0; i < specs.size(); ++i) {
+			specs[i].keyword = "cloth_simulation";
+			specs[i].name = "s" + std::to_string(i);
+			specs[i].solverId = "cloth.shell";
+			specs[i].parameters = V::MapValue({{"vertices_u", V::Unsigned(21 + i)}, {"vertices_v", V::Unsigned(20)}, {"frames", V::Unsigned(3)}});
+			specs[i].cacheDir = "/nonexistent/rise-p5-" + specs[i].name;
+		}
+		const double one = FindSolverSchema("cloth.shell")->estimateSetup(specs[0].parameters, 0).configureSeconds;
+		graph.ForTest_SetInteractiveLimits(2.5*one, std::uint64_t(1) << 30);
+		NoInputs provider;
+		std::string error;
+		std::vector<SceneSimulationPlan> plans;
+		for (int round = 0; round < 2; ++round) {
+			Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans.size() == 3, "a plan", error);
+			std::vector<SceneSimulationStatus> rows;
+			Check(graph.Describe(specs, provider, rows, error, SimulationEffort::Interactive) && rows.size() == 3 &&
+				!rows[0].pending && rows[2].pending, "a waiting row says that it only waits (a panel reads it again)", error);
+			Check(plans[0].configured && plans[1].configured && plans[2].notEvaluated && plans[2].error.find("not evaluated yet") == 0 && graph.ConfigureCount() == 2,
+				"two fit the allowance, the third waits (round " + std::to_string(round) + ")", plans[2].error);
+		}
+		Check(graph.Plan(specs, provider, plans, error) && plans[2].configured, "a full plan has no limit", plans[2].error);
+		Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans[2].configured, "and what it worked out serves a status", plans[2].error);
+	}
+	{
+		// Three that fail to configure, then a valid one: failures are remembered, so it gets its turn.
+		SceneSimulationGraph graph;
+		std::vector<SceneSimulationSpec> specs(4);
+		for (std::size_t i = 0; i < specs.size(); ++i) {
+			specs[i].keyword = "cloth_simulation";
+			specs[i].name = "s" + std::to_string(i);
+			specs[i].solverId = "cloth.shell";
+			V::Members m{{"vertices_u", V::Unsigned(21)}, {"vertices_v", V::Unsigned(20)}, {"frames", V::Unsigned(3 + i)}};
+			if (i < 3) m.emplace_back("pins", V::ArrayValue({V::MapValue({{"select", V::String("nowhere")}})}));
+			specs[i].parameters = V::MapValue(m);
+			specs[i].cacheDir = "/nonexistent/rise-p5-" + specs[i].name;
+		}
+		const double one = FindSolverSchema("cloth.shell")->estimateSetup(specs[0].parameters, 0).configureSeconds;
+		graph.ForTest_SetInteractiveLimits(2.5*one, std::uint64_t(1) << 30, /*windowMilliseconds=*/100);
+		NoInputs provider;
+		std::string error;
+		std::vector<SceneSimulationStatus> rows;
+		bool settled = false;
+		int polls = 0;
+		for (; polls < 100 && !settled; ++polls) {   // ten seconds, a hundred windows
+			if (!graph.Describe(specs, provider, rows, error, SimulationEffort::Interactive) || rows.size() != 4) break;
+			settled = std::none_of(rows.begin(), rows.end(), [](const auto& r) { return r.pending; });
+			std::this_thread::sleep_for(std::chrono::milliseconds(105));
+		}
+		Check(settled && !rows[3].expectedKey.empty(), "MONEY: a valid simulation behind three that fail is worked out, and no row waits for ever",
+			std::to_string(polls) + " polls: " + (rows.size() == 4 ? rows[3].error : error));
+		Check(rows.size() == 4 && rows[0].state == SceneSimulationState::Failed && rows[2].state == SceneSimulationState::Failed && !rows[2].error.empty(),
+			"and the failures say what is wrong", rows.size() == 4 ? rows[2].error : error);
+	}
+	{
+		Scene scene;
+		Check(Load("scenes/Tests/Simulation/rigid_cloth_trampoline.RISEscene", scene), "the trampoline scene loads (run from the repository's root)");
+		Job* job = scene.job ? dynamic_cast<Job*>(scene.job) : nullptr;
+		if (!job) return;
+		const auto evaluated = [&](bool want) {
+			const auto all = Statuses(scene);
+			bool ok = all.size() == 3;
+			for (const auto& s : all) {
+				ok = ok && s.notEvaluated != want && (s.keyword == kSimulationGroupKeyword || s.expectedKey.empty() != want);
+				if (!want) ok = ok && s.error.find("too large to evaluate here") != std::string::npos;
+			}
+			return ok;
+		};
+		job->SimulationGraph().ForTest_SetInteractiveLimits(0, 0);
+		Check(evaluated(false), "over the limits no member of a coupled run has a key, and the group says why");
+		job->SimulationGraph().ForTest_SetInteractiveLimits(10, std::uint64_t(1) << 34);
+		Check(evaluated(true), "under them all do");
+		const auto quick = Statuses(scene);
+		job->SetSimulationEffort(SimulationEffort::Full);
+		const auto full = Statuses(scene);
+		for (std::size_t i = 0; i < quick.size() && i < full.size(); ++i)
+			Check(quick[i].expectedKey == full[i].expectedKey, "with the key a bake gives " + quick[i].name);
+	}
 }
 
 void TestKeySensitivity()
@@ -1377,6 +1548,42 @@ void TestPoseHolderInputPolicy()
     }
 }
 
+// A rigid drop with no animation_options: its playback is object keyframes, whose cache span is the timeline.
+void TestRigidSpanIsTheTimeline(const fs::path& root)
+{
+	std::printf( "a rigid scene without animation_options animates over its cache span\n" );
+	const fs::path dir = root/"rigidspan";
+	fs::create_directories( dir );
+	const fs::path scenePath = dir / "drop.RISEscene";
+	WriteText( scenePath, std::string( "RISE ASCII SCENE 7\n\nfilm\n{\n\twidth 64\n\theight 36\n}\n\n" )
+		+ "pinhole_camera\n{\n\tlocation 1.2 0.8 1.6\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40\n}\n\n"
+		"rigid_simulation\n{\n\tname drop\n\tframes 7\n\tcache caches/drop\n\tbody_object ball mass 0.05\n}\n\n"
+		"sphere_geometry\n{\n\tname geo_ball\n\tradius 0.1\n}\n\n"
+		"standard_object\n{\n\tname ball\n\tgeometry geo_ball\n\tposition 0 0.15 0\n\ttransform_source drop.bodies[ball]\n}\n\n" );
+	std::string log;
+	Check( Worker( { "bake", scenePath.string(), "drop" }, &log ) == WorkerFinished, "the rigid drop bakes", log );
+	Scene scene;
+	Check( Load( scenePath, scene ), "the baked rigid scene loads" );
+	double ts = -1, te = -1;
+	unsigned int nf = 0;
+	bool df = false, inv = false;
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( te > ts && nf == 7, "the keyframes' implicit default animation does not hide the rigid cache's span and 7 frames",
+		std::to_string( ts ) + " " + std::to_string( te ) + " " + std::to_string( nf ) );
+	// A re-derive replaces the object's span (not appends): with the cache gone, the span goes with it.
+	bool changed = false;
+	std::string refreshError;
+	Check( scene.J()->RefreshTransformSources( changed, refreshError ), "a refresh with the same cache succeeds", refreshError );
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( te > ts && nf == 7, "a refresh does not stack a second span", std::to_string( nf ) );
+	std::error_code ec;
+	fs::remove_all( root/"rigidspan"/"caches", ec );
+	scene.J()->RefreshTransformSources( changed, refreshError );
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( ts == 0 && te == 1 && nf == 30, "the cache cleared: the span follows to the default timeline",
+		std::to_string( ts ) + " " + std::to_string( te ) + " " + std::to_string( nf ) );
+}
+
 } // namespace
 
 int Run(int argc, char** argv)
@@ -1402,7 +1609,11 @@ int Run(int argc, char** argv)
 	if (!hadOrigCacheDir) SetOverride((root/"uc").string().c_str());
 	TestSchemaDefaults();
 	TestBakeEquivalence(root);
+	TestRigidSpanIsTheTimeline(root);
 	TestKeySensitivity();
+	TestEvidenceDeferral();
+	TestInteractiveLimits();
+	TestLiquidEstimate();
 	TestSceneInputs(root);
 	TestChain(root);
 	TestEditsAndLegality(root);

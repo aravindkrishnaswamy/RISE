@@ -163,7 +163,10 @@ namespace RISE
 		//! When `outRecorded` is non-null, resets it at entry and records actual engine productions/resolutions
 		//! (GenericManager + participating media) into `outRecorded->dependents` (chunk-level).
 		//! When `warnDeprecated` is true (initial scene load only), logs one warning per deprecated chunk type.
-		int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diagnostics = nullptr, ReferenceGraph* outRecorded = nullptr, const char* activeVariantOverride = nullptr, bool warnDeprecated = false );
+		//! `outParameterFailures`: the indices, in `diagnostics`, of those that say a chunk's parameters did not
+		//! dispatch (an unknown name, an ill-typed value) -- their wording is for people and may change.
+		int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diagnostics = nullptr, ReferenceGraph* outRecorded = nullptr, const char* activeVariantOverride = nullptr, bool warnDeprecated = false,
+		                 std::vector<std::size_t>* outParameterFailures = nullptr );
 
 		//! Incrementally re-apply `chunkIds` (from `DocEditClosure`) into a live Job in O(closure * log N).
 		//! Drops and re-Finalizes non-object closure entities (entities-first) and re-points `standard_object` /

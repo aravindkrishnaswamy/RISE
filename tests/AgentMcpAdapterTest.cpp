@@ -27,15 +27,23 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include "../src/Library/Agent/AgentChatCodecs.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/AgentRpc.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Agent/Base64.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <map>
+#include <regex>
+#include <set>
 #include <string>
 // Round-8 review P2: per-process temp filenames -- see WriteTemp below.
 #ifdef _WIN32
@@ -45,6 +53,7 @@
 	#include <unistd.h>			// getpid()
 #endif
 #include <vector>
+#include "TestImageBytes.h"
 #include "TestTempDir.h"
 
 using namespace RISE;
@@ -58,6 +67,37 @@ static void Check( bool c, const std::string& w )
 }
 
 // Same tiny inline native-v7 scene the other agentic-surface tests use.
+// Longest run of base64-alphabet characters in `text` (a duplicated PNG in a
+// text block shows up as a run of tens of thousands).
+static std::size_t LongestBase64Run( const std::string& text )
+{
+	std::size_t best = 0, cur = 0;
+	for( char c : text ) {
+		const bool b64 = ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) ||
+		                 ( c >= '0' && c <= '9' ) || c == '+' || c == '/' || c == '=';
+		if( b64 ) { if( ++cur > best ) best = cur; } else cur = 0;
+	}
+	return best;
+}
+
+// S1 (doc 92): every text block of an image-bearing result must be free of the
+// duplicated PNG, while the image block itself still carries it.
+static void CheckNoBase64InText( const JsonValue& content, const std::string& who )
+{
+	bool sawImage = false, sawText = false;
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		const JsonValue& block = content.at( i );
+		const std::string type = block.get( "type" ).asString();
+		if( type == "image" ) sawImage = true;
+		if( type == "text" ) {
+			sawText = true;
+			Check( LongestBase64Run( block.get( "text" ).asString() ) <= 64,
+			       who + ": text block carries no base64 run longer than 64 chars" );
+		}
+	}
+	Check( sawImage && sawText, who + ": result has both an image block and a text block" );
+}
+
 static const char* const kScene =
 	"RISE ASCII SCENE 7\n"
 	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
@@ -132,6 +172,368 @@ static JsonValue ParseResponse( const std::string& line, double expectId )
 	return env;
 }
 
+			// LITERAL expected sets (deliberately NOT derived from the
+// implementation's own exception list, so a wrong entry there fails).
+static const std::set<std::string> kExpectReadOnly = {
+	"read_document", "read_schema", "read_skill", "validate", "render",
+	"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
+	"render_job_status", "render_job_wait",   // doc 92 S11
+	"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
+	"scene_inventory", "compare_to_reference", "list_proposals",
+	"app_state", "read_log" };   // doc 94 Q1
+static const std::set<std::string> kExpectDestructive = {
+	"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
+	"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
+	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
+	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
+	"resolve_proposal", "new_scene", "close_scene",
+	"undo", "redo",     // doc 94 Q3: they rewrite the shared history; Q2: close_scene ends what the window shows
+	"graph" };          // doc 94 Q7: delete and rewire edit what the canvas shows
+
+//----------------------------------------------------------------------
+// Doc 93 P3: images a harness supplies as files -- set_reference_image,
+// compare_to_reference and imagine_scene, end to end over MCP.  (POSIX:
+// the project root jail refuses everything on Windows.)
+//----------------------------------------------------------------------
+#ifndef _WIN32
+
+//! One tools/call, unpacked: the result object (parsed back from the text
+//! block), whether it was a tool error, its raw text, and any image block.
+struct ToolReply
+{
+	bool        protocolError = false;
+	bool        isError = false;
+	std::string text;
+	JsonValue   json;
+	std::string imageB64;
+};
+
+static ToolReply CallTool( AgentMcpAdapter& a, const std::string& tool, const std::string& argsJson )
+{
+	static double id = 20000;
+	id += 1;
+	JsonValue args; std::string err;
+	Check( JsonParse( argsJson, args, err ), "P3 test arguments parse: " + argsJson );
+	const JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( id, tool, args ) ), id );
+	ToolReply r;
+	if( env.has( "error" ) ) { r.protocolError = true; r.text = JsonSerialize( env.get( "error" ) ); return r; }
+	r.isError = env.get( "result" ).get( "isError" ).asBool( true );
+	const JsonValue& content = env.get( "result" ).get( "content" );
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		if( content.at( i ).get( "type" ).asString() == "image" ) r.imageB64 = content.at( i ).get( "data" ).asString();
+		else r.text = content.at( i ).get( "text" ).asString();
+	}
+	JsonParse( r.text, r.json, err );
+	return r;
+}
+
+static std::string Field( const ToolReply& r, const char* f ) { return r.json.get( f ).asString(); }
+
+static void TestP3ImageFiles()
+{
+	namespace fs = std::filesystem;
+	using namespace RISE::TestSupport;
+	std::printf( "[93-P3] images supplied as files: set_reference_image, compare_to_reference, imagine_scene\n" );
+
+	std::error_code ec;
+	const fs::path base = fs::path( ScratchTestRoot( "rise_mcp_p3_" ) );
+	fs::remove_all( base, ec );
+	const fs::path root = base / "project", outside = base / "outside";
+	fs::create_directories( root / "refs" );
+	fs::create_directories( outside );
+	auto put = []( const fs::path& p, const std::string& b ) { std::ofstream( p, std::ios::binary ).write( b.data(), (std::streamsize)b.size() ); };
+	// Render jobs, should one start, stay out of the user's cache folder.
+	fs::create_directories( base / "jobs" );
+	fs::permissions( base / "jobs", fs::perms::owner_all );
+	setenv( "RISE_RENDER_JOBS_DIR", ( base / "jobs" ).string().c_str(), 1 );
+	put( root / "scene.RISEscene", kScene );
+	put( root / "refs" / "grey.png", SolidPng( 24, 24, 128, 128, 128 ) );
+	put( root / "refs" / "red.png", SolidPng( 24, 24, 255, 0, 0 ) );
+	put( root / "refs" / "wide.png", SolidPng( 1024, 512, 10, 200, 30 ) );
+	put( root / "refs" / "photo.jpg", SmallJpeg() );
+	put( root / "refs" / "photo_named.png", SmallJpeg() );
+	put( root / "refs" / "notes.png", "TOP-SECRET-NOTES this is not a picture" );
+	put( outside / "secret.png", SolidPng( 24, 24, 1, 2, 3 ) );
+	fs::create_symlink( outside / "secret.png", root / "refs" / "link.png" );
+
+	std::unique_ptr<AgentSession> owned = AgentSession::LoadFromFile( ( root / "scene.RISEscene" ).string(),
+		AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+	Check( owned != nullptr, "P3 the fixture loads" );
+	if( !owned ) return;
+	// A provider that must never be reached from an external session.
+	int providerCalls = 0;
+	{
+		AgentSession::AgentImageGenerator gen;
+		gen.supported = true; gen.providerName = "gemini"; gen.modelId = "must-not-run";
+		gen.generate = [&providerCalls]( const std::string& ) { ++providerCalls; return AgentSession::AgentImageGenOutcome(); };
+		owned->SetImageGenerator( std::move( gen ) );
+	}
+	AgentMcpAdapter a( std::move( owned ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	const std::string before = CallTool( a, "read_document", "{}" ).text;
+
+	// --- nothing registered: compare says what to call, even for a malformed call.
+	for( const char* args : { "{\"reference\":\"photo\"}", "{}" } ) {
+		const ToolReply r = CallTool( a, "compare_to_reference", args );
+		Check( !r.protocolError && r.isError && r.text.find( "set_reference_image" ) != std::string::npos,
+		       "P3 compare_to_reference with no reference names set_reference_image (" + r.text.substr( 0, 160 ) + ")" );
+	}
+
+	// --- register, compare.
+	ToolReply r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" );
+	Check( !r.isError && r.json.get( "ok" ).asBool( false ) && Field( r, "status" ) == "registered" &&
+	       r.json.get( "width" ).asNumber() == 24 && r.json.get( "references" ).size() == 1 && r.imageB64.empty(),
+	       "P3 a PNG under the root registers (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "compare_to_reference", "{\"reference\":\"grey\"}" );
+	const double greyRmse = r.json.get( "rmse" ).asNumber( -1 );
+	Check( !r.isError && greyRmse >= 0 && r.json.get( "width" ).asNumber() == 24 && !r.imageB64.empty(),
+	       "P3 compare_to_reference measures against it and returns the composite image block (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "compare_to_reference", "{\"reference\":\"nope\"}" );
+	Check( r.isError && r.text.find( "grey" ) != std::string::npos, "P3 an unknown name lists the registered ones" );
+
+	// --- replace: same name, different picture, different measurement; a failed replace keeps it.
+	r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/red.png\"}" );
+	Check( Field( r, "status" ) == "replaced" && r.json.get( "references" ).size() == 1, "P3 the same name replaces" );
+	const double redRmse = CallTool( a, "compare_to_reference", "{\"reference\":\"grey\",\"visual\":false}" ).json.get( "rmse" ).asNumber( -1 );
+	Check( redRmse >= 0 && redRmse != greyRmse, "P3 the replaced picture is the one measured" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/notes.png\"}" );
+	Check( !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == "not_an_image" && r.text.find( "SECRET" ) == std::string::npos,
+	       "P3 a non-image is refused by content, quoting none of it (" + r.text + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"grey\",\"visual\":false}" ).json.get( "rmse" ).asNumber( -1 ) == redRmse,
+	       "P3 a failed replacement keeps the earlier picture" );
+
+	// --- a JPEG, by content whatever its name; and a large picture reduced to the preview cap.
+	r = CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/photo.jpg\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "width" ).asNumber() == 32 && r.json.get( "height" ).asNumber() == 16,
+	       "P3 a JPEG registers (" + r.text.substr( 0, 200 ) + ")" );
+	Check( !CallTool( a, "compare_to_reference", "{\"reference\":\"jpg\"}" ).isError, "P3 a JPEG reference compares" );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/photo_named.png\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 a JPEG named .png is still read as the JPEG it is" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"wide\",\"path\":\"" + ( fs::canonical( root ) / "refs" / "wide.png" ).string() + "\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "sourceWidth" ).asNumber() == 1024 &&
+	       r.json.get( "width" ).asNumber() == AgentSession::kFileReferenceMaxEdge && r.json.get( "height" ).asNumber() == 128,
+	       "P3 an absolute path under the root works, and the long edge is reduced to the preview cap (" + r.text.substr( 0, 240 ) + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"wide\",\"visual\":false}" ).json.get( "width" ).asNumber() == 256,
+	       "P3 the comparison renders at the reduced size, never the file's" );
+
+	// --- the path jail, as the verb reports it.
+	struct Bad { const char* path; const char* reason; };
+	const std::string outsideAbs = ( outside / "secret.png" ).string();
+	const Bad badPaths[] = { { "../outside/secret.png", "bad_path" }, { "~/x.png", "bad_path" }, { "refs/link.png", "symlink" },
+	                         { "refs/none.png", "not_found" }, { "refs", "not_a_file" }, { outsideAbs.c_str(), "outside_root" },
+	                         { "/no/such/place.png", "outside_root" } };
+	for( const Bad& b : badPaths ) {
+		for( const char* verb : { "set_reference_image", "imagine_scene" } ) {
+			// Each verb gets only its own arguments: an external session refuses one the schema lacks (doc 93 P6).
+			r = CallTool( a, verb, std::string( std::string( verb ) == "imagine_scene" ? "{\"description\":\"d\",\"" : "{\"name\":\"x\",\"" ) +
+				( std::string( verb ) == "imagine_scene" ? "imagePath" : "path" ) + "\":\"" + b.path + "\"}" );
+			Check( !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
+			       std::string( "P3 " ) + verb + " refuses `" + b.path + "` as " + b.reason + " (" + r.text.substr( 0, 200 ) + ")" );
+		}
+	}
+
+	// --- decode bombs and damaged files: a category, before any full decode.
+	struct BadImage { const char* file; std::string bytes; const char* reason; };
+	const BadImage badImages[] = {
+		{ "bomb.png",      PngClaiming( 100000, 100000 ),                        "bad_dimensions" },
+		{ "maxed.png",     PngClaiming( 0x7FFFFFFF, 0x7FFFFFFF ),                "bad_dimensions" },
+		{ "over.png",      PngClaiming( 4097, 4096 ),                            "bad_dimensions" },
+		{ "zero.png",      PngClaiming( 0, 64 ),                                 "bad_dimensions" },
+		{ "tiny.png",      SolidPng( 8, 8, 1, 1, 1 ),                            "bad_dimensions" },
+		{ "bomb.jpg",      JpegClaiming( 65000, 65000 ),                         "bad_dimensions" },
+		{ "rescan.jpg",    BaselineRescanJpeg( 4096, 4096, 256 ),                "too_complex" },
+		{ "flood.png",     FloodPng( 960 ),                                      "too_complex" },
+		{ "strip.png",     PngClaiming( 1000001, 16 ),                           "bad_dimensions" },
+		{ "cut.png",       SolidPng( 24, 24, 9, 9, 9 ).substr( 0, 400 ),         "decode_failed" },
+		{ "short.png",     PngClaiming( 64, 64 ),                                "decode_failed" },
+		{ "cut.jpg",       SmallJpeg().substr( 0, 260 ),                         "decode_failed" },
+		{ "sig.png",       std::string( "\x89PNG\r\n\x1a\n", 8 ),                 "decode_failed" },
+		{ "text.jpg",      "hello",                                              "not_an_image" },
+		{ "empty.png",     "",                                                   "not_an_image" },
+		{ "gif.png",       std::string( "GIF89a\x01\x00\x01\x00\x00\x00\x00;", 14 ), "not_an_image" } };
+	for( const BadImage& b : badImages ) {
+		put( root / "refs" / b.file, b.bytes );
+		r = CallTool( a, "set_reference_image", std::string( "{\"name\":\"bad\",\"path\":\"refs/" ) + b.file + "\"}" );
+		Check( !r.isError && !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
+		       std::string( "P3 " ) + b.file + " is refused as " + b.reason + " (" + r.text.substr( 0, 240 ) + ")" );
+	}
+	// The reduced copy keeps 16 pixels too: under 16:1 for a reference, under 32:1 for a target.
+	put( root / "refs" / "r16.png", SolidPng( 512, 32, 1, 1, 1 ) );
+	put( root / "refs" / "r17.png", SolidPng( 1000, 33, 1, 1, 1 ) );
+	put( root / "refs" / "r32.png", SolidPng( 1024, 32, 1, 1, 1 ) );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/r16.png\"}" ), "reason" ) == "bad_dimensions" &&
+	       Field( CallTool( a, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/r32.png\"}" ), "reason" ) == "bad_dimensions",
+	       "P3 a 16:1 reference and a 32:1 target are refused as too narrow" );
+	// A phone's motion photo: a JPEG with a payload after its end.
+	put( root / "refs" / "motion.jpg", SmallJpeg() + std::string( 300000, '\xFF' ) + std::string( "\xFF\xDA\xFF\xDA", 4 ) );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/motion.jpg\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 a JPEG with an appended payload registers" );
+	// The pixel cap is inclusive, and a header at the cap still needs real pixels.
+	put( root / "refs" / "atcap.png", PngClaiming( 4096, 4096 ) );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/atcap.png\"}" ), "reason" ) == "decode_failed",
+	       "P3 4096x4096 passes the header cap (and then fails to decode: no pixels)" );
+	// Ancillary chunks never reach libpng: an unknown CRITICAL chunk, which libpng refuses, is dropped with them.
+	put( root / "refs" / "extra.png", SolidPng( 24, 24, 5, 5, 5, PngChunk( "zTXt", std::string( "k\0\0junk", 7 ) ) + PngChunk( "ABCD", "x" ) ) );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"extra\",\"path\":\"refs/extra.png\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 only the pixel-carrying PNG chunks reach the decoder" );
+	// File size: refused from the size alone.
+	put( root / "refs" / "big.png", "x" );
+	fs::resize_file( root / "refs" / "big.png", AgentSession::kProjectImageMaxFileBytes + 1, ec );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/big.png\"}" ), "reason" ) == "too_large",
+	       "P3 a file over the byte cap is too_large" );
+
+	// --- names, count, remove, and call shape.
+	for( const std::string& bad : { std::string( "" ), std::string( "a b" ), std::string( ".hid" ), std::string( "a/b" ), std::string( 65, 'n' ) } )
+		Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"" + bad + "\",\"path\":\"refs/grey.png\"}" ), "reason" ) == "bad_name",
+		       "P3 reference name `" + bad + "` is refused" );
+	for( const char* bad : { "{}", "{\"name\":\"a\"}", "{\"name\":\"a\",\"path\":\"refs/grey.png\",\"remove\":true}", "{\"name\":\"a\",\"path\":3}",
+	                         "{\"name\":\"a\",\"remove\":1}", "{\"name\":7,\"path\":\"refs/grey.png\"}" } )
+		Check( CallTool( a, "set_reference_image", bad ).text.find( "-32602" ) != std::string::npos, std::string( "P3 a wrongly shaped call is -32602: " ) + bad );
+	// grey, jpg, wide, extra are registered: four more fill the set of eight.
+	for( int i = 0; i < 4; ++i )
+		Check( CallTool( a, "set_reference_image", "{\"name\":\"n" + std::to_string( i ) + "\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 reference " + std::to_string( 5 + i ) + " of 8 registers" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"ninth\",\"path\":\"refs/grey.png\"}" );
+	Check( Field( r, "reason" ) == "too_many" && r.json.get( "references" ).size() == 8, "P3 a ninth reference is refused" );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"path\":\"refs/red.png\"}" ), "status" ) == "replaced",
+	       "P3 a full set still replaces" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"remove\":true}" );
+	Check( Field( r, "status" ) == "removed" && r.json.get( "references" ).size() == 7, "P3 remove:true drops one" );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"remove\":true}" ), "reason" ) == "unknown_name", "P3 removing it twice says so" );
+
+	// --- imagine_scene by file.
+	r = CallTool( a, "imagine_scene", "{\"description\":\"a red sphere\"}" );
+	Check( !r.isError && !r.json.get( "ok" ).asBool( true ) && r.json.get( "needsImage" ).asBool( false ) &&
+	       Field( r, "message" ).find( "imagePath" ) != std::string::npos && !r.json.has( "provider" ) && !r.json.has( "model" ),
+	       "P3 imagine_scene without imagePath explains how to supply one (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "render", "{\"samples\":1,\"imageMaxEdge\":24}" );
+	Check( !r.json.has( "sceneTarget" ), "P3 no target yet: a render carries no sceneTarget" );
+	r = CallTool( a, "imagine_scene", "{\"description\":\"a red sphere\",\"imagePath\":\"refs/wide.png\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "imagined" ).asBool( false ) && r.json.get( "width" ).asNumber() == 512 &&
+	       r.json.get( "height" ).asNumber() == 256 && !r.imageB64.empty(),
+	       "P3 imagine_scene{imagePath} sets the target and returns it as an image (" + r.text.substr( 0, 200 ) + ")" );
+	Check( !r.json.has( "provider" ) && !r.json.has( "model" ) && r.text.find( "gemini" ) == std::string::npos && r.text.find( "provider" ) == std::string::npos,
+	       "P3 nothing attributes the harness's picture to a provider" );
+	r = CallTool( a, "render", "{\"samples\":1,\"imageMaxEdge\":24}" );
+	const JsonValue st = r.json.get( "sceneTarget" );
+	Check( st.isObject() && st.get( "targetWidth" ).asNumber() == 512 && st.get( "composite" ).asBool( false ) &&
+	       st.get( "compositeWidth" ).asNumber() == 24 && st.get( "compositeHeight" ).asNumber() == 24 + 2 + 12 && !r.imageB64.empty(),
+	       "P3 the next full-frame render shows the target above it (" + JsonSerialize( st ) + ")" );
+	r = CallTool( a, "imagine_scene", "{\"description\":\"again\",\"imagePath\":\"refs/photo.jpg\"}" );
+	Check( r.json.get( "replacedPreviousTarget" ).asBool( false ) && r.json.get( "width" ).asNumber() == 32, "P3 a second picture (a JPEG) replaces the target" );
+	Check( CallTool( a, "imagine_scene", "{\"description\":\"d\",\"imagePath\":5}" ).text.find( "-32602" ) != std::string::npos, "P3 a non-string imagePath is -32602" );
+	Check( Field( CallTool( a, "imagine_scene", "{\"description\":\"" + std::string( AgentSession::kImagineDescriptionMaxBytes + 1, 'd' ) + "\",\"imagePath\":\"refs/red.png\"}" ), "reason" ) == "bad_description",
+	       "P3 an over-long description is refused" );
+	Check( providerCalls == 0, "P3 an external session never reaches the installed provider" );
+	Check( CallTool( a, "read_document", "{}" ).text == before, "P3 the document and its headVersion are untouched by all of it" );
+
+	// --- the root is the directory this session was given, not its name.  Every verb that reads or
+	// writes through the jail refuses once the directory is swapped out, and works once it is back.
+	{
+		const fs::path moved = base / "project_moved";
+		fs::create_directories( outside / "refs" );
+		put( outside / "refs" / "grey.png", SolidPng( 24, 24, 9, 9, 9 ) );
+		put( outside / "scene.RISEscene", kScene );
+		const std::string calls[][2] = {
+			{ "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" },
+			{ "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" },
+			{ "save_scene", "{}" },
+			{ "save_scene", "{\"copyTo\":\"copy.RISEscene\"}" },
+			{ "new_scene", "{\"path\":\"fresh.RISEscene\",\"discardUnsaved\":true}" },
+			{ "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}" } };
+		auto outsideFiles = [&]() {
+			std::size_t n = 0;
+			for( const auto& e : fs::recursive_directory_iterator( outside ) ) { (void)e; ++n; }
+			return n;
+		};
+		const std::size_t files0 = outsideFiles();
+		fs::rename( root, moved );
+		fs::create_directory_symlink( outside, root );
+		for( const auto& call : calls ) {
+			r = CallTool( a, call[0], call[1] );
+			Check( !r.json.get( "ok" ).asBool( false ) && r.text.find( "no longer the directory" ) != std::string::npos,
+			       "P3 root swapped for a symlink: " + call[0] + call[1] + " is refused (" + r.text.substr( 0, 260 ) + ")" );
+		}
+		Check( outsideFiles() == files0, "P3 nothing was written in the directory that took its place" );
+		fs::remove( root );
+		fs::rename( moved, root );
+		Check( CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ) &&
+		       CallTool( a, "save_scene", "{\"copyTo\":\"copy.RISEscene\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 with the directory back, reads and writes work again" );
+	}
+
+	// --- new_scene starts with neither.
+	r = CallTool( a, "new_scene", "{\"path\":\"next.RISEscene\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && Field( r, "message" ).find( "reference images" ) != std::string::npos,
+	       "P3 new_scene says the references and target were dropped (" + r.text.substr( 0, 240 ) + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"grey\"}" ).text.find( "no reference image is registered" ) != std::string::npos,
+	       "P3 after new_scene no reference is registered" );
+	Check( !CallTool( a, "render", "{\"samples\":1,\"width\":24,\"height\":24,\"imageMaxEdge\":24}" ).json.has( "sceneTarget" ), "P3 after new_scene there is no scene target" );
+
+	auto open = [&]( AgentAuthority auth ) {
+		return AgentSession::LoadFromFile( ( root / "scene.RISEscene" ).string(), auth, AgentSession::AgentSessionMode::Refining );
+	};
+	// --- an untitled window (declared scene path ""): refused, with what to do.
+	{
+		std::unique_ptr<AgentSession> u = open( AgentAuthority::Owner );
+		u->SetDeclaredScenePath( "" );
+		AgentMcpAdapter g( std::move( u ), AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		r = CallTool( g, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" );
+		Check( Field( r, "reason" ) == "no_project_root" && Field( r, "message" ).find( "save the scene first" ) != std::string::npos,
+		       "P3 an untitled scene refuses a reference and says to save first (" + r.text + ")" );
+		Check( Field( CallTool( g, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" ), "reason" ) == "no_project_root",
+		       "P3 an untitled scene refuses a target image" );
+	}
+	// --- a read-only session may still look: all three are session state, not edits.
+	{
+		AgentMcpAdapter ro( open( AgentAuthority::Owner ), AgentAutonomy::Read, McpSessionClass::Headless );
+		Check( CallTool( ro, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ) &&
+		       !CallTool( ro, "compare_to_reference", "{\"reference\":\"a\"}" ).isError &&
+		       CallTool( ro, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 all three work under --read-only" );
+	}
+	// --- the in-app class: no new verb, no new parameter, and imagePath does nothing.
+	{
+		int calls = 0;
+		std::unique_ptr<AgentSession> u = open( AgentAuthority::Owner );
+		AgentSession::AgentImageGenerator gen;
+		gen.supported = true; gen.providerName = "gemini"; gen.modelId = "m";
+		gen.generate = [&calls]( const std::string& ) {
+			++calls;
+			AgentSession::AgentImageGenOutcome o;
+			const std::string png = SolidPng( 32, 32, 7, 8, 9 );
+			o.ok = true; o.bytes.assign( png.begin(), png.end() ); o.mimeType = "image/png";
+			return o;
+		};
+		u->SetImageGenerator( std::move( gen ) );
+		AgentMcpAdapter in( std::move( u ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+		Check( CallTool( in, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" ).text.find( "-32601" ) != std::string::npos,
+		       "P3 InProcess does not route set_reference_image" );
+		r = CallTool( in, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" );
+		Check( calls == 1 && Field( r, "provider" ) == "gemini" && r.json.get( "width" ).asNumber() == 32,
+		       "P3 InProcess imagine_scene still asks the provider and ignores imagePath" );
+		r = CallTool( in, "compare_to_reference", "{\"reference\":\"a\"}" );
+		Check( r.isError && r.text.find( "unknown reference 'a'" ) != std::string::npos && r.text.find( "set_reference_image" ) == std::string::npos,
+		       "P3 InProcess compare_to_reference keeps its own refusal text" );
+		AgentRpcDispatcher raw( open( AgentAuthority::Owner ) );
+		const std::string rr = raw.HandleLine( Req( 1, "set_reference_image", [] { JsonValue p = JsonValue::MakeObject();
+			p.set( "name", JsonValue::MakeString( "a" ) ); p.set( "path", JsonValue::MakeString( "refs/grey.png" ) ); return p; }() ) );
+		Check( rr.find( "\"unavailable\"" ) != std::string::npos, "P3 an unarmed session has no root to read from (" + rr.substr( 0, 200 ) + ")" );
+	}
+	// --- the advertised schema differs by class exactly as the behaviour does.
+	for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+		AgentMcpAdapter x( nullptr, AgentAutonomy::Commit, cls );
+		const JsonValue env = ParseResponse( x.HandleLine( Req( 9700, "tools/list", JsonValue::MakeObject() ) ), 9700 );
+		const JsonValue& t = env.get( "result" ).get( "tools" );
+		for( std::size_t i = 0; i < t.size(); ++i )
+			if( t.at( i ).get( "name" ).asString() == "imagine_scene" )
+				Check( t.at( i ).get( "inputSchema" ).get( "properties" ).has( "imagePath" ) == ( cls != McpSessionClass::InProcess ),
+				       "P3 imagePath is advertised to the external classes only" );
+	}
+	unsetenv( "RISE_RENDER_JOBS_DIR" );
+	fs::remove_all( base, ec );
+}
+#endif
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -182,7 +584,7 @@ int main()
 		session->SetImageGenerator( std::move( gen ) );
 	}
 
-	AgentMcpAdapter mcp( std::move( session ) );
+	AgentMcpAdapter mcp( std::move( session ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 	//----------------------------------------------------------------------
 	// initialize -- protocolVersion/capabilities/serverInfo.
@@ -217,8 +619,8 @@ int main()
 		params.set( "protocolVersion", JsonValue::MakeString( "1999-01-01" ) );
 		const std::string resp = mcp.HandleLine( Req( 2, "initialize", params ) );
 		JsonValue env = ParseResponse( resp, 2 );
-		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-03-26",
-		       "initialize with an unrecognized client protocolVersion reports the adapter's own baseline" );
+		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-06-18",
+		       "initialize with an unrecognized client protocolVersion reports the adapter's latest (2025-06-18)" );
 	}
 
 	//----------------------------------------------------------------------
@@ -360,6 +762,8 @@ int main()
 			// Simulation M5 (2026-11-23): the bake and live-simulation verbs.
 			"sim_list", "sim_status", "sim_wait", "sim_bake", "sim_cancel",
 			"sim_live_start", "sim_live_stop", "sim_seek",
+			// Doc 92 S11: production render jobs.
+			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
 			// Simulation GUI status pass (2026-11-26): cache locations, parameter schema, validated edit.
 			"sim_cache", "sim_param_get", "sim_param_set",
 			"read_image", "read_viewport", "query_object_at",
@@ -683,6 +1087,14 @@ int main()
 			}
 		}
 		Check( foundImageBlock, "tools/call(read_image) content includes a {type:\"image\"} block" );
+		CheckNoBase64InText( content, "S1 read_image" );
+		for( std::size_t i = 0; i < content.size(); ++i ) {
+			if( content.at( i ).get( "type" ).asString() != "text" ) continue;
+			const std::string text = content.at( i ).get( "text" ).asString();
+			Check( text.find( "<omitted: see image block>" ) != std::string::npos &&
+			       text.find( "byteLength" ) != std::string::npos,
+			       "S1 read_image: text block keeps the metadata and names the omission placeholder" );
+		}
 	}
 
 	//----------------------------------------------------------------------
@@ -816,6 +1228,7 @@ int main()
 		Check( foundStats,
 		       "tools/call(render{imageMaxEdge}) still carries a {type:\"text\"} block with the "
 		       "render statistics (byteLength/imageWidth/...) alongside the image block" );
+		CheckNoBase64InText( content, "S1 render{imageMaxEdge}" );
 	}
 	// Doc 91 V2 (2026-10-17): render{zoom} over the MCP transport -- the param
 	// reaches the session, the `zoom` result block comes back in the text content,
@@ -1113,7 +1526,7 @@ int main()
 	std::printf( "[tools/call] STRUCTURAL: every advertised tool is routable (no -32601)\n" );
 	{
 		std::unique_ptr<AgentSession> nullSession;
-		AgentMcpAdapter probe( std::move( nullSession ), AgentAutonomy::Read );
+		AgentMcpAdapter probe( std::move( nullSession ), AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 
 		JsonValue listEnv; std::string listErr;
 		Check( JsonParse( probe.HandleLine( Req( 900, "tools/list", JsonValue::MakeObject() ) ),
@@ -1233,6 +1646,1260 @@ int main()
 		       "unknown top-level method -> error.code == -32601" );
 	}
 
+
+	//----------------------------------------------------------------------
+	// S1 (doc 92): protocol negotiation, batching under 2025-03-26,
+	// `instructions`, and tool annotations.
+	//----------------------------------------------------------------------
+	std::printf( "[S1] protocol version echo table\n" );
+	{
+		struct Row { const char* ask; const char* answer; };
+		static const Row kRows[] = {
+			{ "2025-06-18", "2025-06-18" }, { "2025-03-26", "2025-03-26" },
+			{ "2025-11-25", "2025-06-18" }, { "2024-11-05", "2024-11-05" },
+			{ "1999-01-01", "2025-06-18" }
+		};
+		int id = 6000;
+		for( const Row& r : kRows ) {
+			JsonValue params = JsonValue::MakeObject();
+			params.set( "protocolVersion", JsonValue::MakeString( r.ask ) );
+			++id;
+			JsonValue env = ParseResponse( mcp.HandleLine( Req( id, "initialize", params ) ), id );
+			Check( env.get( "result" ).get( "protocolVersion" ).asString() == r.answer,
+			       std::string( "S1 initialize(" ) + r.ask + ") answers " + r.answer );
+		}
+		// No protocolVersion at all -> latest.
+		++id;
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( id, "initialize", JsonValue::MakeObject() ) ), id );
+		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-06-18",
+		       "S1 initialize without protocolVersion answers 2025-06-18" );
+	}
+
+	std::printf( "[S1] batch arrays are rejected under every protocol version\n" );
+	{
+		AgentMcpAdapter b( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
+		const std::string batch =
+			"[" + ReqToolCall( 7001, "read_document", JsonValue::MakeObject() ) + "," +
+			      Req( 7002, "ping", JsonValue::MakeObject() ) + "]";
+		const char* const versions[] = { "", "2025-03-26", "2025-06-18", "2024-11-05" };
+		int id = 7000;
+		for( const char* v : versions ) {
+			if( v[0] ) {
+				JsonValue p = JsonValue::MakeObject();
+				p.set( "protocolVersion", JsonValue::MakeString( v ) );
+				b.HandleLine( Req( ++id, "initialize", p ) );
+			}
+			JsonValue env; std::string err;
+			Check( JsonParse( b.HandleLine( batch ), env, err ) && env.isObject() &&
+			       env.get( "error" ).get( "code" ).asNumber() == -32600.0,
+			       std::string( "S1 a batch is rejected with -32600 (negotiated '" ) + v + "')" );
+		}
+		Check( !ParseResponse( b.HandleLine( Req( 7050, "ping", JsonValue::MakeObject() ) ), 7050 ).has( "error" ),
+		       "S1 the adapter still serves normally after batch rejections" );
+	}
+
+	std::printf( "[S1] instructions: present, <= 1200 bytes, per class\n" );
+	{
+		const McpSessionClass classes[] = { McpSessionClass::InProcess, McpSessionClass::Headless,
+		                                    McpSessionClass::GuiReview, McpSessionClass::GuiFull };
+		std::string seen[4];
+		int k = 0;
+		for( McpSessionClass c : classes ) {
+			AgentMcpAdapter a( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, c );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 7100 + k, "initialize", JsonValue::MakeObject() ) ), 7100 + k );
+			const std::string ins = env.get( "result" ).get( "instructions" ).asString();
+			Check( !ins.empty() && ins.size() <= 1200, "S1 instructions non-empty and <= 1200 bytes (class " + std::to_string( k ) + ")" );
+			Check( ins == AgentMcpAdapter::InstructionsFor( c ), "S1 instructions match InstructionsFor (class " + std::to_string( k ) + ")" );
+			Check( ins.find( "read_skill" ) != std::string::npos && ins.find( "baseHeadVersion" ) != std::string::npos,
+			       "S1 instructions name the edit loop and read_skill (class " + std::to_string( k ) + ")" );
+			seen[k++] = ins;
+		}
+		Check( seen[1] != seen[2] && seen[2] != seen[3] && seen[1] != seen[3],
+		       "S1 Headless, GuiReview and GuiFull instructions differ (posture text)" );
+		// The default-constructed adapter is InProcess.
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( 7200, "initialize", JsonValue::MakeObject() ) ), 7200 );
+		Check( env.get( "result" ).get( "instructions" ).asString() == AgentMcpAdapter::InstructionsFor( McpSessionClass::InProcess ),
+		       "S1 the default adapter class is InProcess" );
+	}
+
+	std::printf( "[S1] annotations on every tool; readOnlyHint == read-safe predicate\n" );
+	{
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( 7300, "tools/list", JsonValue::MakeObject() ) ), 7300 );
+		const JsonValue& tools = env.get( "result" ).get( "tools" );
+		Check( tools.size() == 58, "S1 annotations loop covers all 58 tools" );
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string name = tools.at( i ).get( "name" ).asString();
+			const JsonValue& ann = tools.at( i ).get( "annotations" );
+			Check( ann.isObject(), "S1 tool '" + name + "' carries annotations" );
+			// (literal sets: kExpectReadOnly / kExpectDestructive, file scope above main)
+			const bool changesState = ( kExpectReadOnly.count( name ) == 0 && AgentRpcVerbIsReadSafe( name ) );
+			Check( ann.get( "readOnlyHint" ).asBool( false ) == ( kExpectReadOnly.count( name ) != 0 ),
+			       "S1 tool '" + name + "' readOnlyHint matches the literal read-only list" );
+			Check( ann.has( "openWorldHint" ) && !ann.get( "openWorldHint" ).asBool( true ),
+			       "S1 tool '" + name + "' openWorldHint == false" );
+			const bool destructive = ( kExpectDestructive.count( name ) != 0 );
+			Check( ann.get( "destructiveHint" ).asBool( !destructive ) == destructive,
+			       "S1 tool '" + name + "' destructiveHint is " + ( destructive ? "true" : "false" ) );
+			if( AgentRpcVerbIsReadSafe( name ) && !changesState )
+				Check( ann.get( "idempotentHint" ).asBool( false ), "S1 read verb '" + name + "' is idempotent" );
+		}
+		Check( !AgentRpcVerbIsReadSafe( "insert_chunk" ), "S1 sanity: insert_chunk is not read-safe" );
+		// Session-state mutators are read-safe for AUTONOMY but not read-only HINTS.
+		for( const char* v : { "set_render_anchor", "file_build_plan", "finish_element", "reopen_element", "imagine_scene", "render_cancel", "set_reference_image" } )
+			Check( AgentRpcVerbIsReadSafe( v ), std::string( "S1 sanity: " ) + v + " is on the read-safe autonomy list" );
+	}
+
+
+	//----------------------------------------------------------------------
+	// S2 (doc 92): a session PINNED to Refining authors an empty starter with
+	// the build-plan gate ARMED (this binary opts out globally; re-arm here).
+	//----------------------------------------------------------------------
+	std::printf( "[S2] pinned-Refining session inserts into empty_starter without file_build_plan\n" );
+	{
+		std::ifstream in( "scenes/Templates/empty_starter.RISEscene", std::ios::binary );
+		std::string starter( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+		Check( !starter.empty(), "S2 read scenes/Templates/empty_starter.RISEscene (run from the repo root)" );
+		const std::string startPath = WriteTemp( "rise_mcp_adapter_s2_starter.RISEscene", starter );
+
+		AgentSession::SetBuildPlanGateDefaultEnabled( true );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "chunkText", JsonValue::MakeString( "sphere_geometry\n{\n\tname s2_sph\n\tradius 0.5\n}\n" ) );
+
+		// Control: the classified (unpinned) session is BUILDING and refuses.
+		{
+			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( startPath );
+			Check( u && u->SessionMode() == AgentSession::AgentSessionMode::Building,
+			       "S2 control: an unpinned session over the starter is BUILDING" );
+			// (InProcess: an external class never refuses for the sake of a plan, pinned or not --
+			// doc 93 P4, AgentStagedBuildTest section 2.)
+			AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 8001, "insert_chunk", args ) ), 8001 );
+			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "file_build_plan" ) != std::string::npos,
+			       "S2 control: the unpinned insert_chunk is refused naming file_build_plan" );
+		}
+		// The pin: REFINING, the insert lands.
+		{
+			std::unique_ptr<AgentSession> p = AgentSession::LoadFromFile(
+				startPath, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+			Check( p && p->SessionMode() == AgentSession::AgentSessionMode::Refining && p->StartedEmpty(),
+			       "S2 the pinned session is REFINING and still reports StartedEmpty()" );
+			AgentMcpAdapter a( std::move( p ), AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 8002, "insert_chunk", args ) ), 8002 );
+			const JsonValue& result = env.get( "result" );
+			const std::string text = result.get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( !env.has( "error" ) && !result.get( "isError" ).asBool( true ) &&
+			       text.find( "\"applied\":true" ) != std::string::npos,
+			       "S2 the pinned session's insert_chunk{sphere_geometry} applies (" + text.substr( 0, 120 ) + ")" );
+		}
+		AgentSession::SetBuildPlanGateDefaultEnabled( false );
+		std::remove( startPath.c_str() );
+	}
+
+	//----------------------------------------------------------------------
+	// S3 (doc 92): tools/list diet.  Advertised <=> routable per session
+	// class, a byte budget per class, and per-description caps.  InProcess
+	// stays the long, unfiltered 54-tool list.
+	//----------------------------------------------------------------------
+	std::printf( "[Q2 review P1-2] JsonValue::set replaces: no key twice on the wire\n" );
+	{
+		JsonValue o = JsonValue::MakeObject();
+		o.set( "ok", JsonValue::MakeBool( true ) );
+		o.set( "status", JsonValue::MakeString( "opening" ) );
+		o.set( "ok", JsonValue::MakeBool( false ) );
+		o.set( "status", JsonValue::MakeString( "opened" ) );
+		Check( JsonSerialize( o ) == "{\"ok\":false,\"status\":\"opened\"}",
+		       "P1-2 a second set replaces in place (" + JsonSerialize( o ) + ")" );
+		JsonValue parsed; std::string e;
+		// A PARSED repeated key is kept as written, so a validator that must refuse it (HyLIoSResolvedExperiment)
+		// still sees it; lookups and `set` act on the last occurrence.
+		Check( JsonParse( "{\"a\":1,\"b\":2,\"a\":3}", parsed, e ) && parsed.members().size() == 3 &&
+		       parsed.get( "a" ).asNumber() == 3.0,
+		       "P1-2 a parsed repeated key is kept as written, and lookups take the last (" + JsonSerialize( parsed ) + ")" );
+		parsed.set( "a", JsonValue::MakeNumber( 4 ) );
+		Check( parsed.get( "a" ).asNumber() == 4.0 && JsonSerialize( parsed ) == "{\"a\":1,\"b\":2,\"a\":4}",
+		       "P1-2 set on a parsed repeated key replaces the occurrence lookups return (" + JsonSerialize( parsed ) + ")" );
+		JsonValue bigParsed;
+		std::string bigText = "{";
+		for( int i = 0; i < 40; ++i ) bigText += "\"k" + std::to_string( i ) + "\":" + std::to_string( i ) + ",";
+		bigText += "\"k3\":333}";
+		Check( JsonParse( bigText, bigParsed, e ) && bigParsed.members().size() == 41 && bigParsed.get( "k3" ).asNumber() == 333.0 &&
+		       bigParsed.get( "k39" ).asNumber() == 39.0,
+		       "P1-2 a large parsed object with a repeated key: kept as written, last wins" );
+		bigParsed.set( "k3", JsonValue::MakeNumber( 7 ) );
+		bigParsed.set( "fresh", JsonValue::MakeBool( true ) );
+		Check( bigParsed.get( "k3" ).asNumber() == 7.0 && bigParsed.members().size() == 42 && bigParsed.get( "fresh" ).asBool( false ),
+		       "P1-2 ... and set on it replaces the last occurrence and appends a new key once" );
+		// Large objects (indexed): replace, copy-on-write, and no quadratic build.
+		JsonValue big = JsonValue::MakeObject();
+		const int n = 200000;
+		const auto t0 = std::chrono::steady_clock::now();
+		for( int i = 0; i < n; ++i ) big.set( "k" + std::to_string( i ), JsonValue::MakeNumber( i ) );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		std::printf( "    %d keys set one by one: %.1f ms\n", n, ms );
+		Check( ms < 3000.0, "P1-2 building a 200,000-key object key by key stays linear (" + std::to_string( (int)ms ) + " ms)" );
+		JsonValue copy = big;
+		big.set( "k7", JsonValue::MakeString( "seven" ) );
+		big.set( "extra", JsonValue::MakeBool( true ) );
+		Check( big.members().size() == (std::size_t)n + 1 && big.get( "k7" ).asString() == "seven" &&
+		       big.members()[7].first == "k7" && big.get( "k199999" ).asNumber() == 199999.0,
+		       "P1-2 an indexed object replaces in place and appends a new key once" );
+		Check( copy.members().size() == (std::size_t)n && copy.get( "k7" ).asNumber() == 7.0 && !copy.has( "extra" ),
+		       "P1-2 a copy is untouched by the original's later sets (copy-on-write index)" );
+		copy.set( "k8", JsonValue::MakeString( "eight" ) );
+		Check( copy.get( "k8" ).asString() == "eight" && big.get( "k8" ).asNumber() == 8.0, "P1-2 ... and the other way round" );
+	}
+
+	std::printf( "[Q5] doc 94: view and select are GuiFull's; strict per-action arguments\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool listed; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9070, "tools/list", JsonValue::MakeObject() ) ), 9070 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool view = false, select = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				if( n != "view" && n != "select" ) continue;
+				if( n == "view" ) view = true;
+				else select = true;
+				std::printf( "    %s %-8s %zu bytes\n", w.label, n.c_str(), JsonSerialize( tools.at( i ) ).size() );
+				Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+				       !tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( true ),
+				       std::string( "Q5 " ) + w.label + " " + n + " is neither read-only nor destructive (the user's own views are never removed)" );
+				if( n == "view" ) {
+					const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+					Check( p.has( "action" ) && p.get( "action" ).get( "enum" ).size() == 11 && p.has( "camera" ) && p.has( "pane" ) &&
+					       p.get( "camera" ).get( "properties" ).has( "fov" ) && p.get( "axis" ).get( "enum" ).size() == 6,
+					       "Q5 view's schema: action (11), pane, camera {location, lookat, up, fov}, axis (6)" );
+					Check( p.get( "camera" ).get( "description" ).asString().find( "render{camera}" ) != std::string::npos,
+					       "Q5 view.camera says it takes render{camera}'s form (not the render-only wildcard text)" );
+				}
+			}
+			Check( view == w.listed && select == w.listed, std::string( "Q5 " ) + w.label + ( w.listed ? " lists view and select" : " hides view and select" ) );
+		}
+		// Strict arguments at the adapter: an undeclared key is -32602 before the dispatcher runs.
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "action", JsonValue::MakeString( "home" ) );
+		args.set( "zoom", JsonValue::MakeNumber( 2 ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9071, "view", args ) ), 9071 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "zoom" ) != std::string::npos, "Q5 view{zoom} is -32602 (strict arguments)" );
+		JsonValue nested = JsonValue::MakeObject();
+		nested.set( "action", JsonValue::MakeString( "free_fly" ) );
+		JsonValue cam = JsonValue::MakeObject();
+		cam.set( "fovv", JsonValue::MakeNumber( 30 ) );
+		nested.set( "camera", cam );
+		JsonValue rn = ParseResponse( g.HandleLine( ReqToolCall( 9072, "view", nested ) ), 9072 );
+		Check( rn.has( "error" ) && rn.get( "error" ).get( "message" ).asString().find( "camera.fovv" ) != std::string::npos,
+		       "Q5 view{camera:{fovv}} names the nested path" );
+	}
+
+	std::printf( "[Q7] doc 94: graph is GuiFull's; strict per-action arguments\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool listed; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9080, "tools/list", JsonValue::MakeObject() ) ), 9080 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool graph = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				if( tools.at( i ).get( "name" ).asString() != "graph" ) continue;
+				graph = true;
+				std::printf( "    %s graph %zu bytes\n", w.label, JsonSerialize( tools.at( i ) ).size() );
+				const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+				       tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( false ),
+				       std::string( "Q7 " ) + w.label + " graph is destructive (delete) and not read-only" );
+				Check( p.get( "action" ).get( "enum" ).size() == 4 && p.has( "target" ) && p.has( "slot" ) && p.has( "source" ) &&
+				       p.has( "cascade" ) && p.has( "baseHeadVersion" ) && p.get( "category" ).get( "enum" ).size() == 8,
+				       "Q7 graph's schema: action (4), target, slot, source, category (8), cascade, baseHeadVersion" );
+			}
+			Check( graph == w.listed, std::string( "Q7 " ) + w.label + ( w.listed ? " lists graph" : " hides graph" ) );
+			if( !w.listed ) {
+				JsonValue args = JsonValue::MakeObject();
+				args.set( "action", JsonValue::MakeString( "check" ) );
+				JsonValue c = ParseResponse( a.HandleLine( ReqToolCall( 9081, "graph", args ) ), 9081 );
+				Check( c.has( "error" ) && c.get( "error" ).get( "code" ).asNumber() == -32601,
+				       std::string( "Q7 " ) + w.label + ": a call to the hidden graph is -32601 (advertised <=> routable)" );
+			}
+		}
+		// Strict arguments at the adapter: an undeclared key is -32602 before the dispatcher runs.
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "action", JsonValue::MakeString( "delete" ) );
+		args.set( "target", JsonValue::MakeString( "a" ) );
+		args.set( "force", JsonValue::MakeBool( true ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9082, "graph", args ) ), 9082 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "force" ) != std::string::npos, "Q7 graph{force} is -32602 (strict arguments)" );
+	}
+
+	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  true,  false, "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, true,  true,  "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, true,  true,  "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, false, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, false, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, false, false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9050, "tools/list", JsonValue::MakeObject() ) ), 9050 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool open = false, close = false, nw = false, discard = false;
+			int withRoot = 0;   // doc 94 root approval: `root` on open_scene / new_scene, GuiFull only
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				open = open || n == "open_scene";
+				close = close || n == "close_scene";
+				if( n == "new_scene" ) { nw = true; discard = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "discardUnsaved" ); }
+				if( ( n == "new_scene" || n == "open_scene" ) && tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "root" ) ) ++withRoot;
+				if( ( n == "open_scene" || n == "close_scene" || n == "new_scene" ) && w.cls == McpSessionClass::GuiFull )
+					std::printf( "    GuiFull %-12s %zu bytes\n", n.c_str(), JsonSerialize( tools.at( i ) ).size() );
+				if( n == "open_scene" || n == "close_scene" )
+					Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+					       tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( false ) == ( n == "close_scene" ),
+					       std::string( "Q2 " ) + w.label + " " + n + " is not read-only; only close_scene is destructive (it ends what the window shows)" );
+			}
+			Check( open == w.openClose && close == w.openClose, std::string( "Q2 " ) + w.label +
+			       ( w.openClose ? " lists open_scene and close_scene" : " hides open_scene and close_scene" ) );
+			Check( nw == w.newScene && discard == w.discard, std::string( "Q2 " ) + w.label + " new_scene " +
+			       ( !w.newScene ? "hidden" : w.discard ? "listed with discardUnsaved" : "listed WITHOUT discardUnsaved" ) );
+			Check( withRoot == ( w.cls == McpSessionClass::GuiFull ? 2 : 0 ), std::string( "RA " ) + w.label +
+			       ( w.cls == McpSessionClass::GuiFull ? " open_scene and new_scene take `root`" : " lists no `root` (only a window asks its user for a folder)" ) );
+		}
+		{
+			AgentMcpAdapter h( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue hargs = JsonValue::MakeObject();
+			hargs.set( "path", JsonValue::MakeString( "n.RISEscene" ) );
+			hargs.set( "root", JsonValue::MakeString( "/" ) );
+			JsonValue hr = ParseResponse( h.HandleLine( ReqToolCall( 9059, "new_scene", hargs ) ), 9059 );
+			Check( hr.has( "error" ) && hr.get( "error" ).get( "code" ).asNumber() == -32602 &&
+			       hr.get( "error" ).get( "message" ).asString().find( "root" ) != std::string::npos,
+			       "RA Headless new_scene{root} is -32602 (a headless root is fixed; strict arguments)" );
+		}
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "path", JsonValue::MakeString( "n.RISEscene" ) );
+		args.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9060, "new_scene", args ) ), 9060 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "discardUnsaved" ) != std::string::npos,
+		       "Q2 GuiFull new_scene{discardUnsaved} is -32602 (strict arguments: the window never discards)" );
+		JsonValue noPath = ParseResponse( g.HandleLine( ReqToolCall( 9061, "open_scene", JsonValue::MakeObject() ) ), 9061 );
+		Check( noPath.has( "error" ) || noPath.get( "result" ).get( "isError" ).asBool( false ), "Q2 open_scene without a path is refused" );
+	}
+
+	std::printf( "[Q6] doc 94: frames/region on render_job_start, resume on sim_bake, reset/record on sim_live_start\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool jobs; bool bake; bool live; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  true,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  true,  true,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    true,  true,  false, "Headless/Read" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, false, false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9070, "tools/list", JsonValue::MakeObject() ) ), 9070 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			JsonValue job, bake, live;
+			std::size_t q6Bytes = 0;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				if( n == "render_job_start" ) job = p;
+				if( n == "sim_bake" ) bake = p;
+				if( n == "sim_live_start" ) live = p;
+				if( n == "render_job_start" || n == "sim_bake" || n == "sim_live_start" ) q6Bytes += JsonSerialize( tools.at( i ) ).size();
+			}
+			std::printf( "    %-16s render_job_start + sim_bake + sim_live_start: %zu bytes\n", w.label, q6Bytes );
+			Check( job.has( "frames" ) == w.jobs && job.has( "region" ) == w.jobs, std::string( "Q6 " ) + w.label +
+			       ( w.jobs ? " lists render_job_start.frames and .region" : " has no frames/region (the in-app schema)" ) );
+			if( w.jobs )
+				Check( job.get( "frames" ).get( "properties" ).get( "step" ).get( "type" ).asString() == "integer" &&
+				       job.get( "region" ).get( "properties" ).members().size() == 4, std::string( "Q6 " ) + w.label + " frames/region members are integers" );
+			Check( bake.has( "resume" ) == w.bake, std::string( "Q6 " ) + w.label + ( w.bake ? " lists sim_bake.resume" : " has no sim_bake.resume" ) );
+			Check( live.has( "reset" ) == w.live && live.has( "record" ) == w.live, std::string( "Q6 " ) + w.label +
+			       ( w.live ? " lists sim_live_start.reset and .record" : " has no sim_live_start.reset/.record (live Reset and Record need the window)" ) );
+		}
+		// Strict arguments: headless has no live Reset or Record, and a frames member it does not declare is refused.
+		AgentMcpAdapter h( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+		for( const char* k : { "reset", "record" } ) {
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "simulation", JsonValue::MakeString( "flag" ) );
+			args.set( k, JsonValue::MakeBool( true ) );
+			JsonValue r = ParseResponse( h.HandleLine( ReqToolCall( 9071, "sim_live_start", args ) ), 9071 );
+			Check( r.get( "error" ).get( "code" ).asNumber() == -32602 && r.get( "error" ).get( "message" ).asString().find( k ) != std::string::npos,
+			       std::string( "Q6 Headless sim_live_start{" ) + k + "} is -32602" );
+		}
+		JsonValue frames = JsonValue::MakeObject();
+		frames.set( "first", JsonValue::MakeNumber( 0 ) );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "frames", frames );
+		JsonValue r = ParseResponse( h.HandleLine( ReqToolCall( 9072, "render_job_start", args ) ), 9072 );
+		Check( r.get( "error" ).get( "code" ).asNumber() == -32602 && r.get( "error" ).get( "message" ).asString().find( "first" ) != std::string::npos,
+		       "Q6 render_job_start{frames:{first}} is -32602 (nested strict arguments)" );
+	}
+
+	std::printf( "[S3] tools/list diet: advertised <=> routable, byte budgets, caps\n" );
+	{
+		static const char* const kAllTools[] = {
+			"read_document", "read_schema", "read_skill", "validate", "file_build_plan",
+			"finish_element", "reopen_element", "build_element", "place_element", "imagine_scene",
+			"set_render_anchor", "propose_patch", "propose_patches", "insert_chunk", "insert_chunks",
+			"insert_material_scaffold", "insert_geometry_scaffold", "replace_geometry_scaffold",
+			"remove_chunk", "remove_chunks", "collapse_to_instances", "vary_material", "fix_blend_scale",
+			"add_wear", "add_wetness", "make_fabric", "add_fuzz", "revert_to_revision", "render",
+			"render_status", "render_wait", "render_cancel", "sim_list", "sim_status", "sim_wait",
+			"sim_bake", "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache",
+			"sim_param_get", "sim_param_set", "read_image", "read_viewport", "query_object_at",
+			"scene_inventory", "light_scene", "populate_scene", "environment_scene", "frame_scene",
+			"compare_to_reference", "list_proposals", "resolve_proposal",
+			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
+			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
+			"set_reference_image",   // doc 93 P3: Headless/GuiFull only
+			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
+			"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
+			"view", "select",   // doc 94 Q5: GuiFull only
+			"timeline",   // doc 94 Q4: GuiFull only
+			"graph" };    // doc 94 Q7: GuiFull only
+		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
+		Check( kAllCount == 71, "S3 literal tool roster has 71 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's ten)" );
+
+		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
+		const ClassCase cases[] = {
+			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
+			// Doc 93 P5: +3 live-simulation verbs in GuiFull (headless had them: they answer supported:false).
+			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
+			// Doc 93 P2: +5 clean-room verbs (completion handed off) in Headless/Commit, GuiFull and
+			// Headless/Read (with the read note); no Propose posture has them.  Budget raised to 62,000
+			// by doc 93 decision 6.
+			// Doc 93 P3: +set_reference_image, compare_to_reference and imagine_scene in Headless
+			// (every posture: all three are read-safe) and GuiFull; GuiReview unchanged.  The byte
+			// gate of those rows is doc 93 decision 6's.
+			// Doc 93 P1: +sim_bake in Headless (every posture) and GuiFull, +sim_cancel in GuiFull.
+			// Doc 93 P4: +4 staged-build verbs (and render's `target`) in Headless/Commit, GuiFull and
+			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
+			// Doc 94 Q1/Q3: +app_state and read_log in every Headless posture and GuiFull; +undo and redo in
+			// GuiFull only (the shared history is the window's).  GuiReview unchanged.
+			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.  Doc 94 owner-goal
+			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
+			// gates stay 68,000.
+			// Doc 94 Q5: +view and select in GuiFull only (the window's main-thread view state).
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
+			// Doc 94 Q4: +timeline in GuiFull only (the window's transport).
+			// Doc 94 Q7: +graph in GuiFull only (the canvas's rewire, duplicate and delete need the window's controller).
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  66, 80000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
+			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
+
+		for( const ClassCase& c : cases ) {
+			AgentMcpAdapter a( nullptr, c.aut, c.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9100, "tools/list", JsonValue::MakeObject() ) ), 9100 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			std::set<std::string> listed;
+			std::size_t bytes = 0;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				listed.insert( tools.at( i ).get( "name" ).asString() );
+				bytes += JsonSerialize( tools.at( i ) ).size();
+			}
+			std::printf( "    %-18s %2zu tools %6zu bytes (budget %zu)\n", c.label, tools.size(), bytes, c.maxBytes );
+			Check( tools.size() == c.tools, std::string( "S3 " ) + c.label + " advertises the expected tool count" );
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				const JsonValue& ann = tools.at( i ).get( "annotations" );
+				Check( ann.get( "readOnlyHint" ).asBool( false ) == ( kExpectReadOnly.count( n ) != 0 ) &&
+				       ann.get( "destructiveHint" ).asBool( false ) == ( kExpectDestructive.count( n ) != 0 ),
+				       std::string( "S3 " ) + c.label + " '" + n + "' annotations match the literal lists" );
+			}
+			// Gemini-family harnesses (Gemini CLI, Antigravity) reject a nested OBJECT with no properties and
+			// an ARRAY with no items; every argument schema below the root must say what it holds.
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				std::vector<std::pair<std::string, const JsonValue*> > stack;
+				stack.push_back( std::make_pair( std::string(), &tools.at( i ).get( "inputSchema" ) ) );
+				while( !stack.empty() ) {
+					const std::string path = stack.back().first;
+					const JsonValue* node = stack.back().second;
+					stack.pop_back();
+					const std::string type = node->get( "type" ).asString();
+					const JsonValue* props = node->find( "properties" );
+					if( !path.empty() && type == "object" )
+						Check( props && props->members().size() > 0,
+						       std::string( "Gemini " ) + c.label + " '" + n + "." + path + "' object declares its properties" );
+					if( type == "array" )
+						Check( node->find( "items" ) != nullptr,
+						       std::string( "Gemini " ) + c.label + " '" + n + "." + path + "' array declares its items" );
+					if( props )
+						for( const auto& m : props->members() )
+							stack.push_back( std::make_pair( path.empty() ? m.first : path + "." + m.first, &m.second ) );
+					if( const JsonValue* items = node->find( "items" ) )
+						stack.push_back( std::make_pair( path + "[]", items ) );
+				}
+			}
+			if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Propose ) {
+				for( const char* h : { "propose_patch", "propose_patches", "insert_chunk", "insert_chunks", "remove_chunk", "remove_chunks" } )
+					Check( listed.count( h ) == 0, std::string( "S3 Headless/Propose hides '" ) + h + "' (no queue to stage into)" );
+			}
+			if( c.cls == McpSessionClass::GuiFull )
+				Check( listed.count( "resolve_proposal" ) == 0 && listed.count( "list_proposals" ) == 0,
+				       "S9 GuiFull hides resolve_proposal and list_proposals (a harness never approves other harnesses' proposals)" );
+			// Doc 92 S7 as built: a bake is confined to <root>/caches/ and stopped by Revoke, and GuiFull's
+			// sim_cancel reaches only its own -- both shown to the commit classes, never to GuiReview.
+			for( const char* simBake : { "sim_bake", "sim_cancel" } )
+				Check( listed.count( simBake ) == ( c.cls == McpSessionClass::GuiReview ? 0u : 1u ),
+				       std::string( "S7 " ) + c.label + ( c.cls == McpSessionClass::GuiReview ? " hides '" : " shows '" ) + simBake + "'" );
+			// Doc 93 P5: a live run ends with its session and never touches the user's, so full control has the
+			// live-simulation verbs; GuiReview, which may only stage, does not.
+			for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } )
+				Check( listed.count( simCtl ) == ( c.cls == McpSessionClass::GuiReview ? 0u : 1u ),
+				       std::string( "P5 " ) + c.label + ( c.cls == McpSessionClass::GuiReview ? " hides '" : " shows '" ) + simCtl + "'" );
+			if( c.cls == McpSessionClass::Headless ) {
+				for( std::size_t i = 0; i < tools.size(); ++i )
+					if( tools.at( i ).get( "name" ).asString() == "render" )
+						Check( !tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "pinned" ),
+						       std::string( "S3 " ) + c.label + " render drops `pinned` (no controller)" );
+			}
+			Check( bytes <= c.maxBytes, std::string( "S3 " ) + c.label + " tools/list is within its byte budget" );
+
+			// advertised <=> routable (a hidden tool answers -32601; an advertised one never does)
+			for( std::size_t i = 0; i < kAllCount; ++i ) {
+				const std::string name = kAllTools[i];
+				JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( 9200 + static_cast<int>( i ), name, JsonValue::MakeObject() ) ),
+				                             9200 + static_cast<int>( i ) );
+				const bool methodNotFound = r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32601;
+				Check( methodNotFound == ( listed.count( name ) == 0 ),
+				       std::string( "S3 " ) + c.label + ": '" + name + "' is " +
+				       ( listed.count( name ) ? "advertised and routable" : "hidden and answers -32601" ) );
+			}
+
+			// caps (description <= 400, property <= 120; render's `mode` is the one exception)
+			if( c.aut == AgentAutonomy::Commit ) {
+				for( std::size_t i = 0; i < tools.size(); ++i ) {
+					const std::string name = tools.at( i ).get( "name" ).asString();
+					Check( tools.at( i ).get( "description" ).asString().size() <= 400,
+					       std::string( "S3 " ) + c.label + " '" + name + "' description <= 400 chars" );
+					std::vector<std::pair<std::string, const JsonValue*> > stack;
+					stack.push_back( std::make_pair( std::string(), &tools.at( i ).get( "inputSchema" ) ) );
+					while( !stack.empty() ) {
+						const std::string path = stack.back().first;
+						const JsonValue* node = stack.back().second;
+						stack.pop_back();
+						if( const JsonValue* props = node->find( "properties" ) ) {
+							for( const auto& m : props->members() ) {
+								const std::string cp = path.empty() ? m.first : path + "." + m.first;
+								const std::size_t len = m.second.get( "description" ).asString().size();
+								const bool exempt = ( name == "render" && cp == "mode" );
+								Check( exempt || len <= 120,
+								       std::string( "S3 " ) + c.label + " '" + name + "." + cp + "' property description <= 120 chars (is " +
+								       std::to_string( len ) + ")" );
+								stack.push_back( std::make_pair( cp, &m.second ) );
+							}
+						}
+						if( const JsonValue* items = node->find( "items" ) )
+							stack.push_back( std::make_pair( path + "[]", items ) );
+					}
+				}
+			}
+		}
+
+		// Spot checks per class.
+		{
+			auto listOf = []( McpSessionClass cls, AgentAutonomy aut, int id ) {
+				AgentMcpAdapter a( nullptr, aut, cls );
+				JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+				std::map<std::string, std::string> m;
+				const JsonValue& t = env.get( "result" ).get( "tools" );
+				for( std::size_t i = 0; i < t.size(); ++i )
+					m[ t.at( i ).get( "name" ).asString() ] = t.at( i ).get( "description" ).asString();
+				return m;
+			};
+			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
+			for( const char* n : { "resolve_proposal", "list_proposals", "render_status",
+			                       "render_wait", "render_cancel" } )
+				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
+			for( const char* n : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene",   // doc 93 P2
+			                       "file_build_plan", "finish_element", "reopen_element", "place_element",                  // doc 93 P4
+			                       "set_render_anchor", "revert_to_revision", "sim_list", "sim_bake", "sim_cancel", "add_wear", "render",
+			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
+				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
+			Check( hl.count( "render" ) && hl.at( "render" ).find( "256" ) != std::string::npos &&
+			       hl.at( "render" ).find( "tool:render" ) != std::string::npos,
+			       "S3 gotcha spot check: render keeps the 256 px cap and the tool: guide pointer" );
+			Check( hl.count( "insert_chunk" ) && hl.at( "insert_chunk" ).find( "bdpt" ) != std::string::npos,
+			       "S3 gotcha spot check: insert_chunk keeps the rasterizer allowlist" );
+			Check( hl.count( "propose_patch" ) && hl.at( "propose_patch" ).find( "conflict" ) != std::string::npos,
+			       "S3 gotcha spot check: propose_patch keeps the conflict protocol" );
+
+			const std::map<std::string, std::string> rv = listOf( McpSessionClass::GuiReview, AgentAutonomy::Propose, 9401 );
+			Check( rv.count( "list_proposals" ) == 1, "S3 GuiReview shows list_proposals" );
+			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
+			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_bake", "sim_cancel", "resolve_proposal",
+			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
+			                       "set_reference_image", "imagine_scene", "compare_to_reference",
+			                       "file_build_plan", "finish_element", "reopen_element", "place_element" } )
+				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );
+			for( const char* n : { "propose_patch", "insert_chunks", "remove_chunks", "set_render_anchor", "read_viewport", "sim_param_get" } )
+				Check( rv.count( n ) == 1, std::string( "S3 GuiReview keeps '" ) + n + "'" );
+
+			// The render schema has `target` where file_build_plan is (doc 93 P4), and kept `mode`.
+			AgentMcpAdapter ra( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue renv = ParseResponse( ra.HandleLine( Req( 9402, "tools/list", JsonValue::MakeObject() ) ), 9402 );
+			const JsonValue& rt = renv.get( "result" ).get( "tools" );
+			for( std::size_t i = 0; i < rt.size(); ++i ) {
+				if( rt.at( i ).get( "name" ).asString() != "render" ) continue;
+				const JsonValue& props = rt.at( i ).get( "inputSchema" ).get( "properties" );
+				Check( props.has( "target" ) && props.has( "mode" ) && props.has( "imageMaxEdge" ),
+				       "S3 external render schema has `target` and `mode`" );
+				Check( props.get( "mode" ).get( "description" ).asString().find( "wireframe" ) != std::string::npos,
+				       "S3 render's `mode` keeps its generated view-mode list" );
+			}
+
+			// Doc 93 P3: the list does not depend on session state.  compare_to_reference is listed
+			// with no session and no reference (the rows above); only GuiReview still follows a
+			// host-registered reference.
+			std::ifstream in( "scenes/Templates/empty_starter.RISEscene", std::ios::binary );
+			std::string starter( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+			const std::string path = WriteTemp( "rise_mcp_adapter_s3_starter.RISEscene", starter );
+			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( path, AgentAuthority::External );
+			Check( u != nullptr, "S3 loaded a session for the reference-image check" );
+			if( u ) {
+				AgentSession* raw = u.get();
+				AgentMcpAdapter a( std::move( u ), AgentAutonomy::Propose, McpSessionClass::GuiReview );
+				auto has = [&]( int id ) {
+					JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+					const JsonValue& t = env.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < t.size(); ++i )
+						if( t.at( i ).get( "name" ).asString() == "compare_to_reference" ) return true;
+					return false;
+				};
+				Check( !has( 9403 ), "S3 GuiReview hides compare_to_reference with no host-registered reference" );
+				AgentReferenceImage ref; ref.name = "view1"; ref.pngBytes = "x";
+				raw->SetReferenceImages( std::vector<AgentReferenceImage>( 1, ref ) );
+				Check( has( 9404 ), "S3 GuiReview shows compare_to_reference once the HOST registers one" );
+			}
+			std::remove( path.c_str() );
+		}
+
+		// InProcess: all 54, long descriptions, no pointer (annotations pinned by the literal lists, S1 loop).
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9500, "tools/list", JsonValue::MakeObject() ) ), 9500 );
+			const JsonValue& t = env.get( "result" ).get( "tools" );
+			Check( t.size() == 58, "S3 InProcess still advertises all 58 tools" );
+			bool longRender = false, anyPointer = false;
+			for( std::size_t i = 0; i < t.size(); ++i ) {
+				const std::string d = t.at( i ).get( "description" ).asString();
+				if( t.at( i ).get( "name" ).asString() == "render" && d.size() > 4000 ) longRender = true;
+				if( d.find( "More: read_skill" ) != std::string::npos ) anyPointer = true;
+			}
+			Check( longRender && !anyPointer, "S3 InProcess descriptions are the long originals (no tool: pointers)" );
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6 (doc 93 decision 7): the parity pin.  Every tool the in-app agent has
+	// (kToolDefs) is listed and routable for an external session that commits
+	// (Headless/Commit and GuiFull/Commit), except the entries below, each with
+	// a reason.  An exception that has become false fails too, so the list
+	// cannot outlive the gap it records.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] parity pin: the in-app tool table against the external surface\n" );
+	{
+		struct ParityException { const char* tool; bool headless; bool guiFull; const char* reason; };
+		static const ParityException kExceptions[] = {
+			{ "ask_user", true, true, "in-app only: it puts a question card in the chat panel; a harness talks to its own user" },
+		};
+		const std::vector<std::string> inApp = ChatToolNames();
+		Check( inApp.size() >= 45, "P6 the in-app tool table is non-empty (" + std::to_string( inApp.size() ) + " tools)" );
+		for( const ParityException& e : kExceptions ) {
+			bool inTable = false;
+			for( const std::string& n : inApp ) if( n == e.tool ) inTable = true;
+			Check( inTable, std::string( "P6 exception '" ) + e.tool + "' names a tool the in-app table still has" );
+			Check( e.reason && e.reason[0], std::string( "P6 exception '" ) + e.tool + "' carries a reason" );
+		}
+		int id = 9700;
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+			const bool full = ( cls == McpSessionClass::GuiFull );
+			const std::string label = full ? "GuiFull/Commit" : "Headless/Commit";
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+			++id;
+			std::set<std::string> listed;
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			for( std::size_t i = 0; i < tools.size(); ++i ) listed.insert( tools.at( i ).get( "name" ).asString() );
+			for( const std::string& name : inApp ) {
+				const ParityException* ex = nullptr;
+				for( const ParityException& e : kExceptions )
+					if( name == e.tool && ( full ? e.guiFull : e.headless ) ) ex = &e;
+				JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( id, name, JsonValue::MakeObject() ) ), id );
+				++id;
+				const bool routable = !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32601 );
+				const bool isListed = listed.count( name ) != 0;
+				if( ex ) {
+					Check( !routable && !isListed,
+					       "P6 " + label + ": '" + name + "' is a listed exception (" + ex->reason + ") but is now listed or routable: "
+					       "the exception is stale, delete it from kExceptions" );
+				} else {
+					Check( routable && isListed,
+					       "P6 " + label + ": in-app tool '" + name + "' is listed and routable for an external session "
+					       "(add it, or list it in kExceptions with a reason)" );
+				}
+			}
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6: strict arguments.  An external class refuses an argument the listed
+	// schema does not declare (-32602, nothing run); InProcess is unchanged.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] strict arguments for external sessions\n" );
+	{
+		auto call = []( AgentMcpAdapter& a, int id, const std::string& tool, const std::string& argsJson ) {
+			JsonValue args;
+			std::string err;
+			JsonParse( argsJson, args, err );
+			return ParseResponse( a.HandleLine( ReqToolCall( id, tool, args ) ), id );
+		};
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			const std::string who = cls == McpSessionClass::Headless ? "Headless" : cls == McpSessionClass::GuiFull ? "GuiFull" : "GuiReview";
+			JsonValue r = call( a, 9900, "validate", "{\"document\":\"x\"}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602, "P6 " + who + ": validate{document} is -32602" );
+			const std::string m = r.get( "error" ).get( "message" ).asString();
+			Check( m.find( "'document'" ) != std::string::npos && m.find( "'text'" ) != std::string::npos &&
+			       m.find( "Valid names: text" ) != std::string::npos,
+			       "P6 " + who + ": the refusal names the argument, the closest valid one and the list (" + m + ")" );
+			// `_meta` is the protocol's, not an argument of ours.
+			r = call( a, 9901, "validate", "{\"_meta\":{\"progressToken\":1}}" );
+			Check( !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 ), "P6 " + who + ": `_meta` in arguments is accepted" );
+			r = call( a, 9902, "scene_inventory", "{\"x\":1}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "takes no arguments" ) != std::string::npos,
+			       "P6 " + who + ": a verb with no arguments says so" );
+			// nested: patches[] entries and file_build_plan elements[]
+			r = call( a, 9903, "propose_patches", "{\"patches\":[{\"target\":\"a\",\"param\":\"b\",\"value\":\"c\",\"paramm\":\"d\"}]}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "patches[0].paramm" ) != std::string::npos,
+			       "P6 " + who + ": an unknown key inside patches[0] is named with its path" );
+			if( cls != McpSessionClass::GuiReview ) {
+				r = call( a, 9904, "file_build_plan", "{\"elements\":[{\"element\":\"a\",\"pieces\":[\"p\"],\"construction\":[\"lathe\"],\"outline\":\"0 0; 1 0; 1 1\",\"heigth\":2}]}" );
+				Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "elements[0].heigth" ) != std::string::npos,
+				       "P6 " + who + ": an unknown key inside elements[0] is named with its path" );
+			}
+			r = call( a, 9905, "render", "{\"camera\":{\"location\":\"0 0 5\",\"lookat\":\"0 0 0\",\"fovv\":40}}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "camera.fovv" ) != std::string::npos &&
+			       r.get( "error" ).get( "message" ).asString().find( "'fov'" ) != std::string::npos,
+			       "P6 " + who + ": an unknown key inside render.camera is named, with the closest valid one" );
+			r = call( a, 9906, "render", "{\"async\":true}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602,
+			       "P6 " + who + ": render{async} is refused (async is not offered to external sessions)" );
+		}
+		// Every declared argument of every listed tool passes the check.  Each schema property is sent
+		// by name (null; the dispatcher may refuse the VALUE, but 'unknown argument' would be a drift).
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9910, "tools/list", JsonValue::MakeObject() ) ), 9910 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			int id = 9920;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string name = tools.at( i ).get( "name" ).asString();
+				const JsonValue& props = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				for( const auto& p : props.members() ) {
+					JsonValue args = JsonValue::MakeObject();
+					args.set( p.first, JsonValue::MakeNull() );
+					JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( id, name, args ) ), id );
+					++id;
+					const bool unknown = r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "unknown argument" ) != std::string::npos;
+					Check( !unknown, "P6 '" + name + "." + p.first + "' is declared, so it is not refused as unknown" );
+				}
+			}
+		}
+		// The other direction: every argument a handler READS is declared.  The loop above proves a declared
+		// argument is accepted; this proves there is no argument that works only because nobody refused it
+		// (the failure that strictness would turn into a break).  Source level: for each verb block in the
+		// handlers, the keys read from `params` (params.find/get/has("k"), Parse...(params, "k"),
+		// ParseJobId(params)) must be among the properties some external class lists for that verb.
+		{
+			struct Reasoned { const char* verb; const char* key; const char* reason; };
+			static const Reasoned kReadButNotListed[] = {
+				{ "render", "async", "async submission is not offered to external sessions (the tool text says so); refused as unknown on purpose" },
+				{ "replace_geometry_scaffold", "tone", "read only to refuse volume_bank with its real reason; accepted by the strict check for that" },
+			};
+			std::map<std::string, std::set<std::string> > listedProps;
+			for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } )
+				for( AgentAutonomy aut : { AgentAutonomy::Commit, AgentAutonomy::Read, AgentAutonomy::Propose } ) {
+					AgentMcpAdapter a( nullptr, aut, cls );
+					JsonValue env = ParseResponse( a.HandleLine( Req( 9930, "tools/list", JsonValue::MakeObject() ) ), 9930 );
+					const JsonValue& tools = env.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < tools.size(); ++i )
+						for( const auto& pm : tools.at( i ).get( "inputSchema" ).get( "properties" ).members() )
+							listedProps[ tools.at( i ).get( "name" ).asString() ].insert( pm.first );
+				}
+			const std::regex blockStart( "^\\s*if\\(\\s*(?:m|method)\\s*==\\s*\"" );
+			const std::regex quoted( "\"(\\w+)\"" );
+			const std::regex readKey( "params\\s*\\.\\s*(?:find|get|has)\\s*\\(\\s*\"(\\w+)\"|Parse\\w*\\(\\s*params\\s*,\\s*\"(\\w+)\"" );
+			std::size_t audited = 0, files = 0;
+			for( const char* file : { "src/Library/Agent/AgentRpc.cpp", "src/Library/Agent/AgentSimulation.cpp", "src/Library/Agent/AgentSceneLifecycle.cpp",
+			                          "src/Library/Agent/AgentAppState.cpp" } ) {   // doc 94 Q1/Q3
+				std::ifstream in( file );
+				if( !in ) { Check( false, std::string( "P6 source audit: cannot open " ) + file + " (run from the repository root)" ); continue; }
+				++files;
+				std::vector<std::string> lines;
+				for( std::string l; std::getline( in, l ); ) lines.push_back( l );
+				std::vector<std::string> verbs;
+				std::set<std::string> keys;
+				const auto close = [&]() {
+					if( verbs.empty() ) return;
+					bool known = false;
+					std::set<std::string> allowed;
+					for( const std::string& v : verbs ) if( listedProps.count( v ) ) { known = true; allowed.insert( listedProps[v].begin(), listedProps[v].end() ); }
+					if( !known ) return;
+					++audited;
+					for( const std::string& k : keys ) {
+						if( allowed.count( k ) ) continue;
+						bool excused = false;
+						for( const Reasoned& r : kReadButNotListed )
+							for( const std::string& v : verbs ) excused = excused || ( v == r.verb && k == r.key );
+						Check( excused, std::string( "P6 source audit: " ) + file + ": '" + verbs[0] + "' reads argument '" + k +
+						       "' that no external class lists (add it to the schema, or to kReadButNotListed with a reason)" );
+					}
+				};
+				for( const std::string& l : lines ) {
+					if( std::regex_search( l, blockStart ) && l.find( "&&" ) == std::string::npos ) {
+						close();
+						verbs.clear(); keys.clear();
+						for( std::sregex_iterator it( l.begin(), l.end(), quoted ), end; it != end; ++it ) verbs.push_back( ( *it )[1] );
+						continue;
+					}
+					for( std::sregex_iterator it( l.begin(), l.end(), readKey ), end; it != end; ++it )
+						keys.insert( ( *it )[1].matched ? ( *it )[1].str() : ( *it )[2].str() );
+					if( l.find( "ParseJobId( params" ) != std::string::npos ) keys.insert( "jobId" );
+				}
+				close();
+			}
+			Check( files == 4 && audited >= 45, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
+			for( const Reasoned& r : kReadButNotListed ) {
+				bool stillRead = false;   // an exception whose key is no longer read anywhere is stale
+				for( const char* file : { "src/Library/Agent/AgentRpc.cpp" } ) {
+					std::ifstream in( file );
+					for( std::string l; std::getline( in, l ); )
+						if( l.find( std::string( "params.find( \"" ) + r.key + "\" )" ) != std::string::npos ) stillRead = true;
+				}
+				Check( stillRead && r.reason[0], std::string( "P6 source audit: exception " ) + r.verb + "." + r.key + " is still read by a handler" );
+			}
+			// And the accepted-for-its-refusal pair really gets the verb's own reason, not 'unknown argument'.
+			{
+				AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+				JsonValue r = call( a, 9940, "replace_geometry_scaffold", "{\"tone\":\"1 1 1\"}" );
+				Check( !( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "unknown argument" ) != std::string::npos ),
+				       "P6 replace_geometry_scaffold{tone} is not refused as an unknown argument" );
+			}
+		}
+		// InProcess keeps the old behaviour: an unknown argument is ignored.
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
+			JsonValue r = call( a, 9990, "validate", "{\"document\":\"x\"}" );
+			Check( !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 ), "P6 InProcess: validate{document} is not refused (in-app behaviour unchanged)" );
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6: guidance parity.  The working-rules guide (skills/agent/working-with-rise.md) is
+	// first in an external session's index, absent from the in-app one, pointed at by
+	// `instructions` (still <= 1200 bytes) and by the rise_build_scene prompt, and it
+	// names only tools an external session that commits can call.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] guidance parity: the working guide\n" );
+	{
+		const std::string kGuide = "working-with-rise";
+		for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiReview, McpSessionClass::GuiFull } ) {
+			const bool external = cls != McpSessionClass::InProcess;
+			const std::string who = external ? "external" : "InProcess";
+			const std::string ins = AgentMcpAdapter::InstructionsFor( cls );
+			std::printf( "    class %d instructions %zu bytes\n", static_cast<int>( cls ), ins.size() );
+			Check( ins.size() <= 1200, "P6 " + who + " instructions stay within 1200 bytes (" + std::to_string( ins.size() ) + ")" );
+			Check( ( ins.find( kGuide ) != std::string::npos ) == external, "P6 " + who + " instructions " + ( external ? "point at" : "do not mention" ) + " the guide" );
+
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 9800, "read_skill", JsonValue::MakeObject() ) ), 9800 );
+			const std::string idx = JsonSerialize( env );
+			JsonValue idxObj;
+			std::string perr;
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), idxObj, perr );
+			const JsonValue& skills = idxObj.get( "skills" );
+			const bool first = skills.size() > 0 && skills.at( 0 ).get( "name" ).asString() == kGuide;
+			bool listed = false;
+			for( std::size_t i = 0; i < skills.size(); ++i ) listed = listed || skills.at( i ).get( "name" ).asString() == kGuide;
+			Check( first == external && listed == external, "P6 " + who + " read_skill index " + ( external ? "lists the guide first" : "does not list the guide" ) );
+
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "name", JsonValue::MakeString( kGuide ) );
+			env = ParseResponse( a.HandleLine( ReqToolCall( 9801, "read_skill", args ) ), 9801 );
+			if( external ) {
+				JsonValue g;
+				JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), g, perr );
+				const std::string md = g.get( "markdown" ).asString();
+				Check( !md.empty() && !g.has( "truncated" ) && md.size() <= 8192, "P6 the guide comes back whole and is at most 8 KB (" + std::to_string( md.size() ) + ")" );
+				Check( md.find( "## Your posture" ) != std::string::npos && md.find( "status:\"staged\"" ) != std::string::npos &&
+				       md.find( "untitled scene has no project root" ) != std::string::npos && md.find( "STAGES" ) != std::string::npos,
+				       "P6 the guide says what each posture does (applies, stages, refuses) and that an untitled scene has no root" );
+				Check( md.find( "does not check the document's `RISE ASCII SCENE` header" ) != std::string::npos,
+				       "P6 the guide does not overclaim what an empty diagnostics array covers" );
+				Check( md.find( "provider" ) == std::string::npos && md.find( "API key" ) == std::string::npos &&
+				       md.find( "in-app" ) == std::string::npos, "P6 the guide speaks of no provider, key or in-app agent" );
+				// Every tool it names is one an external session that commits can call.
+				std::set<std::string> routable;
+				for( McpSessionClass c2 : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+					AgentMcpAdapter b( nullptr, AgentAutonomy::Commit, c2 );
+					JsonValue l = ParseResponse( b.HandleLine( Req( 9802, "tools/list", JsonValue::MakeObject() ) ), 9802 );
+					std::set<std::string> here;
+					const JsonValue& t = l.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < t.size(); ++i ) here.insert( t.at( i ).get( "name" ).asString() );
+					if( routable.empty() ) routable = here;
+					else { std::set<std::string> both; for( const std::string& n : routable ) if( here.count( n ) ) both.insert( n ); routable = both; }
+				}
+				std::vector<std::string> everyName = ChatToolNames();
+				for( const char* extra : { "save_scene", "new_scene", "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
+				                           "set_reference_image", "list_proposals", "resolve_proposal", "render_status", "render_wait", "render_cancel" } )
+					everyName.push_back( extra );
+				for( const std::string& n : everyName ) {
+					bool named = false;
+					for( std::size_t at = md.find( n ); at != std::string::npos && !named; at = md.find( n, at + 1 ) ) {
+						const auto word = []( char ch ) { return ( ch >= 'a' && ch <= 'z' ) || ch == '_'; };
+						named = ( at == 0 || !word( md[at - 1] ) ) && ( at + n.size() >= md.size() || !word( md[at + n.size()] ) );
+					}
+					if( named ) Check( routable.count( n ) == 1, "P6 the guide names '" + n + "', which both Headless/Commit and GuiFull/Commit can call" );
+				}
+			} else {
+				Check( env.has( "error" ) || env.get( "result" ).get( "isError" ).asBool( false ),
+				       "P6 InProcess read_skill{working-with-rise} is an unknown skill" );
+			}
+
+			JsonValue pa = JsonValue::MakeObject();
+			pa.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+			JsonValue pargs = JsonValue::MakeObject();
+			pargs.set( "description", JsonValue::MakeString( "a crate" ) );
+			pa.set( "arguments", pargs );
+			env = ParseResponse( a.HandleLine( Req( 9803, "prompts/get", pa ) ), 9803 );
+			Check( ( JsonSerialize( env ).find( kGuide ) != std::string::npos ) == external,
+			       "P6 " + who + " rise_build_scene prompt " + ( external ? "points at" : "does not mention" ) + " the guide" );
+
+			env = ParseResponse( a.HandleLine( Req( 9804, "resources/list", JsonValue::MakeObject() ) ), 9804 );
+			Check( ( JsonSerialize( env ).find( "rise://skills/" + kGuide ) != std::string::npos ) == external,
+			       "P6 " + who + " resources/list " + ( external ? "lists" : "does not list" ) + " the guide" );
+		}
+		Check( AgentMcpAdapter::WaitingProxyInstructions().find( "Once a RISE window is attached, read_skill" ) != std::string::npos &&
+		       AgentMcpAdapter::WaitingProxyInstructions().find( "FIRST read_skill" ) == std::string::npos,
+		       "P6 the waiting proxy says to read the guide once a window is attached (it cannot be read yet)" );
+		Check( AgentMcpAdapter::WaitingProxyInstructions().find( kGuide ) != std::string::npos &&
+		       AgentMcpAdapter::WaitingProxyInstructions().size() <= 1200, "P6 the waiting proxy's instructions point at the guide, within 1200 bytes" );
+	}
+
+	//----------------------------------------------------------------------
+	// S4 + S5 (doc 92): output-size fitness schemas, resources and prompts.
+	//----------------------------------------------------------------------
+	std::printf( "[S4/S5] paging schemas, resources, prompts\n" );
+	{
+		// S4: the schemas advertise the paging params in every class.
+		for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiReview, McpSessionClass::GuiFull } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9600, "tools/list", JsonValue::MakeObject() ) ), 9600 );
+			const JsonValue& t = env.get( "result" ).get( "tools" );
+			bool sawDoc = false, sawSkill = false;
+			for( std::size_t i = 0; i < t.size(); ++i ) {
+				const std::string n = t.at( i ).get( "name" ).asString();
+				const JsonValue& pr = t.at( i ).get( "inputSchema" ).get( "properties" );
+				if( n == "read_document" ) {
+					sawDoc = true;
+					Check( pr.get( "outline" ).get( "type" ).asString() == "boolean" && pr.get( "chunks" ).get( "type" ).asString() == "array" &&
+					       pr.get( "kinds" ).get( "type" ).asString() == "array", "S4 read_document advertises outline/chunks/kinds" );
+					Check( !t.at( i ).get( "inputSchema" ).has( "required" ) || t.at( i ).get( "inputSchema" ).get( "required" ).size() == 0,
+					       "S4 read_document's new params are all optional" );
+				}
+				if( n == "read_skill" ) {
+					sawSkill = true;
+					Check( pr.get( "section" ).get( "type" ).asString() == "string", "S4 read_skill advertises section" );
+				}
+			}
+			Check( sawDoc && sawSkill, "S4 read_document and read_skill are listed" );
+		}
+
+		// S5: capabilities.
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Read, McpSessionClass::Headless );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9610, "initialize", JsonValue::MakeObject() ) ), 9610 );
+			const JsonValue& caps = env.get( "result" ).get( "capabilities" );
+			Check( caps.has( "tools" ) && caps.has( "resources" ) && caps.has( "prompts" ), "S5 capabilities declare tools, resources and prompts" );
+			Check( !caps.get( "resources" ).has( "subscribe" ) && !caps.get( "resources" ).has( "listChanged" ) &&
+			       !caps.get( "prompts" ).has( "listChanged" ), "S5 no subscribe / listChanged" );
+		}
+
+		AgentMcpAdapter a( nullptr, AgentAutonomy::Read, McpSessionClass::Headless );
+		auto resRead = [&]( int id, const std::string& uri ) {
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "uri", JsonValue::MakeString( uri ) );
+			return ParseResponse( a.HandleLine( Req( id, "resources/read", p ) ), id );
+		};
+		int rid = 9700;
+
+		// list
+		{
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "resources/list", JsonValue::MakeObject() ) ), rid ); ++rid;
+			const JsonValue& res = env.get( "result" ).get( "resources" );
+			std::set<std::string> uris;
+			for( std::size_t i = 0; i < res.size(); ++i ) {
+				uris.insert( res.at( i ).get( "uri" ).asString() );
+				Check( res.at( i ).get( "name" ).isString() && res.at( i ).get( "mimeType" ).isString(), "S5 every resource has a name and mimeType" );
+			}
+			Check( uris.count( "rise://skills/lighting-recipes" ) == 1 && uris.count( "rise://tools/render" ) == 1 &&
+			       uris.count( "rise://scene/document" ) == 1, "S5 resources/list has skills, tool guides and the scene document" );
+		}
+
+		// read: a skill, a section, a tool guide, the (absent) scene
+		{
+			JsonValue env = resRead( rid++, "rise://skills/lighting-recipes" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "# Lighting Recipes", 0 ) == 0 &&
+			       env.get( "result" ).get( "contents" ).at( 0 ).get( "uri" ).asString() == "rise://skills/lighting-recipes", "S5 reads a skill" );
+			env = resRead( rid++, "rise://skills/lighting-recipes#three-point-lighting" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "## Three-point lighting", 0 ) == 0, "S5 reads a skill section by #fragment" );
+			env = resRead( rid++, "rise://tools/render" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "# render", 0 ) == 0, "S5 reads a tool guide" );
+			env = resRead( rid++, "rise://scene/document" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().find( "no scene" ) != std::string::npos, "S5 reads the scene document (none loaded)" );
+			env = resRead( rid++, "rise://skills/procedural-textures" );
+			const std::string big = env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString();
+			Check( !env.has( "error" ) && big.size() < 40 * 1024 && big.find( "\"truncated\":true" ) != std::string::npos,
+			       "S5 a skill over the 40 KB guard comes back as its section index, not whole" );
+		}
+
+		// refusals: unknown -> -32602; every traversal shape -> -32602 AND says 'invalid' (the path check, not just the membership miss)
+		{
+			for( const char* bad : { "rise://skills/no-such-skill", "rise://skills/lighting-recipes.md", "rise://tools/no_such_verb", "rise://nope/x", "https://example.com/x", "rise://", "rise://skills", "rise://skills/",
+			                         "rise://scene/other", "rise://scene/document#x", "rise://tools/render#x", "rise://skills/lighting-recipes#" } ) {
+				JsonValue env = resRead( rid++, bad );
+				Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, std::string( "S5 unknown URI '" ) + bad + "' is -32602" );
+			}
+			for( const char* bad : { "rise://skills/../x", "rise://skills/../../etc/passwd", "rise://skills/a/b", "rise://skills/..\\x", "rise://skills/..%2Fx",
+			                         "rise://skills/%2e%2e/x", "rise://tools/../agent/hair-and-fur", "rise://tools/..",
+			                         "rise://tools/render/x", "rise://tools/Render", "rise://tools/render.md", "rise://tools/re nder" } ) {
+				JsonValue env = resRead( rid++, bad );
+				const std::string msg = env.get( "error" ).get( "message" ).asString();
+				Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, std::string( "S5 traversal URI '" ) + bad + "' is -32602" );
+				Check( msg.find( "invalid" ) != std::string::npos || msg.find( "unknown resource" ) != std::string::npos,
+				       std::string( "S5 traversal URI '" ) + bad + "' is refused by the name check, not by a lookup miss (" + msg + ")" );
+			}
+			// The two name-safety refusals specifically (the ones IsSafeSkillName / IsSafeToolVerb own).
+			Check( resRead( rid++, "rise://skills/../x" ).get( "error" ).get( "message" ).asString().find( "invalid skill name" ) != std::string::npos,
+			       "S5 a skill traversal is refused by IsSafeSkillName ('invalid skill name')" );
+			Check( resRead( rid++, "rise://tools/../x" ).get( "error" ).get( "message" ).asString().find( "invalid tool guide name" ) != std::string::npos,
+			       "S5 a tool traversal is refused by IsSafeToolVerb ('invalid tool guide name')" );
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "resources/read", JsonValue::MakeObject() ) ), rid ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "S5 resources/read without a uri is -32602" );
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "uri", JsonValue::MakeNumber( 3 ) );
+			env = ParseResponse( a.HandleLine( Req( rid, "resources/read", p ) ), rid ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "S5 a non-string uri is -32602" );
+		}
+
+		// the scene document resource over a real session
+		{
+			std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( WriteTemp( "rise_mcp_adapter_s5_scene.RISEscene", kScene ) );
+			Check( sess != nullptr, "S5 loaded a scene for the document resource" );
+			if( sess ) {
+				const std::string head = sess->ReadDocument();
+				AgentMcpAdapter sa( std::move( sess ), AgentAutonomy::Read, McpSessionClass::Headless );
+				JsonValue p = JsonValue::MakeObject();
+				p.set( "uri", JsonValue::MakeString( "rise://scene/document" ) );
+				JsonValue env = ParseResponse( sa.HandleLine( Req( rid, "resources/read", p ) ), rid ); ++rid;
+				Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString() == head,
+				       "S5 rise://scene/document is the head text when under the guard" );
+			}
+		}
+
+		// P3: tool guides follow the tools this class routes; no skills/tool: alias
+		{
+			auto listUris = [&]( McpSessionClass cls, AgentAutonomy aut ) {
+				AgentMcpAdapter x( nullptr, aut, cls );
+				JsonValue env = ParseResponse( x.HandleLine( Req( 9990, "resources/list", JsonValue::MakeObject() ) ), 9990 );
+				std::set<std::string> u;
+				for( std::size_t i = 0; i < env.get( "result" ).get( "resources" ).size(); ++i )
+					u.insert( env.get( "result" ).get( "resources" ).at( i ).get( "uri" ).asString() );
+				return u;
+			};
+			const std::set<std::string> head = listUris( McpSessionClass::Headless, AgentAutonomy::Commit );
+			const std::set<std::string> rev  = listUris( McpSessionClass::GuiReview, AgentAutonomy::Propose );
+			const std::set<std::string> inp  = listUris( McpSessionClass::InProcess, AgentAutonomy::Commit );
+			Check( head.count( "rise://tools/render" ) == 1 && head.count( "rise://tools/list_proposals" ) == 0 &&
+			       head.count( "rise://tools/sim_bake" ) == 1 && rev.count( "rise://tools/sim_bake" ) == 0,
+			       "P3 guides follow the routable tools (Headless: sim_bake, no list_proposals; Review: no sim_bake)" );
+			for( const char* g : { "set_reference_image", "imagine_scene", "compare_to_reference" } )
+				Check( head.count( std::string( "rise://tools/" ) + g ) == 1 && rev.count( std::string( "rise://tools/" ) + g ) == 0,
+				       std::string( "93-P3 the " ) + g + " guide is served to Headless and not to GuiReview" );
+			Check( rev.count( "rise://tools/list_proposals" ) == 1 && rev.count( "rise://tools/add_wear" ) == 0 && rev.count( "rise://tools/propose_patch" ) == 1,
+			       "P3 GuiReview lists list_proposals and propose_patch but not add_wear" );
+			Check( inp.count( "rise://tools/list_proposals" ) == 1 && inp.count( "rise://tools/add_wear" ) == 1, "P3 InProcess lists every guide" );
+			JsonValue env = resRead( rid, "rise://tools/list_proposals" ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "P3 reading a hidden tool's guide is -32602" );
+			env = resRead( rid, "rise://skills/tool:render" ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "P3 there is no rise://skills/tool:<verb> alias" );
+		}
+
+		// prompts
+		{
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "prompts/list", JsonValue::MakeObject() ) ), rid ); ++rid;
+			const JsonValue& pl = env.get( "result" ).get( "prompts" );
+			Check( pl.size() == 2 && pl.at( 0 ).get( "name" ).asString() == "rise_build_scene" && pl.at( 1 ).get( "name" ).asString() == "rise_review_render",
+			       "S5 prompts/list names the two prompts" );
+			Check( pl.at( 0 ).get( "arguments" ).size() == 1 && pl.at( 0 ).get( "arguments" ).at( 0 ).get( "name" ).asString() == "description" &&
+			       pl.at( 0 ).get( "arguments" ).at( 0 ).get( "required" ).asBool( false ) && pl.at( 1 ).get( "arguments" ).size() == 0,
+			       "S5 rise_build_scene takes a required description; rise_review_render takes none" );
+		}
+		auto promptGet = [&]( int id, const std::string& name, const JsonValue& args, bool withArgs ) {
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "name", JsonValue::MakeString( name ) );
+			if( withArgs ) p.set( "arguments", args );
+			return ParseResponse( a.HandleLine( Req( id, "prompts/get", p ) ), id );
+		};
+		{
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "description", JsonValue::MakeString( "a lighthouse" ) );
+			JsonValue env = promptGet( rid++, "rise_build_scene", args, true );
+			const std::string txt = env.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString();
+			Check( !env.has( "error" ) && env.get( "result" ).get( "messages" ).at( 0 ).get( "role" ).asString() == "user" &&
+			       txt.find( "a lighthouse" ) != std::string::npos && txt.find( "base-centre" ) != std::string::npos &&
+			       txt.find( "<element>_" ) != std::string::npos && txt.find( "local frame" ) != std::string::npos,
+			       "S5 rise_build_scene carries the description and the clean-room recipe (local frame, base at origin, <element>_ prefix)" );
+
+			JsonValue none = JsonValue::MakeObject();
+			Check( promptGet( rid++, "rise_build_scene", none, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_build_scene without a description is -32602" );
+			Check( promptGet( rid++, "rise_build_scene", none, false ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_build_scene with no arguments object is -32602" );
+			JsonValue num = JsonValue::MakeObject(); num.set( "description", JsonValue::MakeNumber( 5 ) );
+			Check( promptGet( rid++, "rise_build_scene", num, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 a non-string description is -32602" );
+			JsonValue blank = JsonValue::MakeObject(); blank.set( "description", JsonValue::MakeString( "  \n " ) );
+			Check( promptGet( rid++, "rise_build_scene", blank, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 a blank description is -32602" );
+			JsonValue huge = JsonValue::MakeObject(); huge.set( "description", JsonValue::MakeString( std::string( 2001, 'x' ) ) );
+			Check( promptGet( rid++, "rise_build_scene", huge, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an over-long description is -32602" );
+			JsonValue extra = JsonValue::MakeObject(); extra.set( "description", JsonValue::MakeString( "x" ) ); extra.set( "bogus", JsonValue::MakeString( "y" ) );
+			Check( promptGet( rid++, "rise_build_scene", extra, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown argument is -32602" );
+			Check( promptGet( rid++, "no_such_prompt", none, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown prompt is -32602" );
+
+			// P2-3: the recipe follows what the session can do.
+			{
+				auto build = [&]( McpSessionClass cls, AgentAutonomy aut ) {
+					AgentMcpAdapter x( nullptr, aut, cls );
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+					p.set( "arguments", args );
+					JsonValue e = ParseResponse( x.HandleLine( Req( 9991, "prompts/get", p ) ), 9991 );
+					return e.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString();
+				};
+				const std::string commit = build( McpSessionClass::Headless, AgentAutonomy::Commit );
+				const std::string read   = build( McpSessionClass::Headless, AgentAutonomy::Read );
+				const std::string hprop  = build( McpSessionClass::Headless, AgentAutonomy::Propose );
+				const std::string review = build( McpSessionClass::GuiReview, AgentAutonomy::Propose );
+				// Doc 93 P4: the plan and the five passes are the recommended route for a session that
+				// commits, offered as such, and no posture without them hears of them.  No longer than the
+				// recipe it replaced, which was 1,851 bytes here (2,078 for the window).
+				for( const char* v : { "file_build_plan", "build_element", "finish_element", "place_element", "light_scene",
+				                       "populate_scene", "environment_scene", "frame_scene" } )
+					for( const std::string* t : { &commit, &read, &hprop, &review } )
+						Check( ( t->find( v ) != std::string::npos ) == ( t == &commit ), std::string( "P4 only the Commit recipe names " ) + v );
+				for( const std::string* t : { &commit, &read, &hprop, &review } )
+					Check( t->find( "its props)" ) != std::string::npos && t->find( "its props, the ground" ) == std::string::npos && t->find( "ground" ) != std::string::npos,
+					       "P4 the ground is added to the whole scene, not declared as an element that may hold no ground" );
+				Check( commit.find( "Nothing enforces it" ) != std::string::npos, "P4 the recipe says it is optional" );
+				Check( commit.size() <= 1851, "P4 the Commit recipe is no longer than before (" + std::to_string( commit.size() ) + ")" );
+				std::printf( "    rise_build_scene: Commit %zu, Read %zu, Headless/Propose %zu, Review %zu bytes\n",
+				             commit.size(), read.size(), hprop.size(), review.size() );
+				Check( commit.find( "revert_to_revision" ) != std::string::npos && commit.find( "insert_chunks" ) != std::string::npos &&
+				       commit.find( "propose_patch" ) != std::string::npos && commit.find( "`position`" ) != std::string::npos,
+				       "P2 the Commit recipe names insert_chunks, revert_to_revision and propose_patch on `position`" );
+				for( const std::string* t : { &read, &hprop } ) {
+					Check( t->find( "revert_to_revision" ) == std::string::npos && t->find( "cannot edit" ) != std::string::npos &&
+					       t->find( "Do not call insert_chunks" ) != std::string::npos && t->find( "base-centre" ) != std::string::npos,
+					       "P2 a read-only recipe (Read, Headless+Propose) says it cannot edit, offers no editing or revert verbs, keeps the clean-room rules" );
+				}
+				const std::string guiRead = build( McpSessionClass::GuiFull, AgentAutonomy::Read );
+				Check( read.find( "--agent-autonomy=commit" ) != std::string::npos && guiRead.find( "--agent-autonomy" ) == std::string::npos &&
+				       guiRead.find( "Harness access" ) != std::string::npos, "P3 the read-only recipe points a GUI session at Harness access, a headless one at --agent-autonomy" );
+				Check( review.find( "STAGED" ) != std::string::npos && review.find( "revert_to_revision" ) == std::string::npos &&
+				       review.find( "insert_chunks" ) != std::string::npos, "P2 the review recipe stages proposals and has no revert" );
+				// Doc 92 S9: the GuiFull recipe says its edits are live undo steps in the user's window.
+				const std::string full = build( McpSessionClass::GuiFull, AgentAutonomy::Commit );
+				std::printf( "    rise_build_scene: GuiFull %zu bytes\n", full.size() );
+				Check( full.size() <= 2078, "P4 nor the window's (" + std::to_string( full.size() ) + ")" );
+				Check( full.find( "undo stack" ) != std::string::npos && commit.find( "undo stack" ) == std::string::npos &&
+				       full.find( "insert_chunks" ) != std::string::npos,
+				       "S9 the GuiFull recipe says each edit is a live undo step in the user's window (headless's does not)" );
+			}
+
+			JsonValue rv = promptGet( rid++, "rise_review_render", none, false );
+			Check( !rv.has( "error" ) && rv.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString().find( "render" ) != std::string::npos,
+			       "S5 rise_review_render works with no arguments" );
+			Check( promptGet( rid++, "rise_review_render", args, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_review_render refuses arguments" );
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// S7 (doc 92): every non-InProcess class is ARMED for output-path
+	// containment by the adapter's constructor; InProcess is not.  The same
+	// insert_chunk is refused on Headless / GuiFull and lands on InProcess.
+	//----------------------------------------------------------------------
+	std::printf( "[S7] the adapter arms output-path containment for non-InProcess classes only\n" );
+	{
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "chunkText", JsonValue::MakeString( "simulation_cache\n{\n\tname s7\n\tcache /tmp/rise_s7_mcp\n}\n" ) );
+		const McpSessionClass classes[] = { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::InProcess };
+		double id = 8100;
+		for( const McpSessionClass cls : classes ) {
+			const bool expectRefused = cls != McpSessionClass::InProcess;
+			const std::string label = cls == McpSessionClass::Headless ? "Headless" : cls == McpSessionClass::GuiFull ? "GuiFull" : "InProcess";
+			std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( scenePath );
+			Check( s != nullptr, "S7 " + label + ": the fixture loads" );
+			if( !s ) continue;
+			AgentMcpAdapter a( std::move( s ), AgentAutonomy::Commit, cls );
+			id += 1;
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( id, "insert_chunk", args ) ), id );
+			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			if( expectRefused )
+				Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "is not an output location an external session may" ) != std::string::npos,
+				       "S7 " + label + ": insert_chunk with `cache /tmp/...` is refused (" + text.substr( 0, 200 ) + ")" );
+			else
+				Check( text.find( "\"applied\":true" ) != std::string::npos,
+				       "S7 InProcess control: the same insert applies exactly as before (" + text.substr( 0, 200 ) + ")" );
+			// A contained cache lands in every class.
+			JsonValue ok = JsonValue::MakeObject();
+			ok.set( "chunkText", JsonValue::MakeString( "simulation_cache\n{\n\tname s7ok\n\tcache caches/s7ok\n}\n" ) );
+			id += 1;
+			JsonValue env2 = ParseResponse( a.HandleLine( ReqToolCall( id, "insert_chunk", ok ) ), id );
+			const std::string text2 = env2.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( text2.find( "\"applied\":true" ) != std::string::npos,
+			       "S7 " + label + ": a relative cache under the scene directory applies (" + text2.substr( 0, 200 ) + ")" );
+		}
+	}
+
+#ifndef _WIN32
+	TestP3ImageFiles();
+#endif
+
 	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL
 	// session still speaks valid MCP (initialize/tools/list work; a
@@ -1242,7 +2909,7 @@ int main()
 	std::printf( "[no-head bootstrap] MCP adapter with a NULL session\n" );
 	{
 		std::unique_ptr<AgentSession> nullSession;
-		AgentMcpAdapter nohead( std::move( nullSession ) );
+		AgentMcpAdapter nohead( std::move( nullSession ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		const std::string initResp = nohead.HandleLine( Req( 40, "initialize", JsonValue::MakeObject() ) );
 		JsonValue initEnv = ParseResponse( initResp, 40 );
@@ -1250,7 +2917,7 @@ int main()
 
 		const std::string listResp = nohead.HandleLine( Req( 41, "tools/list", JsonValue::MakeObject() ) );
 		JsonValue listEnv = ParseResponse( listResp, 41 );
-		Check( listEnv.get( "result" ).get( "tools" ).size() == 54, "no-head tools/list still lists all 54 tools" );
+		Check( listEnv.get( "result" ).get( "tools" ).size() == 58, "no-head tools/list still lists all 58 tools" );
 
 		// A stateless tool (read_schema) works with no head.
 		{

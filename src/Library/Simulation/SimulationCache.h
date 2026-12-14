@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace RISE { namespace Simulation {
 
@@ -80,6 +81,13 @@ bool ValidateCacheDescription(const CacheDescription& description, std::string& 
 // same name (a hosting worker does so under the cache writer lock).
 bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
 	const Bytes& bytes, std::string& error);
+// The same, refused unless the directory opened IS `mustBe` (a path from
+// ResolveCacheDirectory; judged on the open descriptor).  Empty = no demand.
+bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
+	const Bytes& bytes, std::string& error, const std::filesystem::path& mustBe);
+// Removes such a sidecar through the opened directory (missing = success).
+bool RemoveSidecarFile(const std::filesystem::path& directory, const std::string& name, std::string& error,
+	const std::filesystem::path& mustBe = std::filesystem::path());
 // The same, writing the concatenation of `parts` without assembling it.
 bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
 	const std::vector<std::pair<const std::uint8_t*, std::size_t>>& parts, std::string& error);
@@ -156,6 +164,72 @@ std::vector<std::filesystem::path> TrustedCacheRoots(); // canonical: environmen
 bool FindTrustedCacheRoot(const std::filesystem::path& path, std::filesystem::path& root);
 // Would the writer accept (and, with `create`, create) this cache directory?
 bool CheckCacheLocation(const std::filesystem::path& root, bool create, std::string& error);
+
+// ---- Write confinement (docs/agentic-redesign/93-external-harness-parity.md, P1)
+//
+// A bake an external agent session asked for may write only the cache
+// directories its request was judged on.  The request records each one as a
+// LITERAL canonical path; the worker confines itself to that list, and every
+// function in this file that writes a cache directory (CacheWriter,
+// ReplaceFileDurably, RemoveSidecarFile, DurableSidecarWriter, the directory
+// creation behind CheckCacheLocation) refuses any other.  The judgement is made
+// on the OPEN directory's real path, so a symbolic link planted anywhere in the
+// path after the request resolves elsewhere and is refused, and what is
+// written through that descriptor cannot be redirected afterwards.
+
+//! Where a cache at `directory` really is: absolute, normalised, symbolic
+//! links of its existing part resolved, no trailing separator ("" on error).
+std::filesystem::path ResolveCacheDirectory(const std::filesystem::path& directory);
+
+//! A directory by identity, not name: the project root an external request was
+//! made for (Agent::JailRootPin).  Unset = no demand.
+struct DirectoryIdentity {
+	std::filesystem::path path;
+	std::uint64_t device = 0, inode = 0;
+	bool IsSet() const { return !path.empty(); }
+};
+//! Unset, or `path` is still that very directory (not a link, not another
+//! directory moved to its name).
+bool SameDirectory(const DirectoryIdentity& identity);
+
+//! While one exists, this process writes no cache directory but these, and none
+//! at all once `root` (when set) is no longer the directory it was.  One at a
+//! time; an empty list allows nothing.
+class CacheWriteConfinement {
+public:
+	explicit CacheWriteConfinement(const std::vector<std::filesystem::path>& literals,
+		const DirectoryIdentity& root = DirectoryIdentity());
+	~CacheWriteConfinement();
+	CacheWriteConfinement(const CacheWriteConfinement&) = delete;
+	CacheWriteConfinement& operator=(const CacheWriteConfinement&) = delete;
+};
+bool CacheWritesConfined();
+//! True when not confined, or when `directory` opens as one of the literals
+//! (with `sub`: and its subdirectory `sub` is a real directory there).  For the
+//! path-based writers this layer cannot see (a solver's side output).
+bool CheckCacheWriteAllowed(const std::filesystem::path& directory, std::string& error,
+	const std::string& sub = std::string());
+
+//! Confined: everything a solver could follow out of its side output
+//! `directory`/`sub` by a path it writes.  Walks the tree through opened
+//! directories, following nothing, and refuses a symbolic link, anything that
+//! is neither a file nor a directory, and a file with another hard link.  An
+//! entry that vanishes during the walk is the solver's own work.
+bool CheckSideOutputTree(const std::filesystem::path& directory, const std::string& sub, std::string& error);
+
+//! Confined: makes the (checked, opened) directory the working directory for
+//! this object's life, so recursive removals and renames by relative path stay
+//! inside it whatever happens to the path.  Not confined: does nothing.
+class CacheDirectoryAnchor {
+public:
+	~CacheDirectoryAnchor();
+	bool Enter(const std::filesystem::path& directory, std::string& error);
+	//! `directory` itself, or "" (relative to the working directory) when anchored.
+	const std::filesystem::path& Base() const { return base_; }
+private:
+	std::filesystem::path base_;
+	int previous_ = -1;
+};
 
 bool MakeCacheKey(const std::string& solver, const std::string& version,
 	const RISECBOR64::Value& effectiveParameters,
@@ -258,7 +332,25 @@ public:
 	bool AppendStatic(const std::string& type, const Bytes& payload, std::string& digest, std::string& error);
 	bool Seal(std::string& error);
 	const CacheSnapshot& Snapshot() const { return snapshot_; }
+	//! Doc 94 Q6: before Begin, the directory the writer must open (canonical, as
+	//! ResolveCacheDirectory gives it).  A directory that opens as anything else is
+	//! refused, and every write goes through the one opened (POSIX; empty: no demand).
+	void RequireDirectory(const std::filesystem::path& directory) { required_ = directory; }
+	//! Doc 94 Q6 review P1: before Begin, keep every manifest this writer would
+	//! publish in memory until ReleasePublication.  Payloads are content-addressed
+	//! files and do not touch the generation on disk, so a writer destroyed while
+	//! deferred leaves the previous cache exactly as it was (a few unreferenced
+	//! payload files aside).  Append, AppendStatic, Seal and ReleasePublication
+	//! may run on different threads.
+	void DeferPublication() { deferred_ = true; }
+	bool Deferred() const;
+	//! Writes the generation as it stands now (sealed, if Seal ran meanwhile) and
+	//! publishes normally from then on; a sealed one gives its directory lock up.
+	bool ReleasePublication(std::string& error);
 private:
+	std::filesystem::path required_;
+	mutable std::mutex guard_;    // Append/AppendStatic/Seal against ReleasePublication
+	bool deferred_ = false;
 	enum class OpenMode { NewEpoch, ResumeVerified, ExtendCurrent };
 	bool Open(const std::filesystem::path& root,const CacheDescription& description,
 		const std::string& expectedParent,OpenMode mode,std::size_t budget,std::string& error);

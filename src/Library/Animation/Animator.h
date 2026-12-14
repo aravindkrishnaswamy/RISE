@@ -46,6 +46,7 @@ namespace RISE
 				unsigned int	num_frames;
 				bool			do_fields;
 				bool			invert_fields;
+				bool			declared;		///< stated by the scene (DeclareAnimation); false when a keyframe created it
 			};
 			typedef std::vector<NamedAnimation> AnimationList;
 			AnimationList	animations;			///< Declared named animations, in scene order
@@ -126,6 +127,7 @@ namespace RISE
 			String GetAnimationName( const unsigned int index ) const;
 			unsigned int GetActiveAnimationIndex() const;
 			String GetActiveAnimationName() const;
+			bool IsActiveAnimationDeclared() const;
 			bool GetActiveAnimationOptions(
 				double& time_start,
 				double& time_end,

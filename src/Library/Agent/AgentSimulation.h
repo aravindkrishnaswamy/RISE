@@ -9,6 +9,8 @@
 //   sim_live_start {simulation, fps?}                  live controller only
 //   sim_live_stop  {simulation}                        live controller only
 //   sim_seek       {time}                              live controller only
+//     (an external session: SceneEditController::HarnessLiveStart / Stop / Seek,
+//     which never touch playback the user started; doc 93 P5)
 //   sim_cache      {}                                  read-safe: where the caches live, per simulation
 //   sim_param_get  {simulation, param?}                read-safe: the solver's schema with this chunk's values
 //   sim_param_set  {simulation, param, value, occurrence?, baseHeadVersion?}
@@ -24,6 +26,7 @@
 #define RISE_AGENT_SIMULATION_H
 
 #include "Json.h"
+#include "ProjectRootJail.h"   // JailRootPin (held by value)
 #include <string>
 
 namespace RISE
@@ -50,20 +53,46 @@ namespace RISE
 			const std::string& simulation, const std::string& param, const std::string& value,
 			bool hasOccurrence, int occurrence, std::string& error );
 
+		//! Who runs a sim_* verb (doc 92 S7/S9).  The default is the app's
+		//! own session: unlabelled bakes, no location rule, any job.
+		struct AgentSimulationCaller
+		{
+			//! The label its bakes (BakeRequest::requester) and its live run
+			//! (SceneEditController::HarnessPlaybackOwner) carry; "" = the app.
+			std::string requester;
+			//! An external session (output-path containment armed): sim_bake
+			//! needs a saved document and bakes only into `projectRoot`/caches/
+			//! ("" = no root: refused).
+			bool        external = false;
+			std::string projectRoot;
+			//! That root as the directory the session was armed on
+			//! (AgentSession::ProjectRootPin): moved or replaced = refused.
+			JailRootPin rootPin;
+			//! Both external rules on jobs follow from `external`: sim_cancel
+			//! reaches only the bakes this session started (`requester`), and
+			//! sim_status / sim_wait only this scene's; any other job answers
+			//! like an unknown id.
+		};
+
 		//! Runs a sim_* verb.  `controller` is the session's live controller,
 		//! or null (headless).  False with `errorCode` (a JSON-RPC code) and
-		//! `errorMessage` for malformed params; a refusal the caller can act on
+		//! `errorMessage` for malformed params; `waitCapMs` bounds sim_wait's
+		//! timeoutMs (doc 92 S6: the transport's cap); a refusal the caller can act on
 		//! (save first, unknown simulation, nothing to resume) is a SUCCESS
 		//! result with ok:false and a message, like render's ok:false.
 		bool HandleAgentSimulationVerb( const std::string& method, const JsonValue& params,
 			IJobPriv& job, SceneEditController* controller,
-			JsonValue& result, int& errorCode, std::string& errorMessage );
+			JsonValue& result, int& errorCode, std::string& errorMessage,
+			unsigned int waitCapMs = 60000,
+			const AgentSimulationCaller& caller = AgentSimulationCaller() );
 
 		//! What a session tells the bake manager about its document: the
 		//! Job's scene file, unsaved changes (the serialized Document against
 		//! the file's bytes), and its simulations.
+		//! `alwaysCompareFile`: compare the file's bytes with the document even
+		//! when the controller's edit trackers are clean (external callers).
 		bool AgentSimulationSnapshot( IJobPriv& job, SceneEditController* controller,
-			Simulation::BakeSceneSnapshot& snapshot, std::string& error );
+			Simulation::BakeSceneSnapshot& snapshot, std::string& error, bool alwaysCompareFile = false );
 	}
 }
 

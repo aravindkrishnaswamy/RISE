@@ -51,6 +51,23 @@ namespace RISE
     /// Defined in SaveEngine.cpp (its sole library consumer besides
     /// Job::RefreshCstLoadFileIdentity; no dedicated .cpp TU).
     FileIdentity CaptureFileIdentity( const char* path );
+
+    /// Doc 94 Q2 re-review P1: the identity of the file an OPEN DESCRIPTOR
+    /// refers to (fstat), recorded under `path`.  A load that reads through
+    /// `fd` and records this identity binds the record to the bytes actually
+    /// read; a second stat by path could name another file by then.  POSIX
+    /// only (Windows keeps CaptureFileIdentity by path).
+#if !defined(_WIN32)
+    FileIdentity CaptureFileIdentityOfDescriptor( int fd, const char* path );
+#endif
+
+    /// Both captured, and the same file with the same contents as far as the
+    /// metadata says.
+    inline bool SameFileIdentity( const FileIdentity& a, const FileIdentity& b )
+    {
+        return a.captured && b.captured && a.sizeBytes == b.sizeBytes && a.mtimeSec == b.mtimeSec &&
+               a.mtimeNsec == b.mtimeNsec && a.deviceId == b.deviceId && a.fileId == b.fileId;
+    }
 }
 
 #endif

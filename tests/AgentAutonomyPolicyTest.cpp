@@ -855,9 +855,9 @@ static void TestMcpLayer()
 	       "all three MCP sessions load" );
 	if( !sessionRead || !sessionCommit || !sessionPropose ) return;
 
-	AgentMcpAdapter mcpRead(    std::move( sessionRead ),    AgentAutonomy::Read );
-	AgentMcpAdapter mcpCommit(  std::move( sessionCommit ),  AgentAutonomy::Commit );
-	AgentMcpAdapter mcpPropose( std::move( sessionPropose ), AgentAutonomy::Propose );
+	AgentMcpAdapter mcpRead(    std::move( sessionRead ),    AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
+	AgentMcpAdapter mcpCommit(  std::move( sessionCommit ),  AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
+	AgentMcpAdapter mcpPropose( std::move( sessionPropose ), AgentAutonomy::Propose, RISE::Agent::McpSessionClass::InProcess );
 
 	// tools/call propose_patch under Read -> isError:true, NOT a protocol error.
 	{

@@ -979,6 +979,7 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 		double rnorm = warm ? normInf(r) : bnorm;
 		int it = 0;
 		while (rnorm > target && it < options.maxIterations) {
+			if (options.abandon && options.abandon->load(std::memory_order_relaxed)) { error = "abandoned"; return false; }
 			apply(p, Ap);
 			const double pAp = dot(p, Ap);
 			if (!(pAp > 0)) break;

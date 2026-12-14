@@ -123,6 +123,25 @@ std::string EffectiveFidelity(const Evidence& evidence);
 // Off when the build identity is unknown or RISE_SIMULATION_EVIDENCE_STORE=off.
 bool LoadPersistedEvidence(const std::string& space, const RISECBOR64::Value& key, Evidence& evidence);
 void PersistEvidence(const std::string& space, const RISECBOR64::Value& key, const Evidence& evidence);
+//! While one exists on a thread, a Configure there does not RUN validation cases (minutes, for some
+//! settings): evidence already computed or stored is used, the rest is left out, so the description's
+//! key, outputs and time support are right and its label and evidence may be missing.  For a caller
+//! that wants the key or a live run inside an application; never for a bake.
+class EvidenceDeferral {
+public:
+	explicit EvidenceDeferral(bool active = true);
+	~EvidenceDeferral();
+	EvidenceDeferral(const EvidenceDeferral&) = delete;
+	EvidenceDeferral& operator=(const EvidenceDeferral&) = delete;
+	//! Something was left out since this object was made.
+	bool Skipped() const;
+	//! For the code that computes evidence: true = leave it out (and it is noted).
+	static bool Skip();
+	static bool Active();
+private:
+	bool active_;
+	std::uint64_t skippedBefore_;
+};
 //! Hex identity of the image this library is linked into (macOS: its Mach-O
 //! LC_UUID, which the linker derives from the image's contents), "" when unknown.
 const std::string& EvidenceBuildIdentity();
@@ -202,6 +221,9 @@ struct SolverDescription {            // filled by Configure
 	// Human-readable configuration notes (for example which parameter values
 	// came from legacy environment defaults). Not part of the cache key.
 	std::vector<std::string> notes;
+	// Configured under an EvidenceDeferral that left evidence out: `evidence`
+	// (and what is derived from it) says less than a bake's would.
+	bool evidenceDeferred = false;
 };
 // Side-output leaf rule: nonempty, no separators, not "." or "..", no leading
 // dot, and none of the cache's or the worker's own names.
@@ -385,6 +407,12 @@ public:
 	// is, returns Stopped at its next safe point. The request is cleared only
 	// when an Advance consumes it by returning Stopped.
 	virtual void RequestStop() = 0;
+	// Thread-safe, any time, for good: nobody wants this solver's results any
+	// more. An Advance in progress fails as soon as its iterations allow,
+	// inside a step; afterwards the solver may only be destroyed. It never
+	// changes the payload of a solver that is not abandoned. Default: the next
+	// safe point.
+	virtual void Abandon() { RequestStop(); }
 	// Rollback (Capabilities::rollback): SaveState captures everything that
 	// determines later payloads (position, state, held port values); after
 	// RestoreState the solver continues exactly as from the moment of

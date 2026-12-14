@@ -34,6 +34,7 @@
 AbiAndCodeInvariantsTest	pool	6	IJob ABI manifest, provenance ratchet, and core code invariants
 AgentChunkCrudTest	wide:3	52	FinishElement MaterialLook studio renders (~2.1-3 cores)
 AgentEvalLiveTransportTest	pool	7
+AgentHarnessEndpointTest	exclusive	138	wall-clock bounds (Q7 harness edits vs a running scrub)
 AgentJsonLifetimeTest	pool	1	Scheduling estimate; process teardown controls
 AgentJsonLocaleTest	pool	2	Scheduling estimate; locale isolated to standalone process
 AgentLiveCommitTest	pool	7
@@ -74,6 +75,7 @@ FireWindowMetadataTest	pool	18
 GeometryPanelJumpTest	exclusive	1	timing windows (30 ms negative windows)
 GradedIndexInteriorFactorTest	pool	13
 HairBSDFTest	pool	24
+HairBuildParallelTest	exclusive	5	saturates every core (times a 649k-strand groom build on the whole thread pool)
 HyLIoSAdjointAndSourceSuiteTest	pool	8	Scheduling estimate; P6b radiometric preflight and calibrated spectral radiance
 HyLIoSAngularLineageTest	pool	3
 HyLIoSComplexLayoutTest	pool	30
@@ -116,6 +118,7 @@ PremixedFlame1DTest	wide:4	42	4-thread 0D/1D premixed flame calibration and cons
 RadiometricPrimitivesTest	pool	10	Scheduling estimate; scalar primitive checks, no renderer or timing assertion
 RandomWalkFogEnergyTest	pool	50
 RefractiveRadianceScalingTest	single	78	one render thread so 10 tests share cores cleanly
+RenderJobManagerTest	exclusive	30	Spawns render worker processes and checks wait-cap, cancel and owner-death deadlines
 SMSDomainReplaySuiteTest	pool	11
 SMSExtendedHWSSTest	pool	70
 SMSExtendedPartitionTest	pool	49

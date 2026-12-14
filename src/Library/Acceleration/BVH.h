@@ -1027,7 +1027,8 @@ namespace RISE
 			return true;
 		}
 
-		// Parallel build: splits top levels serially, builds disjoint subtrees on
+		// Parallel build: splits the top levels level by level (one level's
+		// disjoint splits concurrently), builds disjoint subtrees on
 		// GlobalThreadPool(), and splices them in exact serial DFS node order.
 		static const size_t kParallelBuildMinimum = 65536;	// smaller lists build serially
 		static const uint32_t kParallelTaskMinimum = 16384;	// smallest subtree given its own task
@@ -1059,38 +1060,62 @@ namespace RISE
 			top.push_back( TopNode{} );
 			top[0].first = 0; top[0].last = (uint32_t)prims.size(); top[0].centroidBox = rootCentroidBox;
 			(void)rootBox;
-			// Breadth-agnostic serial split of the top levels (each split touches
-			// only its own range of idx, so the order of splits is immaterial).
-			std::vector<std::pair<int, unsigned int>> work( 1, std::make_pair( 0, 0u ) );
-			while( !work.empty() ) {
-				const int t = work.back().first;
-				const unsigned int depth = work.back().second;
-				work.pop_back();
-				if( depth >= maxDepth || top[t].last - top[t].first < 2 * kParallelTaskMinimum ) {
-					top[t].task = (int)tasks.size();
-					tasks.push_back( t );
-					continue;
-				}
+			// Level-by-level split of the top levels.  Each split touches only
+			// its own range of idx and its result depends on nothing else, so
+			// the order of splits is immaterial and one level's splits run
+			// concurrently: the serial critical path is n + n/2 + n/4 + ...
+			// (about 2n) rather than n per level.  `top` is only read during a
+			// level's ParallelFor and is grown afterwards, in frontier order.
+			struct TopSplit
+			{
+				Node node{};
+				bool split = false;
 				uint32_t mid = 0;
 				BoundingBox lc, rc;
-				const uint32_t first = top[t].first, last = top[t].last;
-				const BoundingBox cbox = top[t].centroidBox;
-				Node node{};
-				if( !SplitNode( node, idx, first, last, primBox, primCentroid, cbox, depth, mid, lc, rc ) ) {
-					top[t].node = node;	// a leaf
-					continue;
+			};
+			std::vector<int> frontier( 1, 0 );
+			for( unsigned int depth = 0; !frontier.empty(); ++depth ) {
+				std::vector<int> toSplit;
+				for( const int t : frontier ) {
+					if( depth >= maxDepth || top[t].last - top[t].first < 2 * kParallelTaskMinimum ) {
+						top[t].task = (int)tasks.size();
+						tasks.push_back( t );
+					} else {
+						toSplit.push_back( t );
+					}
 				}
-				top[t].node = node;
-				top[t].split = true;
-				const int l = (int)top.size();
-				top.push_back( TopNode{} );
-				top.push_back( TopNode{} );
-				top[t].children[0] = l; top[t].children[1] = l + 1;
-				top[l].depth = top[l + 1].depth = depth + 1;
-				top[l].first = first; top[l].last = mid; top[l].centroidBox = lc;
-				top[l + 1].first = mid; top[l + 1].last = last; top[l + 1].centroidBox = rc;
-				work.push_back( std::make_pair( l + 1, depth + 1 ) );
-				work.push_back( std::make_pair( l, depth + 1 ) );
+				std::vector<TopSplit> res( toSplit.size() );
+				const auto splitOne = [&]( unsigned int k ) {
+					const TopNode& tn = top[ toSplit[k] ];
+					TopSplit& r = res[k];
+					r.split = SplitNode( r.node, idx, tn.first, tn.last, primBox, primCentroid, tn.centroidBox, depth, r.mid, r.lc, r.rc );
+				};
+				if( toSplit.size() == 1 ) {
+					splitOne( 0 );
+				} else if( toSplit.size() > 1 ) {
+					Implementation::GlobalThreadPool().ParallelFor( (unsigned int)toSplit.size(), splitOne );
+				}
+				std::vector<int> next;
+				for( size_t k = 0; k < toSplit.size(); ++k ) {
+					const int t = toSplit[k];
+					const TopSplit& r = res[k];
+					top[t].node = r.node;
+					if( !r.split ) {
+						continue;	// a leaf
+					}
+					top[t].split = true;
+					const uint32_t first = top[t].first, last = top[t].last;
+					const int l = (int)top.size();
+					top.push_back( TopNode{} );
+					top.push_back( TopNode{} );
+					top[t].children[0] = l; top[t].children[1] = l + 1;
+					top[l].depth = top[l + 1].depth = depth + 1;
+					top[l].first = first; top[l].last = r.mid; top[l].centroidBox = r.lc;
+					top[l + 1].first = r.mid; top[l + 1].last = last; top[l + 1].centroidBox = r.rc;
+					next.push_back( l );
+					next.push_back( l + 1 );
+				}
+				frontier.swap( next );
 			}
 
 			std::vector<std::vector<Node>> local( tasks.size() );

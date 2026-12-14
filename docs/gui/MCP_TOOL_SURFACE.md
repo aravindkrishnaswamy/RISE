@@ -1,5 +1,7 @@
 # RISE MCP Server — Tool & Resource Surface
 
+> **Current direction (2026-12-10).** The MCP surface is the growth path for agent capability; the in-app chat harness is frozen. Session classes, `tools/list` visibility and the description budget, output-path containment, full control, scene lifecycle and render jobs are specified in [../agentic-redesign/92-external-harness-surface.md](../agentic-redesign/92-external-harness-surface.md) (user guide: [../EXTERNAL_HARNESS.md](../EXTERNAL_HARNESS.md)). Where this document differs (for example `save_scene`, `ProjectRootJail`, annotations, resources), doc 92 and the code are authoritative.
+
 > **⚠ ERRATUM (2026-07-02, post-CST-cutover).** Two things changed under this spec since it was written:
 >
 > 1. **The byte-splice round-trip save engine it cites is gone** (Model-B P5 Slice 6d, 2026-07-01): Mode A in-place splice, Mode B managed override block, Phase B/C re-emit, `SourceSpanIndex` / `IJobPriv::GetSourceSpanIndex`, and `tests/SaveEngineTest.cpp` were all deleted. Today every scene loads via `Cst::ParseToCst` + `DeriveToJob` with the `Job` retaining the canonical **CST `Document`**; edits route into it (`Job::ApplyCstParamEdit` and friends); `SaveEngine::Save` serializes the whole Document (`Cst::SerializeCst` — byte-exact unedited, minimal-diff on edits), refuses on the external-modification `FileIdentity` guard, and writes atomically. Persistence is therefore **uniform** — the "needs RT-save" / "cameras-only Phase C" distinctions in §4's legend are obsolete (anything in the Document persists), and the "in-memory scene-text accessor" (§3.1) is no longer net-new engine work: current text = `SerializeCst` of the retained Document; a construction-free parse of a string = `ParseToCst`.
@@ -272,7 +274,7 @@ A bake is a separate `rise-sim` process run on the scene **file**, managed by th
 | `sim_status` | `{jobId?}` | read-safe | `{found, job}`, or `{jobs:[...]}` for the scene |
 | `sim_wait` | `{jobId, timeoutMs?}` | read-safe | `{completed, found, job}`; `timeoutMs` default 5000, clamped `[0,60000]` exactly like `render_wait` |
 | `sim_cancel` | `{jobId}` or `{simulation}`, `kill?` | commit, owner session | `{cancelled, found, job, message?}`: queued → cancelled; running → stopping → stopped (checkpoint, `resumable:true`) |
-| `sim_live_start` | `{simulation, fps?}` | commit, owner session | `{ok, supported, message?}` |
+| `sim_live_start` | `{simulation, fps?}` | commit, owner session | `{ok, supported, message?}` (an external session under Full control: also `time`, `playing`, `retriable`, and only its own run; doc 93 P5) |
 | `sim_live_stop` | `{simulation}` | commit, owner session | `{ok, supported, message?}` |
 | `sim_seek` | `{time}` | commit, owner session | `{ok, supported, time, message?}` |
 | `sim_cache` | `{}` | read-safe | `{ok, scene, cacheBase, baseFromEnvironment, sceneCacheDir?, trustedRoots, simulations:[{name, keyword, cacheDir, defaultLocation, exists, accepted, reason?}], note}`: where the caches live and whether the writer would accept each location (nothing is created) (GUI status pass, 2026-11-26) |
@@ -288,6 +290,10 @@ unknown), pid, dependsOn, waitingFor?, detail?, error?, log?}`, `state` one of `
   found next to the `rise` binary, `bin/tools/rise_sim`); the default read posture allows only the five
   read verbs, so `sim_bake` needs `--agent-autonomy=commit`. The live verbs need an in-app viewport and
   answer `{ok:false, supported:false}` headless (not an RPC error, the `render_cancel` honesty convention).
+- **External sessions** (doc 92 S7, as built): `sim_bake` needs a saved document and bakes only inside
+  `<root>/caches/`; its result adds `scene`, and its jobs carry `requester`. `sim_cancel` reaches only the
+  session's own bakes, and `sim_status` / `sim_wait` do not find another scene's. Review sessions see
+  neither `sim_bake` nor `sim_cancel`. Limits and residuals: doc 93, "P1 as built".
 - **Resume** is `sim_bake` of the same simulation: a partial cache of the current key is continued from its
   checkpoint.
 - **Annotations.** Under `--agent-autonomy=read` the six control tools carry the read-refusal note; under
@@ -298,6 +304,9 @@ unknown), pid, dependsOn, waitingFor?, detail?, error?, log?}`, `state` one of `
   `sim_bake` text tells the model not to bake `fire_simulation` unprompted (hours of GPU). Status of the app
   side: [../SIMULATION_GUI_STATUS.md](../SIMULATION_GUI_STATUS.md).
 - `sim_list` rows also carry `evidenceScope`, `evidenceCases`, `fidelityLimit`, `connections` and `meshConsumers`.
+- A simulation too large to configure in the calling process is not (doc 93 P5): its `keyStatus` is `unknown`, its
+  `state` `missing` or `unchecked`, and `error` says so. `sim_bake` works it out in rise-sim; `render_job_start`
+  accepts an `unchecked` one and the job checks it.
 
 ### 4.5 Output & persistence
 

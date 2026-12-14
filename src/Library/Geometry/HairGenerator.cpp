@@ -98,6 +98,7 @@
 #include "../Intersection/RayIntersectionGeometric.h"
 #include "../Utilities/FiniteMath.h"
 #include "../Utilities/Math3D/Math3D.h"
+#include "../Utilities/ThreadPool.h"
 #include "../Polygon.h"
 #include <algorithm>
 #include <cmath>
@@ -1022,229 +1023,280 @@ bool RISE::Implementation::GenerateHairStrands(
 
 	// ---- 3-4. candidates, mask, growth.
 	out.clear();
-	out.reserve( p.count );
 
-	// Per-strand guide scratch, hoisted out of the loop: the selected
-	// guides and their weights, and the blended dimensionless shape.
-	unsigned int guideIdx[ kNearestGuides ];
-	Scalar       guideWgt[ kNearestGuides ];
 	const unsigned int nGuidesUsed = bGuided
 		? ( (unsigned int)guides.size() < kNearestGuides ? (unsigned int)guides.size() : kNearestGuides )
 		: 0u;
-	std::vector<Vector3> guideShape( bGuided ? p.segments : 0u );
 
-	unsigned int nMaskedOut   = 0;
-	unsigned int nZeroLength  = 0;
-	unsigned int nDegenerate  = 0;
-
-	for( unsigned int si = 0; si < p.count; ++si )
+	// Candidates [cBegin, cEnd) in ordinal order, appending survivors to
+	// `dst` and tallying the drops.  Every candidate's draws come from
+	// streams keyed on its own ordinal (below), so its strand -- or its
+	// drop -- depends on nothing but the ordinal and the recipe: a range
+	// can run on any thread and the concatenation of the ranges' outputs
+	// in range order is exactly the single-loop result.
+	struct Tally { unsigned int maskedOut = 0, zeroLength = 0, degenerate = 0; };
+	const auto growRange = [&]( const unsigned int cBegin, const unsigned int cEnd,
+	                            std::vector<HairGeometry::StrandDesc>& dst, Tally& tally )
 	{
-		// PLACEMENT STREAM, KEYED PER CANDIDATE.  One shared stream
-		// walked across the whole loop would make every candidate's
-		// placement depend on how many draws the candidates BEFORE it
-		// happened to consume -- and that count is not constant: binding
-		// a `density` painter adds a fourth draw per candidate, and a
-		// candidate dropped on a degenerate triangle skips its remaining
-		// draws entirely.  Either edit would then re-roll the position of
-		// every LATER strand, so painting a bald patch on one ear would
-		// silently rearrange the hair on the other.  Keying on (seed,
-		// candidate ordinal) instead makes each candidate's draws depend
-		// on nothing but its own ordinal: adding or editing `density`
-		// leaves every SURVIVING strand's root, and its jitter, bit-
-		// identical.  The tag folded into the key keeps this stream
-		// disjoint from the per-strand jitter stream below, which is
-		// keyed on the same ordinal.
-		HairRNG placementRng( MixSeed( p.seed ^ 0x524F4F54u /* 'ROOT' */, si ) );
+		// Per-strand guide scratch, hoisted out of the loop: the selected
+		// guides and their weights, and the blended dimensionless shape.
+		unsigned int guideIdx[ kNearestGuides ];
+		Scalar       guideWgt[ kNearestGuides ];
+		std::vector<Vector3> guideShape( bGuided ? p.segments : 0u );
 
-		// -- pick a triangle with probability proportional to its area.
-		const double r = placementRng.Canonical() * totalArea;
-		size_t ti = (size_t)( std::lower_bound( cumArea.begin(), cumArea.end(), r ) - cumArea.begin() );
-		if( ti >= tris.size() ) {
-			ti = tris.size() - 1;		// r == totalArea to the last ULP
-		}
-		const IndexedTriangle& tri = tris[ti];
+		unsigned int& nMaskedOut   = tally.maskedOut;
+		unsigned int& nZeroLength  = tally.zeroLength;
+		unsigned int& nDegenerate  = tally.degenerate;
 
-		// -- uniform barycentrics on that triangle.
-		const double r1 = placementRng.Canonical();
-		const double r2 = placementRng.Canonical();
-		const double sq = sqrt( r1 );
-		const Scalar w0 = (Scalar)( 1.0 - sq );
-		const Scalar w1 = (Scalar)( sq * ( 1.0 - r2 ) );
-		const Scalar w2 = (Scalar)( sq * r2 );
+		for( unsigned int si = cBegin; si < cEnd; ++si )
+		{
+			// PLACEMENT STREAM, KEYED PER CANDIDATE.  One shared stream
+			// walked across the whole loop would make every candidate's
+			// placement depend on how many draws the candidates BEFORE it
+			// happened to consume -- and that count is not constant: binding
+			// a `density` painter adds a fourth draw per candidate, and a
+			// candidate dropped on a degenerate triangle skips its remaining
+			// draws entirely.  Either edit would then re-roll the position of
+			// every LATER strand, so painting a bald patch on one ear would
+			// silently rearrange the hair on the other.  Keying on (seed,
+			// candidate ordinal) instead makes each candidate's draws depend
+			// on nothing but its own ordinal: adding or editing `density`
+			// leaves every SURVIVING strand's root, and its jitter, bit-
+			// identical.  The tag folded into the key keeps this stream
+			// disjoint from the per-strand jitter stream below, which is
+			// keyed on the same ordinal.
+			HairRNG placementRng( MixSeed( p.seed ^ 0x524F4F54u /* 'ROOT' */, si ) );
 
-		SurfaceFrame frame;
-		if( !ComputeSurfaceFrame( tri, w0, w1, w2, verts, norms, coords, haveNormals, haveCoords, frame ) ) {
-			++nDegenerate;
-			continue;
-		}
+			// -- pick a triangle with probability proportional to its area.
+			const double r = placementRng.Canonical() * totalArea;
+			size_t ti = (size_t)( std::lower_bound( cumArea.begin(), cumArea.end(), r ) - cumArea.begin() );
+			if( ti >= tris.size() ) {
+				ti = tris.size() - 1;		// r == totalArea to the last ULP
+			}
+			const IndexedTriangle& tri = tris[ti];
 
-		RootSample root;
-		root.pos     = frame.pos;
-		root.normal  = frame.normal;
-		root.tangent = frame.tangent;
-		root.uv      = frame.uv;
+			// -- uniform barycentrics on that triangle.
+			const double r1 = placementRng.Canonical();
+			const double r2 = placementRng.Canonical();
+			const double sq = sqrt( r1 );
+			const Scalar w0 = (Scalar)( 1.0 - sq );
+			const Scalar w1 = (Scalar)( sq * ( 1.0 - r2 ) );
+			const Scalar w2 = (Scalar)( sq * r2 );
 
-		// -- the synthetic hit every root-side painter is evaluated at.
-		const RayIntersectionGeometric rootRi = MakeRootRi( root.pos, root.normal, root.uv );
-
-		// -- 3. density mask.  ONE canonical draw per candidate,
-		//    consumed unconditionally when the painter is bound, so the
-		//    stream position does not depend on the outcome.
-		if( recipe.pDensity ) {
-			Scalar d = recipe.pDensity->GetValuesAt( rootRi ).v[0];
-			if( !RISE::IsFiniteDouble( d ) ) d = 0;
-			if( d < 0 ) d = 0;
-			if( d > 1 ) d = 1;
-			if( placementRng.Canonical() >= (double)d ) {
-				++nMaskedOut;
+			SurfaceFrame frame;
+			if( !ComputeSurfaceFrame( tri, w0, w1, w2, verts, norms, coords, haveNormals, haveCoords, frame ) ) {
+				++nDegenerate;
 				continue;
 			}
-		}
 
-		// -- per-strand length.
-		root.length = (Scalar)p.length;
-		if( recipe.pLengthScale ) {
-			Scalar ls = recipe.pLengthScale->GetValuesAt( rootRi ).v[0];
-			if( !RISE::IsFiniteDouble( ls ) || ls < 0 ) ls = 0;
-			root.length *= ls;
-		}
-		if( !( root.length > 0 ) ) {
-			++nZeroLength;
-			continue;
-		}
+			RootSample root;
+			root.pos     = frame.pos;
+			root.normal  = frame.normal;
+			root.tangent = frame.tangent;
+			root.uv      = frame.uv;
 
-		// -- comb: the IPainter's RGB decoded as a TANGENT-SPACE
-		//    direction by  d = 2*rgb - 1, then rotated into world by the
-		//    root frame {tangent, bitangent, normal}.  A neutral
-		//    0.5 0.5 0.5 painter is therefore exactly "no comb", and the
-		//    vector's MAGNITUDE is the comb strength expressed as a
-		//    fraction of the strand's own length (so 1.0 0.5 0.5 --
-		//    d = (1,0,0) -- pushes the tip a full strand-length along
-		//    +tangent).
-		//
-		//    THIS IS A FLOW MAP, NOT A NORMAL MAP.  The encoding borrows
-		//    the normal map's 2*rgb-1 remap and nothing else: only the
-		//    TANGENTIAL part of d survives (a comb must not push a
-		//    strand into or out of the scalp -- growing along the normal
-		//    is what the growth direction is already for), so the BLUE
-		//    channel is projected straight back out and has no effect
-		//    whatsoever.  The practical consequence, which surprises
-		//    people who reach for a normal map here: a normal map's
-		//    "flat" pixel 0.5 0.5 1.0 decodes to d = (0,0,1), which is
-		//    pure normal and therefore ZERO comb -- flat blue is not
-		//    "comb straight up", it is "do not comb".
-		root.comb = Vector3( 0, 0, 0 );
-		if( recipe.pComb ) {
-			const RISEPel rgb = recipe.pComb->GetColor( rootRi );
-			const Vector3 dTangentSpace( Scalar(2) * rgb[0] - Scalar(1),
-			                             Scalar(2) * rgb[1] - Scalar(1),
-			                             Scalar(2) * rgb[2] - Scalar(1) );
+			// -- the synthetic hit every root-side painter is evaluated at.
+			const RayIntersectionGeometric rootRi = MakeRootRi( root.pos, root.normal, root.uv );
+
+			// -- 3. density mask.  ONE canonical draw per candidate,
+			//    consumed unconditionally when the painter is bound, so the
+			//    stream position does not depend on the outcome.
+			if( recipe.pDensity ) {
+				Scalar d = recipe.pDensity->GetValuesAt( rootRi ).v[0];
+				if( !RISE::IsFiniteDouble( d ) ) d = 0;
+				if( d < 0 ) d = 0;
+				if( d > 1 ) d = 1;
+				if( placementRng.Canonical() >= (double)d ) {
+					++nMaskedOut;
+					continue;
+				}
+			}
+
+			// -- per-strand length.
+			root.length = (Scalar)p.length;
+			if( recipe.pLengthScale ) {
+				Scalar ls = recipe.pLengthScale->GetValuesAt( rootRi ).v[0];
+				if( !RISE::IsFiniteDouble( ls ) || ls < 0 ) ls = 0;
+				root.length *= ls;
+			}
+			if( !( root.length > 0 ) ) {
+				++nZeroLength;
+				continue;
+			}
+
+			// -- comb: the IPainter's RGB decoded as a TANGENT-SPACE
+			//    direction by  d = 2*rgb - 1, then rotated into world by the
+			//    root frame {tangent, bitangent, normal}.  A neutral
+			//    0.5 0.5 0.5 painter is therefore exactly "no comb", and the
+			//    vector's MAGNITUDE is the comb strength expressed as a
+			//    fraction of the strand's own length (so 1.0 0.5 0.5 --
+			//    d = (1,0,0) -- pushes the tip a full strand-length along
+			//    +tangent).
+			//
+			//    THIS IS A FLOW MAP, NOT A NORMAL MAP.  The encoding borrows
+			//    the normal map's 2*rgb-1 remap and nothing else: only the
+			//    TANGENTIAL part of d survives (a comb must not push a
+			//    strand into or out of the scalp -- growing along the normal
+			//    is what the growth direction is already for), so the BLUE
+			//    channel is projected straight back out and has no effect
+			//    whatsoever.  The practical consequence, which surprises
+			//    people who reach for a normal map here: a normal map's
+			//    "flat" pixel 0.5 0.5 1.0 decodes to d = (0,0,1), which is
+			//    pure normal and therefore ZERO comb -- flat blue is not
+			//    "comb straight up", it is "do not comb".
+			root.comb = Vector3( 0, 0, 0 );
+			if( recipe.pComb ) {
+				const RISEPel rgb = recipe.pComb->GetColor( rootRi );
+				const Vector3 dTangentSpace( Scalar(2) * rgb[0] - Scalar(1),
+				                             Scalar(2) * rgb[1] - Scalar(1),
+				                             Scalar(2) * rgb[2] - Scalar(1) );
+				const Vector3 bitangent = Vector3Ops::Cross( root.normal, root.tangent );
+				Vector3 dWorld = root.tangent * dTangentSpace.x
+				               + bitangent    * dTangentSpace.y
+				               + root.normal  * dTangentSpace.z;
+				dWorld = dWorld - root.normal * Vector3Ops::Dot( dWorld, root.normal );
+				if( RISE::IsFiniteDouble( Vector3Ops::SquaredModulus( dWorld ) ) ) {
+					root.comb = dWorld;
+				}
+			}
+
+			// -- 4. growth.
+			HairGeometry::StrandDesc sd;
+			sd.controlPoints.resize( p.segments );
+			sd.rootWidth = (Scalar)p.widthRoot;
+			sd.tipWidth  = (Scalar)p.widthTip;
+			sd.rootUV    = root.uv;
+
+			// Per-strand jitter stream, keyed on (seed, this strand's
+			// CANDIDATE ordinal).  Keyed on the candidate ordinal rather
+			// than the surviving-strand ordinal so that a density painter
+			// edit that removes an EARLIER strand does not reshuffle the
+			// frizz of every later one.
+			HairRNG strandRng( MixSeed( p.seed, si ) );
+
+			// One phase offset per strand so curls do not all start at the
+			// same angle (which would read as a corduroy pattern).
+			const Scalar curlPhase = (Scalar)( strandRng.Canonical() * 2.0 * PI );
+
 			const Vector3 bitangent = Vector3Ops::Cross( root.normal, root.tangent );
-			Vector3 dWorld = root.tangent * dTangentSpace.x
-			               + bitangent    * dTangentSpace.y
-			               + root.normal  * dTangentSpace.z;
-			dWorld = dWorld - root.normal * Vector3Ops::Dot( dWorld, root.normal );
-			if( RISE::IsFiniteDouble( Vector3Ops::SquaredModulus( dWorld ) ) ) {
-				root.comb = dWorld;
-			}
-		}
+			const Scalar  spacing   = root.length / (Scalar)( p.segments - 1 );
 
-		// -- 4. growth.
-		HairGeometry::StrandDesc sd;
-		sd.controlPoints.resize( p.segments );
-		sd.rootWidth = (Scalar)p.widthRoot;
-		sd.tipWidth  = (Scalar)p.widthTip;
-		sd.rootUV    = root.uv;
-
-		// Per-strand jitter stream, keyed on (seed, this strand's
-		// CANDIDATE ordinal).  Keyed on the candidate ordinal rather
-		// than the surviving-strand ordinal so that a density painter
-		// edit that removes an EARLIER strand does not reshuffle the
-		// frizz of every later one.
-		HairRNG strandRng( MixSeed( p.seed, si ) );
-
-		// One phase offset per strand so curls do not all start at the
-		// same angle (which would read as a corduroy pattern).
-		const Scalar curlPhase = (Scalar)( strandRng.Canonical() * 2.0 * PI );
-
-		const Vector3 bitangent = Vector3Ops::Cross( root.normal, root.tangent );
-		const Scalar  spacing   = root.length / (Scalar)( p.segments - 1 );
-
-		// -- guide interpolation.  The three nearest guides, blended by
-		//    normalised inverse root distance, give a DIMENSIONLESS shape
-		//    in the strand's own {tangent, bitangent, normal} frame; the
-		//    growth term below scales it by the strand's length.  This
-		//    REPLACES the straight-along-the-normal term and nothing else:
-		//    comb / gravity / curl / frizz still add on top, and no random
-		//    draw is consumed here, so a guided groom and an unguided one
-		//    at the same seed share their root set and their jitter
-		//    stream exactly.
-		if( bGuided ) {
-			const unsigned int nSel = SelectGuides( root.pos, guides, guideIdx, guideWgt, nGuidesUsed );
-			for( unsigned int k = 0; k < p.segments; ++k ) {
-				Vector3 e( 0, 0, 0 );
-				for( unsigned int gi = 0; gi < nSel; ++gi ) {
-					e = e + guides[ guideIdx[gi] ].local[k] * guideWgt[gi];
-				}
-				guideShape[k] = e;
-			}
-		}
-
-		for( unsigned int k = 0; k < p.segments; ++k )
-		{
-			const Scalar t   = (Scalar)k / (Scalar)( p.segments - 1 );
-			const Scalar tip = t * t;					// see the header comment on tip weighting
-			const Scalar arc = root.length * t;
-
-			Vector3 pos = Vector3( root.pos.x, root.pos.y, root.pos.z );
+			// -- guide interpolation.  The three nearest guides, blended by
+			//    normalised inverse root distance, give a DIMENSIONLESS shape
+			//    in the strand's own {tangent, bitangent, normal} frame; the
+			//    growth term below scales it by the strand's length.  This
+			//    REPLACES the straight-along-the-normal term and nothing else:
+			//    comb / gravity / curl / frizz still add on top, and no random
+			//    draw is consumed here, so a guided groom and an unguided one
+			//    at the same seed share their root set and their jitter
+			//    stream exactly.
 			if( bGuided ) {
-				const Vector3& e = guideShape[k];
-				pos = pos + ( root.tangent * e.x + bitangent * e.y + root.normal * e.z ) * root.length;
-			} else {
-				pos = pos + root.normal * arc;
-			}
-
-			// comb (world-space lateral push, quadratic tip weight)
-			if( Vector3Ops::SquaredModulus( root.comb ) > 0 ) {
-				pos = pos + root.comb * ( root.length * tip );
-			}
-
-			// gravity (world -Y, quadratic tip weight)
-			if( p.gravity != 0.0 ) {
-				pos.y -= (Scalar)p.gravity * root.length * tip;
-			}
-
-			// curl (helix in the root's tangent frame; tip-weighted so
-			// the helix opens out of the follicle rather than starting
-			// at full radius and lifting the root off the surface)
-			if( p.curlRadius > 0 && p.curlStep > 0 ) {
-				const Scalar theta = curlPhase + Scalar(2) * (Scalar)PI * ( arc / (Scalar)p.curlStep );
-				const Scalar rad   = (Scalar)p.curlRadius * tip;
-				pos = pos + root.tangent * ( rad * cos( theta ) )
-				          + bitangent    * ( rad * sin( theta ) );
-			}
-
-			// frizz (per-control-point jitter; LINEAR tip weight, and
-			// scaled by the strand's own control-point spacing so the
-			// same `frizz` value looks the same on a long strand and a
-			// short one).  Three draws are consumed for EVERY control
-			// point including the root, so the stream position is a
-			// function of k alone.
-			{
-				const Scalar jx = (Scalar)strandRng.Signed();
-				const Scalar jy = (Scalar)strandRng.Signed();
-				const Scalar jz = (Scalar)strandRng.Signed();
-				if( p.frizz != 0.0 ) {
-					const Scalar amp = (Scalar)p.frizz * spacing * t;
-					pos = pos + Vector3( jx, jy, jz ) * amp;
+				const unsigned int nSel = SelectGuides( root.pos, guides, guideIdx, guideWgt, nGuidesUsed );
+				for( unsigned int k = 0; k < p.segments; ++k ) {
+					Vector3 e( 0, 0, 0 );
+					for( unsigned int gi = 0; gi < nSel; ++gi ) {
+						e = e + guides[ guideIdx[gi] ].local[k] * guideWgt[gi];
+					}
+					guideShape[k] = e;
 				}
 			}
 
-			sd.controlPoints[k] = Point3( pos.x, pos.y, pos.z );
-		}
+			for( unsigned int k = 0; k < p.segments; ++k )
+			{
+				const Scalar t   = (Scalar)k / (Scalar)( p.segments - 1 );
+				const Scalar tip = t * t;					// see the header comment on tip weighting
+				const Scalar arc = root.length * t;
 
-		out.push_back( sd );
+				Vector3 pos = Vector3( root.pos.x, root.pos.y, root.pos.z );
+				if( bGuided ) {
+					const Vector3& e = guideShape[k];
+					pos = pos + ( root.tangent * e.x + bitangent * e.y + root.normal * e.z ) * root.length;
+				} else {
+					pos = pos + root.normal * arc;
+				}
+
+				// comb (world-space lateral push, quadratic tip weight)
+				if( Vector3Ops::SquaredModulus( root.comb ) > 0 ) {
+					pos = pos + root.comb * ( root.length * tip );
+				}
+
+				// gravity (world -Y, quadratic tip weight)
+				if( p.gravity != 0.0 ) {
+					pos.y -= (Scalar)p.gravity * root.length * tip;
+				}
+
+				// curl (helix in the root's tangent frame; tip-weighted so
+				// the helix opens out of the follicle rather than starting
+				// at full radius and lifting the root off the surface)
+				if( p.curlRadius > 0 && p.curlStep > 0 ) {
+					const Scalar theta = curlPhase + Scalar(2) * (Scalar)PI * ( arc / (Scalar)p.curlStep );
+					const Scalar rad   = (Scalar)p.curlRadius * tip;
+					pos = pos + root.tangent * ( rad * cos( theta ) )
+					          + bitangent    * ( rad * sin( theta ) );
+				}
+
+				// frizz (per-control-point jitter; LINEAR tip weight, and
+				// scaled by the strand's own control-point spacing so the
+				// same `frizz` value looks the same on a long strand and a
+				// short one).  Three draws are consumed for EVERY control
+				// point including the root, so the stream position is a
+				// function of k alone.
+				{
+					const Scalar jx = (Scalar)strandRng.Signed();
+					const Scalar jy = (Scalar)strandRng.Signed();
+					const Scalar jz = (Scalar)strandRng.Signed();
+					if( p.frizz != 0.0 ) {
+						const Scalar amp = (Scalar)p.frizz * spacing * t;
+						pos = pos + Vector3( jx, jy, jz ) * amp;
+					}
+				}
+
+				sd.controlPoints[k] = Point3( pos.x, pos.y, pos.z );
+			}
+
+			dst.push_back( std::move( sd ) );
+		}
+	};
+
+	// Painter-free grooms grow on the pool in fixed-size candidate ranges.
+	// A groom with a bound painter grows on this thread: a painter is
+	// evaluated here BEFORE the render's parallel pass, with the scene
+	// only partly realized, and no painter has promised to be safe to
+	// call concurrently at that point.
+	static const unsigned int kCandidatesPerRange = 8192;
+	const unsigned int nRanges = ( p.count + kCandidatesPerRange - 1 ) / kCandidatesPerRange;
+	const bool anyPainter = recipe.pDensity || recipe.pLengthScale || recipe.pComb;
+	Tally tally;
+	if( anyPainter || nRanges <= 1 || HairGeometry::ForceSerialBuild() || GlobalThreadPool().NumWorkers() <= 1 ) {
+		out.reserve( p.count );
+		growRange( 0u, p.count, out, tally );
+	} else {
+		std::vector<std::vector<HairGeometry::StrandDesc>> parts( nRanges );
+		std::vector<Tally> tallies( nRanges );
+		GlobalThreadPool().ParallelFor( nRanges, [&]( unsigned int r ) {
+			const unsigned int b = r * kCandidatesPerRange;
+			const unsigned int e = ( p.count - b < kCandidatesPerRange ) ? p.count : b + kCandidatesPerRange;
+			parts[r].reserve( e - b );
+			growRange( b, e, parts[r], tallies[r] );
+		} );
+		size_t total = 0;
+		for( unsigned int r = 0; r < nRanges; ++r ) {
+			total += parts[r].size();
+		}
+		out.reserve( total );
+		for( unsigned int r = 0; r < nRanges; ++r ) {
+			for( HairGeometry::StrandDesc& sd : parts[r] ) {
+				out.push_back( std::move( sd ) );
+			}
+			std::vector<HairGeometry::StrandDesc>().swap( parts[r] );
+			tally.maskedOut  += tallies[r].maskedOut;
+			tally.zeroLength += tallies[r].zeroLength;
+			tally.degenerate += tallies[r].degenerate;
+		}
 	}
+	const unsigned int nMaskedOut  = tally.maskedOut;
+	const unsigned int nZeroLength = tally.zeroLength;
+	const unsigned int nDegenerate = tally.degenerate;
 
 	// ---- 5. clumping.
 	AssignClumps( out, (Scalar)p.clump, (Scalar)p.clumpSize );

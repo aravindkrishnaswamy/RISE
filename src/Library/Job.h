@@ -177,6 +177,9 @@ namespace RISE
 		// LoadAsciiSceneViaCst (Model-B: Scene = derive(CST)); null when no CST-load has occurred yet.  Slices 3-4
 		// (edit/save) patch + serialize this.  unique_ptr<fwd-decl> is safe -- Job::~Job is out-of-line (Job.cpp).
 		std::unique_ptr<RISE::Cst::Document>		pCstDocument;
+		//! Doc 94 Q3 leftovers: the map a procedural sky (hosek_wilkie_skylight) installed, held so
+		//! ClearGlobalRadianceMap -- the environment panel's removal -- gives it back rather than none.
+		IRadianceMap*								pProceduralRadianceMap = nullptr;
 
 		// Facet 5 (live co-edit) slice 1a: the optimistic-concurrency identity of the retained CST head.
 		// MINTED on every LoadAsciiSceneViaCst that retains a head ({fresh uuid, 1}); RESET to {0,0} by
@@ -501,7 +504,9 @@ namespace RISE
 		std::map<std::string, SimulatedGeometryRecord>	simulatedGeometries;	// by geometry name
 		std::string									simulationSceneDirectory;
 		std::string									simulationSceneFile;	// set by LoadAsciiSceneViaCst: identity of the default cache directory
+		bool										simulationSceneIdentityPinned = false;	// doc 92 S11: the load keeps the two above
 		std::unique_ptr<Simulation::SceneSimulationGraph>	simulationGraph;
+		Simulation::SimulationEffort						simulationEffort = Simulation::SimulationEffort::Interactive;
 		bool ResolveSimulationCache( const std::string& name, const std::string& authored,
 			std::filesystem::path& dir, std::string& error ) const;
 
@@ -559,23 +564,47 @@ namespace RISE
 	public:
 		Job( );
 
+		//! Test seam (doc 93 P4): the public accessors that read live scene state -- a manager, the retained
+		//! Document, the head version, the load identity, the enumerations, the animations and variants, the
+		//! simulation graph, the rasterizer registry -- report their name here; the plain counters and render
+		//! settings (GetLightTopologyGeneration, GetProgress, GetLightSampleRRThreshold) do not.  A commit on another thread frees the
+		//! Document and rebuilds the managers, so a session served off the window's thread may call these only
+		//! with the controller's commit lock held.  AgentLiveReadTest installs a hook that checks this over
+		//! every routable verb.  Null in the product.
+		struct LiveReadProbe
+		{
+			typedef void ( *Hook )( const Job* job, const char* accessor );
+			static std::atomic<Hook> sHook;
+			static void Note( const Job* job, const char* accessor )
+			{
+				if( const Hook h = sHook.load( std::memory_order_acquire ) ) h( job, accessor );
+			}
+			//! `value`, read before the hook runs: a commit the hook makes then leaves the caller holding
+			//! exactly what an unlocked reader would hold (a use-after-free under ASan).
+			template <class T> static T Of( const Job* job, const char* accessor, T value )
+			{
+				Note( job, accessor );
+				return value;
+			}
+		};
+
 		//
 		// Getters from the IJobPriv interface
 		//
-		IScenePriv*					GetScene()			{ return pScene; };
-		IGeometryManager*			GetGeometries()		{ return pGeomManager; };
-		ICameraManager*				GetCameras()		{ return pCameraManager; };
-		IPainterManager*			GetPainters()		{ return pPntManager; };
-		IScalarPainterManager*		GetScalarPainters()	{ return pScalarPntManager; };
-		IFunction1DManager*			GetFunction1Ds()	{ return pFunc1DManager; };
-		IFunction2DManager*			GetFunction2Ds()	{ return pFunc2DManager; };
-		IMaterialManager*			GetMaterials()		{ return pMatManager; };
-		IShaderManager*				GetShaders()		{ return pShaderManager; };
-		IShaderOpManager*			GetShaderOps()		{ return pShaderOpManager; };
-		IModifierManager*			GetModifiers()		{ return pModManager; };
-		IObjectManager*				GetObjects()		{ return pObjectManager; };
-		ILightManager*				GetLights()			{ return pLightManager; };
-		IRasterizer*				GetRasterizer()		{ return pRasterizer; };
+		IScenePriv*					GetScene()			{ return LiveReadProbe::Of( this, "GetScene", pScene ); };
+		IGeometryManager*			GetGeometries()		{ return LiveReadProbe::Of( this, "GetGeometries", pGeomManager ); };
+		ICameraManager*				GetCameras()		{ return LiveReadProbe::Of( this, "GetCameras", pCameraManager ); };
+		IPainterManager*			GetPainters()		{ return LiveReadProbe::Of( this, "GetPainters", pPntManager ); };
+		IScalarPainterManager*		GetScalarPainters()	{ return LiveReadProbe::Of( this, "GetScalarPainters", pScalarPntManager ); };
+		IFunction1DManager*			GetFunction1Ds()	{ return LiveReadProbe::Of( this, "GetFunction1Ds", pFunc1DManager ); };
+		IFunction2DManager*			GetFunction2Ds()	{ return LiveReadProbe::Of( this, "GetFunction2Ds", pFunc2DManager ); };
+		IMaterialManager*			GetMaterials()		{ return LiveReadProbe::Of( this, "GetMaterials", pMatManager ); };
+		IShaderManager*				GetShaders()		{ return LiveReadProbe::Of( this, "GetShaders", pShaderManager ); };
+		IShaderOpManager*			GetShaderOps()		{ return LiveReadProbe::Of( this, "GetShaderOps", pShaderOpManager ); };
+		IModifierManager*			GetModifiers()		{ return LiveReadProbe::Of( this, "GetModifiers", pModManager ); };
+		IObjectManager*				GetObjects()		{ return LiveReadProbe::Of( this, "GetObjects", pObjectManager ); };
+		ILightManager*				GetLights()			{ return LiveReadProbe::Of( this, "GetLights", pLightManager ); };
+		IRasterizer*				GetRasterizer()		{ return LiveReadProbe::Of( this, "GetRasterizer", pRasterizer ); };
 
 		// Phase 6.1 getters.  HISTORICAL: the mutable versions fed the
 		// legacy streaming loader's population pass and the const versions
@@ -588,17 +617,17 @@ namespace RISE
 		// reseated).  Inline like the other manager getters; matches Job's
 		// no-`override` convention (see SetSuppressFileRasterizerOutputs
 		// comment).
-		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return pBaseTransforms.get(); }
-		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return pBaseTransforms.get(); }
-		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return pLoadedTransforms.get(); }
-		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return pLoadedTransforms.get(); }
+		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", pBaseTransforms.get() ); }
+		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", static_cast<const TransformSnapshot*>( pBaseTransforms.get() ) ); }
+		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", pLoadedTransforms.get() ); }
+		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", static_cast<const TransformSnapshot*>( pLoadedTransforms.get() ) ); }
 		// Model-B P5 Slice 6a: the CST-load file identity, read by the SaveEngine CST-save external-mod
 		// guard directly off the Job member (decoupled from pSourceSpanIndex).  Inline, no-`override`
 		// convention like the other getters.
-		const RISE::FileIdentity&	GetCstLoadFileIdentity() const		{ return mCstLoadFileIdentity; }
+		const RISE::FileIdentity&	GetCstLoadFileIdentity() const		{ LiveReadProbe::Note( this, "GetCstLoadFileIdentity" ); return mCstLoadFileIdentity; }
 		// Facet 5 slice 1a: the retained CST head's (uuid,revision) identity.  Inline, no-`override`
 		// convention like the other getters.
-		RISE::Cst::CstHeadVersion	GetCstHeadVersion() const			{ return mCstHeadVersion; }
+		RISE::Cst::CstHeadVersion	GetCstHeadVersion() const			{ return LiveReadProbe::Of( this, "GetCstHeadVersion", mCstHeadVersion ); }
 		// Model-B F2 slice S2a fix round 2 (P2-A): read-only accessor for pGlobalProgress -- see
 		// IJobPriv::GetProgress's doc.  Inline, no-`override` convention like the other getters.
 		IProgressCallback*			GetProgress() const					{ return pGlobalProgress.load( std::memory_order_acquire ); }
@@ -649,11 +678,19 @@ namespace RISE
 			const char* rasterizerKind, const FireExternalRenderConfig& config,
 			const Rect* region, Scalar nominalTime );
 		bool DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-			bool availability );
+			bool availability ) const;
+		//! Spans of the simulation caches rigid bodies follow (their playback is object keyframes, so no geometry
+		//! carries the range); GetAnimationOptions folds them into the timeline of a scene that declares none.
+		std::map<std::string, Simulation::TimelineRange> transformSourceRanges;   // by object
 
 		// Simulation M4: simulations declared by the scene (see IJob::AddSimulation).
 		bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
 			std::string& error );
+		// Doc 92 S11 (IJobPriv): read / pin the simulation-cache identity.
+		void GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
+		void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory );
+		int ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText, const std::string& newText );
+		std::string CstSingletonChunkText( const char* kind ) const;
 		//! The declared simulations, resolved (declaration order).
 		std::vector<Simulation::SceneSimulationSpec> SimulationSpecs() const;
 		//! Every simulation configured against the scene, upstream first (the
@@ -661,6 +698,10 @@ namespace RISE
 		//! Caller holds the scene stable.
 		bool PlanSimulations( std::vector<Simulation::SceneSimulationPlan>& plans,
 			std::vector<Simulation::SceneSimulationSpec>& specs, std::string& error );
+		//! How much DescribeSimulations and PlanSimulations may compute in this
+		//! process (default Interactive: a status never configures a solver for
+		//! long; rise-sim sets Full, a render job's worker Keys).
+		void SetSimulationEffort( Simulation::SimulationEffort effort ) { simulationEffort = effort; }
 		//! How a simulated mesh geometry is bound (false: not a simulated mesh).
 		bool SimulatedGeometryBindingOf( const IGeometry* geometry,
 			Simulation::SimulatedGeometryBinding& binding ) const;
@@ -669,8 +710,8 @@ namespace RISE
 		bool SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const;
 		//! Synchronous CST transaction callback; caller keeps this Job and captured geometry alive.
 		std::function<void()> CaptureGeometryBindingRestore( const std::vector<std::string>& names );
-		const std::string& GetSimulationSceneDirectory() const { return simulationSceneDirectory; }
-		Simulation::SceneSimulationGraph& SimulationGraph() { return *simulationGraph; }
+		const std::string& GetSimulationSceneDirectory() const { LiveReadProbe::Note( this, "GetSimulationSceneDirectory" ); return simulationSceneDirectory; }
+		Simulation::SceneSimulationGraph& SimulationGraph() { LiveReadProbe::Note( this, "SimulationGraph" ); return *simulationGraph; }
 
 		// L5d — suppress file_rasterizeroutput at parse time.
 		// See member-variable comment for rationale.
@@ -2484,7 +2525,7 @@ namespace RISE
 		//! thread-safe.  Takes effect at the next RefreshTransformSources.
 		typedef std::function<std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot>()> LiveSnapshotProvider;
 		void SetLiveTransformProvider( const std::string& simulation, LiveSnapshotProvider provider );
-		bool HasLiveTransformSources() const { return !liveTransformProviders.empty(); }
+		bool HasLiveTransformSources() const { LiveReadProbe::Note( this, "HasLiveTransformSources" ); return !liveTransformProviders.empty(); }
 		//! The transform_source objects that follow `simulation` (declaration order is not kept: by name).
 		std::vector<std::string> TransformSourceObjectsOf( const std::string& simulation ) const;
 
@@ -3744,12 +3785,20 @@ namespace RISE
 			const char* filename
 			);
 
+	private:
+		//! Doc 94 Q2 re-review P1: the CST load of bytes ALREADY read once (ReadSceneFileOnce_), with the identity
+		//! of the file they were read from.  Both public loaders read exactly once and come here.
+		bool LoadAsciiSceneViaCstFromText_( const char* filename, const std::string& text, const RISE::FileIdentity& readIdentity );
+		//! Record a load identity (RefreshCstLoadFileIdentity's body after its capture).
+		void ApplyCstLoadFileIdentity_( const RISE::FileIdentity& ident, const char* path );
+	public:
+
 		//! P5: re-derive the retained CST Document with a forced active scene_variant ("none"/"" = base).
 		bool RederiveCstWithVariant(
 			const char* variantName
 			);
 
-		bool HasRetainedCstDocument() const { return pCstDocument != nullptr; }
+		bool HasRetainedCstDocument() const { return LiveReadProbe::Of( this, "HasRetainedCstDocument", pCstDocument != nullptr ); }
 		int ApplyCstParamEdit( const char* entityName, const char* entityKind, const char* role, int occ, const char* newValue );
 
 		//! Light-colour composite (2026-09-02 round 2): the ATOMIC multi-param form -- see the IJob virtual doc
@@ -3787,6 +3836,10 @@ namespace RISE
 		//! P5 Slice 4: (re)capture the CST-loaded file's identity (path/mtime/size) into the span index + a
 		//! ClearAll-surviving member.  Called at load and after a successful CST save (re-baseline / Save-As re-anchor).
 		void RefreshCstLoadFileIdentity( const char* path );
+
+		//! Doc 94 Q2 re-review P1 test seam: run right after a scene file's bytes were read and before the
+		//! load identity is recorded (null = nothing).  A test swaps a folder back there.
+		static void ForTest_SetAfterSceneReadHook( void (*hook)( const char* path ) );
 
 		//! P5 Slice 3 expansion (camera drag): commit a camera's NET pose (rest location/lookat/up/orientation/
 		//! target_orientation) to the retained CST as the authored chunk params.  Same 0/1/2/3 contract.
@@ -3896,7 +3949,7 @@ namespace RISE
 		bool SetObjectMirror( const char* object_name, const char* axis );
 
 		//! P5: the retained canonical CST (null unless the scene was loaded via LoadAsciiSceneViaCst).
-		const RISE::Cst::Document*	GetCstDocument() const { return pCstDocument.get(); }
+		const RISE::Cst::Document*	GetCstDocument() const { return LiveReadProbe::Of( this, "GetCstDocument", pCstDocument.get() ); }
 
 		//! Runs an ascii script
 		/// \return TRUE if successful, FALSE otherwise
@@ -3972,11 +4025,11 @@ namespace RISE
 		bool DeclareSceneVariant( const char* name, const char* active_camera );
 		bool SetActiveSceneVariant( const char* name );
 		bool GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const;
-		const std::map<String,String>& GetSceneVariantCameras() const { return sceneVariantCameras; }
-		const String& GetActiveSceneVariantName() const { return activeSceneVariant; }
-		unsigned int GetSceneVariantCount() const { return (unsigned int)sceneVariantCameras.size(); }
+		const std::map<String,String>& GetSceneVariantCameras() const { LiveReadProbe::Note( this, "GetSceneVariantCameras" ); return sceneVariantCameras; }
+		const String& GetActiveSceneVariantName() const { LiveReadProbe::Note( this, "GetActiveSceneVariantName" ); return activeSceneVariant; }
+		unsigned int GetSceneVariantCount() const { LiveReadProbe::Note( this, "GetSceneVariantCount" ); return (unsigned int)sceneVariantCameras.size(); }
 		bool GetSceneVariantName( unsigned int idx, char* buf, const unsigned int bufLen ) const;
-		bool HasSceneVariants() const { return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
+		bool HasSceneVariants() const { LiveReadProbe::Note( this, "HasSceneVariants" ); return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
 		void ClearSceneVariants() { sceneVariantCameras.clear(); activeSceneVariant.clear(); }
 
 		//! Sets progress class to report progress for anything we do
@@ -4028,7 +4081,7 @@ namespace RISE
 
 		// Rasterizer registry — see IJob.h for the contract.
 		bool         SetActiveRasterizer( const char* name );
-		std::string  GetActiveRasterizerName() const { return activeRasterizerName; }
+		std::string  GetActiveRasterizerName() const { return LiveReadProbe::Of( this, "GetActiveRasterizerName", activeRasterizerName ); }
 		unsigned int GetRasterizerTypeCount() const;
 		std::string  GetRasterizerTypeName( unsigned int idx ) const;
 		bool         SetRasterizerParameter( const char* rasterizerName,
@@ -4165,6 +4218,9 @@ namespace RISE
 		//! active variant forced).  True iff it derived with NO diagnostic; else `outFirstDiag` (if non-null)
 		//! receives the first one.  Mutates nothing on this Job.
 		bool DryRunCstDocument_( const RISE::Cst::Document& doc, std::string* outFirstDiag );
+		//! Doc 92 S7 round 2: true (and logged, and recorded for TakeLastCstCommitVetoMessage) when the calling
+		//! thread's ICstCommitVeto refuses retaining `candidate` in place of the current head.
+		bool CstCommitVetoed_( const RISE::Cst::Document& candidate, const char* ctx ) const;
 		//! Batched agent edits (2026-10-16): the parse/refusal half of ApplyCstInsertChunk, against an
 		//! ARBITRARY base document (the retained head for the single verb, the batch's evolving document for
 		//! ApplyCstEditBatch) -- one copy of every refusal rule so the two can never drift.  Returns 1 when

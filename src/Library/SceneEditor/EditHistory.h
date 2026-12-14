@@ -86,6 +86,10 @@ namespace RISE
 		//! depth -- only the redo stack needs clearing.  No-op when the redo stack is empty.
 		void ClearRedo();
 
+		//! Doc 94 Q3 leftovers: take the undo records pushed since `seq` (NextSeq() taken before) off the stack,
+		//! oldest first, for the caller to push again as ONE step.  The redo stack is left as it is.
+		std::vector<SceneEdit> TakeUndoSince( unsigned long long seq );
+
 		//! Drop everything.
 		void Clear();
 
@@ -172,6 +176,10 @@ namespace RISE
 		//! for the UI's "Undo <X>" menu item.
 		const char* LabelForUndo() const;
 		const char* LabelForRedo() const;
+
+		//! Doc 92 S9: give the TOP undo record (the one just pushed) an attributed label
+		//! (SceneEdit::agentUndoLabel).  No-op on an empty stack or an empty label.
+		void LabelTopUndo( const std::string& label );
 
 	private:
 		// String comparator for std::set<String> — String is

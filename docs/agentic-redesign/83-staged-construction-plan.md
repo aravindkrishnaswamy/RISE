@@ -1,5 +1,7 @@
 # Harness-Driven Construction — Units, Budgets, and Refinement (Arc 83 Plan, 2026-08-12)
 
+> **Frozen (2026-12-10, [doc 92](92-external-harness-surface.md) S13):** this describes the in-app agent harness, which is frozen: it keeps working and receives crash, security and regression fixes only. New capability lands on the MCP surface (verb + `skills/tools/` guidance). The text below is unchanged history.
+
 > **Status: SHIPPED (§§7–15.10); §5 step 4 (`plan_population` / `place_group`) superseded by [doc 87](87-recursive-scene-graph.md) `source` instancing + [doc 82](82-population-arc.md) `populate_scene` `source` clones.**
 > User direction 2026-08-12:
 > *"let's step back and apply this holistically, the harness now has to

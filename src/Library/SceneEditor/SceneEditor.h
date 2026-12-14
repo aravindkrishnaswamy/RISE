@@ -83,7 +83,7 @@ namespace RISE
 			const bool initialBinding = ( mJob != job );
 			mJob = job;
 			if( initialBinding ) {
-				CaptureSavedHeadVersion_();
+				CaptureSavedHeadVersion_( nullptr );
 			} else {
 				RecomputeHeadDiffers_();
 				RecomputeHasUnsavedChangesCached_();
@@ -144,6 +144,11 @@ namespace RISE
 			return mLastSetTime.load( std::memory_order_acquire );
 		}
 
+		//! Doc 93 P5: move scene time as Apply( SetSceneTime ) does, but with NO history record: nothing is
+		//! pushed, the redo stack is kept, and Undo never returns to the time before it.  For playback and
+		//! seeks an external harness drives (the viewport's view state, not an edit).
+		bool SetSceneTimeWithoutHistory( Scalar t );
+
 		//! Lazily computed and cached union-bbox diagonal for scaling camera pan/zoom rates.
 		Scalar SceneScale() const;
 
@@ -162,11 +167,21 @@ namespace RISE
 
 		//! Objects touched by ScaleObjectFromAnchor since load/save; feeds HasUnsavedChanges() and DirtySnapshot.
 		const std::unordered_set<std::string>& ScaleFromAnchorSet() const { return mScaleFromAnchorSet; }
-		void ClearDirtyState()
+		//! Standard document behaviour: undoing or redoing back to the state that was loaded or last saved
+		//! clears the edit-dirt, as a save would.  Call after an Undo / Redo has fully landed (the controller's
+		//! pending CST commits included).  Cheap unless the history stands exactly at the save point (a token
+		//! compare); there the Document is hashed against the save point's, so a mutation that never went through
+		//! the history cannot be mistaken for the saved state.  An edit made after undoing past the save point
+		//! discards the record that led back to it, so the token can never match again.  Returns true iff it cleared.
+		bool ReconcileSavePoint();
+
+		//! `documentHash` (HashDocument of the Document the save wrote), when the caller already has it, spares the
+		//! hash of the live Document under the controller's lock; null reads it here.
+		void ClearDirtyState( const std::uint64_t* documentHash = nullptr )
 		{
 			mDirtyTracker.Clear();
 			mScaleFromAnchorSet.clear();
-			CaptureSavedHeadVersion_();
+			CaptureSavedHeadVersion_( documentHash );
 			FireDirtyChangedIfTransitioned();
 		}
 
@@ -213,7 +228,19 @@ namespace RISE
 		//! `wasRasterizer` applies to removes only.
 		void PushAgentChunkCrudEdit(
 			bool isInsert, const String& chunkName, const String& chunkKind, const String& chunkBytes,
-			int docIndex, bool wasRasterizer );
+			int docIndex, bool wasRasterizer, const std::string& removeAnchor = std::string() );
+
+		//! Doc 94 Q3 follow-up: describe the point `removedAt` (a byte offset into SerializeCst( post ), the
+		//! document just after a removal) by its neighbouring chunks and the exact text between them and it.
+		//! See SceneEdit::agentRemoveAnchor.
+		static std::string EncodeRemovalAnchor( const RISE::Cst::Document& post, std::size_t removedAt );
+		//! The byte offset in `text` that `anchor` names, or -1 with `why` when neither neighbour still stands
+		//! where the anchor says (the step then refuses: a chunk is never put back somewhere else).
+		//! `outExact`: the text on BOTH sides of the point is what the removal left (no out-of-band change).
+		//! `present`: the removed bytes are in `text` at the point (a Redo resolving from either side); 0 for Undo.
+		static long ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
+		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr,
+		                                  std::size_t present = 0 );
 
 		//! Record an already-applied atomic batch chunk remove as one EditHistory entry
 		//! (clears redo; caller marks dirty). `priorDocText` is the Undo payload;
@@ -227,6 +254,16 @@ namespace RISE
 		void PushAgentReplaceGeometryEdit(
 			const String& objectName, const String& priorDocText, const String& postDocText );
 
+		//! Doc 94 Q3 leftovers: make what a panel action did since `seq` (EditHistory::NextSeq() taken before it)
+		//! ONE labelled step: the records it pushed (no-ops dropped) plus `swap` (a PanelChunkSwap, or op None-
+		//! like when `hasSwap` is false), as one record or a composite.  Nothing changed: nothing is pushed, and
+		//! the records the action pushed are dropped.  Returns whether a step was pushed.
+		bool PushPanelStep( unsigned long long seq, const std::string& label, bool hasSwap, const SceneEdit& swap );
+
+		//! Doc 94 Q3 leftovers: PanelChunkSwap's live state, encoded / decoded (length-prefixed fields).
+		static std::string EncodePanelLive( const std::vector<std::string>& fields );
+		static bool DecodePanelLive( const std::string& in, std::vector<std::string>& fields );
+
 		//! Record an already-applied positioned Duplicate-node fork as one EditHistory
 		//! entry using byte-exact `priorDocText`/`postDocText` (docs/gui/NODE_GRAPH_CANVAS.md §6;
 		//! caller marks dirty).
@@ -238,6 +275,10 @@ namespace RISE
 		//! operation-level inverses in landing order (caller marks dirty).
 		void PushAgentEditBatchEdit(
 			const String& label, const std::vector<RISE::CstBatchUndoOp>& ops, bool landedRasterizerInsert );
+
+		//! Doc 92 S9: label the agent record JUST pushed (any PushAgent* above) for the undo menu, e.g.
+		//! "claude-code: insert_chunk sphere_geometry ball".  Caller holds the same lock as the push.
+		void LabelTopAgentEdit( const std::string& label ) { mHistory.LabelTopUndo( label ); }
 
 		//! Return and clear any user-facing notice from a refused Undo/Redo ("" if none).
 		std::string ConsumeHistoryNotice();
@@ -333,6 +374,10 @@ namespace RISE
 		IJob*                         mJob;                   // borrowed; nullable
 		std::string                   mHistoryNotice;
 		void NoteHistoryRefusal_( const SceneEdit& edit, bool forward, const std::string& why, bool fixable );
+		//! Doc 94 Q3 fix round: Undo / Redo wrap these, and give every refused step a notice (NoteRefusedStep_).
+		bool UndoStep_();
+		bool RedoStep_();
+		void NoteRefusedStep_( bool forward, const std::string& why );
 		EditHistory  mHistory;
 		DirtyScope   mLastScope;
 		int          mCompositeDepth;
@@ -389,7 +434,21 @@ namespace RISE
 		std::atomic<bool> mHasUnsavedChangesCached{ false };  // lock-free combined dirty answer
 		RISE::Cst::CstHeadVersion mSavedHeadVersion;          // clean baseline at bind / last save
 
-		void CaptureSavedHeadVersion_();
+		void CaptureSavedHeadVersion_( const std::uint64_t* documentHash );
+
+		//! The save point: where the undo history stood, and what the Document read, when the scene was loaded or
+		//! last saved.  `mSavePointHashed` is false when no Document was retained to read (a legacy scene): then
+		//! no history move can return to the save point.  See ReconcileSavePoint.
+		bool                mSavePointHashed = false;
+		bool                mSavePointEmptyHistory = true;   ///< the undo stack was empty at the save point
+		unsigned long long  mSavePointSeq = 0;               ///< else the top undo record's historySeq
+		std::uint64_t       mSavePointHash = 0;              ///< FNV-1a of the serialized Document at the save point
+		bool CurrentDocumentHash_( std::uint64_t& outHash ) const;
+	public:
+		//! FNV-1a of a Document's serialized bytes: the save point's identity of content.  Pure; safe off the lock
+		//! on a snapshot.
+		static std::uint64_t HashDocument( const RISE::Cst::Document& doc );
+	private:
 		bool HeadDiffersFromSaved_() const { return mHeadDiffersCached.load( std::memory_order_acquire ); }
 		//! Recompute cached revision floor; requires stable Document (caller holds mutation lock).
 		void RecomputeHeadDiffers_();
@@ -481,6 +540,10 @@ namespace RISE
 
 		//! Mutation-keyed (`r >= 1`) CST routes for agent Undo/Redo; `outDiagnosed` flags code-3 re-derives.
 		bool RouteCstParamRemove_( const char* entityName, const char* entityKind, const char* role, int occ, bool* outDiagnosed = nullptr );
+		//! Doc 94 Q3 leftovers: a PanelChunkSwap's Undo (forward false) or Redo (see the .cpp).
+		bool RoutePanelChunkSwap_( const SceneEdit& edit, bool forward );
+		//! Doc 94 Q3 leftovers: a light edit's verbatim owner-text swap (see the .cpp).
+		int RouteLightOwnerRestore_( const SceneEdit& edit, bool forward );
 		bool RouteCstParamEditChecked_( const char* entityName, const char* entityKind, const char* role, const char* value, int occ, bool* outDiagnosed = nullptr );
 		//! Verbatim owner-chunk swap for SetAgentCstParam Undo/Redo: -1 = N/A, 0 = failed derive, 1 = landed.
 		int RouteCstParamOwnerRestore_( const SceneEdit& edit, bool forward, bool* outDiagnosed = nullptr );

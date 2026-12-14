@@ -165,7 +165,10 @@ namespace RISE
 						SkipWs();
 						JsonValue val;
 						if( !ParseValue( val ) ) return false;
-						out.set( key, val );
+						// Parsing keeps a repeated key as written (lookups take the last), so a validator that
+						// must refuse one -- HyLIoSResolvedExperiment's ValidateTree -- still sees it.  Only `set`
+						// replaces; what RISE builds never carries a key twice.
+						out.AppendParsedMember( key, val );
 						SkipWs();
 						if( mPos >= mS.size() )
 							return Fail( "unterminated object" );
@@ -411,9 +414,47 @@ namespace RISE
 			return mArray[i];
 		}
 
+		void JsonValue::BuildIndex_()
+		{
+			std::shared_ptr<std::unordered_map<std::string, std::size_t>> idx =
+				std::make_shared<std::unordered_map<std::string, std::size_t>>();
+			idx->reserve( mObject.size() * 2 );
+			for( std::size_t i = 0; i < mObject.size(); ++i ) ( *idx )[mObject[i].first] = i;
+			mIndex = idx;
+		}
+
+		void JsonValue::AppendParsedMember( const std::string& key, const JsonValue& v )
+		{
+			mObject.emplace_back( key, v );
+			mIndex.reset();   // a repeated key would break the index's one-position-per-key map; rebuilt on demand
+		}
+
+		void JsonValue::set( const std::string& key, const JsonValue& v )
+		{
+			if( mObject.size() < kIndexedKeys || ( mIndex && mIndex->size() != mObject.size() ) ) {
+				// Small, or holding a parsed repeated key: the LAST occurrence is the one `find` returns.
+				for( std::size_t i = mObject.size(); i > 0; --i )
+					if( mObject[i-1].first == key ) { mObject[i-1].second = v; return; }
+				mObject.emplace_back( key, v );
+				if( mObject.size() == kIndexedKeys ) BuildIndex_();
+				return;
+			}
+			// Copy-on-write: a copy of this value shares the index; mutate only an index of our own.
+			if( !mIndex || mIndex.use_count() > 1 ) BuildIndex_();
+			const auto it = mIndex->find( key );
+			if( it != mIndex->end() ) { mObject[it->second].second = v; return; }
+			( *mIndex )[key] = mObject.size();
+			mObject.emplace_back( key, v );
+		}
+
 		const JsonValue* JsonValue::find( const std::string& key ) const
 		{
-			// Last-set wins: scan from the end.
+			if( mIndex && mIndex->size() == mObject.size() ) {
+				const auto it = mIndex->find( key );
+				return ( it != mIndex->end() && it->second < mObject.size() && mObject[it->second].first == key )
+					? &mObject[it->second].second : nullptr;
+			}
+			// (A key is held once: `set` replaces.)
 			for( std::size_t i = mObject.size(); i > 0; --i ) {
 				if( mObject[i-1].first == key ) return &mObject[i-1].second;
 			}
@@ -425,6 +466,69 @@ namespace RISE
 			static const JsonValue kNull;
 			const JsonValue* p = find( key );
 			return p ? *p : kNull;
+		}
+
+		namespace
+		{
+			//! The length of the valid UTF-8 sequence starting at s[i], or 0.
+			std::size_t Utf8SequenceLength( const std::string& s, std::size_t i )
+			{
+				const auto at = [&s]( std::size_t k ) -> unsigned int {
+					return k < s.size() ? static_cast<unsigned char>( s[k] ) : 0u;
+				};
+				const auto cont = [&at]( std::size_t k ) { return ( at( k ) & 0xC0 ) == 0x80; };
+				const unsigned int c = at( i );
+				if( c < 0x80 ) return 1;
+				if( c >= 0xC2 && c <= 0xDF ) return cont( i + 1 ) ? 2 : 0;
+				if( c >= 0xE0 && c <= 0xEF ) {
+					if( !cont( i + 1 ) || !cont( i + 2 ) ) return 0;
+					if( c == 0xE0 && at( i + 1 ) < 0xA0 ) return 0;    // overlong
+					if( c == 0xED && at( i + 1 ) > 0x9F ) return 0;    // surrogate
+					return 3;
+				}
+				if( c >= 0xF0 && c <= 0xF4 ) {
+					if( !cont( i + 1 ) || !cont( i + 2 ) || !cont( i + 3 ) ) return 0;
+					if( c == 0xF0 && at( i + 1 ) < 0x90 ) return 0;    // overlong
+					if( c == 0xF4 && at( i + 1 ) > 0x8F ) return 0;    // past U+10FFFF
+					return 4;
+				}
+				return 0;
+			}
+		}
+
+		bool IsValidUtf8( const std::string& s )
+		{
+			for( std::size_t i = 0; i < s.size(); ) {
+				const std::size_t n = Utf8SequenceLength( s, i );
+				if( n == 0 ) return false;
+				i += n;
+			}
+			return true;
+		}
+
+		std::string ReplaceInvalidUtf8( const std::string& s )
+		{
+			if( IsValidUtf8( s ) ) return s;
+			std::string out;
+			out.reserve( s.size() + 16 );
+			for( std::size_t i = 0; i < s.size(); ) {
+				const std::size_t n = Utf8SequenceLength( s, i );
+				if( n == 0 ) { out += "\xEF\xBF\xBD"; ++i; continue; }
+				out.append( s, i, n );
+				i += n;
+			}
+			return out;
+		}
+
+		std::size_t Utf8CutLength( const std::string& s, std::size_t maxBytes )
+		{
+			if( s.size() <= maxBytes ) return s.size();
+			std::size_t cut = maxBytes;
+			// At most three continuation bytes follow a lead byte; a longer run is
+			// not UTF-8 and has no boundary to respect.
+			for( int back = 0; back < 3 && cut > 0 && ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80; ++back ) --cut;
+			if( ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80 ) return maxBytes;
+			return cut;
 		}
 
 		void JsonAppendEscapedString( std::string& out, const std::string& s )

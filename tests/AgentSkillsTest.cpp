@@ -78,6 +78,7 @@
 #include "../src/Library/Agent/AgentChatCodecs.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/AgentRpc.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"   // doc 92 S5: resources/list parity with the read_skill index
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
@@ -85,6 +86,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -421,6 +423,25 @@ static void TestVerbIndexAndFetch( AgentRpcDispatcher& rpc )
 		       std::string( kSeedSkills[i] ) + " has a non-empty title" );
 		Check( !e.get( "hook" ).asString().empty(),
 		       std::string( kSeedSkills[i] ) + " has a non-empty hook" );
+	}
+
+	// Doc 93 P6: skills/agent/working-with-rise.md is for external harnesses only.  The in-app
+	// surface (which this dispatcher is) neither lists it nor serves it, so the in-app system
+	// prompt's skill index is what it was; the external surface lists it FIRST.
+	{
+		const AgentSkillResult inApp = AgentSession::ReadSkill();
+		bool inAppHasGuide = false;
+		for( const AgentSkillEntry& e : inApp.index ) inAppHasGuide = inAppHasGuide || e.name == "working-with-rise";
+		Check( !inAppHasGuide && inApp.index.size() == kSeedSkillCount, "P6: the in-app index does not list working-with-rise" );
+		Check( AgentSession::RenderSkillIndex( inApp ).find( "working-with-rise" ) == std::string::npos,
+		       "P6: the in-app system prompt's skill index does not mention working-with-rise" );
+		const JsonValue guide = ParseLine( rpc.HandleLine( SkillRequest( 90, "working-with-rise" ) ) );
+		Check( guide.find( "error" ) != nullptr, "P6: an in-app read_skill{working-with-rise} is an unknown skill" );
+		const AgentSkillResult ext = AgentSession::ReadSkill( std::string(), std::string(), true );
+		Check( ext.index.size() == kSeedSkillCount + 1 && ext.index[0].name == "working-with-rise" && !ext.index[0].hook.empty(),
+		       "P6: the external index lists working-with-rise first, with a hook" );
+		const AgentSkillResult got = AgentSession::ReadSkill( "working-with-rise", std::string(), true );
+		Check( got.ok && got.markdown.size() > 2000 && got.markdown.size() <= 8192, "P6: the external guide is fetchable and at most 8 KB" );
 	}
 
 	// Named fetch: the markdown opens with the indexed title.
@@ -1652,6 +1673,302 @@ static void TestToolRound( AgentRpcDispatcher& rpc )
 	       "the next body carries the skill markdown (direction convention present)" );
 }
 
+
+// Doc 92 S3: the "tool:<verb>" namespace -> skills/tools/<verb>.md.
+static void TestToolGuides()
+{
+	std::printf( "S3: tool guides (tool:<verb>)...\n" );
+	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+
+	// Every verb an external class can advertise has a guide.
+	static const char* const kGuided[] = {
+		"read_document", "read_schema", "read_skill", "validate", "propose_patch", "propose_patches",
+		"insert_chunk", "insert_chunks", "insert_material_scaffold", "insert_geometry_scaffold",
+		"replace_geometry_scaffold", "remove_chunk", "remove_chunks", "collapse_to_instances",
+		"vary_material", "fix_blend_scale", "add_wear", "add_wetness", "make_fabric", "add_fuzz",
+		"revert_to_revision", "set_render_anchor", "render", "sim_list", "sim_status", "sim_wait",
+		"sim_bake", "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache", "sim_param_get",
+		"sim_param_set", "read_image", "read_viewport", "query_object_at", "scene_inventory",
+		"compare_to_reference", "list_proposals", "save_scene", "new_scene",
+		"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",   // doc 92 S11
+		"set_reference_image", "imagine_scene",     // doc 93 P3
+		"open_scene", "close_scene",                // doc 94 Q2
+		"app_state", "read_log", "undo", "redo",    // doc 94 Q1/Q3
+		"view", "select",                           // doc 94 Q5
+		"timeline",                                 // doc 94 Q4
+		"graph" };                                  // doc 94 Q7
+	for( const char* v : kGuided ) {
+		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
+		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,
+		       std::string( "tool guide for '" ) + v + "' is served and titled" );
+	}
+
+	// The index never lists tool guides.
+	const AgentSkillResult idx = AgentSession::ReadSkill();
+	bool leaked = false;
+	for( const AgentSkillEntry& e : idx.index ) if( e.name.find( "tool" ) == 0 ) leaked = true;
+	Check( idx.index.size() == kSeedSkillCount && !leaked, "the skills index does not list tool guides" );
+
+	// Traversal and malformed names are rejected, serving nothing.
+	for( const char* bad : { "tool:", "tool:../agent/hair-and-fur", "tool:..", "tool:Render", "tool:render/x",
+	                         "tool:render\\x", "tool:re nder", "tool:render.md", "tool:no_such_verb" } ) {
+		const AgentSkillResult r = AgentSession::ReadSkill( bad );
+		Check( !r.ok && r.markdown.empty(), std::string( "tool guide name '" ) + bad + "' is rejected" );
+	}
+
+	// The tools root is the SIBLING of the skills root.
+	{
+		std::error_code ec;
+		const std::string base = RISE::TestSupport::ScratchTestRoot( "rise_agent_toolguides_" );
+		std::filesystem::remove_all( base, ec );
+		std::filesystem::create_directories( base + "/agent", ec );
+		std::filesystem::create_directories( base + "/tools", ec );
+		{
+			std::ofstream f( ( base + "/tools/sibling_verb.md" ).c_str(), std::ios::binary );
+			f << "# sibling_verb\n> hook: test\n";
+		}
+		SetEnvVar( "RISE_SKILLS_PATH", ( base + "/agent" ).c_str() );
+		const AgentSkillResult r = AgentSession::ReadSkill( "tool:sibling_verb" );
+		Check( r.ok && r.markdown.find( "sibling_verb" ) != std::string::npos,
+		       "tool guides resolve from the sibling of RISE_SKILLS_PATH" );
+		Check( !AgentSession::ReadSkill( "tool:render" ).ok, "a sibling tools dir without the verb refuses it" );
+		SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+		std::filesystem::remove_all( base, ec );
+	}
+}
+
+
+// Count the `##` headings a skill file really has, fence-aware, as an
+// INDEPENDENT reference for the section index (no shared code with the
+// implementation).
+static std::vector<std::string> ReferenceSectionTitles( const std::string& text )
+{
+	std::vector<std::string> titles;
+	bool fenced = false;
+	std::size_t pos = 0;
+	while( pos < text.size() ) {
+		std::size_t eol = text.find( '\n', pos );
+		if( eol == std::string::npos ) eol = text.size();
+		const std::string line = text.substr( pos, eol - pos );
+		if( line.rfind( "```", 0 ) == 0 ) fenced = !fenced;
+		else if( !fenced && line.rfind( "## ", 0 ) == 0 ) titles.push_back( line.substr( 3 ) );
+		pos = eol + 1;
+	}
+	return titles;
+}
+
+static std::string ReadWholeFile( const std::string& path )
+{
+	std::ifstream f( path.c_str(), std::ios::binary );
+	return std::string( ( std::istreambuf_iterator<char>( f ) ), std::istreambuf_iterator<char>() );
+}
+
+// Doc 92 S4: sections, the size guard, and the skills-root order.
+static void TestSectionsGuardAndRootOrder()
+{
+	std::printf( "S4: sections, size guard, exe-relative root order...\n" );
+	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+	AgentSession::SetSkillsExeDirOverrideForTest( "" );
+
+	// Sections: the index equals an independent fence-aware scan; each
+	// section is a verbatim slice; preamble + sections reassemble the file.
+	const std::string whole = ReadWholeFile( "skills/agent/lighting-recipes.md" );
+	const AgentSkillResult full = AgentSession::ReadSkill( "lighting-recipes" );
+	Check( full.ok && full.markdown == whole && full.totalBytes == whole.size(), "a whole-skill read is unchanged by the section feature" );
+	const std::vector<std::string> ref = ReferenceSectionTitles( whole );
+	Check( ref.size() == 6 && full.sections.size() == ref.size(), "the section index has one entry per ## heading (6 in lighting-recipes)" );
+	{
+		std::size_t cursor = whole.find( "## " + ref[0] );
+		const std::size_t preamble = cursor;
+		std::size_t sum = 0; bool inOrder = true;
+		for( std::size_t i = 0; i < full.sections.size(); ++i ) {
+			Check( full.sections[i].title == ref[i], "section title " + std::to_string( i ) + " matches the reference scan" );
+			const AgentSkillResult sec = AgentSession::ReadSkill( "lighting-recipes", full.sections[i].slug );
+			if( !sec.ok || whole.compare( cursor, sec.markdown.size(), sec.markdown ) != 0 || sec.markdown.size() != full.sections[i].bytes ) { inOrder = false; break; }
+			cursor += sec.markdown.size(); sum += sec.markdown.size();
+		}
+		Check( inOrder && preamble + sum == whole.size(), "preamble + every section reassemble the skill byte-for-byte" );
+	}
+	Check( AgentSession::ReadSkill( "lighting-recipes", "three-point-lighting" ).markdown.rfind( "## Three-point lighting", 0 ) == 0,
+	       "slug three-point-lighting serves that section" );
+	{
+		const AgentSkillResult bad = AgentSession::ReadSkill( "lighting-recipes", "no-such-section" );
+		Check( !bad.ok && bad.error.find( "three-point-lighting" ) != std::string::npos, "an unknown section is an error that lists the valid slugs" );
+	}
+
+	// Synthetic skill: fenced ## is not a heading, ### stays inside, duplicate slugs get -2.
+	{
+		std::error_code ec;
+		const std::string root = RISE::TestSupport::ScratchTestRoot( "rise_agent_s4_sections_" );
+		std::filesystem::remove_all( root, ec );
+		std::filesystem::create_directories( root + "/agent", ec );
+		{
+			std::ofstream f( ( root + "/agent/synth.md" ).c_str(), std::ios::binary );
+			f << "# Synth\n> hook: test\n\nintro\n\n## Alpha Beta\n\ntext\n\n```\n## not a heading\n```\n\n### Sub\n\nsub text\n\n## Alpha Beta\n\nagain\n\n## Last!\n\nend\n";
+		}
+		SetEnvVar( "RISE_SKILLS_PATH", ( root + "/agent" ).c_str() );
+		const AgentSkillResult r = AgentSession::ReadSkill( "synth" );
+		Check( r.ok && r.sections.size() == 3, "synthetic: 3 sections (the fenced ## and the ### do not count)" );
+		if( r.sections.size() == 3 ) {
+			Check( r.sections[0].slug == "alpha-beta" && r.sections[1].slug == "alpha-beta-2" && r.sections[2].slug == "last",
+			       "synthetic: slugs are lowercase dash-joined, duplicates suffixed" );
+			const AgentSkillResult a = AgentSession::ReadSkill( "synth", "alpha-beta" );
+			Check( a.ok && a.markdown.find( "### Sub" ) != std::string::npos && a.markdown.find( "## not a heading" ) != std::string::npos &&
+			       a.markdown.find( "again" ) == std::string::npos, "synthetic: a section carries its ### and its fenced text, not the next ##" );
+		}
+		SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+		std::filesystem::remove_all( root, ec );
+	}
+
+	// The size guard lives on the dispatcher: guarded (external classes) vs not (in-app).
+	{
+		auto call = []( AgentRpcDispatcher& d, const std::string& params ) {
+			JsonValue env; std::string perr;
+			const std::string raw = d.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":" + params + "}" );
+			JsonParse( raw, env, perr );
+			return std::make_pair( raw.size(), env );
+		};
+		AgentRpcDispatcher guarded( std::unique_ptr<AgentSession>( nullptr ) );
+		guarded.SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes, AgentRpcDispatcher::kExternalSkillGuardBytes );
+		AgentRpcDispatcher open( std::unique_ptr<AgentSession>( nullptr ) );
+
+		const auto big = call( guarded, "{\"name\":\"object-modeling-recipes\"}" );
+		const JsonValue& br = big.second.get( "result" );
+		Check( br.get( "truncated" ).asBool( false ) && !br.has( "markdown" ) && br.get( "sections" ).isArray() && br.get( "sections" ).size() == 13,
+		       "guarded: a 77 KB skill answers its 13-section index, truncated:true, no markdown" );
+		Check( big.first < 8 * 1024, "guarded: that answer is small (" + std::to_string( big.first ) + " B)" );
+		Check( br.get( "note" ).asString().find( "section" ) != std::string::npos, "guarded: the note says how to read a section" );
+		const auto small = call( guarded, "{\"name\":\"lighting-recipes\"}" );
+		Check( small.second.get( "result" ).has( "markdown" ) && !small.second.get( "result" ).has( "truncated" ),
+		       "guarded: a skill under the guard still comes back whole" );
+		const auto sec = call( guarded, "{\"name\":\"object-modeling-recipes\",\"section\":\"" + br.get( "sections" ).at( 0 ).get( "section" ).asString() + "\"}" );
+		Check( sec.second.get( "result" ).has( "markdown" ) && sec.first < 40 * 1024, "guarded: a section of the big skill is served" );
+		const auto unguarded = call( open, "{\"name\":\"object-modeling-recipes\"}" );
+		Check( unguarded.second.get( "result" ).get( "markdown" ).asString().size() == 77078 || unguarded.second.get( "result" ).get( "markdown" ).asString().size() > 40 * 1024,
+		       "unguarded (in-app): the whole big skill, as before" );
+		Check( call( guarded, "{\"section\":\"x\"}" ).second.has( "error" ), "section without a name is refused" );
+		Check( call( guarded, "{\"name\":\"lighting-recipes\",\"section\":3}" ).second.has( "error" ), "a non-string section is refused" );
+	}
+
+	// No dead ends: every section of every skill, as a read_skill result, fits the result budget
+	// (a section the guard would refuse has no smaller part to fall back to).
+	{
+		AgentRpcDispatcher guarded( std::unique_ptr<AgentSession>( nullptr ) );
+		guarded.SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes, AgentRpcDispatcher::kExternalSkillGuardBytes );
+		bool allFit = true; std::size_t worst = 0; std::string worstName;
+		for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) {
+			for( const AgentSkillSection& sec : AgentSession::ReadSkill( e.name ).sections ) {
+				const std::string raw = guarded.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":{\"name\":\"" + e.name + "\",\"section\":\"" + sec.slug + "\"}}" );
+				if( raw.size() > worst ) { worst = raw.size(); worstName = e.name + "#" + sec.slug; }
+				if( raw.size() > AgentRpcDispatcher::kExternalSkillGuardBytes + 2048 ) allFit = false;
+			}
+		}
+		Check( allFit, "every skill section fits the result budget (worst " + worstName + ": " + std::to_string( worst ) + " B)" );
+		// The whole-skill guard is on the FINAL serialized result, not the raw markdown: a whole-skill
+		// answer that carries markdown is never over the budget (JSON escaping grows the text).
+		bool wholeOk = true; std::string wholeBad; std::size_t sawWhole = 0, sawIndex = 0;
+		for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) {
+			const std::string raw = guarded.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":{\"name\":\"" + e.name + "\"}}" );
+			if( raw.find( "\"markdown\"" ) != std::string::npos ) {
+				++sawWhole;
+				// the MCP envelope escapes the result a second time: measure THAT
+				const std::size_t wire = JsonSerialize( JsonValue::MakeString( raw ) ).size();
+				if( wire > AgentRpcDispatcher::kExternalSkillGuardBytes ) { wholeOk = false; wholeBad = e.name + " (" + std::to_string( wire ) + " B doubly escaped)"; }
+			} else ++sawIndex;
+		}
+		Check( wholeOk && sawWhole > 0 && sawIndex > 0, "a whole-skill answer is within the serialized budget " + wholeBad );
+	}
+
+	// Root order: an exe-relative root beats ./skills/agent (the harness's cwd),
+	// loses to the two environment tiers.
+	{
+		std::error_code ec;
+		const std::string root = RISE::TestSupport::ScratchTestRoot( "rise_agent_s4_exe_" );
+		std::filesystem::remove_all( root, ec );
+		std::filesystem::create_directories( root + "/Contents/MacOS", ec );
+		std::filesystem::create_directories( root + "/Contents/Resources/skills/agent", ec );
+		std::filesystem::create_directories( root + "/Contents/skills/agent", ec );
+		{
+			std::ofstream f( ( root + "/Contents/Resources/skills/agent/bundle-skill.md" ).c_str(), std::ios::binary );
+			f << "# Bundle Skill\n> hook: from the bundle's Resources.\n";
+			std::ofstream g( ( root + "/Contents/skills/agent/parent-skill.md" ).c_str(), std::ios::binary );
+			g << "# Parent Skill\n> hook: from <exe>/../skills/agent.\n";
+		}
+		AgentSession::SetSkillsExeDirOverrideForTest( root + "/Contents/MacOS" );
+		const AgentSkillResult r = AgentSession::ReadSkill();
+		Check( r.ok && r.index.size() == 1 && r.index[0].name == "bundle-skill",
+		       "exe root: <exe>/../Resources/skills/agent is used, and the planted ./skills/agent (the cwd) is IGNORED" );
+		std::filesystem::remove_all( root + "/Contents/Resources", ec );
+		const AgentSkillResult r2 = AgentSession::ReadSkill();
+		Check( r2.ok && r2.index.size() == 1 && r2.index[0].name == "parent-skill",
+		       "exe root: <exe>/../skills/agent is next (bin/rise in a source tree)" );
+		Check( AgentSession::SkillsRootPath().find( "/Contents/skills/agent/" ) != std::string::npos, "SkillsRootPath reports the resolved exe-relative root" );
+
+		SetEnvVar( "RISE_SKILLS_PATH", "./skills/agent" );
+		Check( AgentSession::ReadSkill().index.size() == kSeedSkillCount, "$RISE_SKILLS_PATH still beats the exe-relative root" );
+		SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+		SetEnvVar( "RISE_MEDIA_PATH", ( root + "/no_skills_here/" ).c_str() );
+		Check( AgentSession::ReadSkill().index.empty(), "$RISE_MEDIA_PATH still beats the exe-relative root" );
+		SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+
+		std::filesystem::remove_all( root + "/Contents/skills", ec );
+		const AgentSkillResult r3 = AgentSession::ReadSkill();
+		Check( r3.ok && r3.index.size() == kSeedSkillCount, "with no exe-relative root present, ./skills/agent is the last resort" );
+		AgentSession::SetSkillsExeDirOverrideForTest( "" );
+		std::filesystem::remove_all( root, ec );
+	}
+}
+
+// Doc 92 S5: resources/list equals the read_skill index and the tool-guide set.
+static void TestResourcesMatchSkillIndex()
+{
+	std::printf( "S5: resources/list == read_skill index...\n" );
+	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+	// InProcess lists every tool guide (a Headless session lists only those of tools it routes).
+	AgentMcpAdapter ip( std::unique_ptr<AgentSession>( nullptr ), AgentAutonomy::Read, McpSessionClass::InProcess );
+	AgentMcpAdapter a( std::unique_ptr<AgentSession>( nullptr ), AgentAutonomy::Read, McpSessionClass::Headless );
+	JsonValue env; std::string perr;
+	JsonParse( ip.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}" ), env, perr );
+	const JsonValue& res = env.get( "result" ).get( "resources" );
+	std::vector<std::string> skillUris, toolUris;
+	bool sceneSeen = false;
+	for( std::size_t i = 0; i < res.size(); ++i ) {
+		const std::string uri = res.at( i ).get( "uri" ).asString();
+		if( uri.rfind( "rise://skills/", 0 ) == 0 ) skillUris.push_back( uri.substr( 14 ) );
+		else if( uri.rfind( "rise://tools/", 0 ) == 0 ) toolUris.push_back( uri.substr( 13 ) );
+		else if( uri == "rise://scene/document" ) sceneSeen = true;
+	}
+	std::vector<std::string> idx;
+	for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) idx.push_back( e.name );
+	std::sort( skillUris.begin(), skillUris.end() );
+	Check( !idx.empty() && skillUris == idx, "the skill resources are exactly the read_skill index" );
+	// Doc 92 S10 / doc 93 P3: InProcess cannot route save_scene, new_scene or set_reference_image
+	// (never armed, so it has no project root), so their guides are served only to the external classes that can.
+	std::vector<std::string> guides;
+	for( const std::string& g : AgentSession::ListToolGuides() )
+		if( g != "save_scene" && g != "new_scene" && g != "set_reference_image" &&
+		    g != "open_scene" && g != "close_scene" &&
+		    g != "app_state" && g != "read_log" && g != "undo" && g != "redo" && g != "timeline" &&
+		    g != "view" && g != "select" && g != "graph" ) guides.push_back( g );
+	Check( !toolUris.empty() && toolUris == guides, "the tool resources are exactly the tool guides (InProcess: minus the S10 lifecycle verbs, P3's set_reference_image and doc 94's window verbs)" );
+	Check( sceneSeen, "rise://scene/document is listed" );
+	for( const std::string& n : idx ) {
+		JsonValue r;
+		JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"rise://skills/" + n + "\"}}" ), r, perr );
+		const std::string text = r.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString();
+		const AgentSkillResult sk = AgentSession::ReadSkill( n );
+		// Either the whole skill, or (over the 32 KB result budget) its section index -- never both, never oversized.
+		const bool whole = ( text == sk.markdown );
+		const bool index = text.find( "\"truncated\":true" ) != std::string::npos;
+		Check( whole != index, "resources/read rise://skills/" + n + " is the whole skill or its section index" );
+		Check( whole || sk.totalBytes > 24 * 1024, "resources/read rise://skills/" + n + ": a small skill is served whole" );
+		Check( text.size() < AgentRpcDispatcher::kExternalSkillGuardBytes + 4096, "resources/read rise://skills/" + n + " stays near the result budget (" + std::to_string( text.size() ) + " B)" );
+	}
+}
+
 int main( int argc, char** argv )
 {
 	bool renderSnippets = false;
@@ -1681,6 +1998,9 @@ int main( int argc, char** argv )
 	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
 
 	TestRootResolution();
+	TestToolGuides();
+	TestSectionsGuardAndRootOrder();
+	TestResourcesMatchSkillIndex();
 
 	// One dispatcher with NO session for everything else -- read_skill
 	// is STATELESS and must work in the no-head bootstrap.

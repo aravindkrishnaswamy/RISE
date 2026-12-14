@@ -42,7 +42,7 @@
 
 namespace RISE
 {
-	namespace Simulation { class InProcessHost; }
+	namespace Simulation { class InProcessHost; struct StoreLimit; }
 	class IJobPriv;
 
 	namespace Implementation
@@ -61,7 +61,8 @@ namespace RISE
 			double			latestSceneTime = 0;	//!< its scene time (valid when latestFrame >= first)
 			double			firstSceneTime = 0, lastSceneTime = 0;	//!< the run's whole span
 			std::uint64_t	framesPublished = 0, framesTotal = 0;
-			std::uint64_t	restarts = 0;
+			std::uint64_t	restarts = 0, id = 0;	//!< LiveSimulation::Id
+			std::uint64_t	storedBytes = 0;		//!< what its frames take in memory
 			std::string		solverId, cacheKey, error;
 		};
 
@@ -72,6 +73,14 @@ namespace RISE
 		//! the number of meshes; false (with the first error) if one failed,
 		//! its previous frame kept.
 		bool InstallSimulatedMeshesAtTime( IJobPriv& job, double t, unsigned int& meshes, std::string& error );
+
+		//! The topology a consumer mesh is bound to, copied under the scene lock: a live run is built off
+		//! it, while another thread may rebind the mesh's source (a bake that advanced).
+		struct BoundMeshTopology
+		{
+			std::uint32_t				vertices = 0;
+			std::vector<std::uint32_t>	indices;
+		};
 
 		class LiveSimulation
 		{
@@ -90,7 +99,8 @@ namespace RISE
 			//! (its solver and parameters as declared, its scene inputs captured
 			//! detached from the scene by the caller), bound to the consumer
 			//! `geometry`, which may have no source yet (its producer was never
-			//! baked): then the run's first frame gives it its topology.
+			//! baked): then the run's first frame gives it its topology.  `bound` is
+			//! the topology it has now (null: no source).
 			//! `options` is the consumer's binding.  `fingerprint` identifies the
 			//! configuration (parameters and input identities), so the controller
 			//! can tell when a scene edit changed it.
@@ -98,7 +108,8 @@ namespace RISE
 				const std::string& simulation, const std::string& geometryName, SimulatedMeshGeometry& geometry,
 				const std::string& solverId, const std::vector<unsigned char>& parameters,
 				std::shared_ptr<const Simulation::ISceneInputs> inputs, const Simulation::MeshSourceOptions& options,
-				const std::string& fingerprint, std::string& error );
+				const BoundMeshTopology* bound, const std::string& fingerprint, std::string& error,
+				const std::filesystem::path* record = nullptr );
 			//! A live run of a scene simulation that publishes transforms (a
 			//! transform.v1 output, e.g. rigid.bodies) and has no mesh: it drives
 			//! the transform_source objects that follow its bodies
@@ -109,7 +120,12 @@ namespace RISE
 				const std::string& simulation, const std::string& consumerName,
 				const std::string& solverId, const std::vector<unsigned char>& parameters,
 				std::shared_ptr<const Simulation::ISceneInputs> inputs,
-				const std::string& fingerprint, std::string& error );
+				const std::string& fingerprint, std::string& error, const std::filesystem::path* record = nullptr );
+			//! (Doc 94 Q6: `record` -- a harness's Record -- records the run from its first frame to that
+			//! cache directory, which must open as exactly that canonical path: CacheWriter::RequireDirectory.
+			//! Its manifest is held back until CommitRecording, so a run that is never attached and owned
+			//! leaves the cache there untouched.)
+			bool CommitRecording( std::string& error );
 			~LiveSimulation();	//!< stops and joins the solver thread
 
 			//! True for a transform run (no mesh: Geometry() must not be called).
@@ -123,6 +139,10 @@ namespace RISE
 			//! The scene simulation this run plays (empty for an API attach).
 			const std::string& SimulationName() const { return m_simulation; }
 			const std::string& Fingerprint() const { return m_fingerprint; }
+			//! Never reused: tells a run from one that replaced it under the same name (its status carries it).
+			std::uint64_t Id() const { return m_id; }
+			//! Doc 93 P5: what the run may keep in memory (before it plays; InProcessHost::SetStoreLimit).
+			void SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit );
 
 			const std::string& GeometryName() const { return m_name; }
 			SimulatedMeshGeometry& Geometry() const { return *m_geometry; }
@@ -133,9 +153,18 @@ namespace RISE
 			void KeepOriginalSource( std::unique_ptr<Simulation::MeshCacheSource> source );
 			std::unique_ptr<Simulation::MeshCacheSource> TakeOriginalSource();
 
+			//! Doc 93 P5: the scene was rebuilt and `name` / `geometry` is the consumer now (`geometry` null: a
+			//! transform run).  The run goes on; the caller binds TakeBindSource() under the render park.
+			bool AdoptConsumer( const std::string& name, SimulatedMeshGeometry* geometry, std::string& error );
+			//! ... and ends it: the new consumer shows the run (`bound`), or it could not be bound and the run
+			//! keeps its old one, so nothing here ever touches the new one's own source.
+			void SettleConsumer( bool bound );
+
 			bool Play( std::string& error );	//!< solver steps on the host's worker thread
 			void Pause();						//!< interrupts the current step at a safe point
 			bool WaitIdle( std::string& error );
+			//! Nobody wants the run any more: its solver leaves the step it is in.  Destroy it next.
+			void Abandon();
 
 			//! A run from the initial state, with new parameters (a new cache
 			//! key) or a disk recording (`record`: InProcessHost::Record) if
@@ -156,20 +185,22 @@ namespace RISE
 		private:
 			struct Feed;
 			struct Run;
-			LiveSimulation() = default;
+			LiveSimulation();
 			static bool StartTransformRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-				const std::filesystem::path* record, Run& run, std::string& error );
+				const std::filesystem::path* record, Run& run, std::string& error, bool recordExact = false );
 			static bool StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-				const Simulation::MeshSourceOptions& options, const Simulation::MeshCacheSource* topology,
-				const std::filesystem::path* record, Run& run, std::string& error );
+				const Simulation::MeshSourceOptions& options, const BoundMeshTopology* topology,
+				const std::filesystem::path* record, Run& run, std::string& error, bool recordExact = false );
 
 			std::string						m_name, m_solverId;
 			SimulatedMeshGeometry*			m_geometry = nullptr;	//!< counted reference
 			Simulation::MeshSourceOptions	m_options;
 			std::unique_ptr<Simulation::MeshCacheSource> m_original;
+			struct Consumer { std::string name; SimulatedMeshGeometry* geometry = nullptr; std::unique_ptr<Simulation::MeshCacheSource> original; };
+			std::unique_ptr<Consumer>		m_previous;	//!< between AdoptConsumer and SettleConsumer (its reference is counted)
 			mutable std::mutex				m_mutex;	//!< guards the run pointers (swapped by restart)
 			std::unique_ptr<Run>			m_run, m_pending;
-			std::uint64_t					m_restarts = 0;
+			std::uint64_t					m_restarts = 0, m_id = 0;
 			// M4: the scene simulation, its captured scene inputs (shared by
 			// restarts; they outlive every solver configured with them) and
 			// the configuration fingerprint.

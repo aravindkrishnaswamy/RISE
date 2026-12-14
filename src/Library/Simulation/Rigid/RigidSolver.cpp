@@ -1074,6 +1074,8 @@ bool RigidSolver::RestoreState(const SolverStateToken& token, std::string& error
 }
 } // namespace
 
+const char* RigidSolverVersion() { return SolverVersion; }
+
 bool RegisterRigidSolver(std::string& error)
 {
 	static std::mutex once;

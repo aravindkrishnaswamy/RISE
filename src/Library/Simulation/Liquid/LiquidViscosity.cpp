@@ -1375,6 +1375,7 @@ bool ViscousStep(const Grid& g, const std::vector<double>& phi, const std::array
 		double rnorm = norm(r, rb);
 		int it = 0;
 		while (rnorm > target && it < options.maxIterations) {
+			if (options.abandon && options.abandon->load(std::memory_order_relaxed)) { error = "abandoned"; return false; }
 			apply(p, pb, Ap, Apb);
 			const double pAp = dot(p, pb, Ap, Apb);
 			if (!(pAp > 0)) break;

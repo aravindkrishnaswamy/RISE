@@ -1,0 +1,2811 @@
+RISE ASCII SCENE 7
+#############################################################################################################
+#                                      RISE Ascii Scene File                                                #
+#                                                                                                           #
+#   File:           cyberpunk_city.RISEscene                                                                #
+#   Description:    Blade Runner-inspired cyberpunk night street canyon showcase exercising RISE's          #
+#                   procedural modeling, materials, modifiers, lighting, and heterogeneous media together:  #
+#                     - Rain-slicked cracked asphalt (`displaced_geometry` + `relief_modifier` sharing a    #
+#                       3D `Po`-authored `scalar_painter`, wrapped in `coated_material` with `proximity()`  #
+#                       curb grime and puddle roughness) + thin-film iridescent oil-slick puddles           #
+#                       (`ggx_material` `fresnel_mode thinfilm` + `alpha_mode blend`).                      #
+#                     - Sculpted SDF hover-spinner (`superellipsoid`/`roundbox`/`smin`/`subtract`) with     #
+#                       `mix_material` (`convexity()` edge-worn thin-film paint over `gabor3d_painter`      #
+#                       brushed titanium), `modifier_stack` (`relief_modifier` + `glint_modifier`),         #
+#                       `dielectric_material` with `ar_layer` smoked canopy, `blackbody_painter` headlights,#
+#                       and mirrored `lathe_geometry` turbine pods.                                         #
+#                     - Brutalist foreground facades with `csg_object` subtraction of 6-part `sdf_geometry` #
+#                       triple-arch cutters, diagonal SDF buttresses (`mirror x` + `count_u`),              #
+#                       `sweep_geometry` conduits + `path_instances_geometry` pipe clamps, turned           #
+#                       `lathe_geometry` bollards, and path-instanced storm-drain grates.                   #
+#                     - Sweeping diagonal ribbed skybridge (`sweep_geometry` + `path_instances_geometry`    #
+#                       ribs & LEDs + sagging catenary cables + segmented cyan `torus_geometry` rings),     #
+#                       procedural `expression_painter` / `cellhash` lit towers and neon glyph signage,     #
+#                       alpha-blended HUD holograms, Neo-Tyrell stepped SDF pyramid with searchlights,      #
+#                       and two static `painter_heterogeneous_medium` mist/steam banks with                 #
+#                       `null_boundary_material` (no simulations).                                          #
+#   Author:         RISE contributors                                                                       #
+#   Birthdate:      2026-12-12                                                                              #
+#                                                                                                           #
+#############################################################################################################
+
+
+expression_painter
+{
+	name	pnt_cyber_sky
+	param	horizon_glow 1.0 min 0.0 max 4.0 step 0.1 label "Horizon smog glow"
+	param	cloud_contrast 0.45 min 0.0 max 1.5 step 0.05 label "Cloud contrast"
+	def		elev abs(v - 0.5) * 2.0
+	def		horiz pow(clamp(1.0 - elev, 0.0, 1.0), 2.4)
+	def		cloud clamp(fbm(vec3(u * 10.0, v * 5.0, 1.7), 4, 0.55, 2.1) * cloud_contrast + 0.5, 0.0, 1.0)
+	def		zenith vec3(0.006, 0.014, 0.028)
+	def		midsky vec3(0.018, 0.036, 0.056)
+	def		smog vec3(0.042, 0.068, 0.095) * horizon_glow
+	def		base mix(zenith, midsky, clamp(1.0 - elev * 1.1, 0.0, 1.0))
+	def		sky_col mix(base, smog, horiz * (0.65 + 0.35 * cloud))
+	expr	sky_col * (0.75 + 0.5 * cloud)
+}
+
+
+
+expression_painter
+{
+	name	expr_asphalt_field
+	param	crack_sharp 6.5 min 1.0 max 20.0 step 0.5 label "Crack sharpness"
+	param	grime_str 0.45 min 0.0 max 1.0 step 0.05 label "Curb grime"
+	def		warp vec3(fbm(Po * 0.45, 3, 0.5, 2.0), 0.0, fbm(Po * 0.45 + vec3(11.3, 4.1, 7.2), 3, 0.5, 2.0)) * 0.45
+	def		grain clamp(fbm(Po * 6.5, 4, 0.55, 2.1) * 0.9 + 0.5, 0.0, 1.0)
+	def		crack_raw worley_f2f1((Po + warp) * 0.36, 0.95)
+	def		crack smoothstep(0.0, 0.085, crack_raw)
+	def		macro clamp(fbm(Po * 0.22 + vec3(3.1, 0.0, 8.4), 3, 0.5, 2.0) * 0.8 + 0.5, 0.0, 1.0)
+	def		contact proximity(0.65)
+	expr	clamp((0.28 + 0.38 * grain + 0.24 * macro) * (0.25 + 0.75 * crack) - grime_str * contact * 0.45, 0.0, 1.0)
+}
+
+ramp_painter
+{
+	name			ramp_asphalt
+	input			expr_asphalt_field
+	channel			R
+	interpolation	smooth
+	stop			0.00  0.012 0.013 0.016
+	stop			0.35  0.032 0.034 0.040
+	stop			0.70  0.068 0.072 0.080
+	stop			1.00  0.115 0.120 0.130
+	color_space		Rec709RGB_Linear
+}
+
+expression_painter
+{
+	name	expr_asphalt_albedo
+	param	stripe_wear 0.48 min 0.0 max 1.0 step 0.05 label "Lane stripe wear"
+	def		base sample(ramp_asphalt)
+	def		in_x 1.0 - smoothstep(0.09, 0.13, abs(Po.x))
+	def		dash step(0.45, frac(Po.z * 0.16))
+	def		edge_line 1.0 - smoothstep(0.05, 0.09, abs(abs(Po.x) - 5.25))
+	def		wear clamp(fbm(Po * 2.2 + vec3(5.0, 0.0, 2.0), 4, 0.55, 2.0) * 1.1 + 0.55, 0.0, 1.0)
+	def		paint_mask clamp((in_x * dash + edge_line * 0.65) * smoothstep(stripe_wear, stripe_wear + 0.25, wear), 0.0, 1.0)
+	def		paint_col vec3(0.42, 0.38, 0.30)
+	expr	mix(base, paint_col, paint_mask * 0.75)
+}
+
+expression_painter
+{
+	name	expr_asphalt_dry_rough
+	def		grain clamp(fbm(Po * 5.0, 3, 0.5, 2.0) * 0.5 + 0.5, 0.0, 1.0)
+	expr	clamp(0.55 + 0.32 * grain, 0.45, 0.92)
+}
+
+scalar_painter
+{
+	name		sp_asphalt_height
+	param		puddle_depth 0.6 min 0.0 max 2.0 step 0.1 label "Puddle undulation"
+	def			undul fbm(Po * 0.16 + vec3(1.5, 0.0, 4.2), 3, 0.5, 2.0)
+	def			warp vec3(fbm(Po * 0.45, 3, 0.5, 2.0), 0.0, fbm(Po * 0.45 + vec3(11.3, 4.1, 7.2), 3, 0.5, 2.0)) * 0.45
+	def			crack_raw worley_f2f1((Po + warp) * 0.36, 0.95)
+	def			crack 1.0 - smoothstep(0.0, 0.075, crack_raw)
+	def			grit fbm(Po * 14.0, 3, 0.55, 2.1) * 0.06
+	expression	undul * puddle_depth - crack * 0.35 + grit
+}
+
+scalar_painter
+{
+	name		sp_puddle_weight
+	param		base_wet 0.58 min 0.0 max 1.0 step 0.05 label "Base rain wetness"
+	def			undul fbm(Po * 0.16 + vec3(1.5, 0.0, 4.2), 3, 0.5, 2.0)
+	def			puddle smoothstep(0.08, -0.14, undul)
+	def			curb_pool smoothstep(4.2, 6.0, abs(Po.x)) * 0.45
+	def			breakup clamp(fbm(Po * 0.85, 3, 0.5, 2.0) * 0.45 + 0.5, 0.0, 1.0)
+	expression	clamp(base_wet + puddle * 0.42 + curb_pool + (breakup - 0.5) * 0.25, 0.15, 1.0)
+}
+
+scalar_painter
+{
+	name		sp_puddle_rough
+	def			undul fbm(Po * 0.16 + vec3(1.5, 0.0, 4.2), 3, 0.5, 2.0)
+	def			puddle smoothstep(0.06, -0.15, undul)
+	def			curb_pool smoothstep(4.4, 6.1, abs(Po.x)) * 0.55
+	def			pool clamp(puddle + curb_pool, 0.0, 1.0)
+	def			micro clamp(fbm(Po * 4.5, 3, 0.5, 2.0) * 0.4 + 0.5, 0.0, 1.0)
+	expression	mix(0.09 + 0.11 * micro, 0.008, pool)
+}
+
+scalar_painter
+{
+	name		sp_oil_thickness
+	param		min_nm 260.0 min 100.0 max 500.0 step 10.0 label "Oil film min nm"
+	param		max_nm 760.0 min 400.0 max 1200.0 step 10.0 label "Oil film max nm"
+	def			w vec3(fbm(P * 0.9, 3, 0.55, 2.0), 0.0, fbm(P * 0.9 + vec3(7.4, 2.1, 3.8), 3, 0.55, 2.0)) * 0.9
+	def			swirl clamp(fbm((P + w) * 1.15, 4, 0.55, 2.0) * 0.95 + 0.5, 0.0, 1.0)
+	expression	mix(min_nm, max_nm, swirl)
+}
+
+scalar_painter
+{
+	name		sp_oil_alpha
+	def			r length(vec3(Po.x, 0.0, Po.z))
+	def			edge_noise fbm(Po * 1.6 + vec3(2.3, 0.0, 9.1), 3, 0.5, 2.0) * 0.45
+	expression	clamp(smoothstep(1.75, 0.45, length(vec3(Po.x, Po.y, 0.0)) + fbm(Po * 1.8 + vec3(2.3, 9.1, 0.0), 3, 0.5, 2.0) * 0.45) * 0.46, 0.0, 0.50)
+}
+
+uniformcolor_painter
+{
+	name	pnt_oil_rd
+	color	0.01 0.012 0.015
+}
+
+uniformcolor_painter
+{
+	name	pnt_oil_rs
+	color	0.90 0.92 0.95
+}
+
+uniformcolor_painter
+{
+	name	pnt_conc_lo
+	color	0.07 0.075 0.082
+}
+
+uniformcolor_painter
+{
+	name	pnt_conc_hi
+	color	0.26 0.27 0.285
+}
+
+domainwarp3d_painter
+{
+	name			pnt_conc_warp
+	colora			pnt_conc_lo
+	colorb			pnt_conc_hi
+	octaves			4
+	persistence		0.62
+	scale			0.38 0.38 0.38
+	warp_amplitude	1.8
+	warp_levels		2
+}
+
+expression_painter
+{
+	name	expr_concrete_field
+	param	streak_str 0.38 min 0.0 max 1.0 step 0.05 label "Rain streak darkening"
+	param	edge_wear 0.32 min 0.0 max 1.0 step 0.05 label "Edge lightening"
+	def		base_n sample(pnt_conc_warp).x
+	def		streaks clamp(fbm(vec3(P.x * 1.6, P.y * 0.22, P.z * 1.6) + vec3(4.1, 0.0, 9.2), 4, 0.55, 2.1) * 0.8 + 0.5, 0.0, 1.0)
+	def		panel_y smoothstep(0.0, 0.03, abs(frac(P.y * 0.32) - 0.5))
+	def		panel_z smoothstep(0.0, 0.025, abs(frac(P.z * 0.25) - 0.5))
+	def		seam panel_y * panel_z
+	def		grime proximity(0.45)
+	def		edge smoothstep(0.32, 0.68, convexity(0.03))
+	expr	clamp((base_n * 2.6 + 0.14) * (0.45 + 0.55 * seam) - streak_str * (1.0 - streaks) * 0.45 - grime * 0.35 + edge_wear * edge, 0.0, 1.0)
+}
+
+ramp_painter
+{
+	name			ramp_concrete
+	input			expr_concrete_field
+	channel			R
+	interpolation	smooth
+	stop			0.00  0.025 0.028 0.033
+	stop			0.40  0.095 0.102 0.112
+	stop			0.75  0.195 0.205 0.215
+	stop			1.00  0.340 0.345 0.350
+	color_space		Rec709RGB_Linear
+}
+
+expression_painter
+{
+	name	expr_concrete_rough
+	def		n clamp(fbm(P * 1.8, 3, 0.55, 2.0) * 0.45 + 0.5, 0.0, 1.0)
+	expr	clamp(0.58 + 0.32 * n, 0.42, 0.94)
+}
+
+scalar_painter
+{
+	name		sp_concrete_coat_w
+	def			up_f clamp(dot(N, vec3(0.0, 1.0, 0.0)), 0.0, 1.0)
+	def			streak clamp(fbm(vec3(P.x * 1.4, P.y * 0.25, P.z * 1.4), 3, 0.55, 2.0) * 0.8 + 0.5, 0.0, 1.0)
+	expression	clamp(0.18 + 0.62 * up_f + 0.32 * streak * (1.0 - up_f), 0.05, 0.92)
+}
+
+scalar_painter
+{
+	name		sp_concrete_coat_r
+	def			up_f clamp(dot(N, vec3(0.0, 1.0, 0.0)), 0.0, 1.0)
+	def			n clamp(fbm(P * 0.9, 3, 0.5, 2.0) * 0.5 + 0.5, 0.0, 1.0)
+	expression	mix(0.16, 0.025, clamp(up_f * n, 0.0, 1.0))
+}
+
+scalar_painter
+{
+	name		sp_concrete_relief
+	def			pit fbm(P * 3.8, 4, 0.58, 2.1) * 0.45
+	def			seam_y 1.0 - smoothstep(0.0, 0.025, abs(frac(P.y * 0.32) - 0.5))
+	def			seam_z 1.0 - smoothstep(0.0, 0.022, abs(frac(P.z * 0.25) - 0.5))
+	expression	pit - (seam_y + seam_z) * 0.65
+}
+
+uniformcolor_painter
+{
+	name	pnt_ti_lo
+	color	0.16 0.18 0.21
+}
+
+uniformcolor_painter
+{
+	name	pnt_ti_hi
+	color	0.46 0.50 0.56
+}
+
+gabor3d_painter
+{
+	name			pnt_ti_gabor
+	colora			pnt_ti_lo
+	colorb			pnt_ti_hi
+	frequency		14.0
+	bandwidth		1.8
+	orientation		0.0 1.0 0.0
+	impulse_density	6.0
+	scale			1.0 1.0 1.0
+}
+
+scalar_painter
+{
+	name		sp_ti_ax
+	painter		pnt_ti_gabor
+	channel		R
+	scale		0.14
+	bias		0.06
+}
+
+scalar_painter
+{
+	name		sp_ti_ay
+	painter		pnt_ti_gabor
+	channel		R
+	scale		0.06
+	bias		0.22
+}
+
+scalar_painter
+{
+	name		sp_ti_relief
+	painter		pnt_ti_gabor
+	channel		R
+	scale		1.0
+	bias		0.0
+}
+
+uniformcolor_painter
+{
+	name	pnt_ti_rd
+	color	0.03 0.035 0.045
+}
+
+blackbody_painter
+{
+	name		pnt_bb_amber
+	temperature	2850
+	normalize	TRUE
+	scale		1.0
+}
+
+uniformcolor_painter
+{
+	name	pnt_rust_dark
+	color	0.035 0.025 0.022
+}
+
+uniformcolor_painter
+{
+	name	pnt_rust_orange
+	color	0.22 0.085 0.035
+}
+
+turbulence3d_painter
+{
+	name		pnt_rust_turb
+	colora		pnt_rust_dark
+	colorb		pnt_rust_orange
+	octaves		4
+	persistence	0.62
+	scale		1.8 1.8 1.8
+}
+
+expression_painter
+{
+	name	expr_rust_metal
+	param	rust_amount 0.45 min 0.0 max 1.0 step 0.05 label "Rust coverage"
+	def		t sample(pnt_rust_turb).x
+	def		edge smoothstep(0.35, 0.72, convexity(0.04))
+	expr	clamp(1.0 - smoothstep(0.06, 0.16, t) * rust_amount + edge * 0.65, 0.0, 1.0)
+}
+
+expression_painter
+{
+	name	expr_rust_rough
+	def		t sample(pnt_rust_turb).x
+	expr	clamp(0.28 + t * 2.6, 0.22, 0.88)
+}
+
+scalar_painter
+{
+	name		sp_rust_relief
+	painter		pnt_rust_turb
+	channel		R
+	scale		1.0
+	bias		0.0
+}
+
+expression_painter
+{
+	name	expr_window_base
+	def		gx P.x * 0.55 + P.z * 0.55
+	def		gy P.y * 0.34
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		pane step(0.14, fx) * step(fx, 0.86) * step(0.22, fy) * step(fy, 0.84)
+	expr	mix(vec3(0.05, 0.055, 0.065), vec3(0.015, 0.022, 0.032), pane)
+}
+
+expression_painter
+{
+	name	expr_window_rough
+	def		gx P.x * 0.55 + P.z * 0.55
+	def		gy P.y * 0.34
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		pane step(0.14, fx) * step(fx, 0.86) * step(0.22, fy) * step(fy, 0.84)
+	expr	mix(0.65, 0.06, pane)
+}
+
+scalar_painter
+{
+	name		sp_window_relief
+	def			gx P.x * 0.55 + P.z * 0.55
+	def			gy P.y * 0.34
+	def			fx frac(gx)
+	def			fy frac(gy)
+	def			pane step(0.14, fx) * step(fx, 0.86) * step(0.22, fy) * step(fy, 0.84)
+	expression	1.0 - pane
+}
+
+expression_painter
+{
+	name	expr_tyrell_base
+	def		n clamp(fbm(P * 0.18, 3, 0.5, 2.0) * 0.5 + 0.5, 0.0, 1.0)
+	expr	mix(vec3(0.03, 0.035, 0.045), vec3(0.08, 0.085, 0.098), n)
+}
+
+expression_painter
+{
+	name	expr_tyrell_rough
+	def		n clamp(fbm(P * 0.3, 3, 0.5, 2.0) * 0.4 + 0.5, 0.0, 1.0)
+	expr	clamp(0.28 + 0.35 * n, 0.2, 0.7)
+}
+
+blackbody_painter
+{
+	name		pnt_bb_tyrell_crown
+	temperature	2650
+	normalize	TRUE
+	scale		1.0
+}
+
+uniformcolor_painter
+{
+	name	pnt_bridge_led
+	color	0.68 0.90 1.0
+}
+
+expression_painter
+{
+	name	expr_holo_ring_cyan
+	param	pulse_freq 18.0 min 2.0 max 60.0 step 1.0 label "Hologram segment freq"
+	def		ang atan2(Po.z, Po.x)
+	def		seg step(0.18, frac(ang * 2.5 + 10.0))
+	def		scan 0.65 + 0.35 * sin(P.y * pulse_freq + P.x * 8.0)
+	expr	vec3(0.10, 0.85, 1.0) * (0.35 + 0.65 * seg) * scan
+}
+
+expression_painter
+{
+	name	expr_cyber_windows_emit
+	param	lit_prob 0.46 min 0.0 max 1.0 step 0.05 label "Lit window ratio"
+	param	win_scale_x 0.72 min 0.1 max 3.0 step 0.05 label "Window horizontal freq"
+	param	win_scale_y 0.45 min 0.1 max 2.0 step 0.02 label "Window floor freq"
+	def		gx P.x * win_scale_x + P.z * win_scale_x
+	def		gy P.y * win_scale_y
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		cx floor(gx)
+	def		cy floor(gy)
+	def		cz floor(P.z * 0.07)
+	def		pane step(0.14, fx) * step(fx, 0.86) * step(0.22, fy) * step(fy, 0.84)
+	def		h1 cellhash(cx * 73.0 + cy * 191.0 + cz * 37.0)
+	def		h2 cellhash(cx * 137.0 + cy * 53.0 + cz * 101.0 + 17.0)
+	def		is_lit step(1.0 - lit_prob, h1)
+	def		warm vec3(1.0, 0.62, 0.24)
+	def		cool vec3(0.40, 0.78, 1.0)
+	def		amber vec3(1.0, 0.36, 0.10)
+	def		hue mix(warm, mix(cool, amber, step(0.74, h2)), step(0.56, h2))
+	def		blind 0.55 + 0.45 * smoothstep(0.24, 0.78, fy)
+	expr	hue * pane * is_lit * blind * (0.45 + 0.85 * h2)
+}
+
+expression_painter
+{
+	name	expr_tyrell_emit
+	param	band_freq 0.85 min 0.1 max 2.0 step 0.05 label "Tyrell floor frequency"
+	def		fy frac(P.y * band_freq)
+	def		fx frac(P.x * 0.45)
+	def		cy floor(P.y * band_freq)
+	def		cx floor(P.x * 0.45)
+	def		h cellhash(cx * 59.0 + cy * 173.0 + 11.0)
+	def		strip step(0.35, fy) * step(fy, 0.58) * step(0.12, fx) * step(fx, 0.88)
+	def		major_band step(0.88, frac(P.y * 0.11))
+	def		center_spine 1.0 - smoothstep(0.65, 1.45, abs(P.x))
+	def		gold vec3(1.0, 0.68, 0.24)
+	def		amber vec3(1.0, 0.46, 0.12)
+	def		col mix(amber, gold, clamp(h, 0.0, 1.0))
+	expr	col * clamp(strip * step(0.42, h) * 0.7 + major_band * 1.3 + center_spine * 0.45, 0.0, 2.0)
+}
+
+scalar_painter
+{
+	name		sp_spinner_edge_wear
+	param		wear_thresh 0.36 min 0.1 max 0.8 step 0.02 label "Edge wear threshold"
+	def			c convexity(0.035)
+	def			n clamp(fbm(Po * 14.0, 3, 0.55, 2.0) * 0.6 + 0.5, 0.0, 1.0)
+	expression	clamp(smoothstep(wear_thresh, wear_thresh + 0.32, c) * (0.45 + 0.55 * n), 0.0, 0.85)
+}
+
+scalar_painter
+{
+	name		sp_spinner_paint_w
+	def			w sample_scalar(sp_spinner_edge_wear)
+	expression	clamp(1.0 - w, 0.15, 1.0)
+}
+
+scalar_painter
+{
+	name		sp_spinner_film_nm
+	def			n clamp(fbm(Po * 2.2, 3, 0.5, 2.0) * 0.5 + 0.5, 0.0, 1.0)
+	expression	mix(310.0, 440.0, n)
+}
+
+scalar_painter
+{
+	name		sp_spinner_rough
+	def			n clamp(fbm(Po * 6.0, 3, 0.5, 2.0) * 0.4 + 0.5, 0.0, 1.0)
+	expression	mix(0.045, 0.12, n)
+}
+
+uniformcolor_painter
+{
+	name	pnt_spinner_rd
+	color	0.025 0.032 0.042
+}
+
+uniformcolor_painter
+{
+	name	pnt_spinner_rs
+	color	0.52 0.58 0.66
+}
+
+scalar_painter
+{
+	name		sp_spinner_panel_h
+	def			seam_x 1.0 - smoothstep(0.0, 0.018, abs(abs(Po.x) - 0.62))
+	def			seam_z 1.0 - smoothstep(0.0, 0.018, abs(Po.z - 0.55))
+	def			micro fbm(Po * 18.0, 3, 0.5, 2.0) * 0.08
+	expression	micro - (seam_x + seam_z) * 0.55
+}
+
+blackbody_painter
+{
+	name		pnt_bb_headlight
+	temperature	3500
+	normalize	TRUE
+	scale		1.0
+}
+
+uniformcolor_painter
+{
+	name	pnt_spinner_red
+	color	1.0 0.08 0.14
+}
+
+uniformcolor_painter
+{
+	name	pnt_spinner_cyan
+	color	0.10 0.85 1.0
+}
+
+expression_painter
+{
+	name	expr_neon_magenta_glyphs
+	param	rows 6.0 min 2.0 max 16.0 step 1.0 label "Glyph rows"
+	param	scan_freq 90.0 min 10.0 max 200.0 step 5.0 label "Scanline frequency"
+	def		gx u * 3.0
+	def		gy v * rows
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		cx floor(gx)
+	def		cy floor(gy)
+	def		h1 cellhash(cx * 41.0 + cy * 113.0 + 5.0)
+	def		h2 cellhash(cx * 89.0 + cy * 37.0 + 23.0)
+	def		bar_h step(0.18, fx) * step(fx, 0.82) * (1.0 - smoothstep(0.08, 0.14, abs(fy - 0.5))) * step(0.35, h1)
+	def		bar_v step(0.18, fy) * step(fy, 0.82) * (1.0 - smoothstep(0.08, 0.14, abs(fx - 0.5))) * step(0.32, h2)
+	def		bar_top step(0.22, fx) * step(fx, 0.78) * (1.0 - smoothstep(0.06, 0.12, abs(fy - 0.78))) * step(0.45, h2)
+	def		glyph clamp(bar_h + bar_v + bar_top, 0.0, 1.0)
+	def		border 1.0 - step(0.07, u) * step(u, 0.93) * step(0.04, v) * step(v, 0.96)
+	def		scan 0.72 + 0.28 * sin(v * scan_freq)
+	def		lit clamp(glyph * 0.95 + border * 1.1 + 0.12, 0.0, 1.2) * scan
+	expr	mix(vec3(0.45, 0.02, 0.28), vec3(1.0, 0.14, 0.68), clamp(lit, 0.0, 1.0)) * lit
+}
+
+expression_painter
+{
+	name	expr_neon_cyan_glyphs
+	param	rows 7.0 min 2.0 max 16.0 step 1.0 label "Glyph rows"
+	param	scan_freq 110.0 min 10.0 max 220.0 step 5.0 label "Scanline frequency"
+	def		gx u * 3.0
+	def		gy v * rows
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		cx floor(gx)
+	def		cy floor(gy)
+	def		h1 cellhash(cx * 67.0 + cy * 149.0 + 13.0)
+	def		h2 cellhash(cx * 29.0 + cy * 97.0 + 41.0)
+	def		bar_h step(0.15, fx) * step(fx, 0.85) * (1.0 - smoothstep(0.07, 0.13, abs(fy - 0.35))) * step(0.30, h1)
+	def		bar_v step(0.16, fy) * step(fy, 0.84) * (1.0 - smoothstep(0.07, 0.13, abs(fx - 0.62))) * step(0.35, h2)
+	def		bar_diag step(0.2, fx) * step(fx, 0.8) * (1.0 - smoothstep(0.07, 0.13, abs(fx - fy))) * step(0.55, h1)
+	def		glyph clamp(bar_h + bar_v + bar_diag, 0.0, 1.0)
+	def		border 1.0 - step(0.07, u) * step(u, 0.93) * step(0.04, v) * step(v, 0.96)
+	def		scan 0.74 + 0.26 * sin(v * scan_freq)
+	def		lit clamp(glyph * 0.95 + border * 1.15 + 0.10, 0.0, 1.25) * scan
+	expr	mix(vec3(0.02, 0.28, 0.42), vec3(0.12, 0.92, 1.0), clamp(lit, 0.0, 1.0)) * lit
+}
+
+expression_painter
+{
+	name	expr_neon_amber_glyphs
+	param	rows 5.0 min 2.0 max 14.0 step 1.0 label "Glyph rows"
+	def		gx u * 4.0
+	def		gy v * rows
+	def		fx frac(gx)
+	def		fy frac(gy)
+	def		cx floor(gx)
+	def		cy floor(gy)
+	def		h1 cellhash(cx * 53.0 + cy * 127.0 + 19.0)
+	def		h2 cellhash(cx * 109.0 + cy * 43.0 + 7.0)
+	def		stroke clamp(step(0.16, fx) * step(fx, 0.84) * (1.0 - smoothstep(0.08, 0.15, abs(fy - 0.5))) * step(0.34, h1) + step(0.16, fy) * step(fy, 0.84) * (1.0 - smoothstep(0.08, 0.15, abs(fx - 0.42))) * step(0.36, h2), 0.0, 1.0)
+	def		border 1.0 - step(0.06, u) * step(u, 0.94) * step(0.05, v) * step(v, 0.95)
+	def		scan 0.76 + 0.24 * sin(v * 80.0)
+	def		lit clamp(stroke + border * 1.1 + 0.14, 0.0, 1.25) * scan
+	expr	mix(vec3(0.55, 0.14, 0.02), vec3(1.0, 0.52, 0.10), clamp(lit, 0.0, 1.0)) * lit
+}
+
+expression_painter
+{
+	name	expr_holo_hud
+	def		dx u - 0.5
+	def		dy v - 0.5
+	def		r sqrt(dx * dx + dy * dy)
+	def		ring1 1.0 - smoothstep(0.015, 0.035, abs(r - 0.36))
+	def		ring2 1.0 - smoothstep(0.012, 0.028, abs(r - 0.22))
+	def		cross (1.0 - smoothstep(0.008, 0.018, abs(dx))) * step(0.12, r) * step(r, 0.44) + (1.0 - smoothstep(0.008, 0.018, abs(dy))) * step(0.12, r) * step(r, 0.44)
+	def		scan 0.65 + 0.35 * sin(v * 140.0)
+	def		sig clamp(ring1 + ring2 * 0.9 + cross * 0.7, 0.0, 1.2) * scan
+	expr	mix(vec3(0.08, 0.95, 0.85), vec3(1.0, 0.18, 0.75), smoothstep(0.20, 0.38, r)) * (0.25 + sig)
+}
+
+scalar_painter
+{
+	name		sp_holo_alpha
+	def			dx u - 0.5
+	def			dy v - 0.5
+	def			r sqrt(dx * dx + dy * dy)
+	def			ring1 1.0 - smoothstep(0.015, 0.045, abs(r - 0.36))
+	def			ring2 1.0 - smoothstep(0.012, 0.035, abs(r - 0.22))
+	def			scan 0.55 + 0.45 * sin(v * 140.0)
+	expression	clamp((0.18 + 0.72 * clamp(ring1 + ring2, 0.0, 1.0)) * smoothstep(0.49, 0.38, r) * scan, 0.0, 0.88)
+}
+
+uniformcolor_painter
+{
+	name	pnt_tube_magenta
+	color	1.0 0.10 0.58
+}
+
+uniformcolor_painter
+{
+	name	pnt_tube_cyan
+	color	0.08 0.90 1.0
+}
+
+expression_painter
+{
+	name	expr_searchlight_beam
+	def		edge 1.0 - smoothstep(0.05, 0.48, abs(u - 0.5))
+	def		fade pow(clamp(1.0 - v, 0.0, 1.0), 1.4)
+	expr	vec3(0.55, 0.78, 1.0) * edge * fade
+}
+
+scalar_painter
+{
+	name		sp_searchlight_alpha
+	def			edge 1.0 - smoothstep(0.04, 0.48, abs(u - 0.5))
+	def			fade pow(clamp(1.0 - v, 0.0, 1.0), 1.6)
+	expression	clamp(edge * fade * 0.42, 0.0, 0.48)
+}
+
+expression_painter
+{
+	name	expr_steam_density
+	param	density_gain 1.0 min 0.0 max 3.0 step 0.1 label "Steam density"
+	def		rel vec3((P.x + 4.6) / 2.6, (P.y - 1.15) / 1.25, (P.z - 6.8) / 2.2)
+	def		r2 dot(rel, rel)
+	def		falloff smoothstep(0.92, 0.08, r2)
+	def		w vec3(fbm(P * 0.8, 3, 0.5, 2.0), fbm(P * 0.8 + vec3(5.2, 1.7, 9.1), 3, 0.5, 2.0), fbm(P * 0.8 + vec3(11.4, 8.3, 2.6), 3, 0.5, 2.0)) * 0.85
+	def		wisp clamp(fbm((P + w) * 1.25, 4, 0.55, 2.0) * 1.15 + 0.42, 0.0, 1.0)
+	expr	clamp(falloff * wisp * density_gain, 0.0, 1.0)
+}
+
+expression_painter
+{
+	name	expr_haze_density
+	param	haze_gain 1.0 min 0.0 max 3.0 step 0.1 label "Canyon haze density"
+	def		rel vec3(P.x / 15.0, (P.y - 13.0) / 12.5, (P.z + 46.0) / 10.2)
+	def		r2 dot(rel, rel)
+	def		falloff smoothstep(0.95, 0.10, r2)
+	def		wisp clamp(fbm(P * 0.12 + vec3(2.0, 1.0, 5.0), 4, 0.55, 2.0) * 0.75 + 0.58, 0.0, 1.0)
+	expr	clamp(falloff * wisp * haze_gain, 0.0, 1.0)
+}
+standard_shader
+{
+	name				global
+	shaderop			DefaultPathTracing
+}
+
+pathtracing_pel_rasterizer
+{
+	samples				64
+	pixel_filter		gaussian
+	radiance_map		pnt_cyber_sky
+	radiance_scale		1.2
+	radiance_background	TRUE
+	oidn_denoise		TRUE
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/cyberpunk_city
+	type				PNG
+	bpp					8
+	color_space			sRGB
+}
+
+film
+{
+	width				1280
+	height				720
+}
+
+pinhole_camera
+{
+	location			0 2.0 16.0
+	lookat				0 4.5 -30.0
+	up					0 1 0
+	fov					52.0
+}
+
+pbr_metallic_roughness_material
+{
+	name		mat_asphalt_dry
+	base_color	expr_asphalt_albedo
+	metallic	0.0
+	roughness	expr_asphalt_dry_rough
+}
+
+coated_material
+{
+	name			mat_asphalt_wet
+	base			mat_asphalt_dry
+	coat_weight		sp_puddle_weight
+	coat_ior		1.333
+	coat_roughness	sp_puddle_rough
+}
+
+relief_modifier
+{
+	name		mod_asphalt_relief
+	height		sp_asphalt_height
+	scale		0.018
+	domain		surface
+	max_slope	0.26
+}
+
+clippedplane_geometry
+{
+	name		geo_road_base
+	pta			-7.5 0.0 22.0
+	ptb			7.5 0.0 22.0
+	ptc			7.5 0.0 -90.0
+	ptd			-7.5 0.0 -90.0
+	doublesided	FALSE
+}
+
+displaced_geometry
+{
+	name			geo_road_displaced
+	base_geometry	geo_road_base
+	height			sp_asphalt_height
+	disp_scale		0.025
+	detail			72
+	uv_seam_fold	FALSE
+}
+
+
+
+scalar_painter
+{
+	name			mat_oil_slick_roughfield
+	param			rough_lo 0.0084 min 0.001 max 1 step 0.005 label "Smooth roughness"
+	param			rough_hi 0.0484 min 0.001 max 1 step 0.005 label "Worn roughness"
+	param			field_scale 4.25955 min 0.1 max 40 step 0.1 label "Wear field scale"
+	param			field_contrast 2.09794 min 0.2 max 5 step 0.05 label "Wear contrast"
+	seed			51.743
+	def				q P*field_scale + vec3(seed, seed*1.7, seed*2.3)
+	def				n fbm(q, 4, 0.5, 2.0)
+	def				t clamp(n*field_contrast + 0.5, 0, 1)
+	expression		mix(rough_lo, rough_hi, t)
+}
+ggx_material
+{
+	name			mat_oil_slick
+	rd				pnt_oil_rd
+	rs				pnt_oil_rs
+	alphax			mat_oil_slick_roughfield
+	alphay			mat_oil_slick_roughfield
+	fresnel_mode	thinfilm
+	ior				1.52
+	extinction		0.75
+	film_ior		1.48
+	film_thickness	sp_oil_thickness
+	alpha_coverage	sp_oil_alpha
+	alpha_mode		blend
+}
+
+cartesian_disk_geometry
+{
+	name	geo_oil_disk
+	radius	2.2
+}
+
+pbr_metallic_roughness_material
+{
+	name		mat_concrete_dry
+	base_color	ramp_concrete
+	metallic	0.0
+	roughness	expr_concrete_rough
+}
+
+coated_material
+{
+	name			mat_concrete_wet
+	base			mat_concrete_dry
+	coat_weight		sp_concrete_coat_w
+	coat_ior		1.333
+	coat_roughness	sp_concrete_coat_r
+}
+
+relief_modifier
+{
+	name		mod_concrete_relief
+	height		sp_concrete_relief
+	scale		0.015
+	domain		surface
+	max_slope	0.45
+}
+
+relief_modifier
+{
+	name		mod_ti_relief
+	height		sp_ti_relief
+	scale		0.004
+	domain		surface
+	max_slope	0.35
+}
+
+ggx_material
+{
+	name		mat_brushed_titanium
+	rd			pnt_ti_rd
+	rs			pnt_ti_gabor
+	alphax		sp_ti_ax
+	alphay		sp_ti_ay
+	ior			2.75
+	extinction	3.65
+}
+
+lambertian_luminaire_material
+{
+	name		mat_bollard_glow
+	exitance	pnt_bb_amber
+	scale		38.0
+	material	none
+}
+
+box_geometry
+{
+	name	geo_sidewalk
+	width	5.0
+	height	0.34
+	depth	112.0
+}
+
+sdf_geometry
+{
+	name		geo_curb_block
+	part		roundbox union 0   0 0 0   0 0 0   1 1 1   0.18 0.14 1.92   0.035
+	maxsteps	128
+}
+
+box_geometry
+{
+	name	geo_grate_frame
+	width	0.75
+	height	0.06
+	depth	1.35
+}
+
+box_geometry
+{
+	name	geo_grate_bar
+	width	0.65
+	height	0.075
+	depth	0.06
+}
+
+lathe_geometry
+{
+	name			geo_bollard_body
+	axis			y
+	n_radial		36
+	smooth			TRUE
+	profile_point	0.00 0.00
+	profile_point	0.16 0.00
+	profile_point	0.16 0.06
+	profile_point	0.16 0.06
+	profile_point	0.13 0.09
+	profile_point	0.115 0.72
+	profile_point	0.115 0.72
+	profile_point	0.135 0.75
+	profile_point	0.135 0.78
+	profile_point	0.095 0.78
+	profile_point	0.095 0.94
+	profile_point	0.135 0.94
+	profile_point	0.135 1.00
+	profile_point	0.12 1.05
+	profile_point	0.07 1.09
+	profile_point	0.00 1.10
+}
+
+cylinder_geometry
+{
+	name	geo_bollard_lens
+	axis	y
+	radius	0.118
+	height	0.15
+	capped	TRUE
+}
+
+box_geometry
+{
+	name	geo_grate_slat
+	width	0.66
+	height	0.05
+	depth	0.075
+}
+
+path_instances_geometry
+{
+	name		geo_grate_bars
+	geometry	geo_grate_slat
+	point		0 0.02 -0.58
+	point		0 0.02 0.58
+	pitch		0.115
+	detail		8
+}
+
+pbr_metallic_roughness_material
+{
+	name		mat_rusted_iron
+	base_color	pnt_rust_turb
+	metallic	expr_rust_metal
+	roughness	expr_rust_rough
+}
+
+relief_modifier
+{
+	name		mod_rust_relief
+	height		sp_rust_relief
+	scale		0.012
+	domain		surface
+	max_slope	0.45
+}
+
+relief_modifier
+{
+	name		mod_window_relief
+	height		sp_window_relief
+	scale		0.04
+	domain		surface
+	max_slope	0.55
+}
+
+box_geometry
+{
+	name	geo_fg_arcade_wall
+	width	3.4
+	height	5.6
+	depth	24.0
+}
+
+sdf_geometry
+{
+	name		geo_triple_arch_cut
+	part		box union 0       0 -1.2 -7.0   0 0 0   1 1 1   2.2 1.8 1.55   0
+	part		cylinder union 0  0  0.6 -7.0   0 0 90  1 1 1   1.55 2.2 0     0
+	part		box union 0       0 -1.2  0.0   0 0 0   1 1 1   2.2 1.8 1.55   0
+	part		cylinder union 0  0  0.6  0.0   0 0 90  1 1 1   1.55 2.2 0     0
+	part		box union 0       0 -1.2  7.0   0 0 0   1 1 1   2.2 1.8 1.55   0
+	part		cylinder union 0  0  0.6  7.0   0 0 90  1 1 1   1.55 2.2 0     0
+	maxsteps	160
+}
+
+box_geometry
+{
+	name	geo_fg_upper_facade
+	width	6.0
+	height	24.0
+	depth	24.0
+}
+
+box_geometry
+{
+	name	geo_fg_backing
+	width	1.0
+	height	5.6
+	depth	24.0
+}
+
+sdf_geometry
+{
+	name		geo_brutalist_buttress
+	part		roundbox union 0     0.0 2.8 0.0     0 0 0     1 1 1   0.95 2.8 0.72   0.08
+	part		roundbox smin 0.14   0.95 7.4 0.0    0 0 -30   1 1 1   0.65 2.7 0.68   0.08
+	part		roundbox smin 0.14   1.85 11.4 0.0   0 0 28    1 1 1   0.65 2.3 0.68   0.08
+	part		roundbox smin 0.12   0.85 17.8 0.0   0 0 0     1 1 1   0.85 4.8 0.68   0.08
+	part		roundbox smin 0.10   1.65 23.2 0.0   0 0 -18   1 1 1   0.55 2.0 0.64   0.06
+	part		box subtract 0       1.60 2.8 0.0    0 0 0     1 1 1   0.35 2.4 0.25   0
+	maxsteps	192
+}
+
+box_geometry
+{
+	name	geo_fg_ledge
+	width	2.4
+	height	0.55
+	depth	24.5
+}
+
+sweep_geometry
+{
+	name			geo_conduit_pipe
+	profile_circle	0.16 14
+	point			0.0 0.2 0.0
+	point			0.0 4.6 0.0
+	point			0.1 4.95 0.35
+	point			0.1 5.05 6.65
+	point			0.0 4.6 7.0
+	point			0.0 0.2 7.0
+	n_len			48
+}
+
+torus_geometry
+{
+	name		geo_pipe_collar
+	majorradius	0.19
+	minorratio	0.22
+}
+
+path_instances_geometry
+{
+	name		geo_pipe_clamps
+	geometry	geo_pipe_collar
+	point		0.0 0.5 0.0
+	point		0.0 4.5 0.0
+	point		0.1 5.0 0.6
+	point		0.1 5.0 6.4
+	point		0.0 4.5 7.0
+	point		0.0 0.5 7.0
+	pitch		1.35
+	detail		12
+}
+
+box_geometry
+{
+	name	geo_mid_tower_a
+	width	12.0
+	height	36.0
+	depth	16.0
+}
+
+box_geometry
+{
+	name	geo_mid_tower_b
+	width	11.0
+	height	46.0
+	depth	18.0
+}
+
+box_geometry
+{
+	name	geo_far_tower
+	width	16.0
+	height	68.0
+	depth	18.0
+}
+
+box_geometry
+{
+	name	geo_mid_pilaster
+	width	1.6
+	height	36.0
+	depth	1.6
+}
+
+lathe_geometry
+{
+	name			geo_cooling_stack
+	axis			y
+	n_radial		32
+	smooth			TRUE
+	profile_point	0.0 0.0
+	profile_point	2.4 0.0
+	profile_point	2.2 1.5
+	profile_point	1.6 4.5
+	profile_point	1.45 7.0
+	profile_point	1.75 9.2
+	profile_point	1.85 9.5
+	profile_point	1.45 9.5
+	profile_point	1.40 8.5
+	profile_point	0.0 8.5
+}
+
+lambertian_luminaire_material
+{
+	name		mat_tyrell_crown
+	exitance	pnt_bb_tyrell_crown
+	scale		28.0
+	material	none
+}
+
+sdf_geometry
+{
+	name		geo_tyrell_pyramid
+	part		roundbox union 0    0 4.0  0   0 0 0   1 1 1   18.0 4.5 14.0   0.3
+	part		roundbox union 0    0 11.5 0   0 0 0   1 1 1   14.8 4.0 11.5   0.3
+	part		roundbox union 0    0 18.5 0   0 0 0   1 1 1   11.6 3.8 9.2    0.25
+	part		roundbox union 0    0 24.8 0   0 0 0   1 1 1   8.6  3.4 7.0    0.25
+	part		roundbox union 0    0 30.2 0   0 0 0   1 1 1   5.8  3.0 5.0    0.2
+	part		roundbox union 0    0 34.8 0   0 0 0   1 1 1   3.4  2.2 3.2    0.15
+	part		box subtract 0      0 14.0 11.0  0 0 0  1 1 1  1.4 16.0 3.0    0
+	maxsteps	192
+}
+
+box_geometry
+{
+	name	geo_tyrell_crown_band
+	width	8.2
+	height	0.95
+	depth	6.4
+}
+
+sweep_geometry
+{
+	name			geo_skybridge_deck
+	profile_rect	2.8 1.35 0.14
+	point			-13.5  8.6 -14.5
+	point			 -5.5 10.6 -12.0
+	point			  3.5 13.0 -9.5
+	point			 13.0 16.2 -6.5
+	n_len			48
+}
+
+box_geometry
+{
+	name	geo_bridge_rib_tpl
+	width	3.25
+	height	0.32
+	depth	1.65
+}
+
+path_instances_geometry
+{
+	name		geo_bridge_ribs
+	geometry	geo_bridge_rib_tpl
+	point		-12.5  8.8 -14.2
+	point		 -5.5 10.6 -12.0
+	point		  3.5 13.0 -9.5
+	point		 12.0 15.8 -6.8
+	pitch		2.1
+	detail		8
+}
+
+lambertian_luminaire_material
+{
+	name		mat_bridge_led
+	exitance	pnt_bridge_led
+	scale		32.0
+	material	none
+}
+
+box_geometry
+{
+	name	geo_bridge_led_tpl
+	width	1.25
+	height	1.35
+	depth	0.16
+}
+
+path_instances_geometry
+{
+	name		geo_bridge_leds
+	geometry	geo_bridge_led_tpl
+	point		-11.5  8.25 -13.9
+	point		 -5.0  9.95 -11.8
+	point		  3.2 12.25 -9.4
+	point		 11.0 14.95 -7.0
+	pitch		2.3
+	detail		8
+}
+
+lambertian_luminaire_material
+{
+	name		mat_holo_ring_cyan
+	exitance	expr_holo_ring_cyan
+	scale		24.0
+	material	none
+}
+
+torus_geometry
+{
+	name		geo_holo_ring
+	majorradius	2.35
+	minorratio	0.018
+}
+
+sweep_geometry
+{
+	name			geo_cable_sag_1
+	profile_circle	0.055 10
+	point			-10.2  9.2 -13.2
+	point			 -4.5  8.1 -11.2
+	point			  2.0 10.2  -9.0
+	point			 10.2 14.8  -6.5
+	n_len			36
+}
+
+sweep_geometry
+{
+	name			geo_cable_sag_2
+	profile_circle	0.045 10
+	point			-10.0  8.4 -10.5
+	point			 -2.8  7.1  -9.8
+	point			  4.2  9.6  -8.2
+	point			 10.4 13.6  -5.5
+	n_len			36
+}
+
+sweep_geometry
+{
+	name			geo_cable_sag_3
+	profile_circle	0.04 10
+	point			 -9.8 11.4  -3.5
+	point			 -3.0  9.6  -4.2
+	point			  3.5 10.0  -3.0
+	point			 10.0 12.8  -2.2
+	n_len			36
+}
+
+pbr_metallic_roughness_material
+{
+	name			mat_cyber_windows
+	base_color		expr_window_base
+	metallic		0.15
+	roughness		expr_window_rough
+	emissive		expr_cyber_windows_emit
+	emissive_scale	3.2
+}
+
+pbr_metallic_roughness_material
+{
+	name			mat_tyrell_monolith
+	base_color		expr_tyrell_base
+	metallic		0.35
+	roughness		expr_tyrell_rough
+	emissive		expr_tyrell_emit
+	emissive_scale	1.6
+}
+
+ggx_material
+{
+	name			mat_spinner_paint
+	rd				pnt_spinner_rd
+	rs				pnt_spinner_rs
+	alphax			sp_spinner_rough
+	alphay			sp_spinner_rough
+	fresnel_mode	thinfilm
+	ior				2.4
+	extinction		3.1
+	film_ior		1.52
+	film_thickness	sp_spinner_film_nm
+}
+
+mix_material
+{
+	name	mat_spinner_hull
+	child	mat_spinner_paint weight sp_spinner_paint_w
+	child	mat_brushed_titanium weight sp_spinner_edge_wear
+}
+
+relief_modifier
+{
+	name		mod_spinner_panels
+	height		sp_spinner_panel_h
+	scale		0.008
+	domain		surface
+	max_slope	0.40
+}
+
+glint_modifier
+{
+	name		mod_spinner_glint
+	density		24.0
+	coverage	0.22
+	fill		0.45
+	spread		2.8
+	seed		42
+}
+
+modifier_stack
+{
+	name		mod_spinner_finish
+	modifier	mod_spinner_panels
+	modifier	mod_spinner_glint
+}
+
+dielectric_material
+{
+	name		mat_spinner_glass
+	tau			0.22 0.36 0.48
+	ior			1.52
+	scattering	100000.0
+	ar_layer	1.38 99.6
+}
+
+lambertian_luminaire_material
+{
+	name		mat_spinner_headlight
+	exitance	pnt_bb_headlight
+	scale		240.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name		mat_spinner_taillight
+	exitance	pnt_spinner_red
+	scale		65.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name		mat_spinner_thruster
+	exitance	pnt_spinner_cyan
+	scale		55.0
+	material	none
+}
+
+sdf_geometry
+{
+	name		geo_spinner_body
+	part		superellipsoid union 0    0.0  0.22  0.0    0 0 0    1.12 0.42 2.38   1.0 0.48 0.42   0
+	part		roundbox smin 0.16        0.0  0.06  1.35   6 0 0    1 1 1            1.02 0.24 0.95  0.08
+	part		roundbox smin 0.18        0.0  0.54 -0.35  -6 0 0    1 1 1            0.78 0.30 1.25  0.14
+	part		roundbox smin 0.14       -0.98 0.04  1.10   0 0 0    1 1 1            0.24 0.26 0.62  0.08
+	part		roundbox smin 0.14        0.98 0.04  1.10   0 0 0    1 1 1            0.24 0.26 0.62  0.08
+	part		roundbox smin 0.14       -1.02 0.08 -1.25   0 0 0    1 1 1            0.26 0.28 0.68  0.08
+	part		roundbox smin 0.14        1.02 0.08 -1.25   0 0 0    1 1 1            0.26 0.28 0.68  0.08
+	part		box subtract 0            0.0 -0.02  2.28   0 0 0    1 1 1            0.76 0.12 0.22  0
+	part		roundbox subtract 0       0.0  0.58 -0.18  -4 0 0    1 1 1            0.66 0.22 0.92  0.08
+	maxsteps	192
+}
+
+sdf_geometry
+{
+	name		geo_spinner_canopy
+	part		superellipsoid union 0    0.0  0.58 -0.15  -5 0 0    0.72 0.28 1.08   1.0 0.55 0.55   0
+	maxsteps	160
+}
+
+lathe_geometry
+{
+	name			geo_spinner_pod
+	axis			x
+	n_radial		28
+	smooth			TRUE
+	profile_point	0.00 -0.16
+	profile_point	0.34 -0.16
+	profile_point	0.38 -0.10
+	profile_point	0.38  0.10
+	profile_point	0.34  0.16
+	profile_point	0.22  0.16
+	profile_point	0.22  0.08
+	profile_point	0.00  0.08
+}
+
+box_geometry
+{
+	name	geo_spinner_hl
+	width	0.42
+	height	0.11
+	depth	0.14
+}
+
+box_geometry
+{
+	name	geo_spinner_tl
+	width	0.10
+	height	0.09
+	depth	0.58
+}
+
+cylinder_geometry
+{
+	name	geo_spinner_jet
+	axis	y
+	radius	0.26
+	height	0.06
+	capped	TRUE
+}
+
+box_geometry
+{
+	name	geo_spinner_bar_half
+	width	0.38
+	height	0.09
+	depth	0.18
+}
+
+lambertian_luminaire_material
+{
+	name		mat_neon_magenta
+	exitance	expr_neon_magenta_glyphs
+	scale		28.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name		mat_neon_cyan
+	exitance	expr_neon_cyan_glyphs
+	scale		26.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name		mat_neon_amber
+	exitance	expr_neon_amber_glyphs
+	scale		26.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name			mat_holo_hud
+	exitance		expr_holo_hud
+	scale			26.0
+	material		none
+	alpha_coverage	sp_holo_alpha
+	alpha_mode		blend
+}
+
+box_geometry
+{
+	name	geo_sign_vert_lg
+	width	0.26
+	height	5.6
+	depth	1.65
+}
+
+box_geometry
+{
+	name	geo_sign_vert_md
+	width	0.24
+	height	4.0
+	depth	1.25
+}
+
+box_geometry
+{
+	name	geo_sign_horiz
+	width	0.22
+	height	1.55
+	depth	3.2
+}
+
+box_geometry
+{
+	name	geo_sign_bracket
+	width	1.6
+	height	0.16
+	depth	0.16
+}
+
+clippedplane_geometry
+{
+	name		geo_holo_panel
+	pta			-2.4 -2.4 0
+	ptb			 2.4 -2.4 0
+	ptc			 2.4  2.4 0
+	ptd			-2.4  2.4 0
+	doublesided	TRUE
+}
+
+lambertian_luminaire_material
+{
+	name		mat_tube_magenta
+	exitance	pnt_tube_magenta
+	scale		22.0
+	material	none
+}
+
+lambertian_luminaire_material
+{
+	name		mat_tube_cyan
+	exitance	pnt_tube_cyan
+	scale		20.0
+	material	none
+}
+
+sweep_geometry
+{
+	name			geo_neon_arch_tube
+	profile_circle	0.042 12
+	point			0.0 0.4 -1.65
+	point			0.0 2.6 -1.65
+	point			0.0 3.7 -0.95
+	point			0.0 4.05 0.0
+	point			0.0 3.7  0.95
+	point			0.0 2.6  1.65
+	point			0.0 0.4  1.65
+	n_len			32
+}
+
+sweep_geometry
+{
+	name			geo_lamp_arm
+	profile_circle	0.085 12
+	point			0.0 0.0 0.0
+	point			0.0 3.2 0.0
+	point			0.0 5.6 0.0
+	point			0.45 6.35 0.0
+	point			1.45 6.55 0.0
+	point			2.10 6.45 0.0
+	end_scale_x		0.55
+	end_scale_y		0.55
+	n_len			28
+}
+
+box_geometry
+{
+	name	geo_lamp_head
+	width	0.68
+	height	0.16
+	depth	0.32
+}
+
+ellipsoid_geometry
+{
+name tmpl_street_steam_container
+radii 2.8 1.35 2.4
+}
+
+painter_heterogeneous_medium
+{
+name tmpl_street_steam_medium
+absorption 0.002 0.002 0.001
+scattering 0.28 0.34 0.42
+phase hg 0.3731
+density_painter expr_steam_density
+resolution 47
+color_to_scalar luminance
+bbox_min -7.6 -0.3 4.2
+bbox_max -1.6 2.6 9.4
+}
+
+ellipsoid_geometry
+{
+name tmpl_canyon_haze_container
+radii 16.0 13.5 11.0
+}
+
+painter_heterogeneous_medium
+{
+name tmpl_canyon_haze_medium
+absorption 0.002 0.002 0.0015
+scattering 0.028 0.046 0.068
+phase hg 0.52
+density_painter expr_haze_density
+resolution 36
+color_to_scalar luminance
+bbox_min -17.0 -1.0 -58.0
+bbox_max 17.0 27.0 -34.0
+}
+
+box_geometry
+{
+	name	geo_spinner_hud
+	width	0.82
+	height	0.16
+	depth	0.06
+}
+
+lambertian_luminaire_material
+{
+	name			mat_searchlight_beam
+	exitance		expr_searchlight_beam
+	scale			14.0
+	material		none
+	alpha_coverage	sp_searchlight_alpha
+	alpha_mode		blend
+}
+
+clippedplane_geometry
+{
+	name		geo_searchlight_cone
+	pta			-1.4 0.0 0.0
+	ptb			 1.4 0.0 0.0
+	ptc			 5.8 34.0 0.0
+	ptd			-5.8 34.0 0.0
+	doublesided	TRUE
+}
+
+sdf_geometry
+{
+	name		geo_kiosk_body
+	part		roundbox union 0    0.0 1.05 0.0   0 0 0   1 1 1   0.52 1.05 0.62   0.08
+	part		roundbox smin 0.0333333 0.22 2.15 0.0 0 0 -12 1 1 1 0.72 0.10 0.70 0.04
+	part		box subtract 0      0.46 1.25 0.0  0 0 0   1 1 1   0.18 0.56 0.44   0
+	maxsteps	160
+}
+
+box_geometry
+{
+	name	geo_kiosk_screen
+	width	0.06
+	height	0.96
+	depth	0.78
+}
+
+box_geometry
+{
+	name	geo_ac_box
+	width	0.65
+	height	0.58
+	depth	0.88
+}
+
+cylinder_geometry
+{
+	name	geo_ac_fan
+	axis	x
+	radius	0.22
+	height	0.10
+	capped	TRUE
+}
+
+sphere_geometry
+{
+	name	geo_beacon_orb
+	radius	0.26
+}
+
+null_boundary_material
+{
+	name	mat_vol_boundary
+}
+standard_object
+{
+	name		obj_road
+	geometry	geo_road_displaced
+	material	mat_asphalt_wet
+	modifier	mod_asphalt_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		obj_oil_slick_1
+	geometry	geo_oil_disk
+	material	mat_oil_slick
+	position	-1.6 0.012 9.4
+	orientation	-90 0 0
+}
+
+standard_object
+{
+	name		obj_oil_slick_2
+	geometry	geo_oil_disk
+	material	mat_oil_slick
+	position	0.8 0.012 11.4
+	orientation	-90 35 0
+	scale		1.25 0.85 1.0
+}
+
+standard_object
+{
+	name		obj_sidewalk_L
+	geometry	geo_sidewalk
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-8.7 0.08 -34.0
+}
+
+standard_object
+{
+	name		obj_sidewalk_R
+	geometry	geo_sidewalk
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	8.7 0.08 -34.0
+}
+
+standard_object
+{
+	name		obj_curb_L_src
+	geometry	geo_curb_block
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-6.25 0.14 14.0
+}
+
+standard_object
+{
+	name		obj_curbs_L
+	source		obj_curb_L_src
+	count_u		24
+	position	-6.25 0.14 expr(10.0 - i * 4.0)
+}
+
+standard_object
+{
+	name		obj_curbs_R
+	source		obj_curb_L_src
+	count_u		25
+	position	6.25 0.14 expr(14.0 - i * 4.0)
+}
+
+standard_object
+{
+	name		drain_L1
+	position	-5.75 0.03 8.8
+}
+
+standard_object
+{
+	name		drain_L1_frame
+	parent		drain_L1
+	geometry	geo_grate_frame
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	0 0 0
+}
+
+
+
+standard_object
+{
+	name		bollard_src
+	position	-6.75 0.25 8.5
+}
+
+standard_object
+{
+	name		bollard_src_body
+	parent		bollard_src
+	geometry	geo_bollard_body
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		bollard_src_lens
+	parent		bollard_src
+	geometry	geo_bollard_lens
+	material	mat_bollard_glow
+	position	0 0.86 0
+}
+
+standard_object
+{
+	name		bollards_L
+	source		bollard_src
+	count_u		7
+	position	-6.75 0.25 expr(1.5 - i * 7.5)
+}
+
+standard_object
+{
+	name		bollards_R
+	source		bollard_src
+	count_u		8
+	position	6.75 0.25 expr(8.5 - i * 7.5)
+}
+
+standard_object
+{
+	name		drain_L1_bars_obj
+	parent		drain_L1
+	geometry	geo_grate_bars
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		drain_R1
+	source		drain_L1
+	position	5.75 0.03 8.8
+}
+
+standard_object
+{
+	name		drain_L2
+	source		drain_L1
+	position	-5.75 0.03 2.5
+}
+
+standard_object
+{
+	name		drain_R2
+	source		drain_L1
+	position	5.75 0.03 2.5
+}
+
+standard_object
+{
+	name		csg_wall_L_a
+	geometry	geo_fg_arcade_wall
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	0 2.8 0
+}
+
+standard_object
+{
+	name		csg_wall_L_b
+	geometry	geo_triple_arch_cut
+	material	mat_concrete_wet
+	position	0.5 2.4 0
+}
+
+csg_object
+{
+	name						csg_arcade_L
+	obja						csg_wall_L_a
+	objb						csg_wall_L_b
+	operation					subtraction
+	material					mat_concrete_wet
+	modifier					mod_concrete_relief
+	position					-10.8 0.24 3.5
+	allow_transformed_operands	TRUE
+}
+
+standard_object
+{
+	name		csg_wall_R_a
+	geometry	geo_fg_arcade_wall
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	0 2.8 0
+}
+
+standard_object
+{
+	name		csg_wall_R_b
+	geometry	geo_triple_arch_cut
+	material	mat_concrete_wet
+	position	-0.5 2.4 0
+}
+
+csg_object
+{
+	name						csg_arcade_R
+	obja						csg_wall_R_a
+	objb						csg_wall_R_b
+	operation					subtraction
+	material					mat_concrete_wet
+	modifier					mod_concrete_relief
+	position					10.8 0.24 3.5
+	allow_transformed_operands	TRUE
+}
+
+standard_object
+{
+	name		obj_fg_backing_L
+	geometry	geo_fg_backing
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+	position	-12.5 3.0 3.5
+}
+
+standard_object
+{
+	name		obj_fg_backing_R
+	geometry	geo_fg_backing
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+	position	12.5 3.0 3.5
+}
+
+standard_object
+{
+	name		obj_buttress_L0
+	geometry	geo_brutalist_buttress
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-9.6 0.24 10.5
+}
+
+standard_object
+{
+	name		obj_buttresses_L
+	source		obj_buttress_L0
+	count_u		3
+	position	-9.6 0.24 expr(3.5 - i * 7.0)
+}
+
+standard_object
+{
+	name		obj_buttresses_R
+	source		obj_buttress_L0
+	mirror		x
+	count_u		4
+	position	9.6 0.24 expr(10.5 - i * 7.0)
+}
+
+standard_object
+{
+	name		obj_ledge_L1
+	geometry	geo_fg_ledge
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-9.9 5.55 3.5
+}
+
+standard_object
+{
+	name		obj_ledge_R1
+	geometry	geo_fg_ledge
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	9.9 5.55 3.5
+}
+
+standard_object
+{
+	name		conduit_L_src
+	position	-9.15 0.24 3.5
+}
+
+standard_object
+{
+	name		conduit_L_pipe
+	parent		conduit_L_src
+	geometry	geo_conduit_pipe
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		conduit_L_clamps
+	parent		conduit_L_src
+	geometry	geo_pipe_clamps
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		conduit_L_2
+	source		conduit_L_src
+	position	-9.15 0.24 -3.5
+}
+
+standard_object
+{
+	name		conduit_R_1
+	source		conduit_L_src
+	mirror		x
+	position	9.15 0.24 3.5
+}
+
+standard_object
+{
+	name		conduit_R_2
+	source		conduit_L_src
+	mirror		x
+	position	9.15 0.24 -3.5
+}
+
+standard_object
+{
+	name		obj_mid_pil_L_src
+	geometry	geo_mid_pilaster
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-9.4 18.0 -11.0
+}
+
+standard_object
+{
+	name		obj_mid_pils_L
+	source		obj_mid_pil_L_src
+	count_u		5
+	position	-9.4 18.0 expr(-17.0 - i * 7.5)
+}
+
+standard_object
+{
+	name		obj_mid_pils_R
+	source		obj_mid_pil_L_src
+	count_u		6
+	position	9.4 18.0 expr(-11.0 - i * 7.5)
+}
+
+standard_object
+{
+	name		obj_roof_stack_L
+	geometry	geo_cooling_stack
+	material	mat_concrete_wet
+	modifier	mod_concrete_relief
+	position	-14.0 36.0 -18.0
+}
+
+standard_object
+{
+	name		obj_roof_stack_R
+	geometry	geo_cooling_stack
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+	position	14.0 36.0 -20.0
+}
+
+standard_object
+{
+	name		obj_tyrell_crown
+	geometry	geo_tyrell_crown_band
+	material	mat_tyrell_crown
+	position	0 33.4 -73.8
+}
+
+standard_object
+{
+	name		obj_skybridge_deck
+	geometry	geo_skybridge_deck
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		obj_skybridge_ribs
+	geometry	geo_bridge_ribs
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+	position	0 0 0
+}
+
+standard_object
+{
+	name		obj_skybridge_leds
+	geometry	geo_bridge_leds
+	material	mat_bridge_led
+	position	0 -0.25 0
+}
+
+standard_object
+{
+	name		obj_holo_ring_1
+	geometry	geo_holo_ring
+	material	mat_holo_ring_cyan
+	position	-4.2 10.9 -11.6
+	orientation	12 18 74
+}
+
+standard_object
+{
+	name		obj_holo_ring_2
+	geometry	geo_holo_ring
+	material	mat_holo_ring_cyan
+	position	4.4 13.3 -9.2
+	orientation	12 18 74
+}
+
+standard_object
+{
+	name		obj_cable_1
+	geometry	geo_cable_sag_1
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+}
+
+standard_object
+{
+	name		obj_cable_2
+	geometry	geo_cable_sag_2
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+}
+
+standard_object
+{
+	name		obj_cable_3
+	geometry	geo_cable_sag_3
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+}
+
+standard_object
+{
+	name		obj_fg_tower_L
+	geometry	geo_fg_upper_facade
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	-13.2 17.6 3.5
+}
+
+standard_object
+{
+	name		obj_fg_tower_R
+	geometry	geo_fg_upper_facade
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	13.2 17.6 3.5
+}
+
+standard_object
+{
+	name		obj_mid_tower_L1
+	geometry	geo_mid_tower_a
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	-15.5 18.0 -17.5
+}
+
+standard_object
+{
+	name		obj_mid_tower_R1
+	geometry	geo_mid_tower_a
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	15.5 18.0 -18.5
+}
+
+standard_object
+{
+	name		obj_mid_tower_L2
+	geometry	geo_mid_tower_b
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	-15.0 23.0 -36.5
+}
+
+standard_object
+{
+	name		obj_mid_tower_R2
+	geometry	geo_mid_tower_b
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	15.0 23.0 -38.0
+}
+
+standard_object
+{
+	name		obj_far_tower_L
+	geometry	geo_far_tower
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	-18.5 34.0 -62.0
+}
+
+standard_object
+{
+	name		obj_far_tower_R
+	geometry	geo_far_tower
+	material	mat_cyber_windows
+	modifier	mod_window_relief
+	position	18.5 34.0 -64.0
+}
+
+standard_object
+{
+	name		obj_tyrell_pyramid
+	geometry	geo_tyrell_pyramid
+	material	mat_tyrell_monolith
+	modifier	mod_concrete_relief
+	position	0 0 -74.0
+}
+
+standard_object
+{
+	name		spinner_root
+	position	2.7 0.68 6.0
+	orientation	0 -36 0
+}
+
+standard_object
+{
+	name		spinner_body
+	parent		spinner_root
+	geometry	geo_spinner_body
+	material	mat_spinner_hull
+	modifier	mod_spinner_finish
+	position	0 0 0
+}
+
+standard_object
+{
+	name		spinner_canopy
+	parent		spinner_root
+	geometry	geo_spinner_canopy
+	material	mat_spinner_glass
+	position	0 0.04 0
+}
+
+standard_object
+{
+	name		spinner_pod_FL
+	parent		spinner_root
+	geometry	geo_spinner_pod
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+	position	-1.08 -0.02 1.12
+}
+
+standard_object
+{
+	name		spinner_pod_FR
+	parent		spinner_root
+	source		spinner_pod_FL
+	mirror		x
+	position	1.08 -0.02 1.12
+}
+
+standard_object
+{
+	name		spinner_pod_RL
+	parent		spinner_root
+	source		spinner_pod_FL
+	position	-1.12 0.02 -1.22
+}
+
+standard_object
+{
+	name		spinner_pod_RR
+	parent		spinner_root
+	source		spinner_pod_FL
+	mirror		x
+	position	1.12 0.02 -1.22
+}
+
+standard_object
+{
+	name		spinner_hl_L
+	parent		spinner_root
+	geometry	geo_spinner_hl
+	material	mat_spinner_headlight
+	position	-0.72 0.14 2.34
+	orientation	0 -10 0
+}
+
+standard_object
+{
+	name		spinner_hl_R
+	parent		spinner_root
+	geometry	geo_spinner_hl
+	material	mat_spinner_headlight
+	position	0.72 0.14 2.34
+	orientation	0 10 0
+}
+
+standard_object
+{
+	name		spinner_tl_L
+	parent		spinner_root
+	geometry	geo_spinner_tl
+	material	mat_spinner_taillight
+	position	-1.14 0.16 -1.25
+}
+
+standard_object
+{
+	name		spinner_tl_R
+	parent		spinner_root
+	geometry	geo_spinner_tl
+	material	mat_spinner_taillight
+	position	1.14 0.16 -1.25
+}
+
+standard_object
+{
+	name		spinner_jet_FL
+	parent		spinner_root
+	geometry	geo_spinner_jet
+	material	mat_spinner_thruster
+	position	-0.88 -0.26 1.10
+}
+
+standard_object
+{
+	name		spinner_jet_FR
+	parent		spinner_root
+	geometry	geo_spinner_jet
+	material	mat_spinner_thruster
+	position	0.88 -0.26 1.10
+}
+
+standard_object
+{
+	name		spinner_jet_RL
+	parent		spinner_root
+	geometry	geo_spinner_jet
+	material	mat_spinner_thruster
+	position	-0.92 -0.24 -1.20
+}
+
+standard_object
+{
+	name		spinner_jet_RR
+	parent		spinner_root
+	geometry	geo_spinner_jet
+	material	mat_spinner_thruster
+	position	0.92 -0.24 -1.20
+}
+
+standard_object
+{
+	name		spinner_bar_L
+	parent		spinner_root
+	geometry	geo_spinner_bar_half
+	material	mat_spinner_thruster
+	position	-0.21 0.90 -0.18
+}
+
+standard_object
+{
+	name		spinner_bar_R
+	parent		spinner_root
+	geometry	geo_spinner_bar_half
+	material	mat_spinner_taillight
+	position	0.21 0.90 -0.18
+}
+
+standard_object
+{
+	name		sign_L1_magenta
+	geometry	geo_sign_vert_lg
+	material	mat_neon_magenta
+	position	-8.35 7.4 -7.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_L1_br1
+	geometry	geo_sign_bracket
+	material	mat_brushed_titanium
+	position	-9.4 9.5 -7.5
+modifier mod_ti_relief
+}
+
+standard_object
+{
+	name		sign_L1_br2
+	geometry	geo_sign_bracket
+	material	mat_brushed_titanium
+	position	-9.4 5.3 -7.5
+modifier mod_ti_relief
+}
+
+standard_object
+{
+	name		sign_L2_cyan
+	geometry	geo_sign_vert_md
+	material	mat_neon_cyan
+	position	-8.25 6.4 -16.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_L3_amber
+	geometry	geo_sign_horiz
+	material	mat_neon_amber
+	position	-8.55 4.4 -11.5
+	orientation	0 12 0
+}
+
+standard_object
+{
+	name		sign_L4_magenta
+	geometry	geo_sign_vert_md
+	material	mat_neon_magenta
+	position	-8.4 8.2 -26.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_L5_cyan
+	geometry	geo_sign_vert_md
+	material	mat_neon_cyan
+	position	-8.5 5.8 -36.0
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_R1_cyan
+	geometry	geo_sign_vert_lg
+	material	mat_neon_cyan
+	position	8.35 9.2 -8.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_R1_br1
+	geometry	geo_sign_bracket
+	material	mat_brushed_titanium
+	position	9.4 11.4 -8.5
+modifier mod_ti_relief
+}
+
+standard_object
+{
+	name		sign_R1_br2
+	geometry	geo_sign_bracket
+	material	mat_brushed_titanium
+	position	9.4 7.0 -8.5
+modifier mod_ti_relief
+}
+
+standard_object
+{
+	name		sign_R2_magenta
+	geometry	geo_sign_vert_lg
+	material	mat_neon_magenta
+	position	8.15 7.4 -18.0
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_R3_amber
+	geometry	geo_sign_vert_md
+	material	mat_neon_amber
+	position	8.25 5.8 -22.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		sign_R4_cyan
+	geometry	geo_sign_horiz
+	material	mat_neon_cyan
+	position	8.5 4.5 -14.0
+	orientation	0 -10 0
+}
+
+standard_object
+{
+	name		sign_R5_magenta
+	geometry	geo_sign_vert_md
+	material	mat_neon_magenta
+	position	8.5 6.8 -33.5
+	orientation	0 90 0
+}
+
+standard_object
+{
+	name		obj_holo_hud_1
+	geometry	geo_holo_panel
+	material	mat_holo_hud
+	position	-7.4 12.2 -20.0
+	orientation	0 18 0
+scale 0.68 0.68 1.0
+}
+
+standard_object
+{
+	name		obj_holo_hud_2
+	geometry	geo_holo_panel
+	material	mat_holo_hud
+	position	7.4 11.6 -21.0
+	orientation	0 -16 0
+	scale		0.68 0.68 1.0
+}
+
+standard_object
+{
+	name		obj_neon_arch_L1
+	geometry	geo_neon_arch_tube
+	material	mat_tube_magenta
+	position	-9.12 0.24 3.5
+}
+
+standard_object
+{
+	name		obj_neon_arch_L2
+	geometry	geo_neon_arch_tube
+	material	mat_tube_cyan
+	position	-9.12 0.24 -3.5
+}
+
+standard_object
+{
+	name		obj_neon_arch_R1
+	geometry	geo_neon_arch_tube
+	material	mat_tube_cyan
+	position	9.12 0.24 3.5
+}
+
+standard_object
+{
+	name		obj_neon_arch_R2
+	geometry	geo_neon_arch_tube
+	material	mat_tube_magenta
+	position	9.12 0.24 -3.5
+}
+
+rect_light
+{
+	name		light_store_L1
+	center		-11.6 2.3 3.5
+	size		2.6 2.8
+	facing		1 0 0
+	color		1.0 0.56 0.18
+	exitance	26.0
+}
+
+rect_light
+{
+	name		light_store_L2
+	center		-11.6 2.3 -3.5
+	size		2.6 2.8
+	facing		1 0 0
+	color		0.14 0.85 1.0
+	exitance	22.0
+}
+
+rect_light
+{
+	name		light_store_R1
+	center		11.6 2.3 3.5
+	size		2.6 2.8
+	facing		-1 0 0
+	color		0.95 0.18 0.58
+	exitance	22.0
+}
+
+rect_light
+{
+	name		light_store_R2
+	center		11.6 2.3 -3.5
+	size		2.6 2.8
+	facing		-1 0 0
+	color		1.0 0.60 0.22
+	exitance	24.0
+}
+
+standard_object
+{
+	name		lamp_src
+	position	-6.8 0.24 -4.0
+}
+
+standard_object
+{
+	name		lamp_src_pole
+	parent		lamp_src
+	geometry	geo_lamp_arm
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+}
+
+standard_object
+{
+	name		lamp_src_head
+	parent		lamp_src
+	geometry	geo_lamp_head
+	material	mat_rusted_iron
+	position	2.05 6.42 0
+modifier mod_rust_relief
+}
+
+rect_light
+{
+	name		lamp_src_emit
+	parent		lamp_src
+	center		2.05 6.30 0
+	size		0.56 0.24
+	facing		0 -1 0
+	color		1.0 0.82 0.56
+	exitance	95.0
+}
+
+standard_object
+{
+	name		lamps_L
+	source		lamp_src
+	count_u		4
+	position	-6.8 0.24 expr(-15.0 - i * 11.0)
+}
+
+standard_object
+{
+	name		lamps_R
+	source		lamp_src
+	mirror		x
+	count_u		5
+	position	6.8 0.24 expr(-4.0 - i * 11.0)
+}
+
+standard_object
+{
+name tmpl_street_steam_obj
+geometry tmpl_street_steam_container
+material mat_vol_boundary
+interior_medium tmpl_street_steam_medium
+position -4.6 1.15 6.8
+casts_shadows FALSE
+}
+
+standard_object
+{
+name tmpl_canyon_haze_obj
+geometry tmpl_canyon_haze_container
+material mat_vol_boundary
+interior_medium tmpl_canyon_haze_medium
+position 0.0 13.0 -46.0
+casts_shadows FALSE
+}
+
+rect_light
+{
+	name		light_canyon_skyfill
+	center		0 30.0 1.0
+	size		16.0 30.0
+	facing		0 -1 0
+	color		0.30 0.50 0.78
+	exitance	7.5
+}
+
+rect_light
+{
+	name		light_fg_concrete_L
+	center		-4.0 8.5 8.5
+	size		3.5 6.0
+	facing		-1 -0.25 -0.2
+	color		0.36 0.54 0.80
+	exitance	4.8
+}
+
+rect_light
+{
+	name		light_fg_concrete_R
+	center		4.0 8.5 8.5
+	size		3.5 6.0
+	facing		1 -0.25 -0.2
+	color		0.38 0.55 0.78
+	exitance	4.8
+}
+
+rect_light
+{
+	name		light_spinner_beam_L
+	parent		spinner_root
+	center		-0.72 0.14 2.45
+	size		0.45 0.14
+	facing		-0.12 -0.22 1.0
+	color		1.0 0.74 0.38
+	exitance	260.0
+}
+
+rect_light
+{
+	name		light_spinner_beam_R
+	parent		spinner_root
+	center		0.72 0.14 2.45
+	size		0.45 0.14
+	facing		0.12 -0.22 1.0
+	color		1.0 0.74 0.38
+	exitance	260.0
+}
+
+standard_object
+{
+	name		spinner_hud
+	parent		spinner_root
+	geometry	geo_spinner_hud
+	material	mat_spinner_thruster
+	position	0.0 0.48 0.35
+	orientation	-18 0 0
+}
+
+standard_object
+{
+	name			obj_searchlight_L
+	geometry		geo_searchlight_cone
+	material		mat_searchlight_beam
+	position		-9.5 22.0 -78.0
+	orientation		0 0 18
+	casts_shadows	FALSE
+}
+
+standard_object
+{
+	name			obj_searchlight_R
+	geometry		geo_searchlight_cone
+	material		mat_searchlight_beam
+	position		9.5 22.0 -78.0
+	orientation		0 0 -18
+	casts_shadows	FALSE
+}
+
+standard_object
+{
+	name			obj_searchlight_C
+	geometry		geo_searchlight_cone
+	material		mat_searchlight_beam
+	position		0.0 34.0 -76.5
+	orientation		0 0 0
+	scale			0.75 1.0 1.0
+	casts_shadows	FALSE
+}
+
+standard_object
+{
+	name		kiosk_L
+	position	-7.9 0.24 5.0
+	orientation	0 10 0
+}
+
+standard_object
+{
+	name		kiosk_L_body
+	parent		kiosk_L
+	geometry	geo_kiosk_body
+	material	mat_brushed_titanium
+	modifier	mod_ti_relief
+}
+
+standard_object
+{
+	name		kiosk_L_screen
+	parent		kiosk_L
+	geometry	geo_kiosk_screen
+	material	mat_neon_amber
+	position	0.36 1.25 0.0
+}
+
+standard_object
+{
+	name		ac_unit_src
+	position	-9.35 6.4 8.2
+}
+
+standard_object
+{
+	name		ac_unit_body
+	parent		ac_unit_src
+	geometry	geo_ac_box
+	material	mat_rusted_iron
+	modifier	mod_rust_relief
+}
+
+standard_object
+{
+	name		ac_unit_fan
+	parent		ac_unit_src
+	geometry	geo_ac_fan
+	material	mat_brushed_titanium
+	position	0.32 0 0.14
+modifier mod_ti_relief
+}
+
+standard_object
+{
+	name		ac_units_L
+	source		ac_unit_src
+	count_u		3
+	position	-9.35 expr(6.4 + i * 3.8) expr(1.2 - i * 3.5)
+}
+
+standard_object
+{
+	name		ac_units_R
+	source		ac_unit_src
+	mirror		x
+	count_u		4
+	position	9.35 expr(6.4 + i * 3.6) expr(8.2 - i * 4.5)
+}
+
+standard_object
+{
+	name		beacon_L1
+	geometry	geo_beacon_orb
+	material	mat_spinner_taillight
+	position	-12.5 36.6 -10.5
+}
+
+standard_object
+{
+	name		beacon_R1
+	geometry	geo_beacon_orb
+	material	mat_spinner_taillight
+	position	12.5 36.6 -12.0
+}
+
+standard_object
+{
+	name		beacon_bridge
+	geometry	geo_beacon_orb
+	material	mat_spinner_taillight
+	position	-0.4 13.0 -10.6
+}

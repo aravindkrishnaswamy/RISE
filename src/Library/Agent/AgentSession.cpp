@@ -20,14 +20,17 @@
 //                                                     scan its direct kids for that
 //                                                     bare token -- OffsetOfBarePname,
 //                                                     NOT OffsetOfParamName)
-//     * "<kw>: invalid parameter(s) (see log)"       (COARSE -- the offending
-//                                                     parameter NAME is written to
-//                                                     the LOG, not the diag string)
+//     * a chunk whose parameters did not dispatch    (COARSE -- which one is written to
+//                                                     the LOG; the diag string quotes it
+//                                                     only for an external session.  Known
+//                                                     by DeriveToJob's
+//                                                     `outParameterFailures`, never by its
+//                                                     wording)
 //     * other apply-time messages                    (kept as DERIVE_ERROR)
 //  ...and it reports NOTHING AT ALL for a text that declares no chunks, so
 //  ValidateText screens that case itself first (EMPTY_DOCUMENT) rather than
 //  letting an empty / whitespace / comments-only text come back clean.
-//  So for the "invalid parameter(s)" case we RE-DERIVE the classification
+//  So for the parameter case we RE-DERIVE the classification
 //  ourselves against the live descriptor: for the named chunk we walk its
 //  Param nodes and find the first param whose name is not declared on the
 //  chunk's ChunkDescriptor (-> UNKNOWN_PARAMETER) and compute that name
@@ -42,12 +45,17 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "pch.h"
+#include <filesystem>
 #include <type_traits>   // static_assert guarding the RISEPel == Rec709RGBPel decode assumption
 #include "AgentSession.h"
 #include "SchemaGen.h"
+#include "Json.h"   // Doc 93 P2: the UTF-8 helpers (a hand-off's text goes out as JSON)
 #include "InMemoryRasterizerOutput.h"
 
 #include "../Cst/Cst.h"
+#include "../Simulation/SimulationProcess.h"   // doc 92 S4: CurrentExecutablePath for the exe-relative skills root
+#include "../SceneEditor/FileIdentity.h"   // Doc 92 S7: the loaded scene path roots the project jail
+#include "../Rendering/FileRasterizerOutput.h"   // Doc 92 S7: ResolveFileOutputPattern, the writer's own resolver
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IJob.h"
 #include "../Interfaces/IRasterizer.h"
@@ -86,6 +94,8 @@
 #include "../Objects/CSGObject.h"   // G1 fix-round (2026-08-10, FIX 6): concrete CSGObject::GetOperandA/GetOperandB -- the real parent-composite lookup for ResolveIsolateObject's CSG-operand failure message
 #include "../Scene.h"   // G1 (2026-08-10, render{isolate:}): concrete Scene::BumpLightTopologyGeneration -- the luminary-list rebuild trigger the object-solo apply/restore pair needs (not on IScenePriv; same downcast RayCaster.cpp's SceneLightGeneration uses)
 #include "../RISE_API.h"
+#include "ImageFileCheck.h"   // Doc 93 P3: bounds a harness-named image file before any decoder sees it
+#include "../Geometry/SimulatedMeshGeometry.h"   // doc 94 Q4: SceneBindsSimulatedMesh (render at the playhead)
 #include "../SceneEditor/SceneEditController.h"   // Facet 5 slice 1b: LIVE-mode routing through the render-safe edit path
 #include "../SceneEditor/CameraIntrospection.h"   // preview-render: ephemeral camera-pose override
 #include "../SceneEditor/ChunkDescriptorRegistry.h"
@@ -106,12 +116,15 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>  // Arc-75 S2.1: std::uint64_t for the material-scaffold jitter hash
+#include <cstring>  // Doc 93 P2: std::strlen
 #include <cstdio>   // Facet 5 slice 1a: std::snprintf for the conflict message
 #include <cstdlib>  // Facet 5 slice S1: std::getenv for the skills-root resolution
 #include <stdexcept>  // Fix-round (offscreen isolation): ForTest_ThrowBeforeRasterize's std::runtime_error
 #include <fstream>  // Facet 5 slice S1: read-only skill-file reads
 #include <iterator> // Facet 5 slice S1: istreambuf_iterator for whole-file reads
 #include <limits>
+#include <filesystem>   // Doc 92 S7: the project root is the loaded scene's directory
+#include <random>   // Doc 93 P2: unguessable hand-off ticket ids
 #include <set>      // 88 step 2: collapse_to_instances' member-name / member-item sets
 #include <mutex>    // F5 S3: std::once_flag for AllChunkKeywords' one-time cache (also already relied on by AgentSession.h's mAsyncCacheMutex)
 #include <unordered_set>  // Toolkit slice 3a fix-round P2-1: objectmap palette byte-uniqueness set
@@ -400,9 +413,53 @@ namespace RISE
 			// path-safety contract).
 			//----------------------------------------------------------------
 
+			//! TEST HOOK (AgentSession::SetSkillsExeDirOverrideForTest): a
+			//! directory standing in for the executable's.  Process-global.
+			std::string& SkillsExeDirOverride()
+			{
+				static std::string s;
+				return s;
+			}
+
+			bool IsDirectoryPath( const std::string& p )
+			{
+				std::error_code ec;
+				return std::filesystem::is_directory( std::filesystem::path( p ), ec );
+			}
+
+			//! The first existing executable-relative skills root, WITH a
+			//! trailing slash, or "".  Doc 92 S4: the installation owns this
+			//! tier, never the caller's cwd.  Order: the macOS bundle
+			//! (<exe>/../Resources/skills/agent), bin/rise in a source tree
+			//! (<exe>/../skills/agent), then next to the binary.
+			std::string ExeRelativeSkillsRoot()
+			{
+				std::filesystem::path exeDir;
+				const std::string& ov = SkillsExeDirOverride();
+				if( !ov.empty() ) {
+					exeDir = std::filesystem::path( ov );
+				} else {
+					static const std::filesystem::path real = []() {
+						const std::filesystem::path exe = RISE::Simulation::CurrentExecutablePath();
+						return exe.empty() ? std::filesystem::path() : exe.parent_path();
+					}();
+					exeDir = real;
+				}
+				if( exeDir.empty() ) return std::string();
+				const char* const rel[] = { "../Resources/skills/agent", "../skills/agent", "skills/agent" };
+				for( const char* r : rel ) {
+					std::error_code ec;
+					const std::filesystem::path cand = ( exeDir / r ).lexically_normal();
+					std::string c = cand.generic_string();
+					if( !c.empty() && c[c.size()-1] != '/' ) c += '/';
+					if( IsDirectoryPath( c ) ) return c;
+				}
+				return std::string();
+			}
+
 			//! The skills root, WITH a trailing slash.  First hit wins:
 			//! $RISE_SKILLS_PATH -> $RISE_MEDIA_PATH + "skills/agent/" ->
-			//! "./skills/agent/".
+			//! the executable-relative roots (doc 92 S4) -> "./skills/agent/".
 			std::string SkillsRoot()
 			{
 				const char* sp = std::getenv( "RISE_SKILLS_PATH" );
@@ -417,7 +474,29 @@ namespace RISE
 					if( r[r.size()-1] != '/' && r[r.size()-1] != '\\' ) r += '/';
 					return r + "skills/agent/";
 				}
+				const std::string exeRoot = ExeRelativeSkillsRoot();
+				if( !exeRoot.empty() ) return exeRoot;
 				return "./skills/agent/";
+			}
+
+			//! The tool-guide root (doc 92 S3), WITH a trailing slash: the
+			//! SIBLING of the skills root ("<skills parent>/tools/").
+			std::string ToolGuidesRoot()
+			{
+				std::string r = SkillsRoot();                       // always ends in '/'
+				r.erase( r.size() - 1 );
+				const std::size_t cut = r.find_last_of( "/\\" );
+				if( cut == std::string::npos ) return "tools/";
+				return r.substr( 0, cut + 1 ) + "tools/";
+			}
+
+			//! A tool-guide verb: [a-z0-9_]+ only (stricter than a skill name).
+			bool IsSafeToolVerb( const std::string& v )
+			{
+				if( v.empty() ) return false;
+				for( char c : v )
+					if( !( ( c >= 'a' && c <= 'z' ) || ( c >= '0' && c <= '9' ) || c == '_' ) ) return false;
+				return true;
 			}
 
 			//! PATH SAFETY: a skill name must be a BARE filename component --
@@ -468,6 +547,111 @@ namespace RISE
 					pos = eol + 1;
 					++lineNo;
 				}
+			}
+
+			//! Doc 92 S4: the heading slug of a `##` title -- lowercase ASCII
+			//! letters/digits, every other run of characters one '-', no
+			//! leading or trailing '-'.
+			std::string SectionSlug( const std::string& title )
+			{
+				std::string out;
+				bool pendingDash = false;
+				for( char c : title ) {
+					const unsigned char u = static_cast<unsigned char>( c );
+					if( ( u >= 'a' && u <= 'z' ) || ( u >= '0' && u <= '9' ) ) {
+						if( pendingDash && !out.empty() ) out += '-';
+						pendingDash = false;
+						out += c;
+					} else if( u >= 'A' && u <= 'Z' ) {
+						if( pendingDash && !out.empty() ) out += '-';
+						pendingDash = false;
+						out += static_cast<char>( u - 'A' + 'a' );
+					} else {
+						pendingDash = true;
+					}
+				}
+				return out;
+			}
+
+			//! Doc 92 S4: split skill markdown at its `##` headings (a `###` stays
+			//! inside its parent; a `##` inside a fenced code block is not a
+			//! heading).  Fills `outSections` (slug/title/bytes) and the byte
+			//! range [begin,end) of each in `outRanges`.  Duplicate slugs get
+			//! "-2", "-3"... so every section is addressable.
+			void SplitSkillSections( const std::string& md,
+			                         std::vector<AgentSkillSection>& outSections,
+			                         std::vector<std::pair<std::size_t,std::size_t> >& outRanges )
+			{
+				outSections.clear();
+				outRanges.clear();
+				bool fenced = false;
+				std::size_t pos = 0;
+				std::vector<std::size_t> starts;
+				std::vector<std::string> titles;
+				while( pos < md.size() ) {
+					std::size_t eol = md.find( '\n', pos );
+					const std::size_t next = ( eol == std::string::npos ) ? md.size() : eol + 1;
+					if( eol == std::string::npos ) eol = md.size();
+					const std::string line = md.substr( pos, eol - pos );
+					if( line.compare( 0, 3, "```" ) == 0 || line.compare( 0, 3, "~~~" ) == 0 ) {
+						fenced = !fenced;
+					} else if( !fenced && line.compare( 0, 3, "## " ) == 0 ) {
+						std::string t = line.substr( 3 );
+						if( !t.empty() && t[t.size()-1] == '\r' ) t.erase( t.size()-1 );
+						starts.push_back( pos );
+						titles.push_back( t );
+					}
+					pos = next;
+				}
+				for( std::size_t i = 0; i < starts.size(); ++i ) {
+					const std::size_t end = ( i + 1 < starts.size() ) ? starts[i+1] : md.size();
+					AgentSkillSection sec;
+					sec.title = titles[i];
+					std::string slug = SectionSlug( titles[i] );
+					if( slug.empty() ) slug = "section";
+					const std::string base = slug;
+					for( int n = 2; ; ++n ) {
+						bool dup = false;
+						for( const AgentSkillSection& o : outSections ) if( o.slug == slug ) { dup = true; break; }
+						if( !dup ) break;
+						slug = base + "-" + std::to_string( n );
+					}
+					sec.slug  = slug;
+					sec.bytes = end - starts[i];
+					outSections.push_back( sec );
+					outRanges.push_back( std::make_pair( starts[i], end ) );
+				}
+			}
+
+			//! Fill a named-fetch result: the section index and sizes always, and
+			//! `markdown` narrowed to `section` when one was asked for.
+			AgentSkillResult& FinishNamedSkill( AgentSkillResult& r, const std::string& name,
+			                                    const std::string& text, const std::string& section )
+			{
+				std::vector<std::pair<std::size_t,std::size_t> > ranges;
+				SplitSkillSections( text, r.sections, ranges );
+				r.name       = name;
+				r.totalBytes = text.size();
+				if( section.empty() ) {
+					r.ok = true;
+					r.markdown = text;
+					return r;
+				}
+				for( std::size_t i = 0; i < r.sections.size(); ++i ) {
+					if( r.sections[i].slug == section ) {
+						r.ok       = true;
+						r.section  = section;
+						r.markdown = text.substr( ranges[i].first, ranges[i].second - ranges[i].first );
+						return r;
+					}
+				}
+				std::string valid;
+				for( const AgentSkillSection& sec : r.sections ) valid += ( valid.empty() ? "" : ", " ) + sec.slug;
+				r.ok = false;
+				r.error = "unknown section '" + section + "' in '" + name + "'" +
+				          ( valid.empty() ? std::string( " (it has no ## sections)" )
+				                          : "; sections: " + valid );
+				return r;
 			}
 
 			//! The bare skill names (*.md, suffix stripped) under `root`,
@@ -531,7 +715,20 @@ namespace RISE
 			}
 		}
 
-		AgentSkillResult AgentSession::ReadSkill( const std::string& name )
+		namespace
+		{
+			//! Doc 93 P6: skills written for external harnesses only.  See
+			//! AgentSession::ReadSkill's EXTERNAL-ONLY SKILLS note.
+			const char* const kExternalOnlySkills[] = { "working-with-rise" };
+
+			bool IsExternalOnlySkill( const std::string& name )
+			{
+				for( const char* n : kExternalOnlySkills ) if( name == n ) return true;
+				return false;
+			}
+		}
+
+		AgentSkillResult AgentSession::ReadSkill( const std::string& name, const std::string& section, bool externalSurface )
 		{
 			AgentSkillResult r;
 			const std::string root = SkillsRoot();
@@ -547,6 +744,11 @@ namespace RISE
 					e.name = names[i];
 					ParseSkillHeader( text, e.title, e.hook );
 					if( e.title.empty() ) e.title = e.name;   // lenient: never a blank index row
+					if( IsExternalOnlySkill( e.name ) ) {
+						if( !externalSurface ) continue;                                   // in-app: not listed
+						r.index.insert( r.index.begin(), e );                              // external: FIRST
+						continue;
+					}
 					r.index.push_back( e );
 				}
 				// AN EMPTY INDEX IS NEVER SILENT.  A zero-skill result used
@@ -572,6 +774,27 @@ namespace RISE
 				return r;
 			}
 
+			// Doc 92 S3: the "tool:<verb>" namespace -> skills/tools/<verb>.md.
+			if( name.compare( 0, 5, "tool:" ) == 0 ) {
+				const std::string verb = name.substr( 5 );
+				if( !IsSafeToolVerb( verb ) ) {
+					r.ok = false;
+					r.error = "invalid tool guide name '" + name +
+					          "': must be tool:<verb> with <verb> made of [a-z0-9_]";
+					return r;
+				}
+				const std::string troot = ToolGuidesRoot();
+				const std::vector<std::string> tlisted = ListSkillNames( troot );
+				std::string text;
+				if( std::find( tlisted.begin(), tlisted.end(), verb ) == tlisted.end() ||
+				    !ReadFileText( troot + verb + ".md", text ) ) {
+					r.ok = false;
+					r.error = "no tool guide for '" + verb + "'";
+					return r;
+				}
+				return FinishNamedSkill( r, name, text, section );
+			}
+
 			// Tier 2: a named fetch.  Path safety FIRST -- a rejected name
 			// never touches the filesystem.
 			if( !IsSafeSkillName( name ) ) {
@@ -589,7 +812,8 @@ namespace RISE
 			// in ListSkillNames' regular-*.md-files index, so none reach
 			// ReadFileText.
 			const std::vector<std::string> listed = ListSkillNames( root );
-			if( std::find( listed.begin(), listed.end(), name ) == listed.end() ) {
+			if( std::find( listed.begin(), listed.end(), name ) == listed.end() ||
+			    ( !externalSurface && IsExternalOnlySkill( name ) ) ) {
 				r.ok = false;
 				r.error = "unknown skill '" + name +
 				          "' -- call read_skill with no name for the index";
@@ -602,10 +826,66 @@ namespace RISE
 				          "' -- call read_skill with no name for the index";
 				return r;
 			}
-			r.ok = true;
-			r.name = name;
-			r.markdown = text;
-			return r;
+			return FinishNamedSkill( r, name, text, section );
+		}
+
+		std::vector<std::string> AgentSession::ListToolGuides()
+		{
+			std::vector<std::string> out;
+			for( const std::string& v : ListSkillNames( ToolGuidesRoot() ) )
+				if( IsSafeToolVerb( v ) ) out.push_back( v );   // a stray "My-Notes.md" never becomes a resource
+			return out;
+		}
+
+		std::string AgentSession::SkillsRootPath()
+		{
+			return SkillsRoot();
+		}
+
+		void AgentSession::SetSkillsExeDirOverrideForTest( const std::string& exeDir )
+		{
+			SkillsExeDirOverride() = exeDir;
+		}
+
+		std::vector<AgentDocChunk> AgentSession::SplitDocumentChunks( const std::string& text,
+		                                                              std::size_t* outNonChunkBytes )
+		{
+			std::vector<AgentDocChunk> out;
+			std::string lead;            // non-chunk bytes waiting for the next chunk
+			std::size_t nonChunk = 0;
+			const RISE::Cst::Document doc = RISE::Cst::ParseToCst( text );
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef item =
+					RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( !item ) continue;
+				const std::string bytes = RISE::Cst::SerializeNode( item );
+				if( item->kind != RISE::Cst::NodeKind::Chunk ) {
+					lead += bytes;
+					nonChunk += bytes.size();
+					continue;
+				}
+				AgentDocChunk c;
+				c.keyword = item->role;
+				const std::string path = RISE::Cst::ChunkNamePath( item );   // "keyword/name" or ""
+				if( path.size() > c.keyword.size() + 1 ) c.name = path.substr( c.keyword.size() + 1 );
+				c.leadBytes = lead.size();
+				c.text  = lead + bytes;
+				c.bytes = c.text.size();
+				c.index = out.size();
+				lead.clear();
+				out.push_back( std::move( c ) );
+			}
+			if( !lead.empty() ) {                         // trailing non-chunk bytes: the tail piece
+				AgentDocChunk t;
+				t.leadBytes = lead.size();
+				t.text  = lead;
+				t.bytes = t.text.size();
+				t.index = out.size();
+				out.push_back( std::move( t ) );
+			}
+			if( outNonChunkBytes ) *outNonChunkBytes = nonChunk;
+			return out;
 		}
 
 		std::string AgentSession::RenderSkillIndex( const AgentSkillResult& skills )
@@ -687,7 +967,8 @@ namespace RISE
 		}
 
 		AgentSession::AgentSession( IJobPriv* job, bool owns, AgentAuthority authority,
-		                            std::shared_ptr<AgentImageCache> sharedImageCache )
+		                            std::shared_ptr<AgentImageCache> sharedImageCache,
+		                            SceneEditController* controller )
 			: mJob( job ), mOwnsJob( owns ), mAuthority( authority ),
 			  // No handle => a PRIVATE cache.  Isolation is the default; see
 			  // AgentImageCache's doc for why that matters (the hosted
@@ -701,7 +982,7 @@ namespace RISE
 			  // so this sees the real starting scene.  Deliberately NOT
 			  // inferred later from chunk counts -- a build in progress would
 			  // read as non-empty and silently end its own protocol.
-			  mStartedEmpty( JobStartedEmpty_( job ) ),
+			  mStartedEmpty( JobStartedEmpty_( job, controller ) ),
 			  mSessionMode( mStartedEmpty ? AgentSessionMode::Building
 			                              : AgentSessionMode::Refining )
 		{
@@ -716,6 +997,7 @@ namespace RISE
 			// together (BuildProtocolActive_), so a session that snapshotted
 			// them one instant apart could not disagree with itself later.
 			mBuildProtocolEnabled = BuildProtocolDefaultEnabled();
+			mController = controller;   // borrowed, as AttachController's is
 		}
 
 		//======================================================================
@@ -746,9 +1028,18 @@ namespace RISE
 			return DocumentCarriesForm_( RISE::Cst::ParseToCst( sceneText ) );
 		}
 
-		bool AgentSession::JobStartedEmpty_( IJobPriv* job )
+		bool AgentSession::JobStartedEmpty_( IJobPriv* job, SceneEditController* controller )
 		{
 			if( !job ) return true;
+			if( controller ) {
+				// Doc 93 P4: the endpoint constructs sessions on its serve thread,
+				// and the window's next commit frees the retained Document.
+				bool has = false;
+				RISE::Cst::Document copy;
+				RISE::Cst::CstHeadVersion ignored;
+				controller->CopyAgentHeadDocument( has, copy, ignored );
+				return !has || !DocumentCarriesForm_( copy );
+			}
 			const RISE::Cst::Document* doc = job->GetCstDocument();
 			// NO RETAINED HEAD -> "started empty".  That is the fail-safe
 			// direction (gates ON), matching what both launch switches do when
@@ -769,9 +1060,9 @@ namespace RISE
 
 		std::unique_ptr<AgentSession> AgentSession::WrapJobWithSessionMode(
 			IJobPriv* job, AgentSessionMode mode, AgentAuthority authority,
-			std::shared_ptr<AgentImageCache> sharedImageCache )
+			std::shared_ptr<AgentImageCache> sharedImageCache, SceneEditController* controller )
 		{
-			std::unique_ptr<AgentSession> s = WrapJob( job, authority, sharedImageCache );
+			std::unique_ptr<AgentSession> s = WrapJob( job, authority, sharedImageCache, controller );
 			// The PIN, and the only thing that differs from WrapJob.
 			// mStartedEmpty is deliberately left alone -- it is the const
 			// record of what the document actually was, and a pinned session
@@ -1010,12 +1301,23 @@ namespace RISE
 				                  std::shared_ptr<AgentImageCache>() ) );
 		}
 
+		std::unique_ptr<AgentSession> AgentSession::LoadFromFile( const std::string& path,
+		                                                          AgentAuthority authority,
+		                                                          AgentSessionMode mode )
+		{
+			std::unique_ptr<AgentSession> s = LoadFromFile( path, authority );
+			// The PIN; mStartedEmpty keeps the document's real answer.
+			if( s ) s->mSessionMode = mode;
+			return s;
+		}
+
 		std::unique_ptr<AgentSession> AgentSession::WrapJob( IJobPriv* job, AgentAuthority authority,
-		                                                     std::shared_ptr<AgentImageCache> sharedImageCache )
+		                                                     std::shared_ptr<AgentImageCache> sharedImageCache,
+		                                                     SceneEditController* controller )
 		{
 			if( !job ) return nullptr;
 			return std::unique_ptr<AgentSession>(
-				new AgentSession( job, /*owns=*/false, authority, sharedImageCache ) );
+				new AgentSession( job, /*owns=*/false, authority, sharedImageCache, controller ) );
 		}
 
 		void AgentSession::AttachController( SceneEditController* controller )
@@ -1117,6 +1419,24 @@ namespace RISE
 			if( !snap.hasDocument || snap.headVersion != stamped ) return false;
 			outDoc = RISE::Cst::ParseToCst( snap.document );
 			return true;
+		}
+
+		bool AgentSession::ReadHeadDocumentCopy_( RISE::Cst::Document& outDoc ) const
+		{
+			bool has = false;
+			if( mController ) {
+				RISE::Cst::CstHeadVersion ignored;
+				mController->CopyAgentHeadDocument( has, outDoc, ignored );
+			}
+			else if( mJob ) has = mJob->CopyCstDocument( outDoc );
+			if( has && mAfterHeadCopyHook ) mAfterHeadCopyHook();
+			return has;
+		}
+
+		const RISE::Cst::Document* AgentSession::DocumentToWalk_( RISE::Cst::Document& copy ) const
+		{
+			if( mExternalHarness ) return ReadHeadDocumentCopy_( copy ) ? &copy : nullptr;
+			return mJob ? mJob->GetCstDocument() : nullptr;
 		}
 
 		std::string AgentSession::ReadSchema( const std::string& keyword ) const
@@ -3130,6 +3450,330 @@ namespace RISE
 		}
 
 		//======================================================================
+		// DOC 92 S7 REVIEW P1-1 -- PATCH-VALUE ROUND-TRIP FIDELITY.
+		//======================================================================
+		namespace
+		{
+			//! The non-trivia leaves of a node, as (role, text), in order.
+			void FlattenTokens_( const NodeRef& n, std::vector<std::pair<std::string, std::string> >& out )
+			{
+				if( !n ) return;
+				if( n->kind == NodeKind::Token ) { out.push_back( std::make_pair( n->role, n->text ) ); return; }
+				if( n->kind == NodeKind::Trivia ) return;
+				out.push_back( std::make_pair( std::string( n->kind == NodeKind::Chunk ? "<chunk>" : "<param>" ), n->role ) );
+				for( const NodeRef& k : n->kids ) FlattenTokens_( k, out );
+			}
+
+			std::vector<std::pair<std::string, std::string> > FlattenDocument_( const Document& d )
+			{
+				std::vector<std::pair<std::string, std::string> > out;
+				const int n = RISE::Cst::DocItemCount( d );
+				for( int i = 0; i < n; ++i )
+					FlattenTokens_( RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) ), out );
+				return out;
+			}
+		}
+
+		std::string WhyPatchValueDoesNotRoundTrip( const std::string& value )
+		{
+			if( value.find_first_not_of( " \t\r\n\v\f" ) == std::string::npos ) return std::string();
+			// Write the value the way the commit does (DocSetOrAddParamValue)
+			// into a probe chunk, then re-read the bytes: the token structure
+			// must come back identical.
+			const Document probe = RISE::Cst::ParseToCst( "probe\n{\n\tp x\n}\n" );
+			const Document edited = RISE::Cst::DocSetOrAddParamValue( probe, RISE::Cst::DocNodeIdAt( probe, 0 ), "p", 0, value );
+			const Document reparsed = RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( edited ) );
+			if( FlattenDocument_( edited ) == FlattenDocument_( reparsed ) ) return std::string();
+			return "this value would not read back as the tokens written -- it carries a comment opener "
+			       "(`/*` or `#`) or a brace that the next parse of the document (a save, a reload, a bake) would "
+			       "turn into a comment or a chunk boundary, changing text outside this parameter. Write the value "
+			       "without `/*`, `#`, `{` or `}`.";
+		}
+
+		//======================================================================
+		// DOC 92 S7 -- OUTPUT-PATH CONTAINMENT (the session side).
+		//
+		// ProjectRootJail.h carries the rule and the value collection; these
+		// members only decide WHAT the candidate is at each commit funnel and
+		// what counts as already authored (the head as ReadDocumentSnapshot
+		// shows it -- the batch preview inside an open batch -- plus the
+		// baseline captured when the session was armed).
+		//
+		// THE FUNNELS (every agent path that changes the retained document):
+		//   * InsertChunkImpl_     -- insert_chunk, every InsertChunks element,
+		//                            the scaffold / provider / element-root
+		//                            inserts that route through it, and the
+		//                            External staging branch inside it;
+		//   * InsertChunks         -- the up-front whole-batch scan (nothing lands);
+		//   * ProposePatchImpl_    -- propose_patch(es), sim_param_set, every
+		//                            internal patch, and its staging branch;
+		//   * the nine whole-document swaps (replace_geometry_scaffold,
+		//     collapse_to_instances, vary_material (and vary_material_all,
+		//     which calls it), add_wear, add_wetness, make_fabric, add_fuzz,
+		//     fix_blend_scale, revert_to_revision) through
+		//     CheckOutputPathDeltaForCandidate_.
+		// RemoveChunk(s) is exempt by construction: removing chunks cannot add
+		// a flagged value.
+		//======================================================================
+
+		namespace
+		{
+			std::string CanonicalDirectory_( const std::string& p )
+			{
+				if( p.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path a = std::filesystem::absolute( p, ec );
+				if( ec ) return std::string();
+				const std::filesystem::path c = std::filesystem::weakly_canonical( a, ec );
+				std::string out = ( ec ? a.lexically_normal() : c ).string();
+				while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+				return out;
+			}
+		}
+
+		std::string AgentSession::LoadIdentityPath_() const
+		{
+			// Doc 92 S9 review (P3): with a live controller, never read the Job's identity directly -- the
+			// endpoint arms on its serve thread while RequestSave rewrites the identity under mMutex.  The
+			// controller's leaf-locked copy is the race-free read.  Headless: the session is the only thread.
+			if( mController ) return mController->CstLoadIdentityPath();
+			if( !mJob ) return std::string();
+			const RISE::FileIdentity& id = mJob->GetCstLoadFileIdentity();
+			return id.captured ? id.filePath : std::string();
+		}
+
+		void AgentSession::ReadSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+		{
+			if( mController ) mController->ReadAgentSimulationSceneIdentity( sceneFile, sceneDirectory );
+			else if( mJob )   mJob->GetSimulationSceneIdentity( sceneFile, sceneDirectory );
+		}
+
+		void AgentSession::ArmOutputPathContainment()
+		{
+			// Round 3 (P2-b): a scene path the HOST declared wins over the Job's load identity -- an untitled
+			// GUI scene is loaded from the app bundle's starter, so its identity names the signed bundle.
+			std::string scene;
+			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
+			else                          scene = LoadIdentityPath_();
+			if( mDeclaredNoRoot ) { ArmOutputPathContainment( std::string() ); return; }   // doc 94 Q2 review P1-1
+			// Doc 94 Q2: a root the host declared by identity (the directory the user's scene came from,
+			// kept while a harness opens other scenes under it) wins over the scene's own directory, and
+			// its pin is adopted as is -- never re-taken by name, so a root swapped since is refused.
+			if( !scene.empty() && mDeclaredRootPin.IsSet() ) {
+				ArmOutputPathContainment( mDeclaredRootPin.path );
+				mRootPin = mDeclaredRootPin;
+				return;
+			}
+			ArmOutputPathContainment( scene.empty() ? std::string() : std::filesystem::path( scene ).parent_path().string() );
+		}
+
+		void AgentSession::ArmOutputPathContainment( const std::string& root )
+		{
+			OutputPathContext ctx;
+			ctx.root = CanonicalDirectory_( root );
+			{
+				std::string scene;
+				if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
+				else                          scene = LoadIdentityPath_();
+				if( !scene.empty() )
+					ctx.sceneDirectory = CanonicalDirectory_( std::filesystem::path( scene ).parent_path().string() );
+			}
+			std::error_code ec;
+			const std::filesystem::path cwd = std::filesystem::current_path( ec );
+			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
+			mOutputPathContext = ctx;
+			DropHandoffTickets();   // doc 93 P2: a new root is a new footing for every pending answer
+			// Doc 93 P3 review: the root by identity, not only by name.  A root
+			// that cannot be opened now leaves an unset pin, which every later
+			// jail Open refuses.
+			std::string pinError;
+			mRootPin = ProjectRootJail::PinRoot( ctx.root, pinError );
+			OutputPathKeyCounts baseline;
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
+			if( snap.hasDocument )
+				baseline = OutputPathValueKeyCounts( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
+			// Doc 92 S9 (S7 security check P2): pin the Job's load-identity directory as it is NOW, so a
+			// commit -- or the Owner's approval of a proposal staged here -- is refused once a Save-As or a
+			// reopen has moved the document to another directory (relative caches would then resolve there).
+			const std::string identityDir = RISE::CanonicalSceneIdentityDirectory( LoadIdentityPath_() );
+			mOutputPathVeto = std::make_shared<const OutputPathCommitVeto>( ctx, baseline, identityDir );
+			mOutputPathArmed = true;
+		}
+
+		std::string AgentSession::PrepareProposalForStaging_( bool& hasExplicitBaseVersion,
+		                                                      RISE::Cst::CstHeadVersion& baseVersion,
+		                                                      std::shared_ptr<const ICstCommitVeto>& commitVeto )
+		{
+			if( !mOutputPathArmed ) return std::string();
+			commitVeto = mOutputPathVeto;   // judged again, against THIS context, when the Owner approves
+			if( !mHaveOutputPathCheckHead ) return std::string();   // nothing checked (e.g. a removal): stamped live
+			if( hasExplicitBaseVersion && baseVersion != mOutputPathCheckHead )
+				return "baseHeadVersion does not match the head this edit was checked against -- re-read and re-propose";
+			// Pin the proposal to the head the check judged; StageProposal re-verifies it is still the current
+			// head under its lock, so a head that moved after the check is a conflict, never a stamp of H'.
+			hasExplicitBaseVersion = true;
+			baseVersion            = mOutputPathCheckHead;
+			return std::string();
+		}
+
+		bool AgentSession::ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const
+		{
+			CstBatchOutcome scratch;
+			if( mController ) return mController->ApplyAgentBatchElementToDocument( doc, edit, scratch ) == 1;
+			if( mJob )        return mJob->ApplyCstBatchElement( doc, edit, scratch ) == 1;
+			return false;
+		}
+
+		std::string AgentSession::CheckOutputPathDelta_( const RISE::Cst::Document& head,
+		                                                 const RISE::Cst::Document& candidate ) const
+		{
+			if( !mOutputPathArmed || !mOutputPathVeto ) return std::string();
+			// Tree AND re-parse, against the head plus the armed baseline (OutputPathCommitVeto::Check).
+			return mOutputPathVeto->Check( head, candidate );
+		}
+
+		namespace
+		{
+			//! Doc 92 S9: the attribution a controller commit carries -- a harness-labelled session
+			//! (`harness:<name>#k`) names itself and the verb it is serving; every other session is
+			//! unattributed (its commits behave exactly as before S9).
+			SceneEditController::AgentEditAttribution AttributionOf_( const AgentSession& s )
+			{
+				if( !s.IsHarnessLabelled() ) return SceneEditController::AgentEditAttribution();
+				return SceneEditController::AgentEditAttribution( String( s.SessionLabel().c_str() ),
+				                                                  String( s.CurrentVerb().c_str() ) );
+			}
+		}
+
+		AgentSession::CommitVetoScope_::CommitVetoScope_( const AgentSession& s )
+		: scope( ( s.mOutputPathArmed && s.mOutputPathVeto ) ? s.mOutputPathVeto.get() : nullptr )
+		, hostScope( s.mHostCommitVeto.get() )
+		, armed( ( s.mOutputPathArmed && s.mOutputPathVeto ) || s.mHostCommitVeto )
+		{
+			if( armed ) ( void )TakeLastCstCommitVetoMessage();   // start clean
+			if( s.mExternalHarness ) log.reset( new ScopedLogCapture() );
+		}
+
+		namespace
+		{
+			//! Doc 93 P4: the text between the first `open` and the next "`" in `s`, or "".
+			std::string Quoted_( const std::string& s, const std::string& open )
+			{
+				const std::size_t a = s.find( open );
+				if( a == std::string::npos ) return std::string();
+				const std::size_t b = s.find( '`', a + open.size() );
+				return b == std::string::npos ? std::string() : s.substr( a + open.size(), b - a - open.size() );
+			}
+
+			//! Doc 93 P4: an issue from what the derive logged, for a refusal the static analysis could not
+			//! explain.  `name` is the chunk's own.
+			void AttachDeriveReason_( std::vector<AgentChunkIssue>& issues, const std::string& why, const std::string& name )
+			{
+				if( !issues.empty() || why.empty() || why.find( "see log" ) != std::string::npos ) return;
+				AgentChunkIssue i;
+				if( why.find( "duplicate" ) != std::string::npos && why.find( "name `" ) != std::string::npos ) {
+					i.param = "name"; i.value = name; i.reason = "duplicate_name";
+				}
+				else if( why.find( "parameter `" ) != std::string::npos && why.find( "expects" ) != std::string::npos ) {
+					i.param  = Quoted_( why, "parameter `" );
+					i.value  = Quoted_( why, "got `" );
+					if( i.value.empty() ) i.value = Quoted_( why.substr( why.find( "expects" ) ), "in `" );
+					i.reason = "invalid_value";
+				}
+				else {
+					i.reason = "derive_failed";
+					i.detail = why;
+				}
+				issues.push_back( i );
+			}
+
+			//! The derive's reason at the end of an insert refusal ("... head unchanged: <keyword>: <reason>").
+			std::string ReasonInMessage_( const std::string& message, const std::string& keyword )
+			{
+				const std::string head = "head unchanged: " + keyword + ": ";
+				const std::size_t at = message.find( head );
+				if( keyword.empty() || at == std::string::npos ) return std::string();
+				const std::string t = message.substr( at + head.size() );
+				return t.substr( 0, t.find( " ACTIONABLE: " ) );
+			}
+
+			void AttachPatchDeriveReason_( AgentPatchResult& r, const std::string& why )
+			{
+				if( r.applied || !r.issues.empty() || why.empty() || why.find( "see log" ) != std::string::npos ) return;
+				AttachDeriveReason_( r.issues, why, std::string() );
+				r.message += ": " + why;
+			}
+		}
+
+		void AgentSession::CommitVetoScope_::FoldInto( std::string& message )
+		{
+			if( !armed ) return;
+			const std::string why = TakeLastCstCommitVetoMessage();
+			if( !why.empty() ) message += " -- refused at commit: " + why;
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
+		{
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
+			// The FULL document after the inserts, re-parsed from its bytes --
+			// never the fragment alone: a fragment can carry one half of a
+			// comment pair whose other half is already in the document.
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			if( !snap.hasDocument ) return std::string();   // nothing to insert into: the commit itself refuses
+			mHaveOutputPathCheckHead = true;
+			mOutputPathCheckHead     = snap.headVersion;
+			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
+			Document work = headDoc;
+			for( const std::string& t : chunkTexts ) {
+				CstBatchEdit e;
+				e.isInsert  = true;
+				e.chunkText = t;
+				( void )ApplyEditToDocumentCopy_( work, e );   // a refused element would not land either
+			}
+			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse (CheckOutputPathDelta_)
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch, bool* outUnapplied,
+		                                                         RISE::Cst::Document* outDoc ) const
+		{
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
+			// NO pre-filter (review P1-1): a value of ANY parameter can open a
+			// comment that swallows text after it, so every patch is judged on
+			// the full re-parsed document it would produce.
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			if( !snap.hasDocument ) return std::string();
+			mHaveOutputPathCheckHead = true;
+			mOutputPathCheckHead     = snap.headVersion;
+			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
+			Document work = headDoc;
+			CstBatchEdit e;
+			e.entityName   = patch.target;
+			e.entityKind   = patch.kind;
+			e.role         = patch.param;
+			e.value        = patch.value;
+			e.occ          = patch.hasOccurrence ? patch.occurrence : 0;
+			e.occAddressed = patch.hasOccurrence;
+			// Review round 2 (P1): a patch that does not apply to the document it is judged against is REFUSED,
+			// not waved through -- in a batch that document is the preview, and an element that does not apply
+			// there can still land on the real head at flush when an earlier element is dropped.
+			if( !ApplyEditToDocumentCopy_( work, e ) ) {
+				if( outUnapplied ) *outUnapplied = true;
+				if( outDoc )       *outDoc = headDoc;
+				return "this edit does not apply to the document it would commit to (entity/param not found, or an "
+				       "earlier element of this batch changed its target), so its output paths cannot be checked";
+			}
+			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const
+		{
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			const Document headDoc = snap.hasDocument ? RISE::Cst::ParseToCst( snap.document ) : Document();
+			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( candidateText ) );
+		}
+
+		//======================================================================
 		// ARC 83 SLICE 4 (2026-08-12), REVISED 2026-08-13 -- THE ZERO-AREA
 		// LIGHT CONFIRMATION.
 		//
@@ -3473,7 +4117,8 @@ namespace RISE
 			}
 
 			std::vector<std::string> diags;
-			RISE::Cst::DeriveToJob( candidateDoc, *throwaway, &diags );
+			std::vector<std::size_t> parameterFailures;
+			RISE::Cst::DeriveToJob( candidateDoc, *throwaway, &diags, nullptr, nullptr, false, &parameterFailures );
 
 			// (b2) Crash-fix sibling (see LuminaryManager::AddToLuminaryList,
 			// src/Library/Rendering/LuminaryManager.cpp): a luminaire-bound
@@ -3608,7 +4253,9 @@ namespace RISE
 
 			// (c) map each coarse derive message -> a structured diagnostic
 			// with best-effort byte-offset localization (see file header).
-			for( const std::string& msg : diags ) {
+			for( std::size_t di = 0; di < diags.size(); ++di ) {
+				const std::string& msg = diags[di];
+				const bool parameterFailure = std::find( parameterFailures.begin(), parameterFailures.end(), di ) != parameterFailures.end();
 				AgentDiagnostic d;
 				d.severity = AgentDiagnostic::Severity::Error;
 				d.message  = msg;
@@ -3645,7 +4292,7 @@ namespace RISE
 						}
 					}
 				}
-				else if( msg.find( "value-less parameter" ) != std::string::npos ) {
+				else if( !parameterFailure && msg.find( "value-less parameter" ) != std::string::npos ) {
 					d.code = AgentDiagnosticCode::INVALID_VALUE;
 					const std::string kw    = KeywordPrefix( msg );
 					const std::string pname = QuotedToken( msg );
@@ -3669,9 +4316,9 @@ namespace RISE
 						}
 					}
 				}
-				else if( msg.find( "invalid parameter(s)" ) != std::string::npos ) {
-					// The offending name is in the LOG, not the message -- so
-					// re-derive the classification (UNKNOWN_PARAMETER vs an
+				else if( parameterFailure ) {
+					// The message does not carry the offending name in a fixed
+					// form (in-app it only points at the log) -- so re-derive the classification (UNKNOWN_PARAMETER vs an
 					// ill-typed INVALID_VALUE) + its span ourselves.
 					const std::string kw = KeywordPrefix( msg );
 					std::string code = AgentDiagnosticCode::DERIVE_ERROR;
@@ -8340,6 +8987,10 @@ namespace RISE
 						const std::map<std::string, std::vector<std::string> >::const_iterator slotsIt =
 							ColorMaterialSlotsByKind_().find( pm.kind );
 						if( slotsIt == ColorMaterialSlotsByKind_().end() ) continue;   // no colour opinion: not this note's business
+						// A pure emitter (lambertian/phong luminaire: carries `exitance`) is
+						// a light source, not a surface to weather -- wear on its glow is
+						// meaningless, so it is neither a candidate nor a decline reason.
+						if( DescriptorIsEmissiveMaterial_( DescriptorForKeyword( String( pm.kind.c_str() ) ) ) ) continue;
 
 						// -- clause (a): spelled out, and every spelled-out colour
 						// slot classifies Constant.
@@ -10399,7 +11050,63 @@ namespace RISE
 			//! definition later in the file refer to the identical symbol.
 			void AttachParamEditRejectionIssues( AgentPatchResult& r, const RISE::Cst::Document& doc,
 			                                     const std::string& target, const std::string& kind,
-			                                     const std::string& param, const std::string& value );
+			                                     const std::string& param, const std::string& value, bool external );
+
+			//! Doc 93 P4: the object chunk of `doc` a composite may take as an operand, or null.
+			RISE::Cst::NodeRef OperandChunk_( const RISE::Cst::Document& doc, const std::string& name )
+			{
+				const RISE::Cst::NodeRef it = FindChunkByRoleAndName_( doc, "standard_object", name );
+				return it ? it : FindChunkByRoleAndName_( doc, "csg_object", name );
+			}
+
+			//! The csg_object of `doc` that has `name` as an operand, or "".
+			std::string CompositeUsing_( const RISE::Cst::Document& doc, const std::string& name )
+			{
+				for( int i = 0, n = RISE::Cst::DocItemCount( doc ); i < n && !name.empty(); ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+					if( it && it->kind == RISE::Cst::NodeKind::Chunk && it->role == "csg_object" &&
+					    ( ChunkParamString_( it, "obja" ) == name || ChunkParamString_( it, "objb" ) == name ) )
+						return ChunkParamString_( it, "name" );
+				}
+				return std::string();
+			}
+
+			std::string DetachKey_( const std::string& operand ) { return "detach " + operand; }
+
+			//! Doc 93 P4: a target that names no chunk may be meant for one that has no name (the starter's
+			//! camera, the film, the rasterizer): say how that one is addressed.  "" when it does not fit.
+			std::string UnnamedChunkHint_( const RISE::Cst::Document& doc, const std::string& target, const std::string& kind )
+			{
+				if( target.empty() || RISE::Cst::DocFindByNameAnyRole( doc, target, nullptr, "", false ) != 0 ) return std::string();
+				// Whole words of the target ("main_cam" -> main, cam), never a fragment of one.
+				std::set<std::string> words;
+				std::string t, word;
+				for( std::size_t i = 0; i <= target.size(); ++i ) {
+					const unsigned char c = i < target.size() ? static_cast<unsigned char>( target[i] ) : ' ';
+					t += static_cast<char>( std::tolower( c ) );
+					if( std::isalnum( c ) ) word += static_cast<char>( std::tolower( c ) );
+					else if( !word.empty() ) { words.insert( word ); word.clear(); }
+				}
+				t.erase( t.size() - 1 );
+				const int n = RISE::Cst::DocItemCount( doc );
+				for( int i = 0; i < n; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk || !ChunkParamString_( it, "name" ).empty() ) continue;
+					const ChunkDescriptor* d = DescriptorForKeyword( String( it->role.c_str() ) );
+					if( !d ) continue;
+					const bool camera = d->category == ChunkCategory::Camera;
+					if( !camera && d->category != ChunkCategory::Film && d->category != ChunkCategory::Rasterizer ) continue;
+					const bool rast = d->category == ChunkCategory::Rasterizer;
+					const bool meant = t == it->role || ( !kind.empty()
+						? RISE::Cst::RoleMatchesKindConstraint( it->role, kind )
+						: camera ? words.count( "camera" ) || words.count( "cam" )
+						: rast   ? words.count( "rasterizer" ) || words.count( "renderer" )
+						         : words.count( "film" ) != 0 );
+					if( meant )
+						return " The scene's `" + it->role + "` has no name: address it with target \"\" and kind \"" + it->role + "\".";
+				}
+				return std::string();
+			}
 
 			//! G2 (2026-08-10, refuse-until-filed cap): folds a build-plan-gate
 			//! GIVE-UP notice into a std::string result field no matter which
@@ -10585,12 +11292,25 @@ namespace RISE
 		//! per element, so the batch form is covered for free.
 		AgentPatchResult AgentSession::ProposePatch( const AgentSetPatch& patch )
 		{
+			if( !mEditBatch && !OperandToDetachForPatch_( patch ).empty() )   // doc 93 P4: two edits, one commit
+				return ProposePatches( std::vector<AgentSetPatch>( 1, patch ), patch.hasBaseVersion ? &patch.baseVersion : nullptr ).front();
 			AgentPatchResult r = ProposePatchImpl_( patch );
 			NoteCameraFramingPatchIfQualifying_( patch, r.applied );
 			return r;
 		}
 
 		AgentPatchResult AgentSession::ProposePatchImpl_( const AgentSetPatch& patch, std::size_t deferIndex )
+		{
+			// Doc 92 S7 round 2/3: the commit veto for this call, and its refusal folded into the result
+			// EXPLICITLY before returning (round 3 P3 -- not from a destructor, which needs NRVO).
+			CommitVetoScope_ vetoScope( *this );
+			mHaveOutputPathCheckHead = false;
+			AgentPatchResult r = ProposePatchImplCore_( patch, deferIndex );
+			vetoScope.FoldInto( r.message );
+			return r;
+		}
+
+		AgentPatchResult AgentSession::ProposePatchImplCore_( const AgentSetPatch& patch, std::size_t deferIndex )
 		{
 			// Doc 90 slice R2 (2026-08-23): the revision ring's MUTATING-VERB
 			// capture point -- record the head this edit is about to move
@@ -10787,7 +11507,42 @@ namespace RISE
 					r.retriable   = false;
 					r.rawCode     = 0;
 					r.status      = "rejected";
-					r.headVersion = snap.hasDocument ? snap.headVersion : ( mJob ? mJob->GetCstHeadVersion() : RISE::Cst::CstHeadVersion() );
+					r.headVersion = snap.hasDocument ? snap.headVersion : ReadHeadVersion();
+					r.message     = "propose_patch refused: " + clause;
+					return r;
+				}
+			}
+
+			// Doc 92 S7 (output-path containment): the PATCH arm -- a changed
+			// output path, a renamed chunk that carries one, or a value that
+			// splices a whole chunk in, judged on the round-tripped candidate.
+			// Ahead of the External staging branch, so it guards proposals too.
+			// No-op unless an external MCP session armed it.
+			{
+				bool unapplied = false;
+				RISE::Cst::Document judged;
+				const std::string clause = CheckOutputPathDeltaForPatch_( patch, &unapplied, &judged );
+				if( unapplied && mExternalHarness ) {
+					// Doc 93 P4: say what is wrong -- the name, the parameter or the value -- as an
+					// unarmed session's refusal does, not that a check could not run.
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "edit rejected: it does not name one chunk and a parameter of it -- head unchanged";
+					AttachParamEditRejectionIssues( r, judged, patch.target, patch.kind, patch.param, patch.value, true );
+					if( r.issues.empty() )
+						r.message += ". The target or the parameter was not found, or an earlier element of this call changed the target.";
+					r.message += UnnamedChunkHint_( judged, patch.target, patch.kind );
+					return r;
+				}
+				if( !clause.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
 					r.message     = "propose_patch refused: " + clause;
 					return r;
 				}
@@ -11061,6 +11816,30 @@ namespace RISE
 				}
 			}
 
+			// Doc 92 S7 review P1-1: a patch VALUE must mean exactly the tokens
+			// written.  The CST editor writes the value's whitespace-separated
+			// tokens verbatim, but a token carrying `/*`, `#`, `{` or `}` is
+			// re-read on the next parse (save, reload, rise-sim bake, a revert)
+			// as a comment or a chunk boundary -- `multiple FALSE /*` opens a
+			// comment that a planted `# */` closes, resurrecting the text after
+			// it as live parameters.  That bypassed every `}`-pre-filtered arm
+			// above (the ambient, frozen-chunk and deprecated-parameter bans)
+			// for EVERY session, so this refusal is unconditional.  It runs
+			// last among the policy arms so their own messages still win on
+			// the values they recognise, and before any stage / defer / commit.
+			{
+				const std::string why = WhyPatchValueDoesNotRoundTrip( patch.value );
+				if( !why.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "propose_patch refused: " + why;
+					return r;
+				}
+			}
+
 			// Secure-MCP slice 5a: the authority gate, enforced HERE -- not
 			// trusted to any caller-side flag -- BEFORE the existing LIVE-mode
 			// commit branch below.  This is the choke point that closes the
@@ -11110,8 +11889,32 @@ namespace RISE
 				// (see SetSessionLabel's doc) -- "" for every pre-5c session,
 				// byte-for-byte unchanged behaviour.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "propose_patch refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "propose_patch refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: StageProposal refused -- the
@@ -11182,6 +11985,15 @@ namespace RISE
 				pe.g2Notice.swap( g2Fold.notice );
 				pe.attrName.swap( s1Attr.name );
 				pe.attrKind.swap( s1Attr.kind );
+				if( CompanionsActive_() && ( patch.param == "obja" || patch.param == "objb" ) ) {
+					const std::string operand = OperandToDetachForPatch_( patch );
+					if( !operand.empty() ) {
+						const RISE::Cst::Document head = RISE::Cst::ParseToCst( ReadDocumentSnapshot().document );
+						PendingBatchEdit_ detach = DetachCompanion_( operand, OperandChunk_( head, operand )->role );
+						DeferBatchEdit_( detach );
+					}
+					pe.edit.needs.push_back( DetachKey_( patch.value ) );   // this one, or an earlier patch's
+				}
 				DeferBatchEdit_( pe );   // the orphan pre/post documents come from the incremental preview
 				r.status = "deferred";   // placeholder -- FlushEditBatch_ writes the real result into the batch
 				return r;
@@ -11244,13 +12056,15 @@ namespace RISE
 						String( patch.value.c_str() ),
 						basePtr,
 						patch.hasOccurrence ? patch.occurrence : 0,
-						patch.hasOccurrence );
+						patch.hasOccurrence,
+						AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
 				r.status      = cr.status.c_str();
 				r.headVersion = cr.headVersion;
 				r.message     = cr.message.c_str();
+				if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 				// Actionable rejection diagnostics on the LIVE path -- THIS is the
 				// GUI path (see AttachRejectionIssues' identical rationale on
 				// InsertChunk's LIVE branch, the case that motivated this whole
@@ -11269,7 +12083,7 @@ namespace RISE
 				RISE::Cst::Document headDoc;
 				if( IsAnalysableRejection_( r ) && ReadHeadDocumentAt_( r.headVersion, headDoc ) )
 					AttachParamEditRejectionIssues( r, headDoc,
-					                                patch.target, patch.kind, patch.param, patch.value );
+					                                patch.target, patch.kind, patch.param, patch.value, mExternalHarness );
 				// Doc 90 R3: orphan-pressure check, LIVE path -- ONLY on a
 				// clean apply, and only when the pre-edit snapshot above
 				// actually landed.  `headDoc` here is the POST-COMMIT
@@ -11279,6 +12093,7 @@ namespace RISE
 				else if( r.applied && haveOrphanPreDoc && ReadHeadDocumentAt_( r.headVersion, headDoc ) )
 					ApplyOrphanPressureCheck_( r, orphanPreDoc, headDoc,
 					                          patch.target, patch.kind, patch.param );
+				if( mExternalHarness && IsAnalysableRejection_( r ) ) AttachPatchDeriveReason_( r, ScopedLogCapture::FirstReason() );
 				return r;
 			}
 
@@ -11423,6 +12238,7 @@ namespace RISE
 			// clean apply (its revision bumped by the Job's commit path), and the UNCHANGED current head on a
 			// reject (code 0) / diagnosed (code 3, where the Document WAS mutated so its revision also bumped).
 			r.headVersion = mJob->GetCstHeadVersion();
+			if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 			// Model-B: the pre-flight CAUSE analysis for a REJECTED param edit --
 			// ONLY for literal code 0 (ApplyCstParamEditChecked's generic "would
 			// not derive" catch-all; there is no -1/-2 class here the way chunk
@@ -11431,7 +12247,7 @@ namespace RISE
 			// reject never mutates), so this is a faithful re-check, not a stale one.
 			if( code == 0 && mJob->GetCstDocument() )
 				AttachParamEditRejectionIssues( r, *mJob->GetCstDocument(),
-				                                patch.target, patch.kind, patch.param, patch.value );
+				                                patch.target, patch.kind, patch.param, patch.value, mExternalHarness );
 			// Doc 90 R3: orphan-pressure check, headless path -- ONLY on a
 			// clean apply (ApplyOrphanPressureCheck_ itself no-ops otherwise).
 			// `postDoc` is the JUST-MUTATED retained Document; NodeIds a value
@@ -11441,6 +12257,7 @@ namespace RISE
 			else if( r.applied && mJob->GetCstDocument() )
 				ApplyOrphanPressureCheck_( r, orphanPreDoc, *mJob->GetCstDocument(),
 				                          patch.target, patch.kind, patch.param );
+			if( mExternalHarness && code == 0 ) AttachPatchDeriveReason_( r, ScopedLogCapture::FirstReason() );
 			return r;
 		}
 
@@ -12077,6 +12894,12 @@ namespace RISE
 					}
 
 					if( AllTokensNumeric( valueTokens ) ) {
+						// A slot whose builder accepts an inline literal (e.g.
+						// pbr_metallic_roughness_material.metallic) is not the
+						// cause of the reject -- blaming it would send the agent
+						// to "fix" a valid value while the real fault (another
+						// slot) goes unreported.
+						if( pd->acceptsInlineNumeric ) continue;
 						AgentChunkIssue issue;
 						issue.param  = pname;
 						issue.value  = joined;
@@ -12271,7 +13094,8 @@ namespace RISE
 			                                                       const std::string& kind,
 			                                                       const std::string& param,
 			                                                       const std::string& value,
-			                                                       std::string* outResolvedKeyword = nullptr )
+			                                                       std::string* outResolvedKeyword = nullptr,
+			                                                       bool external = false )
 			{
 				std::vector<AgentChunkIssue> out;
 
@@ -12280,7 +13104,21 @@ namespace RISE
 				// camera-only positional fallback), so a MISS here is the exact
 				// cause of a code-0 reject when it is the TARGET that is wrong.
 				const bool uniqueFallback = ( kind == "camera" );
-				const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( doc, target, nullptr, kind, uniqueFallback );
+				int occurrences = 0;
+				const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( doc, target, &occurrences, kind, uniqueFallback );
+				if( id == 0 && external && occurrences > 1 && !target.empty() ) {
+					AgentChunkIssue issue;
+					issue.value  = target;
+					issue.reason = "ambiguous_target";
+					for( int i = 0, n = RISE::Cst::DocItemCount( doc ); i < n; ++i ) {
+						const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+						if( it && it->kind == RISE::Cst::NodeKind::Chunk && ChunkParamString_( it, "name" ) == target &&
+						    ( kind.empty() || RISE::Cst::RoleMatchesKindConstraint( it->role, kind ) ) )
+							issue.suggestions.push_back( it->role );
+					}
+					out.push_back( issue );
+					return out;
+				}
 				if( id == 0 ) {
 					AgentChunkIssue issue;
 					issue.value       = target;
@@ -12315,6 +13153,7 @@ namespace RISE
 				if( pd->kind == ValueKind::Reference ) {
 					const std::vector<std::string> toks = SplitWhitespace( value );
 					if( AllTokensNumeric( toks ) ) {
+						if( pd->acceptsInlineNumeric ) return out;   // literal is valid here; not the cause (see AnalyzeRejectedInsert)
 						AgentChunkIssue issue;
 						issue.param  = param;
 						issue.value  = value;
@@ -12380,17 +13219,21 @@ namespace RISE
 			//! on the same generic rawCode==0 catch-all).
 			void AttachParamEditRejectionIssues( AgentPatchResult& r, const RISE::Cst::Document& doc,
 			                                     const std::string& target, const std::string& kind,
-			                                     const std::string& param, const std::string& value )
+			                                     const std::string& param, const std::string& value, bool external )
 			{
 				std::string resolvedKeyword;
 				const std::vector<AgentChunkIssue> found =
-					AnalyzeRejectedParamEdit( doc, target, kind, param, value, &resolvedKeyword );
+					AnalyzeRejectedParamEdit( doc, target, kind, param, value, &resolvedKeyword, external );
 				if( found.empty() ) return;   // HONESTY -- see AnalyzeRejectedParamEdit's doc; not exoneration
 				r.issues = found;
 				std::string clauses;
 				for( const AgentChunkIssue& issue : found ) {
 					if( !clauses.empty() ) clauses += "; ";
-					if( issue.reason == "unknown_target" ) {
+					if( issue.reason == "ambiguous_target" ) {
+						clauses += "'" + issue.value + "' names " + std::to_string( issue.suggestions.size() ) + " chunks (";
+						for( std::size_t k = 0; k < issue.suggestions.size(); ++k ) clauses += ( k ? ", " : "" ) + issue.suggestions[k];
+						clauses += "): pass the one you mean as `kind`";
+					} else if( issue.reason == "unknown_target" ) {
 						clauses += "target '" + issue.value + "' does not name";
 						clauses += kind.empty() ? std::string( " any chunk" ) : ( " a `" + kind + "` chunk" );
 						clauses += " in the document";
@@ -12639,6 +13482,97 @@ namespace RISE
 			AttachChunkIssueWarnings( r, doc, chunkText );
 		}
 
+		namespace
+		{
+			//! Doc 93 P2: compares the head with the one THIS session last left
+			//! (AgentSession::OwnHead_) at every commit of a hand-off answer.
+			//! RunHandoff_ compares the versions before it starts, but a co-editor can
+			//! commit at any point after that look; the Job asks this veto at the commit
+			//! point, under the lock that serialises commits.  Until something of the
+			//! answer has landed, a foreign head refuses it.  After that the pass goes
+			//! on (its chunks belong together, and each is still judged against the
+			//! live document), and the foreign edit is noted.
+			template <class OwnHeadT>
+			class HandoffHeadPin_ : public ICstCommitVeto
+			{
+			public:
+				HandoffHeadPin_( const IJobPriv* job, OwnHeadT& own ) : mJob( job ), mOwn( own ) {}
+				std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+				{
+					if( !mJob || mJob->GetCstHeadVersion() == mOwn.head ) return std::string();
+					if( mOwn.exact ) {
+						mOwn.foreign = true;
+						return "someone else edited the document first";
+					}
+					if( mOwn.landed ) { mOwn.foreign = true; return std::string(); }
+					mFired = true;
+					return "the document changed while this answer was being applied";
+				}
+				bool Fired() const { return mFired; }
+			private:
+				const IJobPriv* mJob;
+				OwnHeadT&       mOwn;
+				mutable bool    mFired = false;
+			};
+
+		}
+
+		struct AgentSession::BatchHead_
+		{
+			//! `base` (external sessions only): the caller's baseHeadVersion, held for the whole call -- Stale()
+			//! says it already is not the head, and a commit onto any other head is refused.
+			explicit BatchHead_( AgentSession& session, const RISE::Cst::CstHeadVersion* base = nullptr )
+			: s( session ), mine( session.mOwnHead == nullptr )
+			, start( mine ? session.ReadHeadVersion() : session.mOwnHead->head )
+			, stale( base && *base != start )
+			, pin( session.mJob, own ), scope( mine && session.mController ? &pin : nullptr )
+			{
+				own.head   = start;
+				own.landed = !base;   // without a base: note a foreign edit, never refuse
+				if( mine ) s.mOwnHead = &own;
+			}
+			bool Stale() const { return stale; }
+			//! Nothing of the call landed, because the head was no longer `base` at its commit.
+			bool Moved() const { return pin.Fired(); }
+			//! The refusal of one element of a call whose base is not the head.
+			AgentChunkResult Conflict( const std::string& chunkText, bool moved ) const
+			{
+				AgentChunkResult r;
+				const RISE::Cst::Document d = RISE::Cst::ParseToCst( chunkText );
+				for( int i = 0, n = RISE::Cst::DocItemCount( d ); i < n; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk ) continue;
+					r.kind = it->role;
+					r.name = ChunkParamString_( it, "name" );
+					break;
+				}
+				r.status      = "conflict";
+				r.headVersion = moved ? s.ReadHeadVersion() : start;
+				r.message     = moved
+					? std::string( "the document changed while this call was being prepared, so nothing was written -- re-read and retry" )
+					: "baseHeadVersion does not match the current head (revision " + std::to_string( start.revision ) +
+					  "), so nothing was written -- re-read and re-propose";
+				return r;
+			}
+			~BatchHead_() { if( mine ) s.mOwnHead = nullptr; }
+			//! The head this call's last commit left -- never one read back later, which
+			//! may already hold someone else's edit.  If such an edit fell BETWEEN the
+			//! call's commits even that one contains it, so the version from before the
+			//! call is given, which makes the next guarded edit conflict.
+			RISE::Cst::CstHeadVersion Reported() const
+			{ return s.mOwnHead->foreign ? start : s.mOwnHead->head; }
+		private:
+			BatchHead_( const BatchHead_& );
+			BatchHead_& operator=( const BatchHead_& );
+			AgentSession&                   s;
+			const bool                      mine;
+			const RISE::Cst::CstHeadVersion start;
+			const bool                      stale;
+			OwnHead_                        own;
+			const HandoffHeadPin_<OwnHead_> pin;
+			ScopedCstCommitVeto             scope;
+		};
+
 		std::vector<AgentPatchResult> AgentSession::ProposePatches( const std::vector<AgentSetPatch>& patches,
 		                                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
@@ -12667,6 +13601,62 @@ namespace RISE
 			// element carrying the caller's base version commits immediately,
 			// which keeps the stale-base-is-batch-fatal rule below unchanged.
 			FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+
+			// Doc 92 S7 review round 2 (P1): an UP-FRONT scan of every element against the REAL head, on its
+			// own, mirroring InsertChunks' whole-batch scan: one escaping element refuses the whole batch.
+			// (Each element is judged again against the batch preview as it is deferred, and the commit veto
+			// judges the final document at flush, after any element is dropped.)  An element that does not
+			// apply to the real head on its own (it depends on an earlier element) is left to those two.
+			if( mOutputPathArmed && mOutputPathPrechecks ) {
+				const AgentDocumentSnapshot real = ReadDocumentSnapshot();
+				if( real.hasDocument ) {
+					const Document headDoc = RISE::Cst::ParseToCst( real.document );
+					for( std::size_t i = 0; i < patches.size(); ++i ) {
+						Document work = headDoc;
+						CstBatchEdit e;
+						e.entityName   = patches[i].target;
+						e.entityKind   = patches[i].kind;
+						e.role         = patches[i].param;
+						e.value        = patches[i].value;
+						e.occ          = patches[i].hasOccurrence ? patches[i].occurrence : 0;
+						e.occAddressed = patches[i].hasOccurrence;
+						if( !ApplyEditToDocumentCopy_( work, e ) ) continue;
+						const std::string clause = CheckOutputPathDelta_( headDoc, work );
+						if( clause.empty() ) continue;
+						char buf[96];
+						std::snprintf( buf, sizeof( buf ), "propose_patches refused: NOTHING was applied (patches[%d]) -- ",
+						               static_cast<int>( i ) );
+						for( std::size_t j = 0; j < patches.size(); ++j ) {
+							AgentPatchResult e2;
+							e2.applied     = false;
+							e2.retriable   = false;
+							e2.rawCode     = 0;
+							e2.status      = "rejected";
+							e2.headVersion = real.headVersion;
+							e2.message     = std::string( buf ) + clause;
+							out.push_back( e2 );
+						}
+						return out;
+					}
+				}
+			}
+
+			// Doc 93 P4: the element with the base commits on its own below, and then has no batch to bring a
+			// companion in.  When it needs one, the base covers the whole call instead, as in InsertChunks.
+			const bool holdBase = baseOrNull && !OperandToDetachForPatch_( patches[0] ).empty();
+			const BatchHead_ callHead( *this, holdBase ? baseOrNull : nullptr );
+			const auto conflictAll = [&]( bool moved ) {
+				const AgentChunkResult c = callHead.Conflict( std::string(), moved );
+				AgentPatchResult p;
+				p.status      = c.status;
+				p.headVersion = c.headVersion;
+				p.message     = c.message;
+				return std::vector<AgentPatchResult>( patches.size(), p );
+			};
+			if( holdBase ) {
+				if( callHead.Stale() ) return conflictAll( false );
+				baseOrNull = nullptr;
+			}
 			EditBatchCollector_ batch;
 			batch.patchOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -12726,11 +13716,13 @@ namespace RISE
 				}
 			}
 			FlushEditBatch_();
+			if( mAfterBatchCommitHook ) mAfterBatchCommitHook();
+			if( holdBase && callHead.Moved() ) return conflictAll( true );
 
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
-				// One head for the whole call -- see InsertChunks.
-				if( batch.flushedAny && out[i].status != "staged" ) out[i].headVersion = ReadHeadVersion();
+				// One head for the whole call, the call's own -- see InsertChunks.
+				if( batch.flushedAny && out[i].status != "staged" ) out[i].headVersion = callHead.Reported();
 
 				if( !out[i].reportedOrphans.empty() )
 				{
@@ -12811,7 +13803,7 @@ namespace RISE
 			ApplyToBatchPreview_( pe.edit );
 			if( !pe.isInsert && have ) pe.orphanPostDoc = b.previewDoc;
 			b.pending.push_back( pe );
-			if( mForTestAfterDeferHook ) mForTestAfterDeferHook( pe.outIndex );
+			if( mForTestAfterDeferHook && !pe.edit.companion ) mForTestAfterDeferHook( pe.outIndex );
 		}
 
 		// Batched agent edits (2026-10-16): see the header doc.  Every per-element step below is the SINGLE
@@ -12828,9 +13820,32 @@ namespace RISE
 			return CstBatchLaterLandedWriteSameSlot( edits, landed, k );
 		}
 
+		std::vector<std::size_t> AgentSession::NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
+		                                                          const std::vector<char>& companionIn, std::size_t k )
+		{
+			std::vector<std::size_t> with;
+			const std::vector<std::string>& needs = pend[k].edit.needs;
+			for( std::size_t i = 0; i < pend.size(); ++i )
+				if( pend[i].edit.companion && !companionIn[i] &&
+				    std::find( needs.begin(), needs.end(), pend[i].edit.provides ) != needs.end() )
+					with.push_back( i );
+			return with;
+		}
+
+		namespace
+		{
+			const char* const kHostEndedMessage =
+				"refused: harness access was revoked (or changed) in the RISE window, so nothing further is applied";
+		}
+
 		void AgentSession::FlushEditBatch_()
 		{
 			if( !mEditBatch || mEditBatch->pending.empty() ) return;
+			// Doc 92 S7 round 2: the commit veto judges what ACTUALLY lands (the batch's final document after
+			// isolation drops an element, or each per-element fallback commit).  Its refusal is folded into
+			// every element's message below.
+			CommitVetoScope_ vetoScope( *this );
+			const unsigned long vetoesBefore = CstCommitVetoRefusalCount();
 			EditBatchCollector_& batch = *mEditBatch;
 			// Take the elements OUT first: from here on ReadDocumentSnapshot reads the REAL head again, which
 			// is what every post-commit analysis below must see.
@@ -12847,8 +13862,22 @@ namespace RISE
 				if( !field.empty() ) field += "  ";
 				field += notice;
 			};
+			std::string vetoWhy;
+			bool        vetoRead = false;
+			auto foldVeto = [&]( std::string& msg, bool applied ) {
+				if( !vetoRead ) { vetoRead = true; if( CstCommitVetoRefusalCount() != vetoesBefore ) vetoWhy = TakeLastCstCommitVetoMessage(); }
+				if( !applied && !vetoWhy.empty() )
+					msg += " -- refused at commit: " + vetoWhy;
+			};
 			auto finishInsert = [&]( AgentChunkResult& r, PendingBatchEdit_& p ) {
+				if( p.edit.companion ) {   // doc 93 P4: nobody asked for it, so nobody is told; it is the element's all the same
+					if( ResultMutatedDocument_( r ) ) AttributeChunkToActiveElement_( r.name, r.kind );
+					return;
+				}
+				foldVeto( r.message, r.applied );
 				r.message += p.autoParentNotice;                                   // AutoParentNoticeFold_
+					if( !p.operandOf.empty() && ResultMutatedDocument_( r ) )          // doc 93 P6
+						batch.operandNotes.push_back( EditBatchCollector_::OperandNote_{ p.outIndex, p.operandOf, p.operandRoot } );
 				if( ResultMutatedDocument_( r ) )                                  // AttributeOnApply_
 					AttributeChunkToActiveElement_( r.name, r.kind );
 				foldNotice( r.message, p.s1Notice );                               // s1Fold
@@ -12857,6 +13886,8 @@ namespace RISE
 					( *batch.chunkOut )[ p.outIndex ] = r;
 			};
 			auto finishPatch = [&]( AgentPatchResult& r, PendingBatchEdit_& p ) {
+				if( p.edit.companion ) return;
+				foldVeto( r.message, r.applied );
 				if( ResultMutatedDocument_( r ) && !p.attrName.empty() )           // AttributePatchOnApply_
 					AttributeChunkToActiveElement_( p.attrName, p.attrKind );
 				foldNotice( r.message, p.s1Notice );                               // s1Fold
@@ -12869,15 +13900,48 @@ namespace RISE
 			if( mController )
 			{
 				// LIVE.  A lone element goes through the single verb -- byte-identical to an undeferred call.
+				std::vector<std::pair<std::size_t, SceneEditController::AgentCommitResult> > companionResults;
+				auto noteOwn = [&]( const SceneEditController::AgentCommitResult& r ) {
+					if( r.applied || r.status == String( "diagnosed" ) ) NoteOwnCommit_( r.headVersion );
+				};
 				auto liveSingle = [&]( const PendingBatchEdit_& p ) {
-					return p.isInsert
-						? mController->ApplyAgentInsertChunk( String( p.applyText.c_str() ), nullptr )
+					if( HostEnded_() ) {   // doc 93 P2: nothing further can land
+						SceneEditController::AgentCommitResult ended;
+						ended.status  = "rejected";
+						ended.message = kHostEndedMessage;
+						return ended;
+					}
+					const SceneEditController::AgentCommitResult r = p.isInsert
+						? mController->ApplyAgentInsertChunk( String( p.applyText.c_str() ), nullptr, AttributionOf_( *this ) )
 						: mController->ApplyAgentParamEdit(
 							String( p.patch.target.c_str() ), String( p.patch.kind.c_str() ),
 							String( p.patch.param.c_str() ), String( p.patch.value.c_str() ),
 							nullptr,
 							p.patch.hasOccurrence ? p.patch.occurrence : 0,
-							p.patch.hasOccurrence );
+							p.patch.hasOccurrence,
+							AttributionOf_( *this ) );
+					noteOwn( r );
+					return r;
+				};
+				// Doc 93 P4, the per-element fallback: an element is committed together with the companions it
+				// needs that have not landed yet -- a batch of one element, which never asks for a fallback.
+				std::vector<char> companionIn( n, 0 );
+				auto liveElement = [&]( std::size_t k ) {
+					if( pend[k].edit.companion ) {
+						SceneEditController::AgentCommitResult held;   // it goes with the element that needs it
+						held.status = "rejected";
+						return held;
+					}
+					const std::vector<std::size_t> with = NeededCompanions_( pend, companionIn, k );
+					if( with.empty() || HostEnded_() ) return liveSingle( pend[k] );
+					std::vector<CstBatchEdit> edits;
+					for( std::size_t i = 0; i < with.size(); ++i ) edits.push_back( pend[with[i]].edit );
+					edits.push_back( pend[k].edit );
+					const std::vector<SceneEditController::AgentCommitResult> rs = mController->ApplyAgentEditBatch( edits, AttributionOf_( *this ) );
+					noteOwn( rs.back() );
+					if( rs.back().applied || rs.back().status == String( "diagnosed" ) )
+						for( std::size_t i = 0; i < with.size(); ++i ) { companionIn[with[i]] = 1; companionResults.push_back( std::make_pair( with[i], rs[i] ) ); }
+					return rs.back();
 				};
 				std::vector<SceneEditController::AgentCommitResult> crs;
 				if( n == 1 ) {
@@ -12886,7 +13950,8 @@ namespace RISE
 					std::vector<CstBatchEdit> edits;
 					edits.reserve( n );
 					for( std::size_t k = 0; k < n; ++k ) edits.push_back( pend[k].edit );
-					crs = mController->ApplyAgentEditBatch( edits );
+					crs = mController->ApplyAgentEditBatch( edits, AttributionOf_( *this ) );
+					for( std::size_t k = 0; k < crs.size(); ++k ) noteOwn( crs[k] );   // one commit, one version
 					bool sequential = false;
 					for( std::size_t k = 0; k < crs.size(); ++k ) sequential = sequential || crs[k].needsSequential;
 					if( sequential ) {
@@ -12903,17 +13968,18 @@ namespace RISE
 						// These fallback commits are per-element undo steps (each single verb pushes its own
 						// record; a CompositeBegin/End bracket cannot be used -- an open composite refuses agent
 						// commits by design).
-						for( std::size_t k = 0; k < n; ++k ) crs[k] = liveSingle( pend[k] );
+						for( std::size_t k = 0; k < n; ++k ) crs[k] = liveElement( k );
 						std::vector<char> landedFlags( n, 0 );
 						for( std::size_t k = 0; k < n; ++k ) landedFlags[k] = ( crs[k].rawCode >= 1 ) ? 1 : 0;
 						for( std::size_t k = 0; k < n; ++k ) {
 							// Structured flag (review round 3), never the message text.
 							if( crs[k].applied || !crs[k].wouldNotDerive ) continue;
 							if( LaterLandedPatchWritesSameSlot_( pend, landedFlags, k ) ) continue;
-							const SceneEditController::AgentCommitResult again = liveSingle( pend[k] );
+							const SceneEditController::AgentCommitResult again = liveElement( k );
 							// Landed = in the document (a diagnosed retry counts too; review round 4).
 							if( again.applied || again.status == String( "diagnosed" ) ) { crs[k] = again; landedFlags[k] = 1; }
 						}
+						for( std::size_t i = 0; i < companionResults.size(); ++i ) crs[companionResults[i].first] = companionResults[i].second;
 						const RISE::Cst::CstHeadVersion h = ReadHeadVersion();
 						for( std::size_t k = 0; k < crs.size(); ++k ) crs[k].headVersion = h;
 					}
@@ -12951,7 +14017,8 @@ namespace RISE
 						if( r.applied && r.headVersion.uuid != 0 && readHeadAt( r.headVersion ) )
 							AttachChunkIssueWarnings( r, headDoc, p.applyText );
 						else if( IsAnalysableRejection_( r ) && readHeadAt( r.headVersion ) )
-							AttachRejectionIssues( r, headDoc, p.applyText );
+							AttachRejectionIssues( r, headDoc, p.judgeText.empty() ? p.applyText : p.judgeText );
+						if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 						finishInsert( r, p );
 					}
 					else
@@ -12965,10 +14032,11 @@ namespace RISE
 						r.message     = cr.message.c_str();
 						if( IsAnalysableRejection_( r ) && readHeadAt( r.headVersion ) )
 							AttachParamEditRejectionIssues( r, headDoc,
-							                                p.patch.target, p.patch.kind, p.patch.param, p.patch.value );
+							                                p.patch.target, p.patch.kind, p.patch.param, p.patch.value, mExternalHarness );
 						else if( r.applied && p.haveOrphanPreDoc )
 							ApplyOrphanPressureCheck_( r, p.orphanPreDoc, p.orphanPostDoc,
 							                           p.patch.target, p.patch.kind, p.patch.param );
+						if( mExternalHarness ) AttachPatchDeriveReason_( r, n == 1 ? ScopedLogCapture::FirstReason() : std::string( cr.deriveReason.c_str() ) );
 						finishPatch( r, p );
 					}
 				}
@@ -12998,9 +14066,28 @@ namespace RISE
 						p.patch.hasOccurrence ? p.patch.occurrence : 0,
 						p.patch.value.c_str() );
 				}
+				// As noteOwn on the live branch: the fallback below commits element by element, and the
+				// hand-off's head pin (doc 93 P2) must know each of those commits as this pass's own.
+				if( o.code >= 1 ) NoteOwnCommit_( mJob->GetCstHeadVersion() );
 				return o;
 			};
+			std::vector<char> companionIn( n, 0 );   // as on the live branch
 			std::vector<CstBatchOutcome> oc( n );
+			auto headlessElement = [&]( std::size_t k ) {
+				if( pend[k].edit.companion ) return CstBatchOutcome();
+				const std::vector<std::size_t> with = NeededCompanions_( pend, companionIn, k );
+				if( with.empty() ) return headlessSingle( pend[k] );
+				std::vector<CstBatchEdit> edits;
+				for( std::size_t i = 0; i < with.size(); ++i ) edits.push_back( pend[with[i]].edit );
+				edits.push_back( pend[k].edit );
+				std::vector<CstBatchOutcome> os;
+				mJob->ApplyCstEditBatch( edits, os );
+				if( os.back().code >= 1 ) {
+					NoteOwnCommit_( mJob->GetCstHeadVersion() );
+					for( std::size_t i = 0; i < with.size(); ++i ) { companionIn[with[i]] = 1; oc[with[i]] = os[i]; }
+				}
+				return os.back();
+			};
 			bool batchedRealization = false;
 			if( n == 1 ) {
 				oc[0] = headlessSingle( pend[0] );
@@ -13012,13 +14099,14 @@ namespace RISE
 					// Review P2-C: see the live branch -- per-element commits, then one in-order retry.
 					// Same retry restrictions as the live branch (headless has no policy gate at this layer: a
 					// code-0 refusal there is would-not-derive / unresolvable, so only the slot rule applies).
-					for( std::size_t k = 0; k < n; ++k ) oc[k] = headlessSingle( pend[k] );
+					for( std::size_t k = 0; k < n; ++k ) if( !companionIn[k] ) oc[k] = headlessElement( k );
 					std::vector<char> landedFlags( n, 0 );
 					for( std::size_t k = 0; k < n; ++k ) landedFlags[k] = ( oc[k].code >= 1 ) ? 1 : 0;
 					for( std::size_t k = 0; k < n; ++k ) {
 						if( oc[k].code != 0 ) continue;   // headless single primitives: code 0 IS would-not-derive / unresolvable
 						if( LaterLandedPatchWritesSameSlot_( pend, landedFlags, k ) ) continue;
-						const CstBatchOutcome again = headlessSingle( pend[k] );
+						if( pend[k].edit.companion ) continue;
+						const CstBatchOutcome again = headlessElement( k );
 						if( again.code > 0 ) { oc[k] = again; landedFlags[k] = 1; }
 					}
 				} else {
@@ -13026,6 +14114,8 @@ namespace RISE
 				}
 			}
 			const RISE::Cst::CstHeadVersion head = mJob->GetCstHeadVersion();
+			for( std::size_t k = 0; k < n; ++k )
+				if( oc[k].code >= 1 ) { NoteOwnCommit_( head ); break; }
 			const RISE::Cst::Document* headDocPtr = mJob->GetCstDocument();
 
 			// Review round 3: a diagnosed (code 3) BATCH re-derive is attributed to an element only when a diagnostic
@@ -13064,7 +14154,8 @@ namespace RISE
 					if( r.applied && headDocPtr )
 						AttachChunkIssueWarnings( r, *headDocPtr, p.applyText );
 					if( code == 0 && headDocPtr )
-						AttachRejectionIssues( r, *headDocPtr, p.applyText );
+						AttachRejectionIssues( r, *headDocPtr, p.judgeText.empty() ? p.applyText : p.judgeText );
+					if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 					finishInsert( r, p );
 				}
 				else
@@ -13100,10 +14191,12 @@ namespace RISE
 					r.headVersion = head;
 					if( code == 0 && headDocPtr )
 						AttachParamEditRejectionIssues( r, *headDocPtr,
-						                                p.patch.target, p.patch.kind, p.patch.param, p.patch.value );
+						                                p.patch.target, p.patch.kind, p.patch.param, p.patch.value, mExternalHarness );
 					else if( r.applied && p.haveOrphanPreDoc )
 						ApplyOrphanPressureCheck_( r, p.orphanPreDoc, p.orphanPostDoc,
 						                           p.patch.target, p.patch.kind, p.patch.param );
+					if( mExternalHarness && code == 0 )
+						AttachPatchDeriveReason_( r, n == 1 ? ScopedLogCapture::FirstReason() : oc[k].wouldNotDerive ? oc[k].diag : std::string() );
 					finishPatch( r, p );
 				}
 			}
@@ -13111,7 +14204,7 @@ namespace RISE
 
 		bool AgentSession::InsertAutoParentActive_() const
 		{
-			return BuildProtocolActive_() && mBuildPhase == AgentBuildPhase::Pieces &&
+			return BuildProtocolActive_() && mBuildPhase == AgentBuildPhase::Pieces && !mSceneWidePass &&
 			       !mCreatingElementRoot && mAuthority != AgentAuthority::External &&
 			       mActiveElement < mBuildPlan.size();
 		}
@@ -13135,10 +14228,46 @@ namespace RISE
 		AgentChunkResult AgentSession::InsertChunk( const std::string& chunkText,
 		                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			if( !mEditBatch && CompanionsActive_() ) {
+				// Doc 93 P4: an object inserted into an element may bring the element's root (and detach a
+				// composite's operands), so this is a batch of one element and its companions: one commit,
+				// judged against the caller's base, or none.
+				const BatchHead_ callHead( *this, baseOrNull );
+				if( callHead.Stale() ) return callHead.Conflict( chunkText, false );
+				std::vector<AgentChunkResult> out( 1 );
+				EditBatchCollector_ batch;
+				batch.chunkOut = &out;
+				{
+					struct BatchScope_
+					{
+						EditBatchCollector_*& slot;
+						~BatchScope_() { slot = nullptr; }
+					} batchScope{ mEditBatch };
+					mEditBatch = &batch;
+					const AgentChunkResult r = InsertChunkImpl_( chunkText, nullptr, 0 );
+					if( r.status != "deferred" ) out[0] = r;
+					FlushEditBatch_();
+				}
+				if( callHead.Moved() ) return callHead.Conflict( chunkText, true );
+				if( batch.flushedAny ) out[0].headVersion = callHead.Reported();
+				return out[0];
+			}
 			return InsertChunkImpl_( chunkText, baseOrNull, kNoDeferIndex );
 		}
 
 		AgentChunkResult AgentSession::InsertChunkImpl_( const std::string& chunkText,
+		                                                 const RISE::Cst::CstHeadVersion* baseOrNull,
+		                                                 std::size_t deferIndex )
+		{
+			// Doc 92 S7 round 2/3: see ProposePatchImpl_.
+			CommitVetoScope_ vetoScope( *this );
+			mHaveOutputPathCheckHead = false;
+			AgentChunkResult r = InsertChunkImplCore_( chunkText, baseOrNull, deferIndex );
+			vetoScope.FoldInto( r.message );
+			return r;
+		}
+
+		AgentChunkResult AgentSession::InsertChunkImplCore_( const std::string& chunkText,
 		                                                 const RISE::Cst::CstHeadVersion* baseOrNull,
 		                                                 std::size_t deferIndex )
 		{
@@ -13221,6 +14350,25 @@ namespace RISE
 					r.headVersion = ReadHeadVersion();
 					r.kind        = depKind;
 					r.name        = depName;
+					r.message     = "insert_chunk refused: " + clause;
+					return r;
+				}
+			}
+
+			// Doc 92 S7 (output-path containment): an external MCP session may
+			// not introduce a write location outside the project root -- a
+			// policy refusal like the bans above, so it also goes before any
+			// phase arm, and before the External staging branch below (a
+			// proposal carrying such a path is never staged).  No-op unless armed.
+			{
+				const std::string clause =
+					CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, chunkText ) );
+				if( !clause.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
 					r.message     = "insert_chunk refused: " + clause;
 					return r;
 				}
@@ -13545,7 +14693,17 @@ namespace RISE
 			//------------------------------------------------------------------
 			std::string applyText = chunkText;
 			std::string autoParentNotice;
-			if( InsertAutoParentActive_() )
+			std::vector<PendingBatchEdit_> companions;   // doc 93 P4: what lands only with this chunk
+			std::vector<std::string>       needs;
+			std::string                    judgeText;
+			std::string                    operandOf, operandRoot;   // doc 93 P6
+			// Doc 93 P4: an external session's root, and the detach of a composite's operands, go into
+			// the SAME commit as the object they are for (companions, CstBatchEdit).  Committed first,
+			// as below, they made the caller's own baseHeadVersion stale, outlived a refused object, and
+			// were an undo step of their own.
+			if( CompanionsActive_() && mEditBatch && mEditBatch->chunkOut && deferIndex != kNoDeferIndex && !baseOrNull )
+				PlanInsertCompanions_( chunkText, applyText, autoParentNotice, companions, needs, judgeText, operandOf, operandRoot );
+			else if( InsertAutoParentActive_() )
 			{
 				RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
 				RISE::Cst::NodeId chunkNodeId = 0;
@@ -13589,7 +14747,15 @@ namespace RISE
 									detach.kind   = "standard_object";
 									detach.param  = "parent";
 									detach.value  = "none";
+									// Doc 92 S9 (S7 security check P3): the nested patch runs its OWN
+									// output-path check, which resets the staging pin; restore this
+									// insert's pin so it never stages unpinned (or pinned to the
+									// detach's head instead of the one its own check judged).
+									const bool                      savedHavePin = mHaveOutputPathCheckHead;
+									const RISE::Cst::CstHeadVersion savedPin     = mOutputPathCheckHead;
 									const AgentPatchResult dr = ProposePatch( detach );
+									mHaveOutputPathCheckHead = savedHavePin;
+									mOutputPathCheckHead     = savedPin;
 									if( !dr.applied ) {
 										autoParentNotice += " The CSG operand \"" + detachNames[d] +
 											"\" could not be detached from the element root (" +
@@ -13642,8 +14808,32 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "insert_chunk refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "insert_chunk refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical
@@ -13684,7 +14874,12 @@ namespace RISE
 				pe.outIndex       = deferIndex;
 				pe.edit.isInsert  = true;
 				pe.edit.chunkText = applyText;
+				pe.edit.needs     = needs;
+				pe.judgeText      = judgeText;
 				pe.applyText      = applyText;
+				pe.operandOf      = operandOf;
+				pe.operandRoot    = operandRoot;
+				for( std::size_t c = 0; c < companions.size(); ++c ) DeferBatchEdit_( companions[c] );
 				pe.autoParentNotice.swap( autoParentNotice );
 				pe.s1Notice.swap( s1Fold.notice );
 				pe.g2Notice.swap( g2Fold.notice );
@@ -13704,7 +14899,7 @@ namespace RISE
 			if( mController )
 			{
 				const SceneEditController::AgentCommitResult cr =
-					mController->ApplyAgentInsertChunk( String( applyText.c_str() ), baseOrNull );
+					mController->ApplyAgentInsertChunk( String( applyText.c_str() ), baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -13713,6 +14908,7 @@ namespace RISE
 				r.message     = cr.message.c_str();
 				r.name        = cr.chunkName.c_str();
 				r.kind        = cr.chunkKeyword.c_str();
+				if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 				// Model-B: non-blocking dangling-reference WARNING (see
 				// AttachChunkIssueWarnings's doc) -- the controller commits through
 				// the SAME mJob, so its retained Document already reflects this insert.
@@ -13734,6 +14930,7 @@ namespace RISE
 				// resolve the candidate chunk's references against.
 				else if( IsAnalysableRejection_( r ) && ReadHeadDocumentAt_( r.headVersion, headDoc ) )
 					AttachRejectionIssues( r, headDoc, applyText );
+				if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 				return r;
 			}
 
@@ -13783,6 +14980,7 @@ namespace RISE
 			r.name = nameBuf;
 			FoldChunkCode( r, code, /*isInsert*/ true, std::string(), diagBuf, /*kindWasPassed*/ false );
 			r.headVersion = mJob->GetCstHeadVersion();
+			if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 			// Model-B: non-blocking dangling-reference WARNING (see
 			// AttachChunkIssueWarnings's doc above FoldChunkCode's namespace).
 			if( r.applied && mJob->GetCstDocument() )
@@ -13796,6 +14994,7 @@ namespace RISE
 			// re-check, not a stale one.
 			if( code == 0 && mJob->GetCstDocument() )
 				AttachRejectionIssues( r, *mJob->GetCstDocument(), applyText );
+			if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 			return r;
 		}
 
@@ -13811,6 +15010,19 @@ namespace RISE
 				return out;
 
 			out.reserve( chunkTexts.size() );
+
+			// Doc 93 P4: the caller's base is judged first, so a stale one writes nothing and spends nothing.
+			std::unique_ptr<const BatchHead_> callHead;
+			if( mExternalHarness ) {
+				FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order); a no-op otherwise
+				callHead.reset( new BatchHead_( *this, baseOrNull ) );
+				if( callHead->Stale() ) {
+					for( std::size_t i = 0; i < chunkTexts.size(); ++i ) out.push_back( callHead->Conflict( chunkTexts[i], false ) );
+					return out;
+				}
+				// callHead holds it from here, for every element and at the commit; a staged proposal still carries it.
+				if( mAuthority != AgentAuthority::External ) baseOrNull = nullptr;
+			}
 
 			// ARC 81 FIX-ROUND (2026-08-12, house lighting policy): the
 			// `ambient_light` ban's batch arm, an UP-FRONT WHOLE-BATCH scan and
@@ -13828,11 +15040,16 @@ namespace RISE
 				std::size_t offender = chunkTexts.size();
 				std::string clause;
 				for( std::size_t i = 0; i < chunkTexts.size(); ++i ) {
+					if( HostEnded_() ) { clause = kHostEndedMessage; offender = i; break; }
 					clause = CheckAmbientLightBanForInsert( chunkTexts[i] );
 					// Legacy Phase 1: the frozen-chunk ban rides the same whole-batch scan.
 					if( clause.empty() ) clause = CheckFrozenChunkBanForInsert( chunkTexts[i] );
 					// Legacy Phase 1 deferred: the deprecated-parameter ban rides the same scan.
 					if( clause.empty() ) clause = CheckDeprecatedParamBanForInsert( chunkTexts[i] );
+					// Doc 92 S7: the output-path containment rides it too, so a batch
+					// carrying one escaping path lands NOTHING (not the rest of it).
+					if( clause.empty() )
+						clause = CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, chunkTexts[i] ) );
 					if( !clause.empty() ) { offender = i; break; }
 				}
 				if( offender < chunkTexts.size() ) {
@@ -14136,7 +15353,10 @@ namespace RISE
 			// previews the deferred elements, so each one is still judged
 			// against its predecessors.  An element pinned to the caller's base
 			// version commits immediately (the conflict rule is per element).
-			FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+			if( !mExternalHarness ) {
+				FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+				callHead.reset( new BatchHead_( *this ) );
+			}
 			EditBatchCollector_ batch;
 			batch.chunkOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -14147,13 +15367,33 @@ namespace RISE
 				~BatchScope_() { slot = prev; }
 			} batchScope{ mEditBatch, mEditBatch };
 			mEditBatch = &batch;
-			for( std::size_t i = 0; i < chunkTexts.size(); ++i )
+			for( std::size_t i = 0; i < chunkTexts.size() && !HostEnded_(); ++i )
 			{
 				const RISE::Cst::CstHeadVersion* base = ( i == 0 ) ? baseOrNull : nullptr;
 				out.push_back( InsertChunkImpl_( chunkTexts[i], base, base ? kNoDeferIndex : i ) );
 			}
+			if( HostEnded_() ) {
+				// Doc 93 P2: access was revoked while the batch was being prepared.
+				// Its commit would be refused, and the revoke waits for this call, so
+				// the rest is not prepared and nothing is submitted.
+				batch.pending.clear();
+				AgentChunkResult ended;
+				ended.status  = "rejected";
+				ended.message = std::string( "insert_chunks " ) + kHostEndedMessage;
+				for( std::size_t i = 0; i < out.size(); ++i )
+					if( out[i].status == "deferred" ) out[i] = ended;
+				while( out.size() < chunkTexts.size() ) out.push_back( ended );
+			}
 			FlushEditBatch_();
+			if( mAfterBatchCommitHook ) mAfterBatchCommitHook();
 
+			if( mExternalHarness && callHead->Moved() ) {
+				for( std::size_t i = 0; i < out.size(); ++i ) out[i] = callHead->Conflict( chunkTexts[i], true );
+				return out;
+			}
+			// Doc 93 P6: a composite that was refused leaves the objects that were waiting for it outside the
+			// element; say so, and what to do (before this the note claimed they were its operands).
+			if( mExternalHarness && !batch.operandNotes.empty() ) ExplainOrphanedOperands_( out, batch.operandNotes );
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
 				AgentChunkResult& e = out[i];
@@ -14161,7 +15401,8 @@ namespace RISE
 				// and an element refused by a gate before the flush stamped the
 				// pre-flush head -- echoing that back as baseHeadVersion would
 				// earn a guaranteed conflict.
-				if( batch.flushedAny && e.status != "staged" ) e.headVersion = ReadHeadVersion();
+				// Doc 93 P4: the call's OWN last head, never one read back here.
+				if( batch.flushedAny && e.status != "staged" ) e.headVersion = callHead->Reported();
 				// G2: fold this call's give-up notice (if any) into every
 				// element -- InsertChunk's OWN gate check sees the gate
 				// already disarmed by the up-front scan above, so it never
@@ -14181,6 +15422,39 @@ namespace RISE
 				}
 			}
 
+			return out;
+		}
+
+		std::vector<AgentChunkResult> AgentSession::InsertAnswerChunks_( const std::vector<std::string>& submit, bool handoff )
+		{
+			if( !handoff ) return InsertChunks( submit );
+			std::vector<AgentChunkResult> out( submit.size() );
+			std::vector<std::string> allowed;
+			std::vector<std::size_t> at;
+			for( std::size_t i = 0; i < submit.size(); ++i ) {
+				// The policies InsertChunks scans a whole batch for, in its order.
+				std::string why = CheckAmbientLightBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckFrozenChunkBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckDeprecatedParamBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, submit[i] ) );
+				if( why.empty() ) why = CheckZeroAreaLightConfirmationForTexts_( std::vector<std::string>( 1, submit[i] ) );
+				if( why.empty() ) why = CheckRasterizerAllowlistGateForInsert( submit[i] );
+				if( why.empty() ) { allowed.push_back( submit[i] ); at.push_back( i ); continue; }
+				AgentChunkResult& r = out[i];
+				const RISE::Cst::Document d = RISE::Cst::ParseToCst( submit[i] );
+				for( int c = 0, n = RISE::Cst::DocItemCount( d ); c < n; ++c ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, c ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk ) continue;
+					r.kind = it->role;
+					r.name = ChunkParamString_( it, "name" );
+					break;
+				}
+				r.status      = "rejected";
+				r.headVersion = ReadHeadVersion();
+				r.message     = why;
+			}
+			const std::vector<AgentChunkResult> landed = InsertChunks( allowed );
+			for( std::size_t k = 0; k < landed.size() && k < at.size(); ++k ) out[at[k]] = landed[k];
 			return out;
 		}
 
@@ -15263,6 +16537,7 @@ namespace RISE
 				std::string materialKind;
 				std::string mediumName;
 				std::string mediumKind;
+				std::string densityName;	//!< volume_bank: the density expression_painter (its `center` def)
 				std::string objectName;
 				std::string objectKind;
 			};
@@ -15656,9 +16931,10 @@ namespace RISE
 			}
 
 			//! volume_bank: an elongated atmospheric volume, ready-wired --
-			//! ellipsoid_geometry container + a near-invisible dielectric
-			//! boundary material + a painter_heterogeneous_medium whose
-			//! density comes from a domain-warped 3D noise painter (so the
+			//! ellipsoid_geometry container + a null_boundary_material
+			//! (invisible boundary) + a painter_heterogeneous_medium whose
+			//! density comes from a domain-warped fbm expression_painter
+			//! with a radial falloff to zero at the container edge (so the
 			//! volume genuinely SWIRLS, unlike a uniform-density sphere --
 			//! see the media-surface finding in
 			//! docs/agentic-redesign/50-agentic-surface.md slice E3:
@@ -15711,8 +16987,6 @@ namespace RISE
 			{
 				GeoScaffoldGraph out;
 				const std::string nContainer = "tmpl_" + name + "_container";
-				const std::string nDenseLo   = "tmpl_" + name + "_denselo";
-				const std::string nDenseHi   = "tmpl_" + name + "_densehi";
 				const std::string nDensity   = "tmpl_" + name + "_density";
 				const std::string nShell     = "tmpl_" + name + "_shell";
 				const std::string nMedium    = "tmpl_" + name + "_medium";
@@ -15724,31 +16998,40 @@ namespace RISE
 				out.chunks.push_back( { "ellipsoid_geometry", nContainer, ScaffoldChunkText( "ellipsoid_geometry", {
 					{ "name", nContainer }, { "radii", ScaffoldVec3( rx, ry, rz ) } } ) } );
 
-				const double loV = ScaffoldJitterRange( name, "bank_lo", 0.01, 0.05 );
-				const double hiV = ScaffoldJitterRange( name, "bank_hi", 0.85, 1.0 );
-				out.chunks.push_back( { "uniformcolor_painter", nDenseLo, ScaffoldUniformColorText( nDenseLo, loV, loV, loV ) } );
-				out.chunks.push_back( { "uniformcolor_painter", nDenseHi, ScaffoldUniformColorText( nDenseHi, hiV, hiV, hiV ) } );
-
+				// Density: ONE expression_painter = domain-warped fbm wisps
+				// times a radial falloff that reaches ZERO at the container's
+				// ellipsoid surface (r2 = |P/radii|^2 = 1), so the bank fades
+				// out like mist instead of ending in a hard shell.  P is
+				// world-space (a medium's painter sees world points), so the
+				// falloff names its centre: `center` is the object's position
+				// (the origin as emitted), and moving the object means moving
+				// `center` with the medium's bbox (the success message says so).
 				const double persistence   = ScaffoldJitterRange( name, "bank_persist", 0.45, 0.75 );
 				const unsigned int octaves = ScaffoldJitterUInt( name, "bank_octaves", 3, 5 );
 				const double warpAmp       = ScaffoldJitterRange( name, "bank_warpamp", 1.5, 4.0 ) * ( 0.4 + 1.2 * detail );
-				const unsigned int warpLevels = ScaffoldJitterUInt( name, "bank_warplevels", 1, 3 );
 				const double freqBase = ScaffoldJitterRange( name, "bank_freq", 1.5, 3.5 ) * ( 0.6 + 1.0 * detail ) / size;
 				const double shiftX = ScaffoldJitterRange( name, "bank_shiftx", 0.0, 100.0 );
 				const double shiftY = ScaffoldJitterRange( name, "bank_shifty", 0.0, 100.0 );
 				const double shiftZ = ScaffoldJitterRange( name, "bank_shiftz", 0.0, 100.0 );
-				out.chunks.push_back( { "domainwarp3d_painter", nDensity,
-					ScaffoldDomainWarp3DText( nDensity, nDenseLo, nDenseHi, persistence, octaves, warpAmp, warpLevels,
-						freqBase, freqBase, freqBase, shiftX, shiftY, shiftZ ) } );
-
-				const double iorEps = ScaffoldJitterRange( name, "bank_ior", 0.0005, 0.003 );
-				const double tauEps = ScaffoldJitterRange( name, "bank_tau", 0.0005, 0.003 );
-				out.chunks.push_back( { "dielectric_material", nShell, ScaffoldChunkText( "dielectric_material", {
-					{ "name", nShell },
-					{ "ior", ScaffoldFmt( 1.0 + iorEps ) },
-					{ "tau", ScaffoldFmt( 1.0 - tauEps ) },
-					{ "scattering", "100000.0" },
+				const std::string fbmArgs = ", " + std::to_string( octaves ) + ", " + ScaffoldFmt( persistence ) + ", 2.0)";
+				out.chunks.push_back( { "expression_painter", nDensity, ScaffoldChunkText( "expression_painter", {
+					{ "name", nDensity },
+					{ "def", "center vec3(0.0, 0.0, 0.0)" },
+					{ "def", "rel vec3((P.x - center.x) / " + ScaffoldFmt( rx ) + ", (P.y - center.y) / " + ScaffoldFmt( ry ) +
+					         ", (P.z - center.z) / " + ScaffoldFmt( rz ) + ")" },
+					{ "def", "falloff smoothstep(0.98, 0.5, dot(rel, rel))" },
+					{ "def", "q P * " + ScaffoldFmt( freqBase ) + " + vec3(" + ScaffoldFmt( shiftX ) + ", " +
+					         ScaffoldFmt( shiftY ) + ", " + ScaffoldFmt( shiftZ ) + ")" },
+					{ "def", "w vec3(fbm(q" + fbmArgs + ", fbm(q + vec3(5.2, 1.7, 9.1)" + fbmArgs +
+					         ", fbm(q + vec3(11.4, 8.3, 2.6)" + fbmArgs + ") * " + ScaffoldFmt( warpAmp * 0.3 ) },
+					{ "def", "wisp clamp(fbm(q + w" + fbmArgs + " * 1.15 + 0.42, 0.0, 1.0)" },
+					{ "expr", "clamp(falloff * wisp, 0.0, 1.0)" },
 				} ) } );
+
+				// Null boundary: unit transmission, no optical response, so the
+				// container surface is invisible and only the medium shows.
+				out.chunks.push_back( { "null_boundary_material", nShell, ScaffoldChunkText( "null_boundary_material", {
+					{ "name", nShell } } ) } );
 
 				const double scatScale = ScaffoldJitterRange( name, "bank_scatscale", 0.25, 0.55 ) * ( 0.5 + 0.8 * detail );
 				const double absScale  = ScaffoldJitterRange( name, "bank_absscale", 0.01, 0.05 );
@@ -15778,8 +17061,9 @@ namespace RISE
 				out.geometryName = nContainer;
 				out.geometryKind = "ellipsoid_geometry";
 				out.materialName = nShell;
-				out.materialKind = "dielectric_material";
+				out.materialKind = "null_boundary_material";
 				out.mediumName   = nMedium;
+				out.densityName  = nDensity;
 				out.mediumKind   = "painter_heterogeneous_medium";
 				out.objectName   = nObject;
 				out.objectKind   = "standard_object";
@@ -16426,8 +17710,11 @@ namespace RISE
 				// an ok==true result for every OTHER family, unchanged.
 				out.message = "volume_bank emitted its own `" + graph.objectKind + "` (`" + graph.objectName +
 					"`) because painter_heterogeneous_medium's bbox_min/bbox_max are WORLD-SPACE and fixed at "
-					"creation time -- if you reposition or rescale that object, also update `" + graph.mediumName +
-					"`'s bbox_min/bbox_max to match, or the density field will no longer align with the container.";
+					"creation time, and its density `" + graph.densityName + "` fades to zero at the container's surface "
+					"around `center` (the origin as emitted) with the container's radii. If you MOVE that object, "
+					"shift `" + graph.mediumName + "`'s bbox_min/bbox_max AND the density's `center` def by the same "
+					"offset; if you RESCALE it, scale the bbox and the three radii in the `rel` def too. Otherwise "
+					"the volume renders empty or cut off.";
 			}
 			return out;
 		}
@@ -16533,7 +17820,7 @@ namespace RISE
 			// can never equal "volume_bank", so this cannot intercept the "valid families are ..." message.
 			if( family == "volume_bank" ) {
 				out.message = "replace_geometry_scaffold refused: family `volume_bank` emits its OWN "
-					"standard_object (plus a dielectric material and a medium, wired to a WORLD-SPACE density "
+					"standard_object (plus a null_boundary_material and a medium, wired to a WORLD-SPACE density "
 					"bbox), so there is no existing object's `geometry` slot to rebind -- use "
 					"insert_geometry_scaffold for volume_bank, then remove the object you were replacing if "
 					"you no longer want it -- document unchanged";
@@ -16854,12 +18141,25 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "replace_geometry_scaffold refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController )
 			{
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( target.c_str() ),
 					                                        String( candidateText.c_str() ),
-					                                        &snap.headVersion );
+					                                        &snap.headVersion,
+					                                        "replace_geometry_scaffold", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -16935,6 +18235,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (8) Report.  `chunkResults` keeps the shape every scaffold caller already handles -- one
 			// entry per GENERATED chunk, in generation order -- but, unlike insert_geometry_scaffold's, these
 			// are NOT independent verdicts: the whole call is one atomic mutation, so every entry carries the
@@ -18233,15 +19534,13 @@ namespace RISE
 			// singleton fallback needs a kind, and route (1) already answered
 			// every case that supplies one.
 			if( target.empty() ) return false;
-			IJobPriv* job = mJob;
-			if( !job ) return false;
-			const RISE::Cst::Document* doc = job->GetCstDocument();
-			if( !doc ) return false;
+			RISE::Cst::Document doc;   // a copy: see ReadHeadDocumentCopy_
+			if( !ReadHeadDocumentCopy_( doc ) ) return false;
 			int occ = 0;
 			const RISE::Cst::NodeId id =
-				RISE::Cst::DocFindByNameAnyRole( *doc, target, &occ, kind, /*uniqueFallback*/ false );
+				RISE::Cst::DocFindByNameAnyRole( doc, target, &occ, kind, /*uniqueFallback*/ false );
 			if( id == 0 ) return false;
-			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( *doc, id );
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, id );
 			return it && IsCameraKeyword_( it->role );
 		}
 
@@ -18266,17 +19565,15 @@ namespace RISE
 			// both use, and the shape an unnamed-camera scene's ordinary
 			// re-aim patch takes -- resolve to a kind here instead of
 			// silently never arming the note for the common case.
-			IJobPriv* job = mJob;
-			if( !job ) return std::string();
-			const RISE::Cst::Document* doc = job->GetCstDocument();
-			if( !doc ) return std::string();
+			RISE::Cst::Document doc;   // a copy: see ReadHeadDocumentCopy_
+			if( !ReadHeadDocumentCopy_( doc ) ) return std::string();
 			const bool uniqueFallback = ( kind == "camera" );
 			if( target.empty() && !uniqueFallback ) return std::string();
 			int occ = 0;
 			const RISE::Cst::NodeId id =
-				RISE::Cst::DocFindByNameAnyRole( *doc, target, &occ, kind, uniqueFallback );
+				RISE::Cst::DocFindByNameAnyRole( doc, target, &occ, kind, uniqueFallback );
 			if( id == 0 ) return std::string();
-			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( *doc, id );
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, id );
 			if( !it || !IsCameraKeyword_( it->role ) ) return std::string();
 			return it->role;
 		}
@@ -18823,6 +20120,8 @@ namespace RISE
 				mElementFinished.assign( mBuildPlan.size(), false );
 				mChunkAttribution.clear();
 			}
+			RetireTicketsForPlanChange_();   // none exist in-app
+			if( mExternalHarness ) mElementLookState.clear();
 
 			out.ok         = true;
 			out.elements   = mBuildPlan;
@@ -18830,6 +20129,56 @@ namespace RISE
 			std::size_t tiled = 0;
 			out.compositePng = BuildSketchCompositePng_( out.sketches, out.compositeWidth,
 			                                             out.compositeHeight, tiled );
+			if( mExternalHarness ) {
+				// Doc 93 P4: the in-app echo below describes refusals (another element's
+				// chunks, new geometry once every element is finished) that never happen
+				// here, and repeats what the caller just sent.
+				std::string t = "build plan filed: " + std::to_string( mBuildPlan.size() ) +
+					( mBuildPlan.size() == 1 ? " element" : " elements" ) + ". ";
+				if( !BuildProtocolActive_() )
+					t += "RISE was started with the staged build switched off, so the plan is kept only for render{target}.";
+				else
+					t += "\"" + mBuildPlan[0].element + "\" is the active element: chunks you create from here are recorded "
+					     "against it, and its objects are parented to its root object, which place_element moves. Nothing is "
+					     "refused because of the plan.";
+				if( out.replacedPreviousPlan )
+					t += " The previous plan, its chunk records and any open tickets are gone; the scene is unchanged.";
+				{
+					// A name used before: its root is still where it was put, and new objects join it there.
+					RISE::Cst::Document doc;
+					const bool have = ReadHeadDocumentCopy_( doc );
+					std::string reused;
+					for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
+						std::string stands;
+						std::size_t carries = 0;
+						const std::string rootName = ElementRootName( mBuildPlan[i].element );
+						const RISE::Cst::NodeRef root = have ? FindChunkByRoleAndName_( doc, "standard_object", rootName ) : RISE::Cst::NodeRef();
+						if( root ) {
+							for( const char* k : { "position", "orientation", "scale", "quaternion", "matrix" } ) {
+								const std::string v = ChunkParamString_( root, k );
+								if( !v.empty() ) stands += ( stands.empty() ? "" : ", " ) + std::string( k ) + " " + v;
+							}
+							if( stands.empty() ) stands = "the origin";
+							carries = ObjectsUnderRoot_( doc, rootName ).size();
+							reused += ( reused.empty() ? "\"" : ", \"" ) + mBuildPlan[i].element + "\"";
+						}
+						out.rootStands.push_back( stands );
+						out.rootCarries.push_back( carries );
+					}
+					if( !reused.empty() )
+						t += " Already in the scene from an earlier build: the root object of " + reused + " (see `existingRoot`). It "
+						     "keeps its place and what hangs under it; new objects of that element join it there, and "
+						     "place_element moves all of them.";
+				}
+				if( !out.compositePng.empty() ) {
+					t += " The image shows the outlines in order, left to right, " + std::to_string( kElementSketchTilesPerRow ) + " per row";
+					if( tiled < out.sketches.size() )
+						t += " (the first " + std::to_string( tiled ) + " of " + std::to_string( out.sketches.size() ) + ")";
+					t += ".";
+				}
+				out.message = t;
+				return out;
+			}
 
 			// The result ECHOES the plan back factually -- this project has
 			// measured that task-specific facts in a JUST-REQUESTED tool
@@ -18923,6 +20272,80 @@ namespace RISE
 		// -32602 and a different one by the render.
 		//----------------------------------------------------------------------
 
+		bool AgentSession::EndBuildPlan( std::string& message )
+		{
+			if( !mBuildPlanFiled ) {
+				message = "no build plan was filed, so there is none to end.";
+				return false;
+			}
+			const std::size_t n = mBuildPlan.size();
+			std::size_t done = 0;
+			for( std::size_t i = 0; i < mElementFinished.size(); ++i ) if( mElementFinished[i] ) ++done;
+			mBuildPlan.clear();
+			mElementSketches.clear();
+			mBuildPlanFiled = false;
+			mBuildPhase     = AgentBuildPhase::Plan;
+			mActiveElement  = 0;
+			mElementFinished.clear();
+			mChunkAttribution.clear();
+			mElementLookState.clear();
+			RetireTicketsForPlanChange_();
+			message = "the build plan has ended (" + std::to_string( done ) + " of " + std::to_string( n ) +
+				( n == 1 ? " element" : " elements" ) + " finished). The scene is unchanged; new chunks belong to no element.";
+			return true;
+		}
+
+		std::vector<std::string> AgentSession::ObjectsUnderRoot_( const RISE::Cst::Document& doc, const std::string& root )
+		{
+			std::map<std::string, std::string> parentOf;
+			std::vector<std::string> names, out;
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Chunk || !RoleIsParentableObject_( it->role ) ) continue;
+				const std::string name = ChunkParamString_( it, "name" );
+				if( name.empty() ) continue;
+				parentOf[name] = ChunkParamString_( it, "parent" );
+				names.push_back( name );
+			}
+			for( std::size_t i = 0; i < names.size(); ++i ) {
+				std::string at = names[i];
+				for( int hops = 0; hops < 256; ++hops ) {
+					const std::map<std::string, std::string>::const_iterator p = parentOf.find( at );
+					if( p == parentOf.end() || p->second.empty() || p->second == "none" ) break;
+					if( p->second == root ) { out.push_back( names[i] ); break; }
+					at = p->second;
+				}
+			}
+			return out;
+		}
+
+		bool AgentSession::PlanHasElement_( const std::string& element ) const
+		{
+			for( std::size_t i = 0; i < mBuildPlan.size(); ++i )
+				if( mBuildPlan[i].element == element ) return true;
+			return false;
+		}
+
+		void AgentSession::SplitMissingChunks_( const RISE::Cst::Document& doc, std::vector<std::string>& chunks,
+		                                        std::vector<std::string>& missing ) const
+		{
+			std::set<std::pair<std::string, std::string> > present;   // kind, name
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( it && it->kind == RISE::Cst::NodeKind::Chunk )
+					present.insert( std::make_pair( it->role, ChunkParamString_( it, "name" ) ) );
+			}
+			std::vector<std::string> kept;
+			for( std::size_t i = 0; i < chunks.size(); ++i ) {
+				const ChunkAttribution_* a = FindChunkAttribution_( chunks[i] );
+				const bool there = a && present.count( std::make_pair( a->kind, chunks[i] ) ) != 0;
+				( there ? kept : missing ).push_back( chunks[i] );
+			}
+			chunks.swap( kept );
+		}
+
 		const AgentSession::AgentElementSketch* AgentSession::FindElementSketch( const std::string& element ) const
 		{
 			for( std::size_t i = 0; i < mElementSketches.size(); ++i ) {
@@ -19007,6 +20430,8 @@ namespace RISE
 		                                            const std::string& kind,
 		                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			mHaveOutputPathCheckHead = false;   // no output-path precheck on a removal: StageProposal stamps live
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -19081,8 +20506,32 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunk refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunk refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical
@@ -19114,7 +20563,7 @@ namespace RISE
 			{
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentRemoveChunk( String( target.c_str() ),
-					                                    String( kind.c_str() ), baseOrNull );
+					                                    String( kind.c_str() ), baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -19123,6 +20572,7 @@ namespace RISE
 				r.message     = cr.message.c_str();
 				r.name        = cr.chunkName.c_str();
 				r.kind        = cr.chunkKeyword.c_str();
+				if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 				// Actionable rejection diagnostics on the LIVE path -- see
 				// ProposePatch's identical rationale/gating comment on its own
 				// LIVE branch (this IS the GUI path).  A rejection leaves the
@@ -19179,6 +20629,7 @@ namespace RISE
 			r.kind = kwBuf;
 			FoldChunkCode( r, code, /*isInsert*/ false, target, diagBuf, /*kindWasPassed*/ !kind.empty() );
 			r.headVersion = mJob->GetCstHeadVersion();
+			if( ResultMutatedDocument_( r ) ) NoteOwnCommit_( r.headVersion );
 			// Model-B: the pre-flight CAUSE analysis for a REJECTED remove --
 			// ONLY for literal code 0 (Job::ApplyCstRemoveChunk's generic "would
 			// not derive" catch-all; see AnalyzeRejectedRemove's doc for why -1/-2
@@ -19192,6 +20643,8 @@ namespace RISE
 		AgentSession::AgentRemoveBatchResult AgentSession::RemoveChunks( const std::vector<std::string>& targets,
 		                                                                const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			mHaveOutputPathCheckHead = false;   // no output-path precheck on a removal: StageProposal stamps live
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -19342,8 +20795,28 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunks refused: " + pinWhy;
+						fanOutVerdict();
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunks refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						fanOutVerdict();
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical queue-full branch.
@@ -19379,7 +20852,7 @@ namespace RISE
 					ctlKinds.push_back( String() );   // bare names only -- see the header's NO PER-TARGET `kind` note
 				}
 				const SceneEditController::AgentCommitResult cr =
-					mController->ApplyAgentRemoveChunks( ctlTargets, ctlKinds, baseOrNull );
+					mController->ApplyAgentRemoveChunks( ctlTargets, ctlKinds, baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -22316,7 +23789,7 @@ namespace RISE
 			// design's "never refuse on unattributed chunks" rule.  (3) An
 			// UNNAMED chunk (film, rasterizer, a bare camera) has no key to
 			// record it under -- and it is a phase-exempt kind anyway.
-			if( !BuildProtocolActive_() ) return;
+			if( !BuildProtocolActive_() || mSceneWidePass ) return;
 			if( mBuildPhase != AgentBuildPhase::Pieces ) return;
 			if( name.empty() ) return;
 			if( mActiveElement >= mBuildPlan.size() ) return;
@@ -22351,7 +23824,8 @@ namespace RISE
 
 		bool AgentSession::EnsureElementRootChunk_( const std::string& element,
 		                                            std::string& outRoot,
-		                                            std::string& outWhyNot )
+		                                            std::string& outWhyNot,
+		                                            bool* outMint )
 		{
 			outRoot.clear();
 			outWhyNot.clear();
@@ -22392,6 +23866,12 @@ namespace RISE
 					outRoot = rootName;
 					return true;
 				}
+			}
+
+			if( outMint ) {
+				*outMint = true;
+				outRoot  = rootName;
+				return true;
 			}
 
 			// MINT IT.  Through InsertChunk, so the root pays every gate an
@@ -22450,9 +23930,14 @@ namespace RISE
 			const std::string& headText, const std::string& chunkText ) const
 		{
 			std::vector<std::string> out;
-			if( !BuildProtocolActive_() || mBuildPhase != AgentBuildPhase::Pieces ) return out;
-			if( mAuthority == AgentAuthority::External ) return out;
-			if( mActiveElement >= mBuildPlan.size() ) return out;
+			// Doc 93 P4: an external session is never refused because of its plan, so for it an operand may
+			// hang under the root of ANY planned element, in either phase, and may be a composite itself.
+			const bool anyRoot = CompanionsActive_();
+			if( !anyRoot ) {
+				if( !BuildProtocolActive_() || mBuildPhase != AgentBuildPhase::Pieces ) return out;
+				if( mAuthority == AgentAuthority::External ) return out;
+				if( mActiveElement >= mBuildPlan.size() ) return out;
+			}
 			if( headText.empty() || chunkText.empty() ) return out;
 
 			const RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
@@ -22467,14 +23952,20 @@ namespace RISE
 			}
 			if( !self || self->role != "csg_object" ) return out;
 
-			const std::string root = ElementRootName( mBuildPlan[ mActiveElement ].element );
+			const std::string root = anyRoot ? std::string() : ElementRootName( mBuildPlan[ mActiveElement ].element );
 			const RISE::Cst::Document head = RISE::Cst::ParseToCst( headText );
 			const char* const kOperandParams[2] = { "obja", "objb" };
 			for( int op = 0; op < 2; ++op ) {
 				const std::string opName = ChunkParamString_( self, kOperandParams[op] );
 				if( opName.empty() ) continue;
-				const RISE::Cst::NodeRef opChunk =
+				RISE::Cst::NodeRef opChunk =
 					FindChunkByRoleAndName_( head, "standard_object", opName );
+				if( anyRoot ) {
+					if( !opChunk ) opChunk = FindChunkByRoleAndName_( head, "csg_object", opName );
+					if( opChunk && IsPlannedRoot_( ChunkParamString_( opChunk, "parent" ) ) &&
+					    std::find( out.begin(), out.end(), opName ) == out.end() ) out.push_back( opName );
+					continue;
+				}
 				if( !opChunk ) continue;
 				// ONLY a link THIS mechanism added.  An authored `parent` on an
 				// operand is the author's own error and stays theirs -- the
@@ -22483,6 +23974,194 @@ namespace RISE
 				out.push_back( opName );
 			}
 			return out;
+		}
+
+		bool AgentSession::IsPlannedRoot_( const std::string& name ) const
+		{
+			if( name.empty() ) return false;
+			for( std::size_t i = 0; i < mBuildPlan.size(); ++i )
+				if( ElementRootName( mBuildPlan[i].element ) == name ) return true;
+			return false;
+		}
+
+		namespace
+		{
+			//! The note an object carries when a composite already in the batch names it as an operand.
+			std::string OperandOfNotice_( const std::string& composite )
+			{
+				return " It is an operand of `" + composite + "`, so it was not parented to the element's root object.";
+			}
+		}
+
+		void AgentSession::PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
+		                                          std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
+		                                          std::string& judgeText, std::string& operandOf, std::string& operandRoot )
+		{
+			RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
+			RISE::Cst::NodeId  chunkId = 0;
+			RISE::Cst::NodeRef chunk;
+			for( int c = 0, n = RISE::Cst::DocItemCount( cdoc ); c < n && !chunk; ++c ) {
+				chunkId = RISE::Cst::DocNodeIdAt( cdoc, c );
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( cdoc, chunkId );
+				if( it && it->kind == RISE::Cst::NodeKind::Chunk ) chunk = it;
+			}
+			if( !chunk ) return;
+			const std::string name   = ChunkParamString_( chunk, "name" );
+			const std::string parent = ChunkParamString_( chunk, "parent" );
+			// Doc 93 P6: the head is read and parsed only for a chunk that can have something to plan from it: a
+			// composite (its operands) or an object that would hang under the element's root.  A painter, a
+			// material or a geometry cannot, and parsing the whole document for each of sixty of them in a
+			// six-thousand-chunk scene was most of what a plan cost.
+			std::string parentTo;   // what to write as `parent`
+			InsertWouldAutoParent_( chunk->role, name, parent, &parentTo );
+			const bool needHead = !parentTo.empty() || chunk->role == "csg_object";
+			AgentDocumentSnapshot snap;
+			RISE::Cst::Document   head;
+			if( needHead ) {
+				snap = ReadDocumentSnapshot();   // the batch's preview: earlier chunks and companions are in it
+				head = RISE::Cst::ParseToCst( snap.document );
+			}
+
+			// A composite's operands may not have a parent: they let go of theirs, and the composite -- unless it
+			// names a parent itself -- takes their place under it, so what they show stays where it was.
+			const std::vector<std::string> operands = needHead ? PlanElementRootOperandDetach_( snap.document, chunkText )
+			                                                   : std::vector<std::string>();
+			std::string from;
+			bool        oneRoot = true;
+			for( std::size_t d = 0; d < operands.size(); ++d ) {
+				const std::string r = ChunkParamString_( OperandChunk_( head, operands[d] ), "parent" );
+				if( d && r != from ) oneRoot = false;
+				from = r;
+			}
+
+			if( !parentTo.empty() ) {
+				const std::string composite = CompositeUsing_( head, name );
+				if( !composite.empty() ) {   // sent before its operands: hanging this one under the root would break it
+					operandOf   = composite;
+					operandRoot = parentTo;
+					parentTo.clear();
+					notice += OperandOfNotice_( composite );
+				}
+			}
+			if( parent.empty() && !name.empty() && oneRoot && !from.empty() ) parentTo = from;
+			if( !oneRoot )
+				notice += " Its operands hung under different elements' root objects; they no longer do, so it uses the positions they have of their own.";
+
+			// The active element's root: created with the first chunk that hangs under it, named by RISE or by the author.
+			const std::string active = InsertAutoParentActive_() ? ElementRootName( mBuildPlan[ mActiveElement ].element ) : std::string();
+			if( !active.empty() && ( parentTo == active || parent == active ) ) {
+				std::string rootName, whyNot;
+				bool mint = false;
+				if( !EnsureElementRootChunk_( mBuildPlan[ mActiveElement ].element, rootName, whyNot, &mint ) ) {
+					if( parentTo == active ) {
+						parentTo.clear();
+						if( !whyNot.empty() ) notice += " This chunk was NOT parented to the element's root node: " + whyNot + ".";
+					}
+				}
+				else if( mint ) {
+					PendingBatchEdit_ root;
+					root.isInsert       = true;
+					root.outIndex       = kNoDeferIndex;
+					root.applyText      = "standard_object\n{\n\tname " + rootName + "\n}\n";
+					root.edit.isInsert  = true;
+					root.edit.chunkText = root.applyText;
+					root.edit.companion = true;
+					root.edit.provides  = rootName;
+					companions.push_back( root );
+				}
+			}
+			for( std::size_t d = 0; d < operands.size(); ++d )
+				companions.push_back( DetachCompanion_( operands[d], OperandChunk_( head, operands[d] )->role ) );
+
+			// When this chunk is refused, a root made for it is gone again: not its mistake, so not among its issues.
+			judgeText = ( !active.empty() && parent == active )
+				? RISE::Cst::SerializeCst( RISE::Cst::DocSetOrAddParamValue( cdoc, chunkId, "parent", 0, "none" ) ) : chunkText;
+			if( !parentTo.empty() ) {
+				cdoc      = RISE::Cst::DocSetOrAddParamValue( cdoc, chunkId, "parent", 0, parentTo );
+				applyText = RISE::Cst::SerializeCst( cdoc );
+			}
+
+			// EVERY companion of the batch this chunk relies on, also one made for an earlier chunk: that chunk may
+			// be refused, and its companions stay only if someone else declares them.
+			const auto declare = [&]( const PendingBatchEdit_& c ) {
+				if( !c.edit.companion ) return;
+				bool relies = false;
+				if( !c.isInsert )
+					relies = chunk->role == "csg_object" &&
+					         ( ChunkParamString_( chunk, "obja" ) == c.patch.target || ChunkParamString_( chunk, "objb" ) == c.patch.target );
+				else {
+					relies = parentTo == c.edit.provides;
+					for( const RISE::Cst::NodeRef& kid : chunk->kids ) {
+						if( !kid || kid->kind != RISE::Cst::NodeKind::Param ) continue;
+						for( const RISE::Cst::NodeRef& tk : kid->kids )
+							relies = relies || ( tk && tk->role == "pvalue" && tk->text == c.edit.provides );
+					}
+				}
+				if( relies ) needs.push_back( c.edit.provides );
+			};
+			for( std::size_t i = 0; i < mEditBatch->pending.size(); ++i ) declare( mEditBatch->pending[i] );
+			for( std::size_t i = 0; i < companions.size(); ++i ) declare( companions[i] );
+		}
+
+		void AgentSession::ExplainOrphanedOperands_( std::vector<AgentChunkResult>& results,
+		                                             const std::vector<EditBatchCollector_::OperandNote_>& notes )
+		{
+			for( std::size_t n = 0; n < notes.size(); ++n ) {
+				const EditBatchCollector_::OperandNote_& note = notes[n];
+				if( note.index >= results.size() ) continue;
+				// An orphan only if no composite in the document uses this object: the one it waited for may
+				// have landed (under that name, or an earlier one), and a same-named duplicate that was refused
+				// beside it changes nothing.  Judged on the document as it stands, not on the results.
+				if( !ResultMutatedDocument_( results[note.index] ) ) continue;
+				const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+				if( snap.hasDocument ) {
+					const RISE::Cst::Document headDoc = RISE::Cst::ParseToCst( snap.document );
+					if( !CompositeUsing_( headDoc, results[note.index].name ).empty() ) continue;
+				}
+				// Parenting it now would need the root declared BEFORE it, which a document cannot be
+				// rewritten to do.  What does work is the composite again: an object inserted into the
+				// element is parented to its root, and its operands (which hang under nothing) go with it.
+				AgentChunkResult& e = results[note.index];
+				const std::string root = note.root.empty() ? std::string( "the element's root object" ) : "`" + note.root + "`";
+				const std::string now = " It was to be an operand of `" + note.composite + "`, which was refused, so it hangs under no root object yet"
+					" and place_element will not move it. Send a corrected `" + note.composite + "` again: as an object of the element it is parented to " +
+					root + ", and its operands go with it. Or remove_chunk this one and insert it again to parent it to " + root + " by itself.";
+				const std::string was = OperandOfNotice_( note.composite );
+				const std::size_t at = e.message.find( was );
+				if( at != std::string::npos ) e.message.replace( at, was.size(), now );
+				else e.message += now;
+			}
+		}
+
+		AgentSession::PendingBatchEdit_ AgentSession::DetachCompanion_( const std::string& operand, const std::string& kind )
+		{
+			PendingBatchEdit_ d;
+			d.outIndex        = kNoDeferIndex;
+			d.patch.target    = operand;
+			d.patch.kind      = kind;
+			d.patch.param     = "parent";
+			d.patch.value     = "none";
+			d.edit.entityName = operand;
+			d.edit.entityKind = kind;
+			d.edit.role       = d.patch.param;
+			d.edit.value      = d.patch.value;
+			d.edit.companion  = true;
+			d.edit.provides   = DetachKey_( operand );
+			return d;
+		}
+
+		std::string AgentSession::OperandToDetachForPatch_( const AgentSetPatch& patch ) const
+		{
+			if( !CompanionsActive_() || ( patch.param != "obja" && patch.param != "objb" ) ) return std::string();
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			if( !snap.hasDocument ) return std::string();
+			const RISE::Cst::Document head = RISE::Cst::ParseToCst( snap.document );
+			const RISE::Cst::NodeRef composite = FindChunkByRoleAndName_( head, "csg_object", patch.target );
+			const RISE::Cst::NodeRef operand   = OperandChunk_( head, patch.value );
+			if( !composite || !operand || composite == operand ) return std::string();
+			// Only under the composite's OWN root: elsewhere the operand would jump, and the engine's refusal says why.
+			const std::string root = ChunkParamString_( operand, "parent" );
+			return ( IsPlannedRoot_( root ) && ChunkParamString_( composite, "parent" ) == root ) ? patch.value : std::string();
 		}
 
 		std::string AgentSession::HeadTextWithOperandsDetached_(
@@ -22496,7 +24175,7 @@ namespace RISE
 					const RISE::Cst::NodeId nid = RISE::Cst::DocNodeIdAt( doc, i );
 					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, nid );
 					if( !it || it->kind != RISE::Cst::NodeKind::Chunk ) continue;
-					if( it->role != "standard_object" ) continue;
+					if( it->role != "standard_object" && it->role != "csg_object" ) continue;
 					if( ChunkParamString_( it, "name" ) != detach[d] ) continue;
 					doc = RISE::Cst::DocSetOrAddParamValue( doc, nid, "parent", 0, "none" );
 					break;
@@ -22686,7 +24365,7 @@ namespace RISE
 		}
 
 		bool AgentSession::TargetIsFormBearing_( const std::string& target, const std::string& kind,
-		                                          std::string& outWhat ) const
+		                                          std::string& outWhat )
 		{
 			outWhat.clear();
 			if( target.empty() ) return false;
@@ -22743,9 +24422,9 @@ namespace RISE
 			// So for a name the Document DOES carry, its DOCUMENT KIND wins
 			// outright over whatever the derived managers say -- this is a
 			// READ of the retained CST head (a document already parsed once
-			// at load), not a re-parse.  `mJob->GetCstDocument()` may be
-			// null (defensive); a null Document or a name the Document does
-			// not carry falls through to (3) unchanged.
+			// at load), not a re-parse (a copy taken under the commit lock).
+			// There may be none (defensive); then, or for a name the Document
+			// does not carry, this falls through to (3) unchanged.
 			//
 			// P1-1 fix round (2026-08-13): resolved via RISE::Cst::
 			// DocFindByNameAnyRole -- THE SAME resolver Job.cpp's
@@ -22771,8 +24450,10 @@ namespace RISE
 			// bearing -- so this fallback could never change this
 			// function's verdict either way, and skipping it keeps the call
 			// a pure by-name resolve.
-			if( IJobPriv* job = mJob ) {
-				if( const RISE::Cst::Document* doc = job->GetCstDocument() ) {
+			{
+				RISE::Cst::Document headCopy;
+				const RISE::Cst::Document* doc = DocumentToWalk_( headCopy );
+				if( doc ) {
 					int occ = 0;
 					const RISE::Cst::NodeId id =
 						RISE::Cst::DocFindByNameAnyRole( *doc, target, &occ, kind, /*uniqueFallback*/ false );
@@ -22823,19 +24504,16 @@ namespace RISE
 			// managers the derive populated.  These are the same caller-
 			// thread manager reads ElementWorldBounds_ and QueryObjectAt's
 			// resolution already perform.
-			if( IJobPriv* job = mJob ) {
-				if( IObjectManager* objs = job->GetObjects() ) {
-					if( objs->GetItem( target.c_str() ) ) {
+			if( mJob ) {
+				ReadLiveScene_( [&]() {
+					IObjectManager*   objs = mJob->GetObjects();
+					IGeometryManager* geo  = mJob->GetGeometries();
+					if( objs && objs->GetItem( target.c_str() ) )
 						outWhat = "\"" + target + "\", an object in the scene";
-						return true;
-					}
-				}
-				if( IGeometryManager* geo = job->GetGeometries() ) {
-					if( geo->GetItem( target.c_str() ) ) {
+					else if( geo && geo->GetItem( target.c_str() ) )
 						outWhat = "\"" + target + "\", a geometry in the scene";
-						return true;
-					}
-				}
+				} );
+				if( !outWhat.empty() ) return true;
 			}
 
 			// UNRESOLVABLE -> NOT REFUSED.  Under-refusing is the correct
@@ -22964,6 +24642,11 @@ namespace RISE
 			out.ok      = true;
 			out.element = entry.element;
 			out.chunks  = ElementChunks( entry.element );
+			// Doc 93 P4: for an external session a copy taken under the commit lock --
+			// the next commit frees the retained Document.
+			RISE::Cst::Document headCopy;
+			const RISE::Cst::Document* doc = DocumentToWalk_( headCopy );
+			if( mExternalHarness && doc ) SplitMissingChunks_( *doc, out.chunks, out.missingChunks );
 
 			// THE PIECE CHECK IS A NAMING OBSERVATION.  A declared piece counts
 			// as "named" when its own text appears, case-insensitively, inside
@@ -22989,27 +24672,6 @@ namespace RISE
 					else        out.piecesNotNamed.push_back( entry.pieces[p] );
 				}
 			}
-
-			// ADVANCE.  Mark this element finished, then take the FIRST element
-			// with no finish recorded, in plan order -- "first unfinished"
-			// rather than "the next index" because reopen_element can leave an
-			// earlier element open, and skipping it would strand it forever.
-			if( mElementFinished.size() != mBuildPlan.size() )
-				mElementFinished.resize( mBuildPlan.size(), false );
-			mElementFinished[ mActiveElement ] = true;
-			std::size_t next = mBuildPlan.size();
-			for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
-				if( !mElementFinished[i] ) { next = i; break; }
-			}
-			if( next < mBuildPlan.size() ) {
-				mActiveElement  = next;
-				mBuildPhase     = AgentBuildPhase::Pieces;
-				out.nextElement = mBuildPlan[next].element;
-			}
-			else {
-				mBuildPhase = AgentBuildPhase::Compose;
-			}
-			out.phase = BuildPhaseName( mBuildPhase );
 
 			// THE PAYLOAD FACT: an isolate render of the element just closed --
 			// a look the model did not ask for, arriving in the result of a
@@ -23051,8 +24713,9 @@ namespace RISE
 				double       diag  = 0.0;
 			};
 			std::vector<LookCandidate_> candidates;
-			{
-				const RISE::Cst::Document* doc = mJob ? mJob->GetCstDocument() : nullptr;
+			// Doc 93 P4: read before anything changes, so a park the window refuses
+			// leaves the element open and the call can simply be made again.
+			const bool candidatesRead = ReadLiveScene_( [&]() {
 				for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
 					const ChunkAttribution_* a = FindChunkAttribution_( out.chunks[i] );
 					if( !a ) continue;
@@ -23083,7 +24746,38 @@ namespace RISE
 						if( x.diag  != y.diag  ) return x.diag  > y.diag;
 						return x.name < y.name;
 					} );
+			} );
+			if( !candidatesRead ) {
+				const bool again = mLiveReadRetriable;
+				out = AgentFinishElementResult();
+				out.phase     = BuildPhaseName( mBuildPhase );
+				out.retriable = again;
+				out.message   = "finish_element did nothing: " + mLiveReadRefusal + ", so the element could not be looked "
+					"at" + ( again ? "; retry shortly." : "." ) + " \"" + entry.element + "\" is still the active element.";
+				return out;
 			}
+
+			// ADVANCE.  Mark this element finished, then take the FIRST element
+			// with no finish recorded, in plan order -- "first unfinished"
+			// rather than "the next index" because reopen_element can leave an
+			// earlier element open, and skipping it would strand it forever.
+			if( mElementFinished.size() != mBuildPlan.size() )
+				mElementFinished.resize( mBuildPlan.size(), false );
+			mElementFinished[ mActiveElement ] = true;
+			RetireTicketsForPlanChange_();   // none exist in-app
+			std::size_t next = mBuildPlan.size();
+			for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
+				if( !mElementFinished[i] ) { next = i; break; }
+			}
+			if( next < mBuildPlan.size() ) {
+				mActiveElement  = next;
+				mBuildPhase     = AgentBuildPhase::Pieces;
+				out.nextElement = mBuildPlan[next].element;
+			}
+			else {
+				mBuildPhase = AgentBuildPhase::Compose;
+			}
+			out.phase = BuildPhaseName( mBuildPhase );
 
 			// AND WHICH ONE THIS TIME.  A re-finish of an element whose FORM is
 			// unchanged shows the NEXT object in the ranking, wrapping around.
@@ -23113,7 +24807,6 @@ namespace RISE
 			if( !candidates.empty() ) {
 				std::string formText;
 				{
-					const RISE::Cst::Document* doc = mJob ? mJob->GetCstDocument() : nullptr;
 					for( std::size_t i = 0; i < out.chunks.size() && doc; ++i ) {
 						const ChunkAttribution_* a = FindChunkAttribution_( out.chunks[i] );
 						if( !a ) continue;
@@ -23290,7 +24983,8 @@ namespace RISE
 				rp.quality = AgentRenderQuality::MaterialLook;
 				std::vector<unsigned char> matPng;
 				unsigned int matW = 0, matH = 0;
-				const AgentRenderResult mr = Render( rp );
+				// A revoke waits for this call, so it does not wait for a second render.
+				const AgentRenderResult mr = HostEnded_() ? AgentRenderResult() : Render( rp );
 				if( mFinishElementBetweenRendersHookForTest )
 					mFinishElementBetweenRendersHookForTest();
 				if( mr.ok ) {
@@ -23453,33 +25147,48 @@ namespace RISE
 			// what it means, where the session is now, and what was rendered.
 			// Facts in the same register as the filing echo -- nothing here
 			// characterizes the work, and nothing suggests what to do next.
-			std::string m = "element \"" + entry.element + "\" finished. Chunks recorded against it: ";
-			if( out.chunks.empty() ) m += "none";
+			std::string m;
+			if( mExternalHarness ) {
+				// Doc 93 P4: the names are in `chunks` and `missingChunks`; counts here.
+				m = "element \"" + entry.element + "\" finished: " + std::to_string( out.chunks.size() ) +
+					( out.chunks.size() == 1 ? " chunk" : " chunks" ) + " recorded against it.";
+				if( !out.missingChunks.empty() )
+					m += " " + std::to_string( out.missingChunks.size() ) + " more " +
+						( out.missingChunks.size() == 1 ? "is" : "are" ) + " no longer in the scene (removed, or undone in the window).";
+				if( !out.piecesNotNamed.empty() )
+					m += " No chunk name contains " + std::to_string( out.piecesNotNamed.size() ) + " of its " +
+						std::to_string( entry.pieces.size() ) + " declared pieces (see `piecesNotNamed`; names only, not a "
+						"judgement of what was built).";
+			}
 			else {
-				for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.chunks[i];
+				m = "element \"" + entry.element + "\" finished. Chunks recorded against it: ";
+				if( out.chunks.empty() ) m += "none";
+				else {
+					for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.chunks[i];
+					}
 				}
-			}
-			m += ". Declared pieces: " + std::to_string( entry.pieces.size() ) + " -- ";
-			if( !out.piecesNamed.empty() ) {
-				m += "named by a chunk name: ";
-				for( std::size_t i = 0; i < out.piecesNamed.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.piecesNamed[i];
+				m += ". Declared pieces: " + std::to_string( entry.pieces.size() ) + " -- ";
+				if( !out.piecesNamed.empty() ) {
+					m += "named by a chunk name: ";
+					for( std::size_t i = 0; i < out.piecesNamed.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.piecesNamed[i];
+					}
+					m += out.piecesNotNamed.empty() ? "" : "; ";
 				}
-				m += out.piecesNotNamed.empty() ? "" : "; ";
-			}
-			if( !out.piecesNotNamed.empty() ) {
-				m += "not named by any chunk name: ";
-				for( std::size_t i = 0; i < out.piecesNotNamed.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.piecesNotNamed[i];
+				if( !out.piecesNotNamed.empty() ) {
+					m += "not named by any chunk name: ";
+					for( std::size_t i = 0; i < out.piecesNotNamed.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.piecesNotNamed[i];
+					}
 				}
+				m += ". That check is a case-insensitive substring match of each piece name against the "
+				     "NAMES of the chunks recorded against this element -- it says nothing about what "
+				     "was built or how well.";
 			}
-			m += ". That check is a case-insensitive substring match of each piece name against the "
-			     "NAMES of the chunks recorded against this element -- it says nothing about what "
-			     "was built or how well.";
 			m += renderNote;
 
 			// Cat plan item 3-a (2026-08-25): ONE short, SELF-DISARMING
@@ -23495,8 +25204,8 @@ namespace RISE
 			// matching the family's "silent unless there is something to
 			// say" convention (the ranking/cycling disclosure just above
 			// it, the render advisory before that).
-			if( out.rendered && !isolateName.empty() && mJob ) {
-				const RISE::Cst::Document* doc = mJob->GetCstDocument();
+			if( !mExternalHarness ) doc = DocumentToWalk_( headCopy );   // the renders above let go of it
+			if( out.rendered && !isolateName.empty() ) {
 				const NodeRef objItem = doc
 					? FindChunkByNameInCategory_( *doc, isolateName, ChunkCategory::Object ) : NodeRef();
 				const std::string geoName = objItem ? ChunkParamString_( objItem, "geometry" ) : std::string();
@@ -23557,6 +25266,11 @@ namespace RISE
 				m += " (" + std::to_string( remaining ) +
 					( remaining == 1 ? " element" : " elements" ) + " with no finish recorded).";
 			}
+			else if( mExternalHarness ) {
+				m += " Every element in the plan is finished. place_element moves each one; light_scene, populate_scene, "
+				     "environment_scene and frame_scene treat the whole scene. reopen_element goes back to an element, and "
+				     "file_build_plan{elements:[]} ends the plan.";
+			}
 			else {
 				m += " Every element in the plan is now finished and the session is in the compose "
 				     "phase: arrangement, lighting, camera, materials and edits to any element's "
@@ -23602,6 +25316,7 @@ namespace RISE
 			// budget on it, would strand exactly the session that needs it.
 			if( mElementFinished.size() != mBuildPlan.size() )
 				mElementFinished.resize( mBuildPlan.size(), false );
+			if( mActiveElement != at || mBuildPhase != AgentBuildPhase::Pieces ) RetireTicketsForPlanChange_();
 			mElementFinished[at] = false;
 			mActiveElement       = at;
 			mBuildPhase          = AgentBuildPhase::Pieces;
@@ -23612,6 +25327,16 @@ namespace RISE
 			out.chunks  = ElementChunks( out.element );
 			for( std::size_t i = 0; i < mBuildPlan.size(); ++i )
 				if( !mElementFinished[i] ) out.unfinished.push_back( mBuildPlan[i].element );
+			if( mExternalHarness ) {
+				RISE::Cst::Document doc;
+				if( ReadHeadDocumentCopy_( doc ) ) SplitMissingChunks_( doc, out.chunks, out.missingChunks );
+				out.message = "element \"" + out.element + "\" is active again; chunks you create next are recorded against it. " +
+					std::to_string( out.chunks.size() ) + ( out.chunks.size() == 1 ? " chunk is" : " chunks are" ) +
+					" recorded already" +
+					( out.missingChunks.empty() ? std::string() : " (and " + std::to_string( out.missingChunks.size() ) +
+						" that the scene no longer has)" ) + ". finish_element closes it.";
+				return out;
+			}
 
 			std::string m = "element \"" + out.element + "\" reopened: it is the active element and "
 				"the session is in the pieces phase";
@@ -23751,13 +25476,14 @@ namespace RISE
 			return ElementChunkNamePrefix( element ) + "element_root";
 		}
 
-		void AgentSession::ExtractChunkTexts( const std::string& text,
+		bool AgentSession::ExtractChunkTexts( const std::string& text,
 		                                       std::vector<std::string>& outChunks,
-		                                       std::vector<std::string>& outProblems )
+		                                       std::vector<std::string>& outProblems,
+		                                       std::size_t maxChunks, std::size_t maxProblems )
 		{
 			outChunks.clear();
 			outProblems.clear();
-			if( text.empty() ) return;
+			if( text.empty() ) return true;
 
 			// (1) Drop markdown fence LINES.  A provider asked for scene text
 			// very often wraps it in ``` fences; the fence is not part of any
@@ -23787,13 +25513,16 @@ namespace RISE
 			}
 
 			// (2) The single-pass balanced-brace walk.  `lineOf` is computed on
-			// demand rather than tracked, because it is needed only when
-			// something is wrong.
-			const auto lineOf = [&src]( std::size_t pos ) -> int {
-				int line = 1;
-				for( std::size_t i = 0; i < pos && i < src.size(); ++i )
-					if( src[i] == '\n' ) ++line;
-				return line;
+			// demand, because it is needed only when something is wrong; the walk
+			// only moves forward, so it counts on from the last answer instead of
+			// from the top (an answer of nothing but braces asks it once a byte).
+			std::size_t linePos = 0;
+			int         lineAt  = 1;
+			const auto lineOf = [&src, &linePos, &lineAt]( std::size_t pos ) -> int {
+				if( pos < linePos ) { linePos = 0; lineAt = 1; }
+				for( ; linePos < pos && linePos < src.size(); ++linePos )
+					if( src[linePos] == '\n' ) ++lineAt;
+				return lineAt;
 			};
 			// Skip the two comment forms the CST lexer absorbs (`#` to
 			// end-of-line and `/* ... */`) so a brace inside a comment can
@@ -23864,6 +25593,11 @@ namespace RISE
 
 			std::size_t i = 0;
 			while( i < src.size() ) {
+				if( outProblems.size() >= maxProblems ) {
+					outProblems.push_back( "the answer has more than " + std::to_string( maxProblems ) +
+						" misplaced braces, so the rest of it was not read" );
+					return false;
+				}
 				const std::size_t afterComment = skipComment( i );
 				if( afterComment != i ) { i = afterComment; continue; }
 
@@ -23918,7 +25652,7 @@ namespace RISE
 							"the brace block opened on line %d was never closed; nothing after it "
 							"could be read as a chunk", lineOf( i ) );
 						outProblems.push_back( ubuf );
-						return;
+						return true;
 					}
 					i = past;
 					continue;
@@ -23937,7 +25671,7 @@ namespace RISE
 						"could be read as a chunk either",
 						keyword.c_str(), lineOf( i ) );
 					outProblems.push_back( buf );
-					return;
+					return true;
 				}
 
 				// Re-emit in the CANONICAL form InsertChunk requires: the
@@ -23952,9 +25686,15 @@ namespace RISE
 				while( !body.empty() && ( body[body.size()-1] == '\n' || body[body.size()-1] == '\r' ||
 				                          body[body.size()-1] == ' '  || body[body.size()-1] == '\t' ) )
 					body.erase( body.size() - 1 );
+				if( outChunks.size() >= maxChunks ) {
+					outProblems.push_back( "the answer has more than " + std::to_string( maxChunks ) +
+						" chunks, so the rest of it was not read" );
+					return false;
+				}
 				outChunks.push_back( keyword + "\n{\n" + body + "\n}\n" );
 				i = j;
 			}
+			return true;
 		}
 
 		std::string AgentSession::CheckFirstGeometryThroughCleanRoom_( const char* verb,
@@ -24180,9 +25920,6 @@ namespace RISE
 		bool AgentSession::ElementWorldBounds_( const std::string& element,
 		                                         double outMin[3], double outMax[3] ) const
 		{
-			bool any = false;
-			double lo[3] = { 0.0, 0.0, 0.0 };
-			double hi[3] = { 0.0, 0.0, 0.0 };
 			// 87 STEP 5: the element ROOT is a geometry-less container, so its
 			// bounding box is the DEFAULT-constructed one, not an empty-set
 			// sentinel -- folding it in would drag the reported box to include
@@ -24191,16 +25928,29 @@ namespace RISE
 			// this function can know without resolving a live object first.
 			const std::string rootName = ElementRootName( element );
 			const std::vector<std::string> chunks = ElementChunks( element );
+			std::vector<std::string> objects;
 			for( std::size_t i = 0; i < chunks.size(); ++i ) {
 				if( chunks[i] == rootName ) continue;
 				const ChunkAttribution_* a = FindChunkAttribution_( chunks[i] );
 				if( !a ) continue;
 				const ChunkDescriptor* d = DescriptorForKeyword( String( a->kind.c_str() ) );
 				if( !d || d->category != ChunkCategory::Object ) continue;
-				IObjectManager* objMgr = mJob ? mJob->GetObjects() : nullptr;
+				objects.push_back( chunks[i] );
+			}
+			return ObjectsWorldBounds_( objects, outMin, outMax );
+		}
+
+		bool AgentSession::ObjectsWorldBounds_( const std::vector<std::string>& objects,
+		                                        double outMin[3], double outMax[3] ) const
+		{
+			bool any = false;
+			double lo[3] = { 0.0, 0.0, 0.0 };
+			double hi[3] = { 0.0, 0.0, 0.0 };
+			IObjectManager* objMgr = ( mJob && !objects.empty() ) ? mJob->GetObjects() : nullptr;
+			for( std::size_t i = 0; i < objects.size(); ++i ) {
 				IObjectPriv* obj = nullptr;
 				std::string ignored;
-				if( !ResolveIsolateObject( objMgr, chunks[i], obj, ignored ) || !obj ) continue;
+				if( !ResolveIsolateObject( objMgr, objects[i], obj, ignored ) || !obj ) continue;
 				const BoundingBox bb = static_cast<const IObject*>( obj )->getBoundingBox();
 				const double bmin[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
 				const double bmax[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
@@ -24814,7 +26564,7 @@ namespace RISE
 			{
 				if( text.size() <= capChars ) return text;
 				std::size_t cut = text.rfind( '\n', capChars );
-				if( cut == std::string::npos || cut == 0 ) cut = capChars;
+				if( cut == std::string::npos || cut == 0 ) cut = Utf8CutLength( text, capChars );
 				std::string ex = text.substr( 0, cut );
 				while( !ex.empty() && ( ex.back() == '\n' || ex.back() == '\r' ) ) ex.pop_back();
 				ex += "\n[...truncated...]";
@@ -24865,18 +26615,602 @@ namespace RISE
 			}
 		}
 
+		//----------------------------------------------------------------------
+		// Doc 93 P2 (2026-12-10): THE CLEAN-ROOM PASS, in resumable form.  See
+		// AgentSession.h's block above AgentHandoffCall for the contract.  Every
+		// field a pass carries from one completion to the next lives here; the
+		// five verbs' Begin_ / Answer_ / Finish_ are below and beside their
+		// prompt composers.
+		//----------------------------------------------------------------------
+		struct AgentSession::CleanRoomPass_
+		{
+			std::string notes;                  //!< the caller's, as given
+			std::string useNotes;               //!< length-capped, what the prompts carry
+			bool        notesTruncated = false;
+			bool        handoff = false;        //!< driven by RunHandoff_, not by a completer
+			//! Hand-off only: a live read could not park (an edit is open in the
+			//! window).  Set before anything is inserted; the caller may retry.
+			bool        busy = false;
+			std::string step;                   //!< the completion wanted: "sources" | "build" | "repair"
+			std::string prompt;
+			std::string answeredBy;             //!< "<provider>/<model>", as the reports name it
+			std::string giveUpNotice;           //!< a phase gate's give-up, folded into the final message
+			std::string inventoryText;
+			std::vector<std::string> landedNames;
+			std::vector<std::string> landedKinds;
+			std::vector<std::string> rejectionLines;   //!< what the ONE repair retry is told
+			std::string providerFailure;
+			std::vector<std::string> unquotedNames;
+			std::string lastCompletionText;
+			virtual ~CleanRoomPass_() {}
+
+			//! ExtractChunkTexts' bounds for this pass's answers.
+			std::size_t MaxChunks() const   { return handoff ? kHandoffMaxChunks   : static_cast<std::size_t>( -1 ); }
+			std::size_t MaxProblems() const { return handoff ? kHandoffMaxProblems : static_cast<std::size_t>( -1 ); }
+
+			//! The rejection text the ONE repair retry is given: the attempt's own
+			//! rejection lines, verbatim.  A hand-off whose lines run past
+			//! kHandoffMaxRejectionText gets them condensed: one refusal of a whole
+			//! batch puts the same paragraph on every chunk.
+			std::string RejectionText() const
+			{
+				std::string t;
+				if( !providerFailure.empty() )
+					t += "- the previous attempt did not complete: " + providerFailure + "\n";
+				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
+					t += "- " + rejectionLines[i] + "\n";
+				if( !handoff || t.size() <= kHandoffMaxRejectionText ) return t;
+
+				static const char* const kMark = " was rejected: ";
+				t.clear();
+				std::map<std::string, std::size_t> seen;   // reason -> the line that states it
+				std::size_t shown = 0;
+				for( std::size_t i = 0; i < rejectionLines.size(); ++i, ++shown ) {
+					const std::string& line = rejectionLines[i];
+					const std::size_t  at   = line.find( kMark );
+					const std::string  head = ( at == std::string::npos ) ? std::string() : line.substr( 0, at );
+					const std::string  why  = ( at == std::string::npos ) ? line : line.substr( at + std::strlen( kMark ) );
+					std::string item;
+					const std::map<std::string, std::size_t>::const_iterator f = seen.find( why );
+					if( f != seen.end() )
+						item = "- " + ( head.empty() ? std::string( "another item" ) : head.substr( 0, Utf8CutLength( head, 160 ) ) ) +
+							": rejected for the same reason as item " + std::to_string( f->second + 1 ) + "\n";
+					else {
+						seen[why] = i;
+						item = "- " + line.substr( 0, Utf8CutLength( line, 4096 ) ) + "\n";
+					}
+					if( t.size() + item.size() > kHandoffMaxRejectionText ) break;
+					t += item;
+				}
+				if( shown < rejectionLines.size() )
+					t += "- " + std::to_string( rejectionLines.size() - shown ) + " more rejections are not listed here\n";
+				return t;
+			}
+			//! Append the phase gates' give-up notice, as every gated verb does.
+			void FoldGiveUp( std::string& message ) const { BuildPlanGiveUpFold_ fold{ message, giveUpNotice }; }
+			//! Carry what an INTERIM report did to the scene back to the pass the
+			//! repair step resumes (environment_scene's dome binding).
+			void AdoptInterim( const CleanRoomPass_& ) {}
+		};
+
+		struct AgentSession::BuildElementPass_ : AgentSession::CleanRoomPass_
+		{
+			std::string element;
+			double      height = 0.0;
+			bool        direct = false;         //!< no plan filed: `directEntry` describes the element
+			AgentBuildPlanEntry            directEntry;
+			std::vector<ChunkAttribution_> directAttribution;   //!< between calls; see DirectElementScope_
+			bool        rootExisted = false;    //!< hand-off only: the element root was there before this pass
+			AgentBuildElementResult out;
+		};
+
+		struct AgentSession::LightScenePass_ : AgentSession::CleanRoomPass_
+		{
+			AgentLightSceneResult out;
+		};
+
+		struct AgentSession::PopulateScenePass_ : AgentSession::CleanRoomPass_
+		{
+			std::vector<PopulationStock_> stock;
+			std::string example;
+			//! Exact objects accepted for insertion across the whole call (both attempts).
+			long long   callObjectTotal = 0;
+			AgentPopulateSceneResult out;
+		};
+
+		struct AgentSession::EnvironmentScenePass_ : AgentSession::CleanRoomPass_
+		{
+			bool hosekPresent = false;
+			//! The dome an interim report already bound ("" = none), and its patch
+			//! results: the final report does not write the same binding twice.
+			std::string boundDome;
+			std::vector<AgentPatchResult> boundPatches;
+			AgentEnvironmentSceneResult out;
+			void AdoptInterim( const EnvironmentScenePass_& interim )
+			{
+				if( !interim.out.bindingApplied ) return;
+				boundDome    = interim.out.boundPainter;
+				boundPatches = interim.out.patchResults;
+			}
+		};
+
+		struct AgentSession::FrameScenePass_ : AgentSession::CleanRoomPass_
+		{
+			unsigned int fw = 0, fh = 0;
+			std::map<std::string, bool> onScreenBefore;
+			std::string activeCameraName;
+			std::string cameraTextBefore;
+			bool        applied = false;
+			AgentFrameSceneResult out;
+		};
+
+		struct AgentSession::HandoffTicket_
+		{
+			std::string id;
+			std::string verb;
+			std::vector<std::pair<std::string, std::string> > boundArgs;
+			RISE::Cst::CstHeadVersion head;
+			std::shared_ptr<CleanRoomPass_> pass;
+		};
+
+		struct AgentSession::DirectElementScope_
+		{
+			DirectElementScope_( AgentSession& s, BuildElementPass_& p )
+			: mS( s ), mP( p )
+			, mPhase( s.mBuildPhase ), mActive( s.mActiveElement )
+			, mProtocol( s.mBuildProtocolEnabled ), mGate( s.mBuildPlanGateEnabled )
+			{
+				if( !mP.direct ) return;
+				mPlan.assign( 1, mP.directEntry );
+				mS.mBuildPlan.swap( mPlan );
+				mS.mChunkAttribution.swap( mP.directAttribution );
+				mS.mBuildPhase           = AgentBuildPhase::Pieces;
+				mS.mActiveElement        = 0;
+				mS.mBuildProtocolEnabled = true;
+				mS.mBuildPlanGateEnabled = true;
+				mS.mDirectElementBuild   = true;
+			}
+			~DirectElementScope_()
+			{
+				if( !mP.direct ) return;
+				mS.mBuildPlan.swap( mPlan );
+				mS.mChunkAttribution.swap( mP.directAttribution );
+				mS.mBuildPhase           = mPhase;
+				mS.mActiveElement        = mActive;
+				mS.mBuildProtocolEnabled = mProtocol;
+				mS.mBuildPlanGateEnabled = mGate;
+				mS.mDirectElementBuild   = false;
+			}
+		private:
+			DirectElementScope_( const DirectElementScope_& );
+			DirectElementScope_& operator=( const DirectElementScope_& );
+			AgentSession&      mS;
+			BuildElementPass_& mP;
+			std::vector<AgentBuildPlanEntry> mPlan;
+			AgentBuildPhase    mPhase;
+			std::size_t        mActive;
+			bool               mProtocol, mGate;
+		};
+
+		bool AgentSession::ReadLiveScene_( const std::function<void()>& body )
+		{
+			if( !( mParkLiveReads || mExternalHarness ) || !mController ) { body(); return true; }
+			typedef SceneEditController::RenderRefusal Refusal;
+			std::string message;
+			int cause = static_cast<int>( Refusal::None );
+			if( RunInventoryParked_( body, message, &cause ) ) return true;
+			// The callee says which gate refused; never guess it from other state.
+			mLiveReadRetriable = true;
+			switch( static_cast<Refusal>( cause ) ) {
+			case Refusal::EditorBusy:
+				mLiveReadRefusal = "an edit or gesture is open in the RISE window";
+				break;
+			case Refusal::CoordinatedRenderBusy:
+				mLiveReadRefusal = "a render is running in the RISE window";
+				break;
+			case Refusal::PinnedRenderBusy:
+				mLiveReadRefusal = "a pinned render is running in the RISE window";
+				break;
+			case Refusal::InteractionFinalizeFailed:
+				mLiveReadRefusal = "an open edit in the RISE window could not be completed yet";
+				break;
+			case Refusal::InteractionFinalizeLatched:
+				mLiveReadRetriable = false;
+				mLiveReadRefusal = "an earlier edit in the RISE window failed to take effect, and the scene cannot be "
+				                   "read until it is reopened";
+				break;
+			case Refusal::ControllerStopped:
+				mLiveReadRetriable = false;
+				mLiveReadRefusal = "the scene is being closed in the RISE window";
+				break;
+			case Refusal::None:   // the read itself threw
+				mLiveReadRefusal = "the scene could not be read";
+				break;
+			}
+			return false;
+		}
+
+		namespace
+		{
+			//! The element's root container in `doc` (see EnsureElementRootChunk_,
+			//! which decides by the same test), or null.
+			RISE::Cst::NodeRef ElementRootNode_( const RISE::Cst::Document& doc, const std::string& element )
+			{
+				const RISE::Cst::NodeRef n =
+					FindChunkByRoleAndName_( doc, "standard_object", AgentSession::ElementRootName( element ) );
+				if( !n ) return n;
+				const std::string geom = ChunkParamString_( n, "geometry" );
+				const bool container = ( geom.empty() || geom == "none" ) && ChunkParamString_( n, "source" ).empty();
+				return container ? n : RISE::Cst::NodeRef();
+			}
+		}
+
+		template <class PassT>
+		void AgentSession::RunWithCompleter_( PassT& p )
+		{
+			p.answeredBy = mTextCompleter.providerName + "/" + mTextCompleter.modelId;
+			if( Begin_( p ) ) {
+				while( Answer_( p, mTextCompleter.complete( p.prompt ) ) ) {}
+				Finish_( p );
+			}
+			// The phase gates' give-up notice reaches the caller whichever way the
+			// pass ended.
+			p.FoldGiveUp( p.out.message );
+		}
+
+		namespace
+		{
+			//! A hand-off's per-chunk and per-patch results carry the pass's own head
+			//! version: the batch verbs stamp the head they read back afterwards, which
+			//! may already hold someone else's edit.
+			template <class VecT> void StampHeads_( VecT& v, const RISE::Cst::CstHeadVersion& head )
+			{ for( auto& e : v ) e.headVersion = head; }
+			template <class R> void StampReport_( R& r, const RISE::Cst::CstHeadVersion& h ) { StampHeads_( r.chunkResults, h ); }
+			template <> void StampReport_( AgentSession::AgentEnvironmentSceneResult& r, const RISE::Cst::CstHeadVersion& h )
+			{ StampHeads_( r.chunkResults, h ); StampHeads_( r.patchResults, h ); }
+			template <> void StampReport_( AgentSession::AgentFrameSceneResult& r, const RISE::Cst::CstHeadVersion& h )
+			{ StampHeads_( r.chunkResults, h ); StampHeads_( r.patchResults, h ); }
+
+			//! "`verb` inserted N chunks" tails, shared by the five reports: in-app the
+			//! reasons are spelled out (unchanged); a hand-off's caller reads them in
+			//! `rejected`, so its message states the count.
+			template <class RejectionVec>
+			std::string RejectionSentence_( const char* label, const RejectionVec& rejected, bool handoff )
+			{
+				if( rejected.empty() ) return std::string();
+				if( handoff ) return std::string( label ) + std::to_string( rejected.size() ) + " (see `rejected`).";
+				std::string m = label;
+				for( std::size_t i = 0; i < rejected.size(); ++i ) {
+					if( i ) m += "; ";
+					m += rejected[i].reason;
+				}
+				m += ".";
+				return m;
+			}
+
+			//! 128 random bits as hex: a ticket id no other session can guess.
+			std::string MintHandoffTicketId_()
+			{
+				std::random_device rd;
+				std::string id = "ho_";
+				for( int i = 0; i < 4; ++i ) {
+					char b[12];
+					std::snprintf( b, sizeof( b ), "%08x", static_cast<unsigned int>( rd() ) );
+					id += b;
+				}
+				return id;
+			}
+		}
+
+		void AgentSession::RetireHandoffTicket_( std::string id, const char* reason )
+		{
+			for( std::size_t i = 0; i < mHandoffTickets.size(); ++i ) {
+				if( mHandoffTickets[i]->id != id ) continue;
+				mHandoffTickets.erase( mHandoffTickets.begin() + static_cast<std::ptrdiff_t>( i ) );
+				break;
+			}
+			mRetiredHandoffs.push_back( std::make_pair( id, std::string( reason ) ) );
+			if( mRetiredHandoffs.size() > 16 ) mRetiredHandoffs.erase( mRetiredHandoffs.begin() );
+		}
+
+		void AgentSession::RetireTicketsForPlanChange_()
+		{
+			while( !mHandoffTickets.empty() ) RetireHandoffTicket_( mHandoffTickets.front()->id, "plan_changed" );
+		}
+
+		void AgentSession::DropHandoffTickets()
+		{
+			mHandoffTickets.clear();
+			mRetiredHandoffs.clear();
+		}
+
+		std::string AgentSession::IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
+		                                                const std::shared_ptr<CleanRoomPass_>& pass,
+		                                                const RISE::Cst::CstHeadVersion& head )
+		{
+			while( mHandoffTickets.size() >= kHandoffMaxTickets )
+				RetireHandoffTicket_( mHandoffTickets.front()->id, "ticket_expired" );
+			std::shared_ptr<HandoffTicket_> t = std::make_shared<HandoffTicket_>();
+			t->id        = MintHandoffTicketId_();
+			t->verb      = verb;
+			t->boundArgs = call.boundArgs;
+			t->head      = head;
+			t->pass      = pass;
+			mHandoffTickets.push_back( t );
+			return t->id;
+		}
+
+		template <class PassT, class ResultT>
+		AgentSession::AgentHandoffOutcome AgentSession::RunHandoff_(
+			const char* verb, const AgentHandoffCall& call, const std::shared_ptr<PassT>& fresh, ResultT& out )
+		{
+			typedef AgentHandoffOutcome::Kind Kind;
+			struct FlagScope_
+			{
+				bool& flag;
+				explicit FlagScope_( bool& f, bool on = true ) : flag( f ) { flag = on; }
+				~FlagScope_() { flag = false; }
+			} liveReads( mParkLiveReads ), sceneWide( mSceneWidePass, std::string( verb ) != "build_element" );
+
+			AgentHandoffOutcome o;
+			const std::string startAgain = std::string( "call " ) + verb + " without `ticket` to start again.";
+			const auto refuse = [&]( const char* why, const std::string& message ) {
+				o.kind    = Kind::Refused;
+				o.refusal = why;
+				o.message = std::string( verb ) + " refused: " + message + " Nothing was changed.";
+				return o;
+			};
+			const auto refuseBusy = [&]( const char* keep ) {
+				refuse( "busy", mLiveReadRefusal + ", so the scene could not be read" +
+					( mLiveReadRetriable ? std::string( "; retry the same call shortly" ) + keep : std::string() ) + "." );
+				o.retriable = mLiveReadRetriable;
+				return o;
+			};
+			const auto ask = [&]( const std::shared_ptr<PassT>& pass, const AgentHandoffCall& from,
+			                      const RISE::Cst::CstHeadVersion& head ) {
+				// A scene may hold bytes that are not UTF-8; the prompt is sent as JSON.
+				pass->prompt  = ReplaceInvalidUtf8( pass->prompt );
+				o.kind        = Kind::NeedsCompletion;
+				o.step        = pass->step;
+				o.optional    = ( pass->step == "repair" );
+				o.prompt      = pass->prompt;
+				o.headVersion = head;
+				o.ticket      = IssueHandoffTicket_( verb, from, pass, head );
+			};
+
+			//------------------------------------------------------------------
+			// A FRESH START: the checks, the measurements and the first prompt.
+			// The ticket is bound to the head read BEFORE the measurements, so an
+			// edit that lands during them makes the ticket stale, never the prompt
+			// silently out of date.
+			//------------------------------------------------------------------
+			if( call.ticket.empty() ) {
+				const RISE::Cst::CstHeadVersion head = ReadHeadVersion();
+				fresh->handoff    = true;
+				fresh->answeredBy = "the calling harness's own model";
+				const bool asks = Begin_( *fresh );
+				if( fresh->busy ) return refuseBusy( "" );
+				if( !asks ) {
+					fresh->FoldGiveUp( fresh->out.message );
+					out           = fresh->out;
+					o.kind        = Kind::Result;
+					o.headVersion = head;
+					return o;
+				}
+				ask( fresh, call, head );
+				return o;
+			}
+
+			//------------------------------------------------------------------
+			// A RESUMED ONE.  Every refusal below happens before the answer is
+			// looked at.
+			//------------------------------------------------------------------
+			std::shared_ptr<HandoffTicket_> t;
+			for( std::size_t i = 0; i < mHandoffTickets.size() && !t; ++i )
+				if( mHandoffTickets[i]->id == call.ticket ) t = mHandoffTickets[i];
+			if( !t ) {
+				for( std::size_t i = 0; i < mRetiredHandoffs.size(); ++i ) {
+					if( mRetiredHandoffs[i].first != call.ticket ) continue;
+					const std::string& why = mRetiredHandoffs[i].second;
+					if( why == "ticket_used" )
+						return refuse( "ticket_used", "this ticket was already answered, and each one works once. "
+							"Use the ticket of the latest response, or " + startAgain );
+					if( why == "plan_changed" )
+						return refuse( "plan_changed", "the build plan or its active element changed after this ticket was "
+							"issued, so its answer would be recorded against the wrong element; " + startAgain );
+					if( why == "head_moved" )
+						return refuse( "head_moved", "the document changed after this ticket was issued, so its "
+							"prompt describes an older scene; " + startAgain );
+					return refuse( "ticket_expired", "this ticket expired: a session keeps its latest " +
+						std::to_string( kHandoffMaxTickets ) + "; " + startAgain );
+				}
+				return refuse( "unknown_ticket", "this session issued no such ticket (tickets end with the "
+					"session, with new_scene and when access is revoked); " + startAgain );
+			}
+			if( t->verb != verb )
+				return refuse( "wrong_verb", "this ticket belongs to " + t->verb + "; answer it with that verb, or " +
+					startAgain );
+			for( std::size_t i = 0; i < call.boundArgs.size(); ++i ) {
+				bool same = false;
+				for( std::size_t k = 0; k < t->boundArgs.size() && !same; ++k ) same = ( t->boundArgs[k] == call.boundArgs[i] );
+				if( !same )
+					return refuse( "arguments_changed", "`" + call.boundArgs[i].first + "` is not what this ticket was "
+						"issued for; send only `ticket` and `completion`, or " + startAgain );
+			}
+			if( ReadHeadVersion() != t->head ) {
+				RetireHandoffTicket_( t->id, "head_moved" );
+				return refuse( "head_moved", "the document changed after this ticket was issued, so its prompt "
+					"describes an older scene; " + startAgain );
+			}
+			if( !call.hasCompletion ) {   // re-read (or page through) the prompt; the ticket stays good
+				o.kind        = Kind::NeedsCompletion;
+				o.ticket      = t->id;
+				o.step        = t->pass->step;
+				o.optional    = ( t->pass->step == "repair" );
+				o.prompt      = t->pass->prompt;
+				o.headVersion = t->head;
+				return o;
+			}
+			if( call.completion.find_first_not_of( " \t\r\n\f\v" ) == std::string::npos )
+				return refuse( "completion_empty", "`completion` is empty; answer the prompt and send the answer. "
+					"The ticket is still good." );
+			if( call.completion.size() > kHandoffMaxCompletionBytes )
+				return refuse( "completion_too_large", "`completion` is " + std::to_string( call.completion.size() ) +
+					" bytes and at most " + std::to_string( kHandoffMaxCompletionBytes ) +
+					" are accepted. The ticket is still good: send a shorter answer." );
+
+			if( !IsValidUtf8( call.completion ) )
+				return refuse( "invalid_utf8", "`completion` is not valid UTF-8 text. The ticket is still good." );
+			if( t->pass->step != "sources" ) {
+				// With no bound on the problems, false means one thing: a chunk past the
+				// limit was met.  (Bounded by both, a full set followed by stray braces
+				// was refused as one chunk too many.)
+				std::vector<std::string> chunks, problems;
+				if( !ExtractChunkTexts( call.completion, chunks, problems, kHandoffMaxChunks,
+				                        std::numeric_limits<std::size_t>::max() ) )
+					return refuse( "too_many_chunks", "`completion` has more than " + std::to_string( kHandoffMaxChunks ) +
+						" chunks, and that many are not applied in one answer. The ticket is still good: send a smaller set." );
+			}
+			// A window that cannot be read now would refuse every insert below too, so
+			// ask first and leave the ticket alone.
+			if( !ReadLiveScene_( [](){} ) ) return refuseBusy( " (the ticket is still good)" );
+
+			// The verb was matched above, so this cast holds; if it ever did not, the
+			// pass would be read as another verb's.
+			const std::shared_ptr<PassT> pass = std::dynamic_pointer_cast<PassT>( t->pass );
+			if( !pass ) return refuse( "wrong_verb", "this ticket belongs to " + t->verb + "; " + startAgain );
+
+			//------------------------------------------------------------------
+			// THE ANSWER.  The ticket is spent first, so nothing below -- an
+			// exception included -- can leave it usable twice.
+			//------------------------------------------------------------------
+			const std::shared_ptr<PassT> before = std::make_shared<PassT>( *pass );   // for a busy retry
+			const std::size_t slot = static_cast<std::size_t>(
+				std::find( mHandoffTickets.begin(), mHandoffTickets.end(), t ) - mHandoffTickets.begin() );
+			RetireHandoffTicket_( t->id, "ticket_used" );
+
+			AgentTextCompletionOutcome comp;
+			comp.ok   = true;
+			comp.text = call.completion;
+			OwnHead_ own;
+			own.head = t->head;
+			struct OwnHeadScope_
+			{
+				OwnHead_*& slot;
+				OwnHeadScope_( OwnHead_*& s, OwnHead_* o ) : slot( s ) { slot = o; }
+				~OwnHeadScope_() { slot = nullptr; }
+			} ownScope( mOwnHead, &own );
+			const HandoffHeadPin_<OwnHead_> pin( mJob, own );
+			ScopedCstCommitVeto pinScope( &pin );
+
+			if( mBeforeHandoffCommitHook ) mBeforeHandoffCommitHook();
+			const bool more = Answer_( *pass, comp );
+			if( HostEnded_() ) {
+				// The session is being dropped; its report renders would only make the
+				// revoke wait.
+				refuse( "revoked", "harness access was revoked (or changed) in the RISE window." );
+				if( own.landed )
+					o.message = std::string( verb ) + " was cut short: harness access was revoked (or changed) in the RISE "
+						"window. What had already been inserted stays; nothing further was applied.";
+				return o;
+			}
+			if( pin.Fired() ) {
+				mRetiredHandoffs.back().second = "head_moved";
+				return refuse( "head_moved", "the document changed while this answer was being applied; " + startAgain );
+			}
+			if( pass->busy ) {
+				// The live reads come before the first insert, so nothing landed:
+				// the ticket goes back exactly as it was.
+				mRetiredHandoffs.pop_back();
+				t->pass = before;
+				mHandoffTickets.insert( mHandoffTickets.begin() + static_cast<std::ptrdiff_t>( slot ), t );
+				return refuseBusy( " (the ticket is still good)" );
+			}
+
+			AgentHandoffCall bound;
+			bound.boundArgs = t->boundArgs;
+			if( more && pass->step != "repair" ) {   // nothing has been inserted yet
+				ask( pass, bound, t->head );
+				return o;
+			}
+
+			if( mBeforeHandoffReportHook ) mBeforeHandoffReportHook();
+			// THE REPORT.  When a repair step may follow, it is written on a copy, so
+			// the pass resumes where the attempt left it; the caller gets the whole
+			// report of what this answer did either way, and may stop here.
+			const std::shared_ptr<PassT> reported = more ? std::make_shared<PassT>( *pass ) : pass;
+			Finish_( *reported );
+			reported->FoldGiveUp( reported->out.message );
+			if( more ) pass->AdoptInterim( *reported );
+			out = reported->out;
+
+			// WHOSE HEAD IS THIS?  `own.head` is the one the pass's last commit left.
+			// Anything beyond it is someone else's edit: the caller has not seen it, so
+			// the version reported must not vouch for it, and a repair -- whose answer
+			// rewrites what this one wrote -- must not run over it.  If such an edit
+			// came BETWEEN two of the pass's commits, even `own.head` contains it, and
+			// the only version that is safe to hand out is the ticket's.
+			o.kind          = Kind::Result;
+			o.documentMoved = own.foreign || ReadHeadVersion() != own.head;
+			o.headVersion   = own.foreign ? t->head : own.head;
+			StampReport_( out, o.headVersion );
+			if( o.documentMoved )
+				out.message += std::string( " The document was also edited by someone else while this answer was being applied" ) +
+					( more ? ", so no repair step is offered: it could overwrite that edit. Re-read the document, then fix "
+					         "what was rejected with insert_chunks or propose_patch, or start again."
+					       : ". Re-read the document before editing further." );
+			if( !more || o.documentMoved ) return o;
+			if( pass->prompt.size() > kHandoffMaxPromptBytes ) {
+				out.message += " No repair step is offered: its prompt would be too long. Fix the rejected chunks with "
+				               "insert_chunks or propose_patch.";
+				return o;
+			}
+			ask( pass, bound, own.head );
+			o.hasInterimResult = true;
+			return o;
+		}
+
 		AgentSession::AgentBuildElementResult AgentSession::BuildElement(
 			const std::string& element, double height, const std::string& notes )
 		{
-			AgentBuildElementResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			BuildElementPass_ p;
+			p.element = element;
+			p.height  = height;
+			p.notes   = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::BuildElementHandoff(
+			const AgentHandoffCall& call, const std::string& element, double height,
+			const std::string& notes, const AgentBuildPlanEntry* direct, AgentBuildElementResult& out )
+		{
+			const std::shared_ptr<BuildElementPass_> p = std::make_shared<BuildElementPass_>();
+			p->element = element;
+			p->height  = height;
+			p->notes   = notes;
+			if( direct && !mBuildPlanFiled ) {
+				p->direct              = true;
+				p->directEntry         = *direct;
+				p->directEntry.element = element;
+			}
+			return RunHandoff_( "build_element", call, p, out );
+		}
+
+		bool AgentSession::Begin_( BuildElementPass_& p )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string& element   = p.element;
+			const double       height    = p.height;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// G2 fix-round (2026-08-11): build_element's OWN give-up fold --
-			// same destructor-time appender InsertChunk/ProposePatch declare
-			// up front, bound to `out.message` so a give-up notice reaches
-			// the caller regardless of which of this function's many
-			// `return out;` statements ultimately fires, success included.
-			BuildPlanGiveUpFold_ g2Fold{ out.message, std::string() };
+			// the same appender InsertChunk/ProposePatch declare up front.  The
+			// gate writes `p.giveUpNotice` and the driver folds it into
+			// `out.message` whichever way the pass ends, success included.
 
 			//------------------------------------------------------------------
 			// THE DO-NOTHING CASES.  None is a phase refusal: each changes no
@@ -24884,18 +27218,18 @@ namespace RISE
 			//------------------------------------------------------------------
 			if( element.empty() ) {
 				out.message = "build_element: `element` must be a non-empty string. Nothing was built.";
-				return out;
+				return false;
 			}
 			if( !RISE::IsFiniteDouble( height ) || height <= 0.0 ) {
 				out.message = "build_element: `height` must be a finite number greater than 0. "
 				              "Nothing was built.";
-				return out;
+				return false;
 			}
 			if( !BuildProtocolActive_() ) {
 				out.message = "build_element did nothing: the staged build protocol is off for this "
 				              "session, so no element window is open. Author the element's chunks "
 				              "directly with insert_chunk or insert_chunks.";
-				return out;
+				return false;
 			}
 			if( mBuildPhase != AgentBuildPhase::Pieces ) {
 				out.message = std::string( "build_element did nothing: this session is in the " ) +
@@ -24906,21 +27240,24 @@ namespace RISE
 						               "active." )
 						: std::string( "reopen_element with an element name re-enters that element's "
 						               "window." ) );
-				return out;
+				if( mExternalHarness )
+					out.message += " To build something the plan does not list, file a new plan, or end this one with "
+					               "file_build_plan{elements:[]} and describe the element in the call.";
+				return false;
 			}
 			if( mActiveElement >= mBuildPlan.size() ) {
 				out.message = "build_element did nothing: the active element index does not resolve "
 				              "against the filed build plan.";
-				return out;
+				return false;
 			}
 			const std::string active = mBuildPlan[ mActiveElement ].element;
 			if( element != active ) {
 				out.message = "build_element did nothing: \"" + element + "\" is not the active "
 					"element -- \"" + active + "\" is. reopen_element with element \"" + element +
 					"\" makes it active, if it is in the filed build plan.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -24930,7 +27267,7 @@ namespace RISE
 					"construct the element in. Nothing was built and nothing else about this session "
 					"changes -- authoring the element's chunks directly with insert_chunk or "
 					"insert_chunks is not blocked by this.";
-				return out;
+				return false;
 			}
 
 			// G2 fix-round (2026-08-11): build_element's OWN build-plan-gate
@@ -24953,72 +27290,82 @@ namespace RISE
 			// something this call special-cases: calling the shared gate
 			// unconditionally is what keeps the two paths from ever drifting
 			// apart on what "satisfied" means.
-			{
-				const std::string g2Clause = CheckBuildPlanGate_( "build_element", &g2Fold.notice );
+			// Doc 93 P2: an element described in the call itself is its own plan.
+			if( !p.direct ) {
+				const std::string g2Clause = CheckBuildPlanGate_( "build_element", &p.giveUpNotice );
 				if( !g2Clause.empty() ) {
 					out.message = g2Clause;
-					return out;
+					return false;
 				}
 				// g2Clause.empty() here means either "not armed / already
-				// resolved" OR "this call is the give-up" -- g2Fold.notice
+				// resolved" OR "this call is the give-up" -- p.giveUpNotice
 				// was written in the latter case and stays empty in the
 				// former; either way, normal build_element processing
-				// continues below and g2Fold's destructor folds any notice
-				// into out.message whichever return statement fires.
+				// continues below and the driver folds any notice into
+				// out.message whichever way the pass ends.
 			}
 
-			if( mBuildElementCalls >= kBuildElementMaxPerSession ) {
+			if( !p.handoff && mBuildElementCalls >= kBuildElementMaxPerSession ) {
 				char capBuf[224];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"build_element has already run %d builder completions this session -- the "
 					"per-session cap. Nothing was built; the document is unchanged.",
 					kBuildElementMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mBuildElementCalls;
+			if( !p.handoff ) ++mBuildElementCalls;   // the cap bounds billed provider calls
 
 			out.element = element;
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kBuildElementMaxNotes ) {
-				useNotes.resize( kBuildElementMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kBuildElementMaxNotes ) {
+				p.useNotes.resize( Utf8CutLength( p.useNotes, kBuildElementMaxNotes ) );
+				p.notesTruncated = true;
 			}
 
-			const std::string basePrompt = ComposeBuilderPrompt_( element, height, useNotes,
-			                                                      std::string() );
-			const std::string prefix = ElementChunkNamePrefix( element );
+			if( p.handoff || p.direct ) {
+				RISE::Cst::Document doc;
+				if( ReadHeadDocumentCopy_( doc ) ) p.rootExisted = ElementRootNode_( doc, element ) != nullptr;
+			}
+			p.step   = "build";
+			p.prompt = ComposeBuilderPrompt_( element, height, p.useNotes, std::string() );
+			return true;
+		}
+
+		bool AgentSession::Answer_( BuildElementPass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string prefix = ElementChunkNamePrefix( p.element );
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, prefix-check, insert.
 			// Everything the attempt learned rides back in `attemptRejections`,
 			// which is also the exact text the repair retry is given.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
+			std::vector<std::string>& landedNames     = p.landedNames;
+			std::vector<std::string>& rejectionLines  = p.rejectionLines;
+			std::string&              providerFailure = p.providerFailure;
 			// Fix 1 (2026-08-11, live-run defect): chunk names the builder
 			// quoted (`name "foo"` instead of `name foo` -- this scene
 			// language has no quoted-string syntax, so the quotes come back
 			// as literal characters in the extracted name) but that are
 			// otherwise fine, across both attempts.  Disclosed to the caller
 			// as a statement of what this harness did, never as advice.
-			std::vector<std::string> unquotedNames;
+			std::vector<std::string>& unquotedNames   = p.unquotedNames;
 			// Fix 3: the most recent completion's raw text, kept so a
 			// TOTAL rejection (every chunk the builder wrote was refused)
 			// can show an excerpt of what it actually returned -- today
 			// that text is retained nowhere once extraction/validation
 			// finishes, so a total rejection is undiagnosable after the
 			// fact.
-			std::string lastCompletionText;
+			std::string& lastCompletionText           = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -25028,7 +27375,7 @@ namespace RISE
 				lastCompletionText = comp.text;
 
 				std::vector<std::string> chunks, problems;
-				ExtractChunkTexts( comp.text, chunks, problems );
+				ExtractChunkTexts( comp.text, chunks, problems, p.MaxChunks(), p.MaxProblems() );
 				out.chunksExtracted += static_cast<unsigned int>( chunks.size() );
 				for( std::size_t i = 0; i < problems.size(); ++i ) {
 					AgentBuildElementRejection r;
@@ -25129,7 +27476,7 @@ namespace RISE
 					// The clean room's own insertion must not be refused by the
 					// clean-room gate it arms (AgentSession.h's guard doc).
 					BuildElementInsertGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -25167,29 +27514,40 @@ namespace RISE
 				for( std::size_t k = rejectedFrom; k < out.rejected.size(); ++k ) out.rejected[k].attempt = attempt;
 				while( out.landedAttempts.size() < out.landed.size() ) out.landedAttempts.push_back( attempt );
 			};
-			runAttempt( basePrompt );
-			stampAttempt( 0, 1 );
-
-			// THE ONE REPAIR RETRY.  It fires when the first attempt rejected
-			// ANYTHING -- an unbalanced chunk, a prefix violation, an insert
-			// refusal -- or when the provider itself failed.  Exactly one, then
-			// stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			// THE ONE REPAIR RETRY's answer, when that is what this is.
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				const std::size_t rejectedBefore = out.rejected.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				runAttempt( ComposeBuilderPrompt_( element, height, useNotes, rejectionText ) );
+				runAttempt();
 				stampAttempt( rejectedBefore, 2 );
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+			stampAttempt( 0, 1 );
+
+			// THE ONE REPAIR RETRY.  It is asked for when the first attempt
+			// rejected ANYTHING -- an unbalanced chunk, a prefix violation, an
+			// insert refusal -- or when the provider itself failed.  Exactly one,
+			// then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step   = "repair";
+			p.prompt = ComposeBuilderPrompt_( p.element, p.height, p.useNotes, p.RejectionText() );
+			return true;
+		}
+
+		void AgentSession::Finish_( BuildElementPass_& p )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string& element   = p.element;
+			const double       height    = p.height;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result: `ok`
@@ -25207,11 +27565,13 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
-			out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			if( !ReadLiveScene_( [&]() {
+				out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			} ) ) out.bboxValid = false;
 
 			//------------------------------------------------------------------
 			// THE REPORT: facts only.  What landed, what did not and why,
@@ -25224,18 +27584,11 @@ namespace RISE
 			// the list (on a 20-chunk element the repeat was most of the
 			// message, re-sent on every later turn of the session).
 			std::string m = "build_element ran one builder completion for \"" + element + "\" on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". Chunks inserted: ";
+				p.answeredBy + ". Chunks inserted: ";
 			if( out.landed.empty() ) m += "none";
 			else m += std::to_string( out.landed.size() ) + " (named in `landed`)";
 			m += ".";
-			if( !out.rejected.empty() ) {
-				m += " Not inserted: ";
-				for( std::size_t i = 0; i < out.rejected.size(); ++i ) {
-					if( i ) m += "; ";
-					m += out.rejected[i].reason;
-				}
-				m += ".";
-			}
+			m += RejectionSentence_( " Not inserted: ", out.rejected, p.handoff );
 			// Kind-changed re-land disclosure: `out.landed` above lists chunk
 			// NAMES ONLY, so a name that was rejected under one kind in an
 			// earlier attempt (e.g. an expression_painter whose expression
@@ -25297,22 +27650,59 @@ namespace RISE
 				m += " No object recorded against \"" + element + "\" resolves in the scene, so there "
 				     "is no bounding box to report.";
 			}
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
 					static_cast<unsigned int>( kBuildElementMaxNotes ) );
 				m += nb;
 			}
-			m += " place_element moves everything recorded against this element into the scene as one "
-			     "rigid transform.";
+			if( !p.direct ) {
+				m += " place_element moves everything recorded against this element into the scene as one "
+				     "rigid transform.";
+			}
+			if( p.handoff || p.direct ) {
+				// Doc 93 P2/P4: the element's root object -- with no plan it, not
+				// place_element, IS the handle.  Reported whenever the document has it, with the transform it
+				// has: a root left by an earlier build of this element is reused as it
+				// stands, so the new objects are NOT at the origin then.
+				RISE::Cst::Document doc;
+				const RISE::Cst::NodeRef root = ReadHeadDocumentCopy_( doc )
+					? ElementRootNode_( doc, element ) : RISE::Cst::NodeRef();
+				if( root ) {
+					out.rootObject = ElementRootName( element );
+					out.rootReused = p.rootExisted;
+					out.rootTransform.clear();
+					static const char* const kParams[][2] = {
+						{ "position", "0 0 0" }, { "orientation", "0 0 0" }, { "scale", "1 1 1" },
+						{ "quaternion", "" }, { "matrix", "" } };
+					bool moved = false;
+					std::string at;
+					for( std::size_t k = 0; k < sizeof( kParams ) / sizeof( kParams[0] ); ++k ) {
+						const std::string authored = ChunkParamString_( root, kParams[k][0] );
+						const std::string value    = authored.empty() ? std::string( kParams[k][1] ) : authored;
+						if( value.empty() ) continue;
+						out.rootTransform.push_back( std::make_pair( std::string( kParams[k][0] ), value ) );
+						at += ( at.empty() ? "" : ", " ) + std::string( kParams[k][0] ) + " " + value;
+						if( !authored.empty() && authored != "none" ) moved = true;
+					}
+					m += " Every object this call added is parented to \"" + out.rootObject + "\"";
+					if( out.rootReused )
+						m += ", which an earlier build left in the scene and which was reused as it stands (" + at + "), so the "
+						     "new objects are placed there too. ";
+					else
+						m += std::string( ", at the " ) + ( moved ? "transform it has (" + at + "). " : std::string( "origin. " ) );
+					if( p.direct )
+						m += "Set that object's position, orientation or scale with propose_patch to place the whole element.";
+				}
+			}
 			out.message = m;
-			return out;
 		}
 
 		AgentSession::AgentPlaceElementResult AgentSession::PlaceElement(
 			const std::string& element, const std::string& position,
-			const std::string& scale, const std::string& orientation )
+			const std::string& scale, const std::string& orientation,
+			const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
 			AgentPlaceElementResult out;
 			out.element = element;
@@ -25326,6 +27716,9 @@ namespace RISE
 			if( mBuildPlan.empty() ) {
 				out.message = "place_element did nothing: no build plan has been filed in this "
 				              "session, so there is no element to place.";
+				if( mExternalHarness )
+					out.message += " An element built without a plan is placed by setting `position`, `orientation` or "
+					               "`scale` of its root object with propose_patch.";
 				return out;
 			}
 			bool known = false;
@@ -25391,6 +27784,13 @@ namespace RISE
 				out.message = "place_element did nothing: this session has no scene document.";
 				return out;
 			}
+			out.headVersion = snap.headVersion;
+			if( baseOrNull && *baseOrNull != snap.headVersion ) {
+				out.conflict = true;
+				out.message  = "place_element did nothing: baseHeadVersion is not the current head -- re-read and retry. "
+				               "The document is unchanged.";
+				return out;
+			}
 
 			//------------------------------------------------------------------
 			// THE ROOT.  It is resolved from the DOCUMENT, never minted here:
@@ -25453,13 +27853,31 @@ namespace RISE
 			// object's own params, and a child's `matrix` or `quaternion` is
 			// its LOCAL transform, which composes through the parent untouched.
 			//------------------------------------------------------------------
-			const std::vector<std::string> chunks = ElementChunks( element );
+			std::vector<std::string> chunks = ElementChunks( element );
+			if( mExternalHarness ) {
+				const RISE::Cst::Document headDoc = RISE::Cst::ParseToCst( snap.document );
+				std::vector<std::string> gone;   // undone or removed in the window: there is nothing to carry
+				SplitMissingChunks_( headDoc, chunks, gone );
+				// What moves is what hangs under the root, recorded against the element or not (an earlier
+				// plan's objects, one the user parented there), so that is what is reported.
+				out.objects = ObjectsUnderRoot_( headDoc, rootName );
+			}
+			std::vector<char> reaches( chunks.size(), 0 );
+			if( !ReadLiveScene_( [&]() {
+				for( std::size_t c = 0; c < chunks.size(); ++c )
+					reaches[c] = ObjectReachesElementRoot_( chunks[c], rootName ) ? 1 : 0;
+			} ) ) {
+				out.retriable = mLiveReadRetriable;
+				out.message = "place_element did nothing: " + mLiveReadRefusal + ", so the element's objects could not be "
+					"read" + ( mLiveReadRetriable ? "; retry shortly." : "." ) + " The document is unchanged.";
+				return out;
+			}
 			for( std::size_t c = 0; c < chunks.size(); ++c ) {
 				if( chunks[c] == rootName ) continue;
 				const ChunkAttribution_* a = FindChunkAttribution_( chunks[c] );
 				if( !a || !RoleIsParentableObject_( a->kind ) ) continue;
-				if( ObjectReachesElementRoot_( chunks[c], rootName ) ) {
-					out.objects.push_back( chunks[c] );
+				if( reaches[c] ) {
+					if( !mExternalHarness ) out.objects.push_back( chunks[c] );
 					continue;
 				}
 				AgentPlaceElementSkip sk;
@@ -25494,14 +27912,57 @@ namespace RISE
 				patches.push_back( p );
 			}
 
-			out.patchResults = ProposePatches( patches );
+			if( mExternalHarness ) {
+				// Doc 93 P4: everything above was read from one head, and the window may
+				// move it before this lands.  The pin compares the versions at the commit,
+				// under its lock, and refuses a moved one whole.
+				OwnHead_ own;
+				own.head = snap.headVersion;
+				const HandoffHeadPin_<OwnHead_> pin( mJob, own );
+				{
+					struct OwnHeadScope_
+					{
+						OwnHead_*& slot;
+						OwnHead_*  prev;
+						OwnHeadScope_( OwnHead_*& s0, OwnHead_* o ) : slot( s0 ), prev( s0 ) { slot = o; }
+						~OwnHeadScope_() { slot = prev; }
+					} ownScope( mOwnHead, &own );
+					ScopedCstCommitVeto pinScope( &pin );
+					out.patchResults = ProposePatches( patches );
+				}
+				out.headVersion = own.foreign ? snap.headVersion : own.head;   // never one that holds an edit nobody was told of
+				if( pin.Fired() ) {
+					out.objects.clear();
+					out.skipped.clear();
+					out.patchResults.clear();
+					out.conflict = true;
+					out.message  = "place_element did nothing: the document changed while the placement was being prepared -- "
+					               "call it again. The document keeps that change.";
+					return out;
+				}
+			}
+			else out.patchResults = ProposePatches( patches );
 			for( std::size_t i = 0; i < out.patchResults.size(); ++i ) {
 				// Review round 3: a DIAGNOSED patch is in the document too -- count it as applied.
 				if( ResultMutatedDocument_( out.patchResults[i] ) ) ++out.patchesApplied;
 				else                                                 ++out.patchesRejected;
 			}
 			out.ok = ( out.patchesRejected == 0 );
-			out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			if( mExternalHarness && out.patchesApplied == 0 ) {
+				// Refused at the commit (a revoke, an edit just opened in the window):
+				// the report below describes a placement, and there was none.
+				const AgentPatchResult first = out.patchResults.empty() ? AgentPatchResult() : out.patchResults[0];
+				out.objects.clear();
+				out.skipped.clear();
+				out.retriable = first.retriable;
+				out.message   = "place_element did nothing: " +
+					( first.message.empty() ? std::string( "the edit was refused" ) : first.message );
+				return out;
+			}
+			if( !ReadLiveScene_( [&]() {
+				out.bboxValid = mExternalHarness ? ObjectsWorldBounds_( out.objects, out.bboxMin, out.bboxMax )
+				                                 : ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			} ) ) out.bboxValid = false;
 
 			const bool rotating = ( rot[0] != 0.0 || rot[1] != 0.0 || rot[2] != 0.0 );
 			const bool scaling  = ( s[0] != 1.0 || s[1] != 1.0 || s[2] != 1.0 );
@@ -25511,7 +27972,7 @@ namespace RISE
 			if( rotating ) m += ", rotated (" + FormatVec3_( rot ) + ") degrees about it";
 			m += ". The root carries " + std::to_string( out.objects.size() ) +
 				( out.objects.size() == 1 ? " object" : " objects" ) +
-				" recorded against this element; each object's own position inside the element is "
+				( mExternalHarness ? "" : " recorded against this element" ) + "; each object's own position inside the element is "
 				"scaled, rotated and then added to it by the engine's `world = parent.world * local` "
 				"composition, so their relative arrangement is unchanged and their own authored "
 				"values were not rewritten. Rotation and scale are EXACT for every object under the "
@@ -25521,7 +27982,9 @@ namespace RISE
 			if( out.patchesRejected > 0 )
 				m += ", rejected: " + std::to_string( out.patchesRejected );
 			m += ".";
-			if( !out.skipped.empty() ) {
+			if( !out.skipped.empty() && mExternalHarness )
+				m += " Not carried by the root: " + std::to_string( out.skipped.size() ) + " (see `skipped`).";
+			else if( !out.skipped.empty() ) {
 				m += " Not carried by the root: ";
 				for( std::size_t i = 0; i < out.skipped.size(); ++i ) {
 					if( i ) m += "; ";
@@ -26455,9 +28918,36 @@ namespace RISE
 						overrideH = static_cast<unsigned int>( origFilmH * scale + 0.5 );
 						if( overrideW < 1 ) overrideW = 1;
 						if( overrideH < 1 ) overrideH = 1;
+						// The AUTHORED Film dims, from the head document's `film`
+						// chunk, for the `agentRenderCap.filmWidth/filmHeight`
+						// echo.  The live Film read above is NOT the authored one
+						// in the GUI window: Job::SetViewportFit screen-fits it to
+						// the viewport (authored 1280x720 -> live 800x450), so
+						// echoing the live dims contradicted read_document.  Read
+						// straight off the Job (we run under the park, like the
+						// SetFilm below) -- NOT through the controller's mutex,
+						// which a render in flight may hold.  0 = unknown (no
+						// retained document / no film chunk): fall back to live.
+						unsigned int authoredFilmW = 0, authoredFilmH = 0;
+						{
+							RISE::Cst::Document headCopy;
+							if( mJob->CopyCstDocument( headCopy ) ) {
+								const RISE::Cst::NodeRef filmChunk = FindChunkByRoleAndName_( headCopy, "film", std::string() );
+								const unsigned long w = std::strtoul( ChunkParamString_( filmChunk, "width"  ).c_str(), nullptr, 10 );
+								const unsigned long h = std::strtoul( ChunkParamString_( filmChunk, "height" ).c_str(), nullptr, 10 );
+								if( w > 0 && h > 0 && w <= 0xFFFFFFFFul && h <= 0xFFFFFFFFul ) {
+									authoredFilmW = static_cast<unsigned int>( w );
+									authoredFilmH = static_cast<unsigned int>( h );
+								}
+							}
+						}
 						res.agentResolutionCapped = true;
-						res.filmWidth  = origFilmW;
-						res.filmHeight = origFilmH;
+						res.filmWidth  = authoredFilmW ? authoredFilmW : origFilmW;
+						res.filmHeight = authoredFilmH ? authoredFilmH : origFilmH;
+						if( res.filmWidth != origFilmW || res.filmHeight != origFilmH ) {
+							res.liveFilmWidth  = origFilmW;
+							res.liveFilmHeight = origFilmH;
+						}
 					} else {
 						// Already within the cap -- render at the Film's own
 						// dims, unchanged (SetFilm below is then a same-dims
@@ -28582,7 +31072,19 @@ namespace RISE
 						"AgentSession::ForTest_ThrowBeforeRasterize: test-only forced throw immediately before Rasterize()" );
 				}
 
-				rendered = mJob->Rasterize();
+				// Doc 94 Q4: a window's render shows the moment its playhead shows.  A scene with
+				// simulated geometry or time-varying media renders through the prepared path, which
+				// poses it (every keyframe with it) at the time it is GIVEN: Rasterize() gives the
+				// animation's start, so such a scene is given the playhead -- the same test and call
+				// as SceneEditController::RequestProductionRender.  Any other scene is already posed
+				// at the playhead by the scrub path, and renders as before.  Photon maps are NOT
+				// regenerated here (the window's production render does that, SetSceneTime): an agent
+				// render is a capped preview, and its photon maps are those last traced.  Headless (no
+				// controller, no playhead) keeps the start.
+				const IScene* const renderScene = mJob->GetScene();
+				const bool timeVarying = mController && renderScene &&
+					( renderScene->HasTimeVaryingMedia() || Implementation::SceneBindsSimulatedMesh( *renderScene ) );
+				rendered = timeVarying ? mJob->RasterizeAtSceneTime( mController->LastSceneTime() ) : mJob->Rasterize();
 				if( mController ) {
 					// Read the cancel state BEFORE clearing the progress
 					// hook -- IsCancelRequested() is a query, not a
@@ -29138,6 +31640,13 @@ namespace RISE
 					"exceeds the %upx agent surface max edge -- rendered at %ux%u)",
 					res.filmWidth, res.filmHeight, kAgentSurfaceMaxRenderEdge, res.width, res.height );
 				res.message += resNote;
+				if( res.liveFilmWidth ) {
+					char liveNote[160];
+					std::snprintf( liveNote, sizeof( liveNote ),
+						" (the window's viewport holds the live Film at %ux%u; the preview was scaled from that, same aspect)",
+						res.liveFilmWidth, res.liveFilmHeight );
+					res.message += liveNote;
+				}
 			}
 
 			// Model-B F2 slice S3 (production) / Toolkit slice 2 (draft):
@@ -30609,10 +33118,11 @@ namespace RISE
 		//! agent-surface resolution axis (kAgentSurfaceMaxRenderEdge) -- see `rparams.width`/`rparams.height`
 		//! being forced to the reference image's own `refW`/`refH` a few lines below.  RMSE comparison
 		//! REQUIRES the comparison render and the reference to share exact dimensions (see the defensive
-		//! `candW != refW || candH != refH` guard further down), and the reference's dims are HOST-registered
-		//! by the eval author via whatever attached the reference image, never model-chosen -- capping
-		//! resolution here would just break the feature for no honesty gain (an agent can't inflate cost by
-		//! picking a large reference; it isn't the one choosing the dims).  The SAMPLES axis, by contrast, IS
+		//! `candW != refW || candH != refH` guard further down), and a HOST-registered reference's dims come
+		//! from the eval author, never the model -- capping resolution here would just break the feature for
+		//! no honesty gain.  A reference a HARNESS registers by file (doc 93 P3) is caller-chosen, so it is
+		//! reduced to the same edge cap when it is registered (kFileReferenceMaxEdge) and arrives here
+		//! already small.  The SAMPLES axis, by contrast, IS
 		//! capped -- at the RPC layer (AgentRpc.cpp's `compare_to_reference` handler clamps an explicit
 		//! `samples` to [1,kAgentSurfaceMaxSamples] before it ever reaches this function; see the comment
 		//! there for the full rationale), so an agent-driven comparison render still can't run away on sample
@@ -31179,6 +33689,42 @@ namespace RISE
 				return out;
 			}
 
+			if( !StoreSceneTarget_( description, rgb, w, h, mImageGenerator.providerName, mImageGenerator.modelId,
+			                        gen.mimeType, out ) ) {
+				// A HOST-side encode failure, not a provider one -- so it does
+				// NOT disarm the requirement (nothing about the provider is
+				// broken) and the previous target, if any, stands.
+				out.message = "imagine_scene: the provider returned an image but this build could not "
+					"re-encode it for return. This session's scene target is unchanged. Call "
+					"imagine_scene again to retry.";
+				return out;
+			}
+			out.ok = true;
+
+			// The echo: FACTS ONLY.  It states what was generated and what
+			// will now happen automatically, and says nothing at all about
+			// whether the image is any good -- characterizing the model's own
+			// imagination is exactly what this mechanism must not do (design
+			// doc sec 5.4).
+			out.message = "scene imagined: " + mImageGenerator.providerName + "/" +
+				mImageGenerator.modelId + " generated one " + std::to_string( out.width ) + "x" +
+				std::to_string( out.height ) + " image from your description, returned with this call and "
+				"held as this session's scene target. From now on every full-frame production render "
+				"(not draft, not a mode: render, not an isolate render) reports `sceneTarget`, and any "
+				"such render you ask an image of shows this target ABOVE your render in one picture, at "
+				"the same render size you would have got anyway. There is no score and nothing is "
+				"gated: look at the two and decide for yourself what to change. Calling imagine_scene "
+				"again replaces this target.";
+			if( out.replacedPreviousTarget )
+				out.message += " This replaced the scene target imagined earlier in this session.";
+			return out;
+		}
+
+		bool AgentSession::StoreSceneTarget_( const std::string& description, std::vector<unsigned char>& rgb,
+		                                      unsigned int w, unsigned int h, const std::string& providerName,
+		                                      const std::string& modelId, const std::string& mimeType,
+		                                      AgentImagineResult& out )
+		{
 			// Cap the LONG edge (see kSceneTargetMaxEdge): a provider image
 			// arrives at 1024+ and every agent-surface render is capped at
 			// 256, so the full-size original could never widen the comparison
@@ -31204,16 +33750,8 @@ namespace RISE
 				}
 			}
 
-			std::vector<unsigned char> png = EncodeRgb8Png_( rgb, storeW, storeH );
-			if( png.empty() ) {
-				// A HOST-side encode failure, not a provider one -- so it does
-				// NOT disarm the requirement (nothing about the provider is
-				// broken) and the previous target, if any, stands.
-				out.message = "imagine_scene: the provider returned an image but this build could not "
-					"re-encode it for return. This session's scene target is unchanged. Call "
-					"imagine_scene again to retry.";
-				return out;
-			}
+			const std::vector<unsigned char> png = EncodeRgb8Png_( rgb, storeW, storeH );
+			if( png.empty() ) return false;
 
 			// COMMIT.  Build the whole object first and publish it by
 			// REPLACING the pointer -- the pointee is never mutated after
@@ -31225,34 +33763,232 @@ namespace RISE
 			next->width          = storeW;
 			next->height         = storeH;
 			next->png            = png;
-			next->providerName   = mImageGenerator.providerName;
-			next->modelId        = mImageGenerator.modelId;
-			next->sourceMimeType = gen.mimeType;
+			next->providerName   = providerName;
+			next->modelId        = modelId;
+			next->sourceMimeType = mimeType;
 
 			out.replacedPreviousTarget = ( mSceneTarget != nullptr );
 			mSceneTarget = next;
-
-			out.ok     = true;
 			out.width  = storeW;
 			out.height = storeH;
 			out.png    = png;
+			return true;
+		}
 
-			// The echo: FACTS ONLY.  It states what was generated and what
-			// will now happen automatically, and says nothing at all about
-			// whether the image is any good -- characterizing the model's own
-			// imagination is exactly what this mechanism must not do (design
-			// doc sec 5.4).
-			out.message = "scene imagined: " + mImageGenerator.providerName + "/" +
-				mImageGenerator.modelId + " generated one " + std::to_string( storeW ) + "x" +
-				std::to_string( storeH ) + " image from your description, returned with this call and "
-				"held as this session's scene target. From now on every full-frame production render "
-				"(not draft, not a mode: render, not an isolate render) reports `sceneTarget`, and any "
-				"such render you ask an image of shows this target ABOVE your render in one picture, at "
-				"the same render size you would have got anyway. There is no score and nothing is "
-				"gated: look at the two and decide for yourself what to change. Calling imagine_scene "
-				"again replaces this target.";
+		//==================================================================
+		// Doc 93 P3: images an external harness supplies as files.  See the
+		// block above kProjectImageMaxFileBytes in AgentSession.h.
+		//==================================================================
+
+		namespace
+		{
+			//! 1..kReferenceNameMaxBytes of [A-Za-z0-9._-], starting with a
+			//! letter or digit: the name is echoed in results and errors.
+			bool IsValidReferenceName_( const std::string& n )
+			{
+				if( n.empty() || n.size() > AgentSession::kReferenceNameMaxBytes ) return false;
+				for( std::size_t i = 0; i < n.size(); ++i ) {
+					const char c = n[i];
+					const bool alnum = ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ) || ( c >= '0' && c <= '9' );
+					if( !alnum && ( i == 0 || ( c != '.' && c != '_' && c != '-' ) ) ) return false;
+				}
+				return true;
+			}
+		}
+
+		bool AgentSession::LoadProjectImage_( const std::string& path, unsigned int keptMaxEdge, AgentProjectImage& out ) const
+		{
+			out = AgentProjectImage();
+			if( !mOutputPathArmed ) {
+				out.reason  = "unavailable";
+				out.message = "image files are available only to an external MCP session with a project root";
+				return false;
+			}
+			if( mOutputPathContext.root.empty() ) {
+				out.reason  = "no_project_root";
+				out.message = "this scene has no project root (an untitled scene), so there is no folder images may be read "
+				              "from: save the scene first (File > Save As in RISE), then put the image beside it";
+				return false;
+			}
+			std::string file;
+			{
+				std::string error;
+				const std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( mRootPin, error );
+				if( !jail ) { out.reason = "unreadable"; out.message = error; return false; }
+				const JailReadStatus st = jail->ReadFileBytes( path, kProjectImageMaxFileBytes, file, error );
+				if( st != JailReadStatus::Ok ) {
+					out.reason  = JailReadStatusName( st );
+					out.message = error + " (project root: " + jail->CanonicalRoot() + ")";
+					return false;
+				}
+			}
+
+			// Type by content, dimensions, and the WORK the decode will do, all
+			// from the file's structure; what comes back is what the decoder gets.
+			ImageFileLimits limits;
+			limits.minEdge   = kProjectImageMinEdge;
+			limits.maxPixels = kProjectImageMaxPixels;
+			limits.maxAspect = keptMaxEdge / kProjectImageMinEdge;   // so the reduced copy keeps kProjectImageMinEdge too
+			ImageFileCheck check = CheckImageFile( file, limits );
+			std::string().swap( file );
+			if( !check.ok ) {
+				out.reason  = check.reason;
+				out.message = check.message;
+				return false;
+			}
+			out.mimeType = check.isPng ? "image/png" : "image/jpeg";
+
+			// The decoder ImagineScene uses.  Its messages speak of a provider,
+			// so only the fact of the failure is reported.
+			std::string ignored;
+			if( !DecodeGeneratedImageToRgb8_( check.bytes, out.mimeType, out.rgb, out.width, out.height, ignored ) ||
+			    out.width != check.width || out.height != check.height ) {
+				out.rgb.clear();
+				out.reason  = "decode_failed";
+				out.message = "the " + std::to_string( check.width ) + "x" + std::to_string( check.height ) +
+				              ( check.isPng ? " PNG" : " JPEG" ) + " did not decode (damaged, or a variant this build does not read)";
+				return false;
+			}
+			return true;
+		}
+
+		AgentSession::AgentSetReferenceImageResult AgentSession::SetReferenceImageFromFile(
+			const std::string& name, const std::string& path )
+		{
+			AgentSetReferenceImageResult out;
+			out.name = name;
+			auto listNames = [&]() {
+				for( const AgentReferenceImage& r : mReferenceImages ) out.references.push_back( r.name );
+			};
+			if( !IsValidReferenceName_( name ) ) {
+				out.name.clear();
+				out.reason  = "bad_name";
+				out.message = "a reference name is 1 to " + std::to_string( kReferenceNameMaxBytes ) +
+				              " characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit";
+				listNames();
+				return out;
+			}
+			std::size_t slot = 0;
+			while( slot < mReferenceImages.size() && mReferenceImages[slot].name != name ) ++slot;
+			const bool replacing = slot < mReferenceImages.size();
+			if( !replacing && mReferenceImages.size() >= kReferenceImagesMax ) {
+				out.reason  = "too_many";
+				out.message = "this session already holds " + std::to_string( kReferenceImagesMax ) +
+				              " reference images, the most it keeps; replace one by its name, or drop one with remove:true";
+				listNames();
+				return out;
+			}
+
+			AgentProjectImage img;
+			if( !LoadProjectImage_( path, kFileReferenceMaxEdge, img ) ) {
+				out.reason  = img.reason;
+				out.message = "set_reference_image: " + img.message +
+				              ( replacing ? ". The image registered earlier under this name still stands." : "." );
+				listNames();
+				return out;
+			}
+			unsigned int w = 0, h = 0;
+			FrameDimsAtMaxEdge_( img.width, img.height, kFileReferenceMaxEdge, w, h );
+			std::vector<unsigned char> scaled;
+			std::vector<unsigned char> png;
+			if( BoxDownscaleRgb8_( img.rgb, img.width, img.height, w, h, scaled ) ) png = EncodeRgb8Png_( scaled, w, h );
+			if( png.empty() ) {
+				out.reason  = "encode_failed";
+				out.message = "set_reference_image: the image decoded but could not be re-encoded. Nothing changed.";
+				listNames();
+				return out;
+			}
+
+			AgentReferenceImage entry;
+			entry.name = name;
+			entry.pngBytes.assign( png.begin(), png.end() );
+			if( replacing ) mReferenceImages[slot] = std::move( entry );
+			else            mReferenceImages.push_back( std::move( entry ) );
+
+			out.ok           = true;
+			out.status       = replacing ? "replaced" : "registered";
+			out.sourceWidth  = img.width;
+			out.sourceHeight = img.height;
+			out.width        = w;
+			out.height       = h;
+			listNames();
+			const std::string kept = std::to_string( w ) + "x" + std::to_string( h );
+			out.message = "reference `" + name + "` " + out.status + " at " + kept +
+				( w != img.width || h != img.height
+					? " (reduced from " + std::to_string( img.width ) + "x" + std::to_string( img.height ) + ")"
+					: std::string() ) +
+				". compare_to_reference{reference:\"" + name + "\"} renders the scene at that size, so give the film "
+				"the same aspect ratio. It is kept for this session only; the document is unchanged.";
+			return out;
+		}
+
+		AgentSession::AgentSetReferenceImageResult AgentSession::RemoveReferenceImage( const std::string& name )
+		{
+			AgentSetReferenceImageResult out;
+			const bool valid = IsValidReferenceName_( name );
+			if( valid ) out.name = name;
+			for( std::size_t i = 0; valid && i < mReferenceImages.size(); ++i ) {
+				if( mReferenceImages[i].name != name ) continue;
+				mReferenceImages.erase( mReferenceImages.begin() + static_cast<std::ptrdiff_t>( i ) );
+				out.ok      = true;
+				out.status  = "removed";
+				out.message = "reference `" + name + "` removed";
+				break;
+			}
+			if( !out.ok ) {
+				out.reason  = "unknown_name";
+				out.message = "no reference image is registered under that name; `references` lists the registered ones";
+			}
+			for( const AgentReferenceImage& r : mReferenceImages ) out.references.push_back( r.name );
+			return out;
+		}
+
+		AgentSession::AgentImagineResult AgentSession::ImagineSceneFromFile( const std::string& description,
+		                                                                     const std::string& imagePath )
+		{
+			AgentImagineResult out;
+			out.description = description;
+			const std::string unchanged = std::string( " This session's scene target is unchanged" ) +
+				( mSceneTarget ? " (the one set earlier still stands)." : " (there is none)." );
+			if( description.empty() || description.size() > kImagineDescriptionMaxBytes ) {
+				out.reason  = "bad_description";
+				out.message = "imagine_scene: `description` must be 1 to " +
+				              std::to_string( kImagineDescriptionMaxBytes ) + " bytes of text." + unchanged;
+				return out;
+			}
+			if( imagePath.empty() ) {
+				out.needsImage = true;
+				out.reason     = "needs_image";
+				out.message =
+					"imagine_scene: RISE does not generate images for an external session; you supply the picture. Make one "
+					"image of your description with your own image tool (a simple, flat-shaded 3D-render look is easiest to "
+					"build towards), save it as PNG or JPEG under the project root" +
+					( mOutputPathContext.root.empty() ? std::string() : " (" + mOutputPathContext.root + ")" ) +
+					", and call imagine_scene again with the same description and imagePath set to it. If you cannot make "
+					"images, carry on without a target: nothing is blocked by its absence." + unchanged;
+				return out;
+			}
+			AgentProjectImage img;
+			if( !LoadProjectImage_( imagePath, kSceneTargetMaxEdge, img ) ) {
+				out.reason  = img.reason;
+				out.message = "imagine_scene: " + img.message + "." + unchanged;
+				return out;
+			}
+			if( !StoreSceneTarget_( description, img.rgb, img.width, img.height, std::string(), std::string(),
+			                        img.mimeType, out ) ) {
+				out.reason  = "encode_failed";
+				out.message = "imagine_scene: the image decoded but could not be re-encoded." + unchanged;
+				return out;
+			}
+			out.ok = true;
+			out.message = "scene target set from your image file, kept at " + std::to_string( out.width ) + "x" +
+				std::to_string( out.height ) + " and returned with this call. From now on every full-frame production "
+				"render (not draft, not a mode: render, not an isolate or zoom render) reports `sceneTarget`, and any such "
+				"render you ask an image of shows this target ABOVE your render in one picture, at the same render size you "
+				"would have got anyway. There is no score and nothing is gated: look at the two and decide for yourself "
+				"what to change. Calling imagine_scene again replaces this target.";
 			if( out.replacedPreviousTarget )
-				out.message += " This replaced the scene target imagined earlier in this session.";
+				out.message += " This replaced the scene target set earlier in this session.";
 			return out;
 		}
 
@@ -32470,6 +35206,16 @@ namespace RISE
 				inv.message = "no head loaded";
 				return inv;
 			}
+			// Doc 92 S9 (the endpoint-thread read audit): the identity pass parks itself, but the walk
+			// after it reads the object, camera and film managers directly -- unparked, a main-thread
+			// re-derive could replace them mid-walk.  With a live controller the WHOLE inventory runs
+			// inside one park (the identity pass then renders in place: assumeParked).
+			if( !assumeParked && mController ) {
+				RunInventoryParked_( [&]() {
+					inv = ComputeSceneInventory_( source, frameW, frameH, /*assumeParked=*/true );
+				}, inv.message );
+				return inv;
+			}
 
 			// ---- The identity pass.  `source` carries the caller's own
 			// camera/view override, so the inventory describes the view they
@@ -32859,12 +35605,50 @@ namespace RISE
 			return inv;
 		}
 
+		bool AgentSession::RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage,
+		                                        int* outRefusal )
+		{
+			SceneEditController::RenderJobId jobId = 0;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			bool ran = false;
+			std::string thrown;
+			try {
+				ran = mController->RunPreviewRenderParked( body, SceneEditController::RenderClass::AgentPreview,
+				                                           String(), &jobId, &refusal );
+			}
+			catch( const std::exception& e ) { thrown = e.what(); }
+			catch( ... )                     { thrown = "unknown exception"; }
+			if( outRefusal ) *outRefusal = static_cast<int>( refusal );
+			if( !thrown.empty() ) { refusalMessage = "scene inventory failed: " + thrown; return false; }
+			if( !ran ) {
+				refusalMessage = "editor transaction or gesture in progress -- retry after it completes "
+				                 "(the scene inventory could not park the interactive render)";
+				return false;
+			}
+			return true;
+		}
+
 		AgentSession::AgentSceneInventoryResult AgentSession::SceneInventory()
 		{
 			// The verb runs the SAME core the render payload does, with an
 			// all-default source (the active camera, the scene's own Film
 			// aspect).  Nothing in this file's behaviour depends on this verb
 			// being called -- see its header doc.
+			// Doc 92 S9 (the endpoint-thread read audit): with a live controller the Film read below
+			// and the whole inventory run PARKED -- a harness calls this on the endpoint's serve thread
+			// while the main thread may re-derive the scene (ClearAll replaces every manager).
+			if( mController ) {
+				AgentSceneInventoryResult out;
+				const bool ran = RunInventoryParked_( [&]() {
+					unsigned int w = 0, h = 0;
+					if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
+						if( const IFilm* film = scene->GetFilm() ) { w = film->GetWidth(); h = film->GetHeight(); }
+					}
+					out = ComputeSceneInventory_( AgentRenderParams(), w, h, /*assumeParked=*/true );
+				}, out.message );
+				( void )ran;
+				return out;
+			}
 			unsigned int frameW = 0, frameH = 0;
 			if( mJob ) {
 				if( const IScenePriv* scene = mJob->GetScene() ) {
@@ -32972,7 +35756,7 @@ namespace RISE
 				SceneCameraAxes zAxesInv;
 				double zEyeInv[3] = { 0.0, 0.0, 0.0 };
 				double zTanVInv = 0.0, zAspectInv = 1.0;
-				if( mJob ) {
+				const auto readSceneCamera = [&]() {
 					ICameraManager* camsInv = mJob->GetCameras();
 					const std::string nameInv = mJob->GetActiveCameraName();
 					const ICamera* camInv = ( camsInv && !nameInv.empty() ) ? camsInv->GetItem( nameInv.c_str() ) : nullptr;
@@ -32987,7 +35771,11 @@ namespace RISE
 						zTanVInv = std::tan( snapInv.fov * 0.5 );
 						zAspectInv = ( static_cast<double>( filmInv->GetWidth() ) / static_cast<double>( filmInv->GetHeight() ) ) * filmInv->GetPixelAR();
 					}
-				}
+				};
+				// A refused park leaves zAxesInv unset: no camera was read, so no
+				// element is recommended to a zoom.
+				if( assumeParked ) readSceneCamera();
+				else ReadLiveScene_( readSceneCamera );
 				std::vector<SmallElement_> small;
 				std::vector<std::string> seenElements;
 				for( std::size_t i = 0; i < attribution->size(); ++i ) {
@@ -33605,7 +36393,7 @@ namespace RISE
 					++outReturned;
 					if( static_cast<int>( out.size() ) >= budget ) continue;   // counted, not built
 					if( line.size() > maxChars ) {
-						line.resize( maxChars );
+						line.resize( Utf8CutLength( line, maxChars ) );
 						outLineTruncated = true;
 					}
 					out.push_back( line );
@@ -33632,6 +36420,8 @@ namespace RISE
 			//! states any cap rather than showing a quietly short list.
 			std::string FormatLightContributions_( const AgentSession::AgentLightSceneResult& r )
 			{
+				if( r.soloableLightCount < 0 )
+					return "No contribution was measured: the scene's lights could not be read.";
 				if( r.soloableLightCount == 0 )
 					return "The scene has no light, emissive object or environment that a solo "
 					       "render can name, so no contribution was measured.";
@@ -33984,9 +36774,27 @@ namespace RISE
 
 		AgentSession::AgentLightSceneResult AgentSession::LightScene( const std::string& notes )
 		{
-			AgentLightSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			LightScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::LightSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentLightSceneResult& out )
+		{
+			const std::shared_ptr<LightScenePass_> p = std::make_shared<LightScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "light_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( LightScenePass_& p )
+		{
+			AgentLightSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD HERE, unlike build_element -- and the absence is
 			// deliberate rather than an omission.  build_element consults
 			// CheckBuildPlanGate_ itself and therefore needs somewhere to put
@@ -34016,9 +36824,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "light_scene did nothing: no head is loaded, so there is no scene to "
 				              "light.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -34028,12 +36836,12 @@ namespace RISE
 					"lighting in. Nothing was changed and nothing else about this session changes -- "
 					"authoring light chunks directly with insert_chunk or insert_chunks is not "
 					"blocked by this.";
-				return out;
+				return false;
 			}
 			// THE CAP COUNTS CALLS, NOT COMPLETIONS -- one call is one
 			// enumeration completion plus one build completion, plus at most
 			// one repair retry.
-			if( mLightSceneCalls >= kLightSceneMaxPerSession ) {
+			if( !p.handoff && mLightSceneCalls >= kLightSceneMaxPerSession ) {
 				char capBuf[320];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"light_scene has already run %d lighting passes this session -- the per-session "
@@ -34042,9 +36850,9 @@ namespace RISE
 					"the document is unchanged.",
 					kLightSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mLightSceneCalls;
+			if( !p.handoff ) ++mLightSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave hand-authoring refused for the
 			// rest of the session -- the clean room has had its turn either
@@ -34053,11 +36861,10 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kLightSceneMaxNotes ) {
-				useNotes.resize( kLightSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kLightSceneMaxNotes ) {
+				p.useNotes.resize( Utf8CutLength( p.useNotes, kLightSceneMaxNotes ) );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
@@ -34070,18 +36877,19 @@ namespace RISE
 			// stays accurate for both -- there is no per-unit staleness to
 			// account for here, unlike slice 1's per-intent loop.
 			//------------------------------------------------------------------
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
 
 			//------------------------------------------------------------------
@@ -34097,9 +36905,17 @@ namespace RISE
 			// enumeration completion would double the cheapest part of the
 			// call to guess at the reason.
 			//------------------------------------------------------------------
-			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete(
-					ComposeLightSourceEnumerationPrompt_( inventoryText, useNotes ) );
+			p.step = "sources";
+			if( !ReadLiveScene_( [&]() {
+				p.prompt = ComposeLightSourceEnumerationPrompt_( p.inventoryText, p.useNotes );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( LightScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentLightSceneResult& out = p.out;
+			if( p.step == "sources" ) {
 				++out.completionsSpent;
 				if( !comp.ok || comp.text.empty() ) {
 					out.enumerationFailure = comp.error.empty()
@@ -34118,13 +36934,13 @@ namespace RISE
 						out.enumerationFailure = "the enumeration answer carried no line this harness "
 						                          "could read as a light source";
 				}
-			}
-			if( out.sources.empty() ) {
-				out.message = "light_scene did not complete: it could not enumerate this scene's "
-					"light sources -- " + out.enumerationFailure +
-					". Nothing was inserted and the document is unchanged. One completion was spent "
-					"on the enumeration and none on the build; the enumeration step has no retry.";
-				return out;
+				if( out.sources.empty() ) return false;   // Finish_ reports it
+
+				p.step = "build";
+				if( !ReadLiveScene_( [&]() {
+					p.prompt = ComposeLightingPrompt_( p.inventoryText, p.useNotes, std::string(), out.sources );
+				} ) ) { p.busy = true; return false; }
+				return true;
 			}
 
 			//------------------------------------------------------------------
@@ -34138,12 +36954,12 @@ namespace RISE
 			// to the WHOLE answer, exactly as arc 81's original single-call
 			// design worked before slice 1 split it.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;      // whole call
-			std::vector<std::string> landedKinds;      // their keywords, for the form tally
-			std::vector<std::string> rejectionLines;   // what the ONE repair retry is told
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;    // whole call
-			std::string lastCompletionText;            // whole call
+			std::vector<std::string>& landedNames        = p.landedNames;
+			std::vector<std::string>& landedKinds        = p.landedKinds;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
 			//--------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
@@ -34153,9 +36969,8 @@ namespace RISE
 			// owning element for a `<element>_` prefix to identify, and the
 			// real constraint is WHAT KIND of chunk a lighting pass may land.
 			//--------------------------------------------------------------
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -34165,7 +36980,7 @@ namespace RISE
 				lastCompletionText = comp.text;
 
 				std::vector<std::string> chunks, problems;
-				ExtractChunkTexts( comp.text, chunks, problems );
+				ExtractChunkTexts( comp.text, chunks, problems, p.MaxChunks(), p.MaxProblems() );
 				out.chunksExtracted += static_cast<unsigned int>( chunks.size() );
 				for( std::size_t i = 0; i < problems.size(); ++i ) {
 					AgentLightSceneRejection r;
@@ -34364,7 +37179,7 @@ namespace RISE
 					// an area light's geometry would otherwise trip (see
 					// LightSceneInsertGuard_'s doc).
 					LightSceneInsertGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -34395,25 +37210,41 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeLightingPrompt_( inventoryText, useNotes, std::string(), out.sources ) );
-
-			// THE ONE REPAIR RETRY, on build_element's exact terms: it fires
-			// when the build rejected ANYTHING or when the provider itself
-			// failed.  Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeLightingPrompt_( inventoryText, useNotes, rejectionText, out.sources ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
+			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on build_element's exact terms: it is asked
+			// for when the build rejected ANYTHING or when the provider itself
+			// failed.  Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeLightingPrompt_( p.inventoryText, p.useNotes, p.RejectionText(), out.sources );
+			} );
+		}
+
+		void AgentSession::Finish_( LightScenePass_& p )
+		{
+			AgentLightSceneResult& out = p.out;
+			const std::vector<std::string>& landedKinds        = p.landedKinds;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
+
+			if( out.sources.empty() ) {
+				out.message = "light_scene did not complete: it could not enumerate this scene's "
+					"light sources -- " + out.enumerationFailure +
+					". Nothing was inserted and the document is unchanged. One completion was spent "
+					"on the enumeration and none on the build; the enumeration step has no retry.";
+				return;
 			}
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was
@@ -34432,7 +37263,7 @@ namespace RISE
 					" It spent " + std::to_string( out.completionsSpent ) + " completions enumerating "
 					"and attempting to build " + std::to_string( out.sources.size() ) +
 					( out.sources.size() == 1 ? " light source." : " light sources." );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -34475,7 +37306,7 @@ namespace RISE
 			// characterization of the lighting, no advice, no score.
 			//------------------------------------------------------------------
 			std::string m = "light_scene enumerated this scene's light sources and then built them in "
-				"one pass on " + mTextCompleter.providerName + "/" + mTextCompleter.modelId +
+				"one pass on " + p.answeredBy +
 				". It spent " + std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) +
 				": 1 on the enumeration and " + std::to_string( out.completionsSpent - 1 ) +
@@ -34494,6 +37325,7 @@ namespace RISE
 
 			m += " Chunks inserted: ";
 			if( out.landed.empty() ) m += "none";
+			else if( p.handoff ) m += std::to_string( out.landed.size() ) + " (named in `landed`)";
 			else {
 				for( std::size_t i = 0; i < out.landed.size(); ++i ) {
 					if( i ) m += ", ";
@@ -34501,14 +37333,7 @@ namespace RISE
 				}
 			}
 			m += ".";
-			if( !out.rejected.empty() ) {
-				m += " Not inserted: ";
-				for( std::size_t i = 0; i < out.rejected.size(); ++i ) {
-					if( i ) m += "; ";
-					m += out.rejected[i].reason;
-				}
-				m += ".";
-			}
+			m += RejectionSentence_( " Not inserted: ", out.rejected, p.handoff );
 			// Kind-changed re-land disclosure (build_element's fix,
 			// replicated): "Chunks inserted" above lists NAMES only, so a
 			// name rejected under one kind in an earlier attempt that the
@@ -34565,7 +37390,8 @@ namespace RISE
 				m += ExcerptWholeLines_( lastCompletionText, 400 );
 			}
 			m += " " + FormatLightContributions_( out );
-			if( notesTruncated ) {
+			if( out.soloableLightCount < 0 ) m += " (" + mLiveReadRefusal + ".)";
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -34581,7 +37407,6 @@ namespace RISE
 				m += ib;
 			}
 			out.message = m;
-			return out;
 		}
 
 		void AgentSession::RecordLightSoloMeasurements( const AgentLightSceneResult& measured )
@@ -34624,8 +37449,8 @@ namespace RISE
 			// snapshot before speaking; O requires it differ), so retention
 			// only decides whether an entry survives to be judged, never what
 			// it is judged to say.
-			const RISE::Cst::Document* doc = mJob ? mJob->GetCstDocument() : nullptr;
-			if( !doc ) return;   // no live document to key against; leave the cache untouched.
+			RISE::Cst::Document doc;   // a copy: see ReadHeadDocumentCopy_
+			if( !ReadHeadDocumentCopy_( doc ) ) return;   // no live document to key against; leave the cache untouched.
 
 			double soloTotal = 0.0;
 			std::set<std::string> justMeasured;
@@ -34640,7 +37465,7 @@ namespace RISE
 			for( AgentLightSoloMeasurementMap::const_iterator it = previous.begin();
 			     it != previous.end(); ++it ) {
 				if( justMeasured.count( it->first ) ) continue;   // superseded below, if it lands
-				RISE::Cst::NodeRef node = FindChunkByRoleAndName_( *doc, it->second.kind, it->first );
+				RISE::Cst::NodeRef node = FindChunkByRoleAndName_( doc, it->second.kind, it->first );
 				if( !node ) continue;   // chunk gone, or now a different kind: no longer valid
 				mLightSoloMeasurements.insert( *it );
 			}
@@ -34684,7 +37509,7 @@ namespace RISE
 				RISE::Cst::NodeRef node;
 				std::string        kind;
 				for( std::size_t k = 0; k < sizeof( kRecordedKinds ) / sizeof( kRecordedKinds[0] ); ++k ) {
-					node = FindChunkByRoleAndName_( *doc, kRecordedKinds[k], c.name );
+					node = FindChunkByRoleAndName_( doc, kRecordedKinds[k], c.name );
 					if( node ) { kind = kRecordedKinds[k]; break; }
 				}
 				if( !node ) continue;
@@ -34719,8 +37544,24 @@ namespace RISE
 
 		void AgentSession::MeasureLightContributions_( AgentLightSceneResult& out )
 		{
-			const std::vector<SoloableLight_> all = CollectSoloableLights_( mJob );
-			out.soloableLightCount = static_cast<int>( all.size() );
+			std::vector<SoloableLight_> all;
+			unsigned int fw = 0, fh = 0;
+			const bool read = ReadLiveScene_( [&]() {
+				all = CollectSoloableLights_( mJob );
+				if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
+					if( const IFilm* film = scene->GetFilm() ) {
+						fw = film->GetWidth();
+						fh = film->GetHeight();
+					}
+				}
+			} );
+			out.soloableLightCount = read ? static_cast<int>( all.size() ) : -1;   // -1: not read (hand-off only)
+			// Doc 93 P4: past the cap, the lights this call built come first -- they are what its caller asks
+			// about.  (In-app the order is the renderer's, as it was.)
+			const bool builtFirst = mExternalHarness && all.size() > static_cast<std::size_t>( kLightSceneMaxSolos );
+			if( builtFirst )
+				std::stable_partition( all.begin(), all.end(), [&]( const SoloableLight_& l ) {
+					return std::find( out.landed.begin(), out.landed.end(), l.name ) != out.landed.end(); } );
 			if( all.empty() ) return;
 
 			// ---- The solo frame's dims: the scene's own aspect at a small
@@ -34728,13 +37569,6 @@ namespace RISE
 			// picture does, so this is a real measurement at a tiny cost.
 			unsigned int pw = kLightSceneSoloLongEdge, ph = kLightSceneSoloLongEdge;
 			{
-				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
-					}
-				}
 				if( !( fw > 0 && fh > 0 ) ) { fw = 4; fh = 3; }
 				double s = static_cast<double>( kLightSceneSoloLongEdge ) /
 					static_cast<double>( fw >= fh ? fw : fh );
@@ -34803,7 +37637,7 @@ namespace RISE
 
 				if( static_cast<int>( i ) >= kLightSceneMaxSolos ) {
 					c.reason = "not soloed: this pass measures at most " +
-						std::to_string( kLightSceneMaxSolos ) + " lights";
+						std::to_string( kLightSceneMaxSolos ) + " lights" + ( builtFirst ? ", the ones it built first" : "" );
 					out.contributions.push_back( c );
 					continue;
 				}
@@ -34816,6 +37650,12 @@ namespace RISE
 					continue;
 				}
 
+				if( HostEnded_() ) {
+					blockedReason = "harness access was revoked";
+					c.reason = blockedReason;
+					out.contributions.push_back( c );
+					continue;
+				}
 				AgentRenderParams sp = base;
 				sp.light = all[i].name;
 				const AgentRenderResult r = RenderCore_( sp, /*assumeParked=*/false,
@@ -35232,9 +38072,27 @@ namespace RISE
 
 		AgentSession::AgentPopulateSceneResult AgentSession::PopulateScene( const std::string& notes )
 		{
-			AgentPopulateSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			PopulateScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::PopulateSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentPopulateSceneResult& out )
+		{
+			const std::shared_ptr<PopulateScenePass_> p = std::make_shared<PopulateScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "populate_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( PopulateScenePass_& p )
+		{
+			AgentPopulateSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD, for LightScene's reason exactly: this verb
 			// consults no phase gate of its own (it is callable in every phase
 			// and with the protocol off), and no arm on the insert path fires
@@ -35248,9 +38106,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "populate_scene did nothing: no head is loaded, so there is no scene to "
 				              "populate.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -35260,7 +38118,7 @@ namespace RISE
 					"Nothing was changed and nothing else about this session changes -- authoring "
 					"standard_object chunks directly with insert_chunk or insert_chunks is not blocked "
 					"by this.";
-				return out;
+				return false;
 			}
 
 			// NO RAW MATERIAL, NO PASS.  A repeat is made out of a geometry and
@@ -35268,62 +38126,71 @@ namespace RISE
 			// naming both has nothing for this verb to work from, and sending a
 			// prompt whose vocabulary list is empty would spend real provider
 			// money to be told so.
-			const std::vector<PopulationStock_> stock = CollectPopulationStock_();
-			if( stock.empty() ) {
+			if( !ReadLiveScene_( [&]() {
+				p.stock = CollectPopulationStock_();
+				out.objectCountBefore = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			} ) ) { p.busy = true; return false; }
+			if( p.stock.empty() ) {
 				out.message = "populate_scene did nothing: this scene has no standard_object naming "
 				              "both a geometry and a material, so there is nothing for a placement to "
 				              "reference. The document is unchanged.";
-				return out;
+				return false;
 			}
 
-			if( mPopulateSceneCalls >= kPopulateSceneMaxPerSession ) {
+			if( !p.handoff && mPopulateSceneCalls >= kPopulateSceneMaxPerSession ) {
 				char capBuf[240];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"populate_scene has already run %d population completions this session -- the "
 					"per-session cap. Nothing was changed; the document is unchanged.",
 					kPopulateSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mPopulateSceneCalls;
+			if( !p.handoff ) ++mPopulateSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave the session unable to render
 			// for the rest of its life -- the clean room has had its turn
 			// either way (see mPopulateSceneRan).
 			mPopulateSceneRan = true;
 
-			out.objectCountBefore = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
-
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kPopulateSceneMaxNotes ) {
-				useNotes.resize( kPopulateSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kPopulateSceneMaxNotes ) {
+				p.useNotes.resize( Utf8CutLength( p.useNotes, kPopulateSceneMaxNotes ) );
+				p.notesTruncated = true;
 			}
 
 			// The arc-80 inventory, measured NOW: what makes a placement relate
 			// to real geometry.  One small identity pass, affordable because
 			// this verb runs once per scene rather than once per render.
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
 
-			std::string exampleName;
-			const std::string example = ComposePopulationExample_( stock, exampleName );
-			const std::string basePrompt = ComposePopulationPrompt_( inventoryText, stock, example,
-			                                                          useNotes, std::string() );
+			p.step = "build";
+			if( !ReadLiveScene_( [&]() {
+				std::string exampleName;
+				p.example = ComposePopulationExample_( p.stock, exampleName );
+				p.prompt  = ComposePopulationPrompt_( p.inventoryText, p.stock, p.example, p.useNotes, std::string() );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( PopulateScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentPopulateSceneResult& out = p.out;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
@@ -35331,18 +38198,17 @@ namespace RISE
 			// replaced by this verb's own: standard_object only, and only when
 			// the geometry and the material it names already exist.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			long long callObjectTotal = 0;           //!< exact objects accepted for insertion across the whole call (both attempts)
+			std::vector<std::string>& landedNames        = p.landedNames;
+			long long&                callObjectTotal    = p.callObjectTotal;
 			const long long kCloneCap = kPopulateSceneMaxCloneObjects;
 			const long long kCallCap  = kPopulateSceneMaxObjectsPerCall;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;
-			std::string lastCompletionText;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -35352,7 +38218,7 @@ namespace RISE
 				lastCompletionText = comp.text;
 
 				std::vector<std::string> chunks, problems;
-				ExtractChunkTexts( comp.text, chunks, problems );
+				ExtractChunkTexts( comp.text, chunks, problems, p.MaxChunks(), p.MaxProblems() );
 				out.chunksExtracted += static_cast<unsigned int>( chunks.size() );
 				for( std::size_t i = 0; i < problems.size(); ++i ) {
 					AgentPopulateSceneRejection r;
@@ -35372,6 +38238,10 @@ namespace RISE
 					return false;
 				}
 
+				std::vector<std::string> submit;
+				std::vector<AgentPopulateSceneCreation> submitInfo;
+				// The whole pre-check reads the live managers (see ReadLiveScene_).
+				const bool checked = ReadLiveScene_( [&]() {
 				IGeometryManager* geos = mJob->GetGeometries();
 				IMaterialManager* mats = mJob->GetMaterials();
 
@@ -35434,8 +38304,6 @@ namespace RISE
 					}
 				}
 
-				std::vector<std::string> submit;
-				std::vector<AgentPopulateSceneCreation> submitInfo;
 				for( std::size_t i = 0; i < chunks.size(); ++i ) {
 					RISE::Cst::Document doc = RISE::Cst::ParseToCst( chunks[i] );
 					std::string kind, oname, gname, mname, sname, cuText, cvText, dupParam;
@@ -35753,12 +38621,14 @@ namespace RISE
 					submit.push_back( chunks[i] );
 					submitInfo.push_back( info );
 				}
+				} );
+				if( !checked ) { p.busy = true; return false; }
 				if( submit.empty() ) return false;
 
 				// ONE InsertChunks call for the whole pre-checked batch (one
 				// re-derive).  Both caps were enforced exactly in the pre-check,
 				// so `expandedCount` is an upper bound on each chunk's object count (exact for ordinary objects).
-				const std::vector<AgentChunkResult> results = InsertChunks( submit );
+				const std::vector<AgentChunkResult> results = InsertAnswerChunks_( submit, p.handoff );
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
 					out.chunkResults.push_back( results[i] );
@@ -35801,28 +38671,39 @@ namespace RISE
 				return landedAny;
 			};
 
-			runAttempt( basePrompt );
-
-			// THE ONE REPAIR RETRY, on LightScene's exact terms: it fires when
-			// the first attempt rejected ANYTHING or when the provider itself
-			// failed.  Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				runAttempt( ComposePopulationPrompt_( inventoryText, stock, example, useNotes,
-				                                       rejectionText ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+			if( p.busy ) return false;
 
-			out.objectCountAfter = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			// THE ONE REPAIR RETRY, on LightScene's exact terms: it is asked for
+			// when the first attempt rejected ANYTHING or when the provider itself
+			// failed.  Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposePopulationPrompt_( p.inventoryText, p.stock, p.example, p.useNotes, p.RejectionText() );
+			} );
+		}
+
+		void AgentSession::Finish_( PopulateScenePass_& p )
+		{
+			AgentPopulateSceneResult& out = p.out;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
+
+			const bool counted = ReadLiveScene_( [&]() {
+				out.objectCountAfter = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			} );
+			if( !counted ) out.objectCountAfter = -1;   // hand-off only: not measured
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result -- `ok`
@@ -35837,7 +38718,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -35850,8 +38731,9 @@ namespace RISE
 			// measures, so the payload states it and stops.
 			//------------------------------------------------------------------
 			std::string m = "populate_scene ran one population completion on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". Objects created: ";
+				p.answeredBy + ". Objects created: ";
 			if( out.created.empty() ) m += "none";
+			else if( p.handoff ) m += std::to_string( out.created.size() ) + " (listed in `created`)";
 			else {
 				for( std::size_t i = 0; i < out.created.size(); ++i ) {
 					if( i ) m += ", ";
@@ -35871,14 +38753,7 @@ namespace RISE
 				}
 			}
 			m += ".";
-			if( !out.rejected.empty() ) {
-				m += " Not created: ";
-				for( std::size_t i = 0; i < out.rejected.size(); ++i ) {
-					if( i ) m += "; ";
-					m += out.rejected[i].reason;
-				}
-				m += ".";
-			}
+			m += RejectionSentence_( " Not created: ", out.rejected, p.handoff );
 			// Kind-changed re-land disclosure (build_element's fix,
 			// replicated): "Objects created" above lists NAMES only, so a
 			// name rejected under one kind in an earlier attempt that the
@@ -35912,9 +38787,10 @@ namespace RISE
 			}
 			m += " The scene had " + std::to_string( out.objectCountBefore ) +
 				( out.objectCountBefore == 1 ? " object" : " objects" ) + " before this call and " +
-				std::to_string( out.objectCountAfter ) +
-				( out.objectCountAfter == 1 ? " object" : " objects" ) + " after it.";
-			if( notesTruncated ) {
+				( counted ? std::to_string( out.objectCountAfter ) +
+				            ( out.objectCountAfter == 1 ? " object" : " objects" ) + " after it."
+				          : "was not counted after it (" + mLiveReadRefusal + ")." );
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -35922,7 +38798,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 		//======================================================================
@@ -36097,12 +38972,14 @@ namespace RISE
 			unsigned int pw = kEnvironmentSceneToneLongEdge, ph = kEnvironmentSceneToneLongEdge;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} );
 				if( !( fw > 0 && fh > 0 ) ) { fw = 4; fh = 3; }
 				double s = static_cast<double>( kEnvironmentSceneToneLongEdge ) /
 					static_cast<double>( fw >= fh ? fw : fh );
@@ -36317,9 +39194,27 @@ namespace RISE
 
 		AgentSession::AgentEnvironmentSceneResult AgentSession::EnvironmentScene( const std::string& notes )
 		{
-			AgentEnvironmentSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			EnvironmentScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::EnvironmentSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentEnvironmentSceneResult& out )
+		{
+			const std::shared_ptr<EnvironmentScenePass_> p = std::make_shared<EnvironmentScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "environment_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( EnvironmentScenePass_& p )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD, for LightScene's reason exactly: this verb
 			// consults no phase gate of its own (it is callable in every phase
 			// and with the protocol off), and the one gate its chunks could
@@ -36333,9 +39228,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "environment_scene did nothing: no head is loaded, so there is no scene "
 				              "to give an environment to.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -36345,9 +39240,9 @@ namespace RISE
 					"environment in. Nothing was changed and nothing else about this session changes -- "
 					"authoring painter and medium chunks directly with insert_chunk or insert_chunks is "
 					"not blocked by this.";
-				return out;
+				return false;
 			}
-			if( mEnvironmentSceneCalls >= kEnvironmentSceneMaxPerSession ) {
+			if( !p.handoff && mEnvironmentSceneCalls >= kEnvironmentSceneMaxPerSession ) {
 				char capBuf[288];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"environment_scene has already run %d environment passes this session -- the "
@@ -36356,9 +39251,9 @@ namespace RISE
 					"unchanged.",
 					kEnvironmentSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mEnvironmentSceneCalls;
+			if( !p.handoff ) ++mEnvironmentSceneCalls;   // the cap bounds billed provider calls
 			// THE CHECKLIST ITEM LIFTS HERE, before the completion rather than
 			// after it.  A provider failure must not leave the session unable
 			// to render for the rest of its life -- the clean room has had its
@@ -36367,58 +39262,67 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kEnvironmentSceneMaxNotes ) {
-				useNotes.resize( kEnvironmentSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kEnvironmentSceneMaxNotes ) {
+				p.useNotes.resize( Utf8CutLength( p.useNotes, kEnvironmentSceneMaxNotes ) );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
 			// THE BEFORE MEASUREMENTS.  Two facts about the live scene and one
 			// small render, all taken BEFORE anything is inserted.
 			//------------------------------------------------------------------
-			{
+			if( !ReadLiveScene_( [&]() {
 				const IScenePriv* scene = mJob->GetScene();
 				out.radianceMapBefore  = scene && scene->GetGlobalRadianceMap() != nullptr;
 				out.globalMediumBefore = scene && scene->GetGlobalMedium() != nullptr;
-			}
+				p.hosekPresent         = DocumentCarriesHosekSkylight_();
+			} ) ) { p.busy = true; return false; }
 			out.toneBefore = MeasureFrameTone_();
-
-			const bool hosekPresent = DocumentCarriesHosekSkylight_();
 
 			// The arc-80 inventory, measured NOW.  One small identity pass,
 			// affordable because this verb runs once per scene rather than once
 			// per render.
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
+
+			p.step = "build";
+			if( !ReadLiveScene_( [&]() {
+				p.prompt = ComposeEnvironmentPrompt_( p.inventoryText, p.useNotes, std::string(), p.hosekPresent );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( EnvironmentScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
 			// shape is LightScene's runAttempt with its admissibility rule
 			// replaced by this verb's own.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			std::vector<std::string> landedKinds;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;
-			std::string lastCompletionText;
+			std::vector<std::string>& landedNames        = p.landedNames;
+			std::vector<std::string>& landedKinds        = p.landedKinds;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -36428,7 +39332,7 @@ namespace RISE
 				lastCompletionText = comp.text;
 
 				std::vector<std::string> chunks, problems;
-				ExtractChunkTexts( comp.text, chunks, problems );
+				ExtractChunkTexts( comp.text, chunks, problems, p.MaxChunks(), p.MaxProblems() );
 				out.chunksExtracted += static_cast<unsigned int>( chunks.size() );
 				for( std::size_t i = 0; i < problems.size(); ++i ) {
 					AgentEnvironmentSceneRejection r;
@@ -36566,7 +39470,7 @@ namespace RISE
 					// The clean room's own insertion is exempt from the gate it
 					// arms, exactly as LightScene's is.
 					EnvironmentSceneEditGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -36597,27 +39501,36 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeEnvironmentPrompt_( inventoryText, useNotes, std::string(), hosekPresent ) );
-
-			// THE ONE REPAIR RETRY, on LightScene's exact terms: it fires when
-			// the pass rejected ANYTHING or when the provider itself failed.
-			// Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeEnvironmentPrompt_( inventoryText, useNotes, rejectionText,
-				                                        hosekPresent ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on LightScene's exact terms: it is asked for
+			// when the pass rejected ANYTHING or when the provider itself failed.
+			// Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeEnvironmentPrompt_( p.inventoryText, p.useNotes, p.RejectionText(), p.hosekPresent );
+			} );
+		}
+
+		void AgentSession::Finish_( EnvironmentScenePass_& p )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
+			const bool                      hosekPresent       = p.hosekPresent;
+			const std::vector<std::string>& landedNames        = p.landedNames;
+			const std::vector<std::string>& landedKinds        = p.landedKinds;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result -- `ok`
@@ -36631,7 +39544,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -36708,8 +39621,11 @@ namespace RISE
 			}
 			else {
 				out.boundPainter = domePainter;
-				out.rasterizerKind = mJob->GetActiveRasterizerName();
-				if( out.rasterizerKind.empty() ) {
+				if( !ReadLiveScene_( [&]() { out.rasterizerKind = mJob->GetActiveRasterizerName(); } ) ) {
+					out.bindingReason = "the painter \"" + domePainter + "\" was not bound as the scene's dome: " +
+						mLiveReadRefusal + ", so the rasterizer to bind it on could not be read -- set `radiance_map` and `radiance_background` on the rasterizer chunk to bind it";
+				}
+				else if( out.rasterizerKind.empty() ) {
 					out.bindingReason = "the painter \"" + domePainter + "\" was not bound as the "
 						"scene's dome: this session has no active rasterizer to bind it on, so nothing "
 						"references it and it does not light the scene";
@@ -36739,9 +39655,25 @@ namespace RISE
 						patches.push_back( sp );
 					}
 					std::vector<AgentPatchResult> results;
-					{
+					// Doc 93 P2: an interim report (the optional repair step) may have
+					// written this very binding already; it is not written twice.
+					// Doc 93 P4: and it is written only onto the document this pass left.
+					// Someone else may have bound a dome since, and this patch overwrites
+					// it.  `exact` makes the commit itself the judge (the version is
+					// compared under the commit lock), so no edit can slip in between.
+					bool someoneElseEdited = false;
+					if( domePainter == p.boundDome ) results = p.boundPatches;
+					else if( mOwnHead && mOwnHead->foreign ) someoneElseEdited = true;
+					else {
+						struct ExactHead_
+						{
+							OwnHead_* own;
+							explicit ExactHead_( OwnHead_* o ) : own( o ) { if( own ) own->exact = true; }
+							~ExactHead_() { if( own ) own->exact = false; }
+						} exactHead( mOwnHead );
 						EnvironmentSceneEditGuard_ guard( *this );
 						results = ProposePatches( patches );
+						someoneElseEdited = mOwnHead && mOwnHead->foreign;
 					}
 					bool allApplied = true;
 					std::string firstFailure;
@@ -36755,9 +39687,23 @@ namespace RISE
 					}
 					// THE VERIFICATION, and it is the load-bearing half of this
 					// block.  A committed patch does NOT mean an installed dome.
-					const IScenePriv* scene = mJob->GetScene();
-					const bool live = scene && scene->GetGlobalRadianceMap() != nullptr;
-					if( allApplied && live ) {
+					bool live = false;
+					const bool readBack = ReadLiveScene_( [&]() {
+						const IScenePriv* scene = mJob->GetScene();
+						live = scene && scene->GetGlobalRadianceMap() != nullptr;
+					} );
+					if( someoneElseEdited ) {
+						out.bindingReason = "the painter \"" + domePainter + "\" was NOT bound as the scene's dome: someone else "
+							"edited the document after this pass's chunks landed, and binding it could replace a `radiance_map` "
+							"they set. Re-read the `" + out.rasterizerKind + "` chunk; to bind the painter, set its `radiance_map` "
+							"to \"" + domePainter + "\" and `radiance_background` to TRUE";
+					}
+					else if( allApplied && !readBack ) {
+						out.bindingReason = "the `" + out.rasterizerKind + "` chunk now names \"" + domePainter +
+							"\" as its `radiance_map`, but whether the live scene carries a dome was not "
+							"read back: " + mLiveReadRefusal;
+					}
+					else if( allApplied && live ) {
 						out.bindingApplied = true;
 						out.bindingReason  = "the painter \"" + domePainter + "\" is bound as this "
 							"scene's environment radiance map, with the camera background on, on its "
@@ -36789,11 +39735,11 @@ namespace RISE
 			//------------------------------------------------------------------
 			// THE AFTER MEASUREMENTS, taken exactly as the before ones were.
 			//------------------------------------------------------------------
-			{
+			const bool afterRead = ReadLiveScene_( [&]() {
 				const IScenePriv* scene = mJob->GetScene();
 				out.radianceMapAfter  = scene && scene->GetGlobalRadianceMap() != nullptr;
 				out.globalMediumAfter = scene && scene->GetGlobalMedium() != nullptr;
-			}
+			} );
 			out.toneAfter = MeasureFrameTone_();
 
 			//------------------------------------------------------------------
@@ -36803,12 +39749,13 @@ namespace RISE
 			// score.
 			//------------------------------------------------------------------
 			std::string m = "environment_scene authored this scene's surround in one pass on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". It spent " +
+				p.answeredBy + ". It spent " +
 				std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) + ".";
 
 			m += " Chunks inserted: ";
 			if( out.landed.empty() ) m += "none";
+			else if( p.handoff ) m += std::to_string( out.landed.size() ) + " (named in `landed`)";
 			else {
 				for( std::size_t i = 0; i < out.landed.size(); ++i ) {
 					if( i ) m += ", ";
@@ -36827,14 +39774,7 @@ namespace RISE
 				}
 			}
 			m += ".";
-			if( !out.rejected.empty() ) {
-				m += " Not inserted: ";
-				for( std::size_t i = 0; i < out.rejected.size(); ++i ) {
-					if( i ) m += "; ";
-					m += out.rejected[i].reason;
-				}
-				m += ".";
-			}
+			m += RejectionSentence_( " Not inserted: ", out.rejected, p.handoff );
 			// Kind-changed re-land disclosure (build_element's fix,
 			// replicated): "Chunks inserted" above lists NAMES only, so a
 			// name rejected under one kind in an earlier attempt that the
@@ -36884,6 +39824,8 @@ namespace RISE
 				std::string( out.globalMediumBefore ? "had" : "had no" ) +
 				" global medium before and " +
 				std::string( out.globalMediumAfter ? "has one" : "has none" ) + " after.";
+			if( !afterRead )
+				m += " (The two AFTER facts were not read: " + mLiveReadRefusal + ".)";
 
 			// THE HEADLINE, and it is a MEASUREMENT of the same small frame at
 			// two moments -- not a judgement of the environment, and not a
@@ -36893,7 +39835,7 @@ namespace RISE
 				". Both readings are of the same small internal render at the scene's own aspect; "
 				"neither is compared to anything.";
 
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -36901,7 +39843,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 
@@ -37218,19 +40159,36 @@ namespace RISE
 
 		AgentSession::AgentFrameSceneResult AgentSession::FrameScene( const std::string& notes )
 		{
-			AgentFrameSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			FrameScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::FrameSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentFrameSceneResult& out )
+		{
+			const std::shared_ptr<FrameScenePass_> p = std::make_shared<FrameScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "frame_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( FrameScenePass_& p )
+		{
+			AgentFrameSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// ARC 83 SLICE 6 POSTSCRIPT (2026-08-14): UNLIKE LightScene, this
 			// verb now consults ONE phase gate of its own -- the ordering arm
 			// below, which refuses frame_scene itself while populate_scene
-			// has not yet run.  BuildPlanGiveUpFold_ folds that arm's give-up
-			// notice into `out.message` no matter which of this function's
-			// returns fires, exactly like every other RefuseForPhase_ caller.
+			// has not yet run.  The driver folds that arm's give-up notice into
+			// `out.message` no matter which way the pass ends, exactly like
+			// every other RefuseForPhase_ caller.
 			// frame_scene's own edit stays exempt from the OTHER arm that can
 			// fire on it (the camera-edit arm, mInFrameSceneEdit); that
 			// exemption is unrelated to this fold.
-			BuildPlanGiveUpFold_ orderFold{ out.message, std::string() };
 
 			//------------------------------------------------------------------
 			// THE DO-NOTHING CASES.  None is a phase refusal: each changes no
@@ -37239,9 +40197,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "frame_scene did nothing: no head is loaded, so there is no scene to "
 				              "frame.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -37250,9 +40208,9 @@ namespace RISE
 					"completion through this build, so there is no fresh context to design the framing "
 					"in. Nothing was changed and nothing else about this session changes -- editing the "
 					"camera directly with propose_patch or insert_chunk is not blocked by this.";
-				return out;
+				return false;
 			}
-			if( mFrameSceneCalls >= kFrameSceneMaxPerSession ) {
+			if( !p.handoff && mFrameSceneCalls >= kFrameSceneMaxPerSession ) {
 				char capBuf[288];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"frame_scene has already run %d framing passes this session -- the per-session cap. "
@@ -37260,7 +40218,7 @@ namespace RISE
 					"ration the work. Nothing was changed; the document is unchanged.",
 					kFrameSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
 
 			//------------------------------------------------------------------
@@ -37273,14 +40231,14 @@ namespace RISE
 			//------------------------------------------------------------------
 			{
 				const std::string clause =
-					CheckPopulateSceneBeforeFrameScene_( "frame_scene", &orderFold.notice );
+					CheckPopulateSceneBeforeFrameScene_( "frame_scene", &p.giveUpNotice );
 				if( !clause.empty() ) {
 					out.message = clause;
-					return out;
+					return false;
 				}
 			}
 
-			++mFrameSceneCalls;
+			if( !p.handoff ) ++mFrameSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave hand-authored camera edits
 			// refused for the rest of the session -- the clean room has had its
@@ -37289,11 +40247,10 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kFrameSceneMaxNotes ) {
-				useNotes.resize( kFrameSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kFrameSceneMaxNotes ) {
+				p.useNotes.resize( Utf8CutLength( p.useNotes, kFrameSceneMaxNotes ) );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
@@ -37301,27 +40258,26 @@ namespace RISE
 			// the scene has right now -- both the prompt's input and the first
 			// half of this call's own honesty check.
 			//------------------------------------------------------------------
-			unsigned int fw = 0, fh = 0;
-			if( const IScenePriv* scene = mJob->GetScene() ) {
-				if( const IFilm* film = scene->GetFilm() ) {
-					fw = film->GetWidth();
-					fh = film->GetHeight();
+			if( !ReadLiveScene_( [&]() {
+				if( const IScenePriv* scene = mJob->GetScene() ) {
+					if( const IFilm* film = scene->GetFilm() ) {
+						p.fw = film->GetWidth();
+						p.fh = film->GetHeight();
+					}
 				}
-			}
-			std::string inventoryText;
-			std::map<std::string, bool> onScreenBefore;
+			} ) ) { p.busy = true; return false; }
 			{
 				const AgentSceneInventoryResult inv =
-					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
+					ComputeSceneInventory_( AgentRenderParams(), p.fw, p.fh, /*assumeParked=*/false );
 				if( inv.ok ) {
 					out.measuredBefore = true;
 					out.objectsBefore  = inv.objectCount;
 					out.coveredBefore  = inv.coveredCount;
-					inventoryText      = FormatSceneInventory_( inv, kFrameSceneInventoryLines,
+					p.inventoryText    = FormatSceneInventory_( inv, kFrameSceneInventoryLines,
 					                                             kFrameSceneInventoryLines,
 					                                             kFrameSceneInventoryLines );
 					for( std::size_t i = 0; i < inv.entries.size(); ++i )
-						onScreenBefore[ inv.entries[i].name ] = inv.entries[i].onScreen;
+						p.onScreenBefore[ inv.entries[i].name ] = inv.entries[i].onScreen;
 				}
 			}
 			out.toneBefore = MeasureFrameTone_();
@@ -37335,26 +40291,32 @@ namespace RISE
 			// chunk that declares none) is the address that resolves the sole
 			// unnamed camera chunk even once a second, named one has been
 			// inserted beside it.
-			const std::string activeCameraName = mJob->GetActiveCameraName();
-			FindActiveCameraChunk_( out.cameraKindBefore, out.cameraNameBefore, out.cameraKindAfter );
-			// FindActiveCameraChunk_'s third output is the chunk TEXT; it was
-			// borrowed above only to avoid a second local, so move it into the
-			// local the prompt uses and clear the result field, which holds the
-			// AFTER kind and is filled from a fresh read at the end.
-			const std::string cameraTextBefore = out.cameraKindAfter;
-			out.cameraKindAfter.clear();
+			if( !ReadLiveScene_( [&]() {
+				p.activeCameraName = mJob->GetActiveCameraName();
+				FindActiveCameraChunk_( out.cameraKindBefore, out.cameraNameBefore, p.cameraTextBefore );
+				p.prompt = ComposeFramingPrompt_( p.inventoryText, p.cameraTextBefore,
+				                                  FormatToneReading_( out.toneBefore ),
+				                                  p.useNotes, std::string() );
+			} ) ) { p.busy = true; return false; }
+			p.step = "build";
+			return true;
+		}
+
+		bool AgentSession::Answer_( FrameScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentFrameSceneResult& out = p.out;
+			const std::string& activeCameraName = p.activeCameraName;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, apply.
 			//------------------------------------------------------------------
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::string lastCompletionText;
-			bool applied = false;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::string&              lastCompletionText = p.lastCompletionText;
+			bool&                     applied            = p.applied;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -37364,7 +40326,7 @@ namespace RISE
 				lastCompletionText = comp.text;
 
 				std::vector<std::string> chunks, problems;
-				ExtractChunkTexts( comp.text, chunks, problems );
+				ExtractChunkTexts( comp.text, chunks, problems, p.MaxChunks(), p.MaxProblems() );
 				out.chunksExtracted += static_cast<unsigned int>( chunks.size() );
 				for( std::size_t i = 0; i < problems.size(); ++i ) {
 					AgentFrameSceneRejection r;
@@ -37588,31 +40550,37 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeFramingPrompt_( inventoryText, cameraTextBefore,
-			                                    FormatToneReading_( out.toneBefore ),
-			                                    useNotes, std::string() ) );
-
-			// THE ONE REPAIR RETRY, on its siblings' exact terms: it fires when
-			// the pass rejected ANYTHING or when the provider itself failed --
-			// but NOT once a camera has actually been applied, because a second
-			// camera edit is a second answer to a question already answered,
-			// and this verb's whole contract is ONE camera edit.
-			if( !applied && ( !rejectionLines.empty() || !providerFailure.empty() ) ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeFramingPrompt_( inventoryText, cameraTextBefore,
-				                                    FormatToneReading_( out.toneBefore ),
-				                                    useNotes, rejectionText ) );
+				runAttempt();
 				out.retrySucceeded = applied;
+				return false;
 			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on its siblings' exact terms: it is asked for
+			// when the pass rejected ANYTHING or when the provider itself failed
+			// -- but NOT once a camera has actually been applied, because a second
+			// camera edit is a second answer to a question already answered, and
+			// this verb's whole contract is ONE camera edit.
+			if( applied || ( rejectionLines.empty() && providerFailure.empty() ) ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeFramingPrompt_( p.inventoryText, p.cameraTextBefore,
+				                                  FormatToneReading_( out.toneBefore ),
+				                                  p.useNotes, p.RejectionText() );
+			} );
+		}
+
+		void AgentSession::Finish_( FrameScenePass_& p )
+		{
+			AgentFrameSceneResult& out = p.out;
+			const bool                         applied            = p.applied;
+			const std::string&                 providerFailure    = p.providerFailure;
+			const std::string&                 lastCompletionText = p.lastCompletionText;
+			const std::map<std::string, bool>& onScreenBefore     = p.onScreenBefore;
 
 			// A PURE PROVIDER FAILURE (nothing applied AND nothing rejected,
 			// because no answer was ever parsed) is NOT an ok result.
@@ -37625,7 +40593,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -37639,13 +40607,13 @@ namespace RISE
 			// two camera chunks in the document, and only a fresh read knows
 			// which one renders.
 			//------------------------------------------------------------------
-			{
+			const bool cameraRead = ReadLiveScene_( [&]() {
 				std::string afterText;
 				FindActiveCameraChunk_( out.cameraKindAfter, out.cameraNameAfter, afterText );
-			}
+			} );
 			if( applied ) {
 				const AgentSceneInventoryResult inv =
-					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
+					ComputeSceneInventory_( AgentRenderParams(), p.fw, p.fh, /*assumeParked=*/false );
 				if( inv.ok ) {
 					out.measuredAfter = true;
 					out.objectsAfter  = inv.objectCount;
@@ -37685,7 +40653,7 @@ namespace RISE
 			// reader is the number, not a verdict on it.
 			//------------------------------------------------------------------
 			std::string m = "frame_scene framed this scene in one pass on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". It spent " +
+				p.answeredBy + ". It spent " +
 				std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) + ".";
 
@@ -37713,15 +40681,10 @@ namespace RISE
 			else {
 				m += " No camera edit was applied.";
 			}
+			if( !cameraRead )
+				m += " (The camera was not read back: " + mLiveReadRefusal + ".)";
 
-			if( !out.rejected.empty() ) {
-				m += " Not applied: ";
-				for( std::size_t i = 0; i < out.rejected.size(); ++i ) {
-					if( i ) m += "; ";
-					m += out.rejected[i].reason;
-				}
-				m += ".";
-			}
+			m += RejectionSentence_( " Not applied: ", out.rejected, p.handoff );
 			// Kind-changed re-land disclosure (build_element's fix,
 			// replicated): a camera name rejected under one kind in an
 			// earlier attempt that the one repair retry re-lands (via
@@ -37787,7 +40750,7 @@ namespace RISE
 					" identity pass did not succeed), so no coverage change is reported.";
 			}
 
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -37795,7 +40758,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 
@@ -38406,6 +41368,156 @@ namespace RISE
 		// would only invite drift.  The ViewportPaneInfo / ViewportPanesInfo wire
 		// structs live on -- ReadViewport fills them.
 
+		namespace
+		{
+			//! Doc 93 P6: a camera in the words an external harness uses.  The pose is the EFFECTIVE one
+			//! (what a render from the camera sees), not the stored fields: an orbit changes only
+			//! target_orientation and a roll only orientation, and neither is in the stored location,
+			//! look-at or up.  `pose` is null for a camera whose frame cannot be read (the stored values then).
+			void CameraFactsFromSnapshot( const CameraSnapshot& snap, const SceneEditController::EffectivePose* pose,
+			                              AgentSession::AgentCameraFacts& out )
+			{
+				out = AgentSession::AgentCameraFacts();
+				switch( snap.type ) {
+					case CameraSnapshot::Pinhole:      out.kind = "pinhole";      break;
+					case CameraSnapshot::ThinLens:     out.kind = "thin_lens";    break;
+					case CameraSnapshot::Fisheye:      out.kind = "fisheye";      break;
+					case CameraSnapshot::Orthographic: out.kind = "orthographic"; break;
+					default:                           out.kind = "unknown";      break;
+				}
+				const bool eff = pose && pose->valid;
+				for( int i = 0; i < 3; ++i ) {
+					out.location[i] = eff ? pose->location[i] : snap.location[i];
+					out.lookat[i]   = eff ? pose->lookat[i]   : snap.lookat[i];
+					out.up[i]       = eff ? pose->up[i]       : snap.up[i];
+				}
+				out.hasFov = ( snap.type == CameraSnapshot::Pinhole );
+				out.fov    = out.hasFov ? snap.fov * ( 180.0 / 3.14159265358979323846 ) : 0.0;   // the snapshot keeps radians
+				const auto opt = [&]( const char* n, double v ) { out.optics.push_back( std::make_pair( std::string( n ), v ) ); };
+				if( snap.type == CameraSnapshot::Orthographic ) { opt( "viewportScaleX", snap.viewportScale[0] ); opt( "viewportScaleY", snap.viewportScale[1] ); }
+				if( snap.type == CameraSnapshot::Fisheye ) opt( "scale", snap.fisheyeScale );
+				if( snap.type == CameraSnapshot::ThinLens ) {
+					opt( "focalLength", snap.focalLength ); opt( "sensorSize", snap.sensorSize ); opt( "fstop", snap.fstop );
+					opt( "focusDistance", snap.focusDistance ); opt( "tiltX", snap.tiltX ); opt( "tiltY", snap.tiltY );
+					opt( "shiftX", snap.shiftX ); opt( "shiftY", snap.shiftY );
+				}
+				out.valid  = true;
+			}
+
+			void CameraFactsFromController( const SceneEditController::ViewportCameraSnapshot& snap, unsigned int pane,
+			                                AgentSession::ViewportCameraFacts& out )
+			{
+				out.pane = pane;
+				out.sceneCameraName = snap.sceneCameraName;
+				switch( snap.vantageKind ) {
+					case SceneEditController::PaneVantageKind::FreeFly:    out.source = "free_fly";     break;
+					case SceneEditController::PaneVantageKind::NamedView:  out.source = "named_view";   break;
+					default:                                               out.source = "scene_camera"; break;
+				}
+				out.name = snap.vantageKind == SceneEditController::PaneVantageKind::FreeFly ? std::string() : snap.vantageName;
+				if( snap.haveViewport ) CameraFactsFromSnapshot( snap.viewport, &snap.viewportPose, out.viewport );
+				if( snap.haveScene )    CameraFactsFromSnapshot( snap.scene, &snap.scenePose, out.scene );
+				out.available = out.viewport.valid;
+				if( !out.available ) out.reason = "no_camera";
+			}
+
+			bool ParseThreeNumbers( const std::string& text, double out[3] )
+			{
+				return std::sscanf( text.c_str(), "%lf %lf %lf", &out[0], &out[1], &out[2] ) == 3;
+			}
+		}
+
+		bool AgentSession::ReadCameraFacts( const AgentRenderParams& params, ViewportCameraFacts& viewport,
+		                                    AgentRenderCameraFacts& render ) const
+		{
+			viewport = ViewportCameraFacts();
+			render   = AgentRenderCameraFacts();
+			if( !mController ) {
+				viewport.reason = "no_controller";
+				return false;
+			}
+			// The pose of a named view comes from the controller's own store (a leaf lock),
+			// so it is read outside the park, as the render itself reads it.
+			CameraSnapshot viewPose;
+			bool haveViewPose = false;
+			if( !params.view.empty() )
+				haveViewPose = mController->FindNamedViewPose( String( params.view.c_str() ), viewPose );
+
+			SceneEditController::ViewportCameraSnapshot snap;
+			bool read = false;
+			unsigned int primary = 0;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			const bool parked = mController->RunPreviewRenderParked( [&]() {
+				SceneEditController::PaneSetSnapshot panes;
+				mController->SnapshotPaneSetForParkedRead( panes );
+				primary = panes.primary;
+				mController->SnapshotViewportCameraForParkedRead( primary, snap );
+				read = true;
+			}, SceneEditController::RenderClass::AgentPreview, String(), /*outJobId=*/nullptr, &refusal );
+			if( !parked || !read ) {
+				viewport.reason = ( refusal == SceneEditController::RenderRefusal::CoordinatedRenderBusy ||
+				                    refusal == SceneEditController::RenderRefusal::PinnedRenderBusy )
+					? "render_in_progress" : "editor_busy";
+				return false;
+			}
+			CameraFactsFromController( snap, primary, viewport );
+
+			// The camera the render used.
+			if( !params.isolate.empty() || !params.zoom.empty() || !params.target.empty() ) {
+				render.source = "auto";
+			} else if( !params.view.empty() ) {
+				render.source = "view";
+				render.name   = params.view;
+				// A named view's pose is its stored one only when it carries no orbit or roll of its own;
+				// otherwise the effective pose is not known without rendering from it, and none is claimed.
+				const bool plain = viewPose.orientation[0] == 0 && viewPose.orientation[1] == 0 && viewPose.orientation[2] == 0 &&
+				                   viewPose.target_orientation[0] == 0 && viewPose.target_orientation[1] == 0;
+				if( haveViewPose && plain ) CameraFactsFromSnapshot( viewPose, nullptr, render.camera );
+			} else {
+				const AgentCameraOverride& c = params.camera;
+				const bool overridden = c.hasLocation || c.hasLookAt || c.hasUp || c.hasFov;
+				render.source = overridden ? "override" : "scene";
+				if( !overridden ) render.name = viewport.sceneCameraName;
+				render.camera = viewport.scene;   // the base: the scene camera's own optics
+				// An external override replaces the camera's orbit and roll (AgentRpc zeroes them), so what it
+				// does not name keeps the STORED up, not the rolled one the frame shows.
+				if( overridden && snap.haveScene && !c.hasUp )
+					for( int i = 0; i < 3; ++i ) render.camera.up[i] = snap.scene.up[i];
+				if( overridden && render.camera.valid ) {
+					double v[3];
+					if( c.hasLocation && ParseThreeNumbers( c.location, v ) ) for( int i = 0; i < 3; ++i ) render.camera.location[i] = v[i];
+					if( c.hasLookAt   && ParseThreeNumbers( c.lookAt, v ) )   for( int i = 0; i < 3; ++i ) render.camera.lookat[i]   = v[i];
+					if( c.hasUp       && ParseThreeNumbers( c.up, v ) )       for( int i = 0; i < 3; ++i ) render.camera.up[i]       = v[i];
+					if( c.hasFov && render.camera.hasFov ) render.camera.fov = std::atof( c.fov.c_str() );
+				}
+			}
+			return true;
+		}
+
+		bool AgentSession::ReadPaneCameraFacts( unsigned int pane, ViewportCameraFacts& out ) const
+		{
+			out = ViewportCameraFacts();
+			if( !mController ) {
+				out.reason = "no_controller";
+				return false;
+			}
+			SceneEditController::ViewportCameraSnapshot snap;
+			bool read = false;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			const bool parked = mController->RunPreviewRenderParked( [&]() {
+				mController->SnapshotViewportCameraForParkedRead( pane, snap );
+				read = true;
+			}, SceneEditController::RenderClass::AgentPreview, String(), /*outJobId=*/nullptr, &refusal );
+			if( !parked || !read ) {
+				out.reason = ( refusal == SceneEditController::RenderRefusal::CoordinatedRenderBusy ||
+				               refusal == SceneEditController::RenderRefusal::PinnedRenderBusy )
+					? "render_in_progress" : "editor_busy";
+				return false;
+			}
+			CameraFactsFromController( snap, pane, out );
+			return true;
+		}
+
 		std::vector<unsigned char> AgentSession::ReadViewport(
 			unsigned int maxEdge, unsigned int& outWidth, unsigned int& outHeight,
 			bool& outAvailable, std::string& outReason,
@@ -38442,6 +41554,8 @@ namespace RISE
 			bool fireOutputRejected = false;
 			SceneEditController::PaneSetSnapshot paneSnap;   // user-review P1-3
 			bool haveSnap = false;
+			SceneEditController::ViewportCameraSnapshot camSnap;   // doc 93 P6
+			bool haveCamSnap = false;
 			// Fix-round-8 P1 (sibling site): this call used to take the
 			// one-arg overload and hard-code `editor_transaction_in_progress`
 			// as the reason for EVERY refusal -- the same
@@ -38473,6 +41587,10 @@ namespace RISE
 				// mMutex is already held across this closure.
 				mController->SnapshotPaneSetForParkedRead( paneSnap );
 				haveSnap = true;
+				// Doc 93 P6: the camera of the pane the frame came from, same window.
+				mController->SnapshotViewportCameraForParkedRead(
+					copiedFrame ? outSourcePane : paneSnap.primary, camSnap );
+				haveCamSnap = true;
 				if( copiedFrame ) {
 					ResolveBeautyDisplayTransform_( vExposureEV, vDisplayTransform, vColorSpace );
 				}
@@ -38558,6 +41676,8 @@ namespace RISE
 						? paneSnap.panes[i].namedView.c_str() : "";
 				}
 			}
+			if( haveCamSnap )
+				CameraFactsFromController( camSnap, copiedFrame ? outSourcePane : paneSnap.primary, outPaneSet.camera );
 			if( !copiedFrame ) {
 				outReason = "no_frame_yet";
 				return std::vector<unsigned char>();
@@ -39355,12 +42475,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "collapse_to_instances refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( srcName.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "collapse_to_instances" );
+					                                        "collapse_to_instances", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -39412,6 +42544,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (11) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -39783,12 +42916,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "vary_material refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "vary_material" );
+					                                        "vary_material", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -39834,6 +42979,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -40887,12 +44033,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_wear refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_wear" );
+					                                        "add_wear", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -40938,6 +44096,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -41482,12 +44641,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_wetness refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_wetness" );
+					                                        "add_wetness", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -41530,6 +44701,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (9) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -41561,7 +44733,8 @@ namespace RISE
 						m += "damp (Oren-Nayar base, darkening only, no coat/film): ";
 					}
 					else {
-						m += "wet: ";
+						// Doc 93 P4: the coated (Lambertian) branch has no list to introduce.
+						m += ( mExternalHarness && out.reflectancePainter.empty() ) ? "wet" : "wet: ";
 					}
 					if( !out.reflectancePainter.empty() ) {
 						m += "its " + ( out.reflectanceSlot.empty() ? pick->colorSlot : out.reflectanceSlot ) +
@@ -43232,12 +46405,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "make_fabric refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "make_fabric" );
+					                                        "make_fabric", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -43280,6 +46465,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (12) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -43798,75 +46984,86 @@ namespace RISE
 			// did not get a proportionally huger groom.
 			bool anyCountClamped = false;
 
-			for( std::size_t i = 0; i < pick->boundObjectNames.size(); ++i ) {
-				const std::string& objName = pick->boundObjectNames[i];
-				const std::string  geomName = ( i < pick->boundObjectGeometries.size() )
-					? pick->boundObjectGeometries[i] : std::string();
+			// Doc 93 P4: the sizes come from the live objects, so the whole walk is
+			// one parked read.
+			const auto planFuzz = [&]() {
+				for( std::size_t i = 0; i < pick->boundObjectNames.size(); ++i ) {
+					const std::string& objName = pick->boundObjectNames[i];
+					const std::string  geomName = ( i < pick->boundObjectGeometries.size() )
+						? pick->boundObjectGeometries[i] : std::string();
 
-				double Lsmall = kBaselineRadius, S = kBaselineSurfaceArea;
-				bool measured = false;
-				bool areaFromRealGetArea = false;
-				if( mJob ) {
-					if( IObjectManager* objMgr = mJob->GetObjects() ) {
-						if( IObjectPriv* op = objMgr->GetItem( objName.c_str() ) ) {
-							const IObject* o = static_cast<const IObject*>( op );
+					double Lsmall = kBaselineRadius, S = kBaselineSurfaceArea;
+					bool measured = false;
+					bool areaFromRealGetArea = false;
+					if( mJob ) {
+						if( IObjectManager* objMgr = mJob->GetObjects() ) {
+							if( IObjectPriv* op = objMgr->GetItem( objName.c_str() ) ) {
+								const IObject* o = static_cast<const IObject*>( op );
 
-							// (a) Real world-space surface area, tried FIRST.
-							const double realArea = (double)o->GetArea();
-							if( RISE::IsFiniteDouble( realArea ) && realArea > 0.0 &&
-							    realArea < kUnboundedSentinel_ ) {
-								S = realArea;
-								areaFromRealGetArea = true;
-							}
+								// (a) Real world-space surface area, tried FIRST.
+								const double realArea = (double)o->GetArea();
+								if( RISE::IsFiniteDouble( realArea ) && realArea > 0.0 &&
+								    realArea < kUnboundedSentinel_ ) {
+									S = realArea;
+									areaFromRealGetArea = true;
+								}
 
-							// (b) The bounding box -- always read for Lsmall
-							// (length/width scaling), and for the
-							// equivalent-sphere S fallback when (a) didn't
-							// produce a usable area.
-							const BoundingBox bb = o->getBoundingBox();
-							const double lo[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
-							const double hi[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
-							bool finite = true;
-							for( int a = 0; a < 3; ++a )
-								if( !RISE::IsFiniteDouble( lo[a] ) || !RISE::IsFiniteDouble( hi[a] ) ||
-								    std::fabs( lo[a] ) >= kUnboundedSentinel_ || std::fabs( hi[a] ) >= kUnboundedSentinel_ )
-									finite = false;
-							const double dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
-							if( finite && RISE::IsFiniteDouble( dx ) && RISE::IsFiniteDouble( dy ) && RISE::IsFiniteDouble( dz ) &&
-							    dx > 0.0 && dy > 0.0 && dz > 0.0 ) {
-								// `Lsmall` = half the SMALLEST extent (a
-								// sphere's bbox has dx=dy=dz=2R, so this is
-								// R exactly, matching the calibration).
-								Lsmall = 0.5 * std::min( dx, std::min( dy, dz ) );
-								measured = true;
-								if( !areaFromRealGetArea ) {
-									// Equivalent-sphere FALLBACK only: `Llarge`
-									// = half the LARGEST extent, `S` = that
-									// radius's sphere area.  Kept only for
-									// objects `GetArea()` cannot answer for.
-									const double Llarge = 0.5 * std::max( dx, std::max( dy, dz ) );
-									S = 4.0 * 3.14159265358979323846 * Llarge * Llarge;
+								// (b) The bounding box -- always read for Lsmall
+								// (length/width scaling), and for the
+								// equivalent-sphere S fallback when (a) didn't
+								// produce a usable area.
+								const BoundingBox bb = o->getBoundingBox();
+								const double lo[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
+								const double hi[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
+								bool finite = true;
+								for( int a = 0; a < 3; ++a )
+									if( !RISE::IsFiniteDouble( lo[a] ) || !RISE::IsFiniteDouble( hi[a] ) ||
+									    std::fabs( lo[a] ) >= kUnboundedSentinel_ || std::fabs( hi[a] ) >= kUnboundedSentinel_ )
+										finite = false;
+								const double dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
+								if( finite && RISE::IsFiniteDouble( dx ) && RISE::IsFiniteDouble( dy ) && RISE::IsFiniteDouble( dz ) &&
+								    dx > 0.0 && dy > 0.0 && dz > 0.0 ) {
+									// `Lsmall` = half the SMALLEST extent (a
+									// sphere's bbox has dx=dy=dz=2R, so this is
+									// R exactly, matching the calibration).
+									Lsmall = 0.5 * std::min( dx, std::min( dy, dz ) );
+									measured = true;
+									if( !areaFromRealGetArea ) {
+										// Equivalent-sphere FALLBACK only: `Llarge`
+										// = half the LARGEST extent, `S` = that
+										// radius's sphere area.  Kept only for
+										// objects `GetArea()` cannot answer for.
+										const double Llarge = 0.5 * std::max( dx, std::max( dy, dz ) );
+										S = 4.0 * 3.14159265358979323846 * Llarge * Llarge;
+									}
 								}
 							}
 						}
 					}
-				}
-				if( !measured && !areaFromRealGetArea ) anyBboxFallback = true;
+					if( !measured && !areaFromRealGetArea ) anyBboxFallback = true;
 
-				FuzzPlan_ p;
-				p.objName     = objName;
-				p.geomName    = geomName;
-				p.hairGeomName = objName + "_fuzz";
-				p.hairMatName  = objName + "_fuzz_material";
-				p.fuzzObjName  = objName + "_fuzz_object";
-				const double rawCount = kBaselineDensityPerM2 * S * tuning.densityMult;
-				if( rawCount > 2000000.0 ) anyCountClamped = true;
-				p.count      = (unsigned int)std::max( 200.0, std::min( 2000000.0, std::floor( rawCount + 0.5 ) ) );
-				p.length     = std::max( 1e-6, kBaselineLengthPerL * Lsmall * tuning.lengthMult );
-				p.widthRoot  = std::max( 1e-6, kBaselineWRootPerL * Lsmall * tuning.widthMult );
-				p.widthTip   = std::max( 1e-6, kBaselineWTipPerL  * Lsmall * tuning.widthMult );
-				p.seed       = (unsigned int)ScaffoldJitterRange( objName, "fuzz_seed", 1.0, 1000000.0 );
-				plans.push_back( p );
+					FuzzPlan_ p;
+					p.objName     = objName;
+					p.geomName    = geomName;
+					p.hairGeomName = objName + "_fuzz";
+					p.hairMatName  = objName + "_fuzz_material";
+					p.fuzzObjName  = objName + "_fuzz_object";
+					const double rawCount = kBaselineDensityPerM2 * S * tuning.densityMult;
+					if( rawCount > 2000000.0 ) anyCountClamped = true;
+					p.count      = (unsigned int)std::max( 200.0, std::min( 2000000.0, std::floor( rawCount + 0.5 ) ) );
+					p.length     = std::max( 1e-6, kBaselineLengthPerL * Lsmall * tuning.lengthMult );
+					p.widthRoot  = std::max( 1e-6, kBaselineWRootPerL * Lsmall * tuning.widthMult );
+					p.widthTip   = std::max( 1e-6, kBaselineWTipPerL  * Lsmall * tuning.widthMult );
+					p.seed       = (unsigned int)ScaffoldJitterRange( objName, "fuzz_seed", 1.0, 1000000.0 );
+					plans.push_back( p );
+				}
+			};
+			if( !ReadLiveScene_( planFuzz ) ) {
+				out.status    = "rejected";
+				out.retriable = mLiveReadRetriable;
+				out.message   = "add_fuzz refused: " + mLiveReadRefusal + ", so the objects to size the fuzz for could "
+					"not be read" + ( mLiveReadRetriable ? "; retry shortly" : "" ) + " -- document unchanged";
+				return out;
 			}
 
 			// ---- (7) Light-count WARN (not a refusal): the fuzz shell
@@ -43977,12 +47174,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_fuzz refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_fuzz" );
+					                                        "add_fuzz", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -44024,6 +47233,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (11) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -44514,12 +47724,24 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "fix_blend_scale refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( commit.name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "fix_blend_scale" );
+					                                        "fix_blend_scale", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -44562,6 +47784,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -44797,8 +48020,12 @@ namespace RISE
 			// DISPATCHER-THREAD call site, so the ledger is read LIVE -- this
 			// runs at the top of a mutating verb, on the one thread that
 			// writes mChunkAttribution.  (The two RENDER-WORKER call sites
-			// cannot do this; see RecordRevisionSnapshot_'s doc.)
-			RecordRevisionSnapshot_( snap.headVersion, snap.document, mChunkAttribution );
+			// cannot do this; see RecordRevisionSnapshot_'s doc.)  Doc 93 P2: a
+			// direct build's ledger is scratch (DirectElementScope_) and no plan
+			// is filed, so the ring records none -- a later revert must not bring
+			// back bookkeeping for an element the session has no plan for.
+			RecordRevisionSnapshot_( snap.headVersion, snap.document,
+				mDirectElementBuild ? std::vector<ChunkAttribution_>() : mChunkAttribution );
 		}
 
 		bool AgentSession::LookupRevisionText_( std::uint64_t revision, std::string& outText,
@@ -44990,6 +48217,17 @@ namespace RISE
 				return out;
 			}
 
+
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( restored );
+				if( !opClause.empty() ) {
+					out.message = "revert_to_revision refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				// `objectName` is used by the commit layer for the history
 				// record, the dirty mark and the result echo -- never for
@@ -45020,7 +48258,8 @@ namespace RISE
 					                                        String( restored.c_str() ),
 					                                        &snap.headVersion,
 					                                        "revert_to_revision",
-					                                        /*entityKind*/ "" );
+					                                        /*entityKind*/ "",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -45074,6 +48313,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (4) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -45139,6 +48379,9 @@ namespace RISE
 					const ChunkAttribution_& a = restoredAttribution[i];
 					if( a.chunk.empty() ) continue;
 					if( FindChunkAttribution_( a.chunk ) ) continue;   // current state wins
+					// Doc 93 P4: the record may be from a plan this session has since replaced
+					// or ended; its element is then nobody's.
+					if( mExternalHarness && !PlanHasElement_( a.element ) ) continue;
 					int occ = 0;
 					RISE::Cst::DocFindByNameAnyRole( restoredDoc, a.chunk, &occ );
 					if( occ == 0 ) continue;                           // not in the restored doc

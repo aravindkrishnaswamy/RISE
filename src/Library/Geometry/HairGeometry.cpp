@@ -25,6 +25,8 @@
 #include "../Utilities/GeometricUtilities.h"
 #include "../Utilities/FiniteMath.h"
 #include "../Utilities/RenderParallelScope.h"
+#include "../Utilities/MemoryBuffer.h"
+#include "../Utilities/ThreadPool.h"
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -443,6 +445,41 @@ void HairGeometry::Realize() const
 	bRealized.store( true, std::memory_order_release );
 }
 
+std::atomic<bool> HairGeometry::sForceSerialBuild( false );
+
+void HairGeometry::ForTest_SetForceSerialBuild( const bool serial )
+{
+	sForceSerialBuild.store( serial, std::memory_order_relaxed );
+}
+
+bool HairGeometry::ForceSerialBuild()
+{
+	return sForceSerialBuild.load( std::memory_order_relaxed );
+}
+
+namespace
+{
+	//! Runs body( begin, end ) over [0, n) in fixed-size strand ranges, on
+	//! GlobalThreadPool() when there is more than one range and more than
+	//! one worker (else inline, in one call).  The ranges are disjoint and
+	//! a strand's result never depends on which range or thread ran it.
+	template< class Body >
+	void ForEachStrandRange( const unsigned int n, const Body& body )
+	{
+		static const unsigned int kStrandsPerRange = 4096;
+		const unsigned int ranges = ( n + kStrandsPerRange - 1 ) / kStrandsPerRange;
+		if( ranges <= 1 || HairGeometry::ForceSerialBuild() || GlobalThreadPool().NumWorkers() <= 1 ) {
+			body( 0u, n );
+			return;
+		}
+		GlobalThreadPool().ParallelFor( ranges, [&]( unsigned int r ) {
+			const unsigned int b = r * kStrandsPerRange;
+			const unsigned int e = ( n - b < kStrandsPerRange ) ? n : b + kStrandsPerRange;
+			body( b, e );
+		} );
+	}
+}
+
 void HairGeometry::BuildFromStrands( const std::vector<StrandDesc>& strands ) const
 {
 	// Idempotent: a rebuild starts from a clean slate rather than
@@ -461,10 +498,28 @@ void HairGeometry::BuildFromStrands( const std::vector<StrandDesc>& strands ) co
 
 	strandCPBegin.push_back( 0 );
 
-	BoundingBox accum( Point3(  RISE_INFINITY,  RISE_INFINITY,  RISE_INFINITY ),
-	                   Point3( -RISE_INFINITY, -RISE_INFINITY, -RISE_INFINITY ) );
-
-	std::vector<HairSegmentRef> segs;
+	// Three passes.  (1) SERIAL: validate each strand and append the
+	// accepted ones' control points, widths and root UVs (cheap, and the
+	// per-strand rejection warnings keep their order).  (2) PER STRAND,
+	// on the pool: the strand's cumulative arc lengths and each span's
+	// build-time split depth.  (3) PER STRAND, on the pool: the segment
+	// records, written at the strand's prefix-summed offset.  Every value
+	// a pass-(2)/(3) strand computes depends on that strand's own data
+	// alone, by the same arithmetic in the same order as the one-pass
+	// serial loop this replaced, so the arrays (and the segment list
+	// handed to the BVH, in the same order) are bit-identical whatever
+	// the thread count.
+	size_t totalCPs = 0;
+	for( size_t si = 0; si < strands.size(); ++si ) {
+		totalCPs += strands[si].controlPoints.size();
+	}
+	cps.reserve( 3 * totalCPs );
+	cpArcCum.reserve( totalCPs );
+	strandCPBegin.reserve( strands.size() + 1 );
+	strandRootWidth.reserve( strands.size() );
+	strandTipWidth.reserve( strands.size() );
+	strandRootU.reserve( strands.size() );
+	strandRootV.reserve( strands.size() );
 
 	for( size_t si = 0; si < strands.size(); ++si )
 	{
@@ -511,86 +566,100 @@ void HairGeometry::BuildFromStrands( const std::vector<StrandDesc>& strands ) co
 		}
 
 		// ---- accept: append the control points (float storage).
-		const unsigned int newStrand = (unsigned int)( strandCPBegin.size() - 1 );
 		for( size_t k = 0; k < sd.controlPoints.size(); ++k ) {
 			const Point3& p = sd.controlPoints[k];
 			cps.push_back( (float)p.x );
 			cps.push_back( (float)p.y );
 			cps.push_back( (float)p.z );
-			cpArcCum.push_back( 0.0f );		// filled below
+			cpArcCum.push_back( 0.0f );		// filled in pass 2
 		}
 		strandCPBegin.push_back( (uint32_t)( cps.size() / 3 ) );
 		strandRootWidth.push_back( (float)sd.rootWidth );
 		strandTipWidth.push_back( (float)sd.tipWidth );
 		strandRootU.push_back( (float)sd.rootUV.x );
 		strandRootV.push_back( (float)sd.rootUV.y );
+	}
 
-		const unsigned int nCP    = numControlPointsOfStrand( newStrand );
-		const unsigned int nSpans = nCP - 1;
-		const unsigned int base   = strandCPBegin[newStrand];
+	const unsigned int nStrands = numStrands();
 
-		// ---- per-span arc length (dense polyline sampling) and the
-		// build-time sub-segment split.
-		Scalar running = 0;
-		cpArcCum[base] = 0.0f;
-		const Scalar maxW = StrandMaxWidth( newStrand );
-
-		for( unsigned int j = 0; j < nSpans; ++j )
+	// Pass 2: per-span arc length (dense polyline sampling) and the
+	// build-time sub-segment split depth, stored per span at the span's
+	// first control-point index.  segBegin[s + 1] takes strand s's segment
+	// count for the prefix sum below.
+	std::vector<uint8_t>  spanDepth( cpArcCum.size(), 0 );
+	std::vector<uint32_t> segBegin( (size_t)nStrands + 1, 0 );
+	ForEachStrandRange( nStrands, [&]( unsigned int sBegin, unsigned int sEnd ) {
+		for( unsigned int s = sBegin; s < sEnd; ++s )
 		{
-			Vector3 c[4];
-			EvalSpanCoefficients( newStrand, j, c );
+			const unsigned int nCP    = numControlPointsOfStrand( s );
+			const unsigned int nSpans = nCP - 1;
+			const unsigned int base   = strandCPBegin[s];
 
-			Vector3 prev = EvalCubic( c, 0 );
-			for( unsigned int k = 1; k <= kArcSamplesPerSpan; ++k ) {
-				const Vector3 cur = EvalCubic( c, Scalar(k) / Scalar(kArcSamplesPerSpan) );
-				running += Vector3Ops::Magnitude( cur - prev );
-				prev = cur;
+			Scalar running = 0;
+			cpArcCum[base] = 0.0f;
+			const Scalar maxW = StrandMaxWidth( s );
+			uint32_t nSegs = 0;
+
+			for( unsigned int j = 0; j < nSpans; ++j )
+			{
+				Vector3 c[4];
+				EvalSpanCoefficients( s, j, c );
+
+				Vector3 prev = EvalCubic( c, 0 );
+				for( unsigned int k = 1; k <= kArcSamplesPerSpan; ++k ) {
+					const Vector3 cur = EvalCubic( c, Scalar(k) / Scalar(kArcSamplesPerSpan) );
+					running += Vector3Ops::Magnitude( cur - prev );
+					prev = cur;
+				}
+				cpArcCum[base + j + 1] = (float)running;
+
+				// Build-time split bound.  eps_build = max(strand width,
+				// 2% of the span's chord length): stop splitting once the
+				// span's deviation from its chord is smaller than the width
+				// the AABB has to be padded by anyway (below which extra
+				// splits buy nothing), or smaller than 2% of the span's own
+				// length (which keeps a long gentle span from being called
+				// "flat" merely because it is wide).
+				const Vector3 chord = EvalCubic( c, 1 ) - EvalCubic( c, 0 );
+				const Scalar epsBuild = std::max( maxW, Scalar(0.02) * Vector3Ops::Magnitude( chord ) );
+				const int d = ChooseSplitDepth( c, 0, 1, epsBuild, (int)kMaxBuildSplitDepth );
+				spanDepth[base + j] = (uint8_t)d;
+				nSegs += 1u << d;
 			}
-			cpArcCum[base + j + 1] = (float)running;
+			segBegin[(size_t)s + 1] = nSegs;
+		}
+	} );
 
-			// Build-time split bound.  eps_build = max(strand width,
-			// 2% of the span's chord length): stop splitting once the
-			// span's deviation from its chord is smaller than the width
-			// the AABB has to be padded by anyway (below which extra
-			// splits buy nothing), or smaller than 2% of the span's own
-			// length (which keeps a long gentle span from being called
-			// "flat" merely because it is wide).
-			const Vector3 chord = EvalCubic( c, 1 ) - EvalCubic( c, 0 );
-			const Scalar epsBuild = std::max( maxW, Scalar(0.02) * Vector3Ops::Magnitude( chord ) );
-			const int d = ChooseSplitDepth( c, 0, 1, epsBuild, (int)kMaxBuildSplitDepth );
+	for( unsigned int s = 0; s < nStrands; ++s ) {
+		segBegin[(size_t)s + 1] += segBegin[s];
+	}
 
-			// Emit the sub-segment records, accumulating the whole-groom
-			// box from their EXACT boxes as we go.
-			//
-			// Why not just hull the control points?  Because Catmull-Rom
-			// does NOT stay inside its control polygon's hull -- it
-			// overshoots at a direction reversal -- so a control-point
-			// hull padded by half a width can genuinely clip the curve,
-			// and the amount it clips by depends on the neighbouring
-			// chord lengths rather than on anything constant.  The
-			// per-segment box is derived from the piece's BERNSTEIN hull,
-			// which does contain the curve exactly, so accumulating those
-			// is both tight and provably conservative.
-			const unsigned int nSub = 1u << d;
-			for( unsigned int t = 0; t < nSub; ++t ) {
-				HairSegmentRef ref;
-				ref.strand   = (uint32_t)newStrand;
-				ref.span     = (uint16_t)j;
-				ref.subIndex = (uint8_t)t;
-				ref.subDepth = (uint8_t)d;
-				segs.push_back( ref );
-
-				const BoundingBox sb = SegmentBoundingBox( ref );
-				accum.Include( sb.ll );
-				accum.Include( sb.ur );
+	// Pass 3: the sub-segment records, strand-major, then span, then
+	// sub-index -- the order the serial loop emitted them in.
+	std::vector<HairSegmentRef> segs( segBegin[nStrands] );
+	ForEachStrandRange( nStrands, [&]( unsigned int sBegin, unsigned int sEnd ) {
+		for( unsigned int s = sBegin; s < sEnd; ++s )
+		{
+			const unsigned int nSpans = numControlPointsOfStrand( s ) - 1;
+			const unsigned int base   = strandCPBegin[s];
+			uint32_t at = segBegin[s];
+			for( unsigned int j = 0; j < nSpans; ++j ) {
+				const unsigned int d = spanDepth[base + j];
+				const unsigned int nSub = 1u << d;
+				for( unsigned int t = 0; t < nSub; ++t ) {
+					HairSegmentRef& ref = segs[at++];
+					ref.strand   = (uint32_t)s;
+					ref.span     = (uint16_t)j;
+					ref.subIndex = (uint8_t)t;
+					ref.subDepth = (uint8_t)d;
+				}
 			}
 		}
-	}
+	} );
 
 	nSegments = (unsigned int)segs.size();
 
 	if( nSegments > 0 ) {
-		bbox = accum;
 
 		AccelerationConfig cfg;
 		cfg.maxLeafSize         = 4;
@@ -599,8 +668,24 @@ void HairGeometry::BuildFromStrands( const std::vector<StrandDesc>& strands ) co
 		cfg.sahIntersectionCost = 1.0;
 		cfg.doubleSided         = true;		// set for parity with the mesh pattern (a ribbon has no back side to cull); INERT today -- grep confirms nothing in src/Library/Acceleration/ reads AccelerationConfig::doubleSided
 
-		pSegBVH = new BVH<HairSegmentRef>( *this, segs, bbox, cfg );
+		// Parallel build: subtrees on GlobalThreadPool(), bit-identical to
+		// the serial build whatever the worker count (BVH::BuildParallel).
+		// A production groom is millions of segments, and this build runs
+		// inside RayCaster::AttachScene ahead of every render after a
+		// re-derive -- serially it was ~2 s of a 4.2 M-segment groom.
+		BVH<HairSegmentRef>::BuildOptions options;
+		options.parallel = !sForceSerialBuild.load( std::memory_order_relaxed );
+		pSegBVH = new BVH<HairSegmentRef>( *this, segs, bbox, cfg, options );
 		GlobalLog()->PrintNew( pSegBVH, __FILE__, __LINE__, "hair segment BVH" );
+
+		// The whole-groom box is the union of every segment's EXACT box
+		// (each derived from the piece's Bernstein hull, which contains
+		// the curve -- a padded control-point hull would not: Catmull-Rom
+		// overshoots its control polygon at a direction reversal).  The
+		// BVH build has just formed precisely that union (the min / max
+		// of every element box's corners) as its root box, so it is read
+		// back rather than recomputed.
+		bbox = pSegBVH->GetBBox();
 	} else {
 		// Empty groom (no strands, or every strand rejected).  The
 		// bounding box stays the zero-extent box at the object-space
@@ -1172,6 +1257,56 @@ void HairGeometry::DeserializeElement( IReadBuffer& buffer, MYOBJ& ret ) const
 	ret.span     = (uint16_t)( ( packed >> 16 ) & 0xFFFFu );
 	ret.subIndex = (uint8_t)( ( packed >> 8 ) & 0xFFu );
 	ret.subDepth = (uint8_t)( packed & 0xFFu );
+}
+
+namespace
+{
+	//! 64-bit FNV-1a over raw bytes, chained through `h`.
+	uint64_t Fnv1a( uint64_t h, const void* data, size_t bytes )
+	{
+		const unsigned char* p = static_cast<const unsigned char*>( data );
+		for( size_t i = 0; i < bytes; ++i ) {
+			h ^= (uint64_t)p[i];
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+
+	template< class T >
+	uint64_t FnvVector( uint64_t h, const std::vector<T>& v )
+	{
+		const uint64_t n = (uint64_t)v.size();
+		h = Fnv1a( h, &n, sizeof( n ) );
+		return v.empty() ? h : Fnv1a( h, v.data(), v.size() * sizeof( T ) );
+	}
+}
+
+uint64_t HairGeometry::BuildDigest() const
+{
+	uint64_t h = 14695981039346656037ull;
+	h = FnvVector( h, cps );
+	h = FnvVector( h, strandCPBegin );
+	h = FnvVector( h, cpArcCum );
+	h = FnvVector( h, strandRootWidth );
+	h = FnvVector( h, strandTipWidth );
+	h = FnvVector( h, strandRootU );
+	h = FnvVector( h, strandRootV );
+	const double box[6] = { bbox.ll.x, bbox.ll.y, bbox.ll.z, bbox.ur.x, bbox.ur.y, bbox.ur.z };
+	h = Fnv1a( h, box, sizeof( box ) );
+	const unsigned int counts[2] = { nSegments, nRejectedStrands };
+	h = Fnv1a( h, counts, sizeof( counts ) );
+	if( pSegBVH ) {
+		// The BVH's own serialization: every node verbatim, the leaf-order
+		// primitive list (each 8-byte segment record folded to 32 bits),
+		// and the root box.
+		MemoryBuffer* mb = new MemoryBuffer();
+		pSegBVH->Serialize( *mb, []( const HairSegmentRef& r ) {
+			return (unsigned int)Fnv1a( 2166136261u, &r, sizeof( r ) );
+		} );
+		h = Fnv1a( h, mb->Pointer(), (size_t)mb->Size() );
+		mb->release();
+	}
+	return h;
 }
 
 size_t HairGeometry::ApproximateMemoryBytes() const

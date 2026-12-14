@@ -8,8 +8,11 @@
 #include "AgentLoopbackHttpServer.h"
 
 #include "AgentMcpAdapter.h"
+#include "AgentRpc.h"          // Doc 92 S6: AgentRpcVerbIsReadSafe keys the mutating rate limit
+#include "AgentSession.h"      // Doc 92 S6: SetSessionLabel on a per-client session
 #include "Json.h"          // Secure-MCP slice 6: mutating-verb rate-limit detection peeks at {method,params.name}
 #include "../Interfaces/ILog.h"
+#include "../Utilities/RISECBOR64.h"   // Doc 92 S8: SHA256Accumulator for the RISE-HMAC scheme
 
 #include <cctype>
 #include <cerrno>
@@ -18,7 +21,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #ifdef WIN32
 	#include <winsock.h>
@@ -211,7 +216,8 @@ namespace
 	//! the reason phrase half, e.g. "200 OK".
 	std::string BuildHttpResponse( const std::string& statusLine,
 	                                const std::string& contentType,
-	                                const std::string& body )
+	                                const std::string& body,
+	                                const std::string& extraHeaders = std::string() )
 	{
 		std::string out;
 		out.reserve( body.size() + 128 );
@@ -225,6 +231,7 @@ namespace
 		out += std::to_string( body.size() );
 		out += "\r\n";
 		out += "Connection: close\r\n";
+		out += extraHeaders;   // each already CRLF-terminated (e.g. Mcp-Session-Id)
 		out += "\r\n";
 		out += body;
 		return out;
@@ -271,17 +278,14 @@ namespace
 	//! alongside AgentRpc.cpp's kAutonomyRefused (-32011) / kProposalQueueFull
 	//! (-32012). Defined HERE, not in AgentRpc.h/.cpp, because this refusal
 	//! is enforced entirely at the HTTP TRANSPORT layer, before a request
-	//! ever reaches AgentRpcDispatcher -- this file has (and should keep)
-	//! no dependency on AgentRpc.h; AgentRpc.h carries a cross-reference
-	//! comment documenting this value for discoverability.
+	//! ever reaches AgentRpcDispatcher; AgentRpc.h carries a cross-reference
+	//! comment documenting this value for discoverability.  (Doc 92 S6: this
+	//! file now includes AgentRpc.h, but only for AgentRpcVerbIsReadSafe.)
 	const int kMutatingRateLimitExceeded = -32013;
 
-	//! True iff `body` is an MCP `tools/call` request naming one of the
-	//! mutating verbs this rate limiter counts against
-	//! (propose_patch/propose_patches/insert_chunk/insert_chunks/
-	//! insert_material_scaffold/insert_geometry_scaffold/
-	//! replace_geometry_scaffold/remove_chunk/
-	//! remove_chunks/resolve_proposal). This
+	//! True iff `body` is an MCP `tools/call` request naming a verb that is
+	//! NOT read-safe (`!AgentRpcVerbIsReadSafe`), i.e. one this rate limiter
+	//! counts against. This
 	//! server only ever fronts AgentMcpAdapter (see the class doc), so
 	//! every request body it ever dispatches is MCP-shaped: the actual
 	//! verb name for a tool invocation always lives at params.name (see
@@ -310,80 +314,19 @@ namespace
 		const JsonValue* nameVal = paramsVal->find( "name" );
 		if( !nameVal || !nameVal->isString() ) return false;
 
+		// Doc 92 S6: the classification is AgentRpc.cpp's single source of
+		// truth, `!IsReadSafeVerb`, not a hand-kept list here.  The hand list
+		// had drifted (it missed every sim_* mutator and the clean-room verbs);
+		// a new verb is now metered by construction until someone consciously
+		// classifies it read-safe.  An unknown tool name is metered too: it
+		// is refused one level down, and counting it only costs the caller budget.
 		const std::string name = nameVal->asString();
-		if( name == "propose_patch" || name == "insert_chunk"   ||
-		    // The BATCH forms (see AgentSession::InsertChunks's and
-		    // AgentSession::ProposePatches's docs) mutate the document
-		    // exactly like their single-item siblings, just N edits per
-		    // call instead of one, so they count against the SAME
-		    // mutating-call rate limit.  Omitting either would let a
-		    // client mutate WITHOUT LIMIT through the batch verb while
-		    // the single-item verb stayed capped -- and the batch verbs
-		    // carry MORE leverage per call, not less, so they are the
-		    // last thing that should escape the cap.
-		    name == "insert_chunks"   ||
-		    name == "propose_patches" ||
-		    // Arc-75 slice S2.1: insert_material_scaffold expands into
-		    // MULTIPLE chunks per call via the SAME InsertChunks path
-		    // insert_chunks uses -- same per-call leverage argument, same
-		    // rate-limit membership.
-		    name == "insert_material_scaffold" ||
-		    // Arc-75 slice S3b: insert_geometry_scaffold is the geometry
-		    // sibling, SAME InsertChunks path, SAME rate-limit membership.
-		    name == "insert_geometry_scaffold" ||
-		    // R2 (2026-08-10): replace_geometry_scaffold expands a chunk graph
-		    // AND rewrites the whole document in one call -- at least as much
-		    // per-call leverage as its insert sibling, same membership.
-		    name == "replace_geometry_scaffold" ||
-		    // 88 step 2 (2026-08-19): collapse_to_instances rewrites the whole
-		    // document in one call, exactly like replace_geometry_scaffold --
-		    // same per-call leverage, same rate-limit membership.  It counts
-		    // even though the rewrite is a no-op on the RENDERED scene: what
-		    // this limiter meters is document mutations per unit time, and one
-		    // of these replaces N chunks with one.
-		    name == "collapse_to_instances" ||
-		    // 88 S5 (2026-08-20): vary_material rewrites the whole document in one
-		    // call, exactly like collapse_to_instances -- same per-call leverage,
-		    // same rate-limit membership.
-		    name == "vary_material" ||
-		    // Cat plan item 1 (2026-08-25): fix_blend_scale rewrites the whole
-		    // document in one call, exactly like vary_material -- same per-call
-		    // leverage, same rate-limit membership.
-		    name == "fix_blend_scale" ||
-		    // GEOMETRY_SHADING_SIGNALS sec 11 (2026-08-30): add_wear rewrites
-		    // the whole document in one call, exactly like vary_material --
-		    // same per-call leverage, same rate-limit membership.
-		    name == "add_wear" ||
-		    // WETNESS_COAT_DESIGN sec 6/13 (2026-08-31): add_wetness rewrites
-		    // the whole document in one call, exactly like add_wear -- same
-		    // per-call leverage, same rate-limit membership.
-		    name == "add_wetness" ||
-		    // CLOTH_FABRIC_DESIGN 9.7 (2026-09-02): make_fabric rewrites
-		    // the whole document in one call, exactly like add_wetness --
-		    // same per-call leverage, same rate-limit membership.
-		    name == "make_fabric" ||
-		    // CLOTH_FABRIC_DESIGN Phase 3 (2026-09-03): add_fuzz rewrites
-		    // the whole document in one call, exactly like make_fabric --
-		    // same per-call leverage, same rate-limit membership.
-		    name == "add_fuzz" ||
-		    // Doc 90 slice R2 (2026-08-23): revert_to_revision replaces the
-		    // whole document in one call, exactly like the three swaps above --
-		    // same per-call leverage, same rate-limit membership.  Metering the
-		    // way back does not strand a client the way metering an unblock
-		    // verb would: a revert is never the only route out of a state (the
-		    // ordinary edit verbs, metered alongside it, reach the same
-		    // documents), and a client that has spent its mutation budget is by
-		    // definition not mid-edit-burst.
-		    name == "revert_to_revision" ||
-		    name == "remove_chunk"   ||
-		    // R1a (2026-08-09): remove_chunks removes N chunks per call --
-		    // strictly MORE per-call leverage than the singular verb, so it
-		    // is unambiguously in the rate limiter's membership.
-		    name == "remove_chunks"  || name == "resolve_proposal" ) {
+		const bool loadsImageFile = name == "set_reference_image" || name == "imagine_scene";
+		if( !AgentRpcVerbIsReadSafe( name ) || loadsImageFile ) {
 			outToolName = name;
 			return true;
 		}
-		// G2 (2026-08-10): file_build_plan is DELIBERATELY not on this list.
+		// G2 (2026-08-10): file_build_plan is DELIBERATELY read-safe (so unmetered).
 		// It changes nothing in the document (no chunk, no param, no head
 		// bump), so it carries none of the leverage this limiter meters --
 		// and it is the ONLY way to disarm the build-plan gate, so rate-
@@ -400,15 +343,15 @@ namespace
 		// client that spent its mutation budget; and both are read-safe in
 		// IsReadSafeVerb for those same reasons.
 		//
-		// Arc 77 Phase 2 (2026-08-11): `imagine_scene` is likewise
-		// DELIBERATELY not on this list, on the same three counts.  It
-		// changes nothing in the document; on a capable provider it is the
-		// OTHER way to disarm the build-plan gate, so metering it could
-		// strand a client that spent its mutation budget; and it is
-		// read-safe in IsReadSafeVerb for those same two reasons.  Its own
-		// cost -- one provider round trip per call -- is bounded by the
-		// caller's own turn budget, not by this limiter, whose job is to
-		// meter DOCUMENT mutations.
+		// Doc 93 P3: the two read-safe verbs that load an image FILE are the
+		// exception, counted above though they change no document.  One call
+		// can decode for about a second (ImageFileCheck.h), and this server
+		// serves one call at a time.  imagine_scene used to be unmetered
+		// because it could be the only way past the build-plan gate; the
+		// sessions this server fronts do not have that gate (external sessions
+		// are REFINING).  The limit caps how many such calls a minute may
+		// hold, not their total time: an unmetered `render` can hold the
+		// server as long.
 		//
 		// Doc 90 slice R1 (2026-08-22): `set_render_anchor` is likewise
 		// DELIBERATELY not on this list.  It changes nothing in the document,
@@ -443,7 +386,7 @@ namespace
 	//! response this server ever emits; a client sending a non-scalar `id`
 	//! (an object/array/bool) would otherwise get it echoed back verbatim,
 	//! producing a spec-noncompliant response from this one code path.
-	std::string MakeRateLimitExceededError( const std::string& originalBody, const std::string& toolName )
+	std::string MakeRateLimitExceededError( const std::string& originalBody, const std::string& toolName, int maxCalls )
 	{
 		JsonValue idValue;   // default-constructed == null
 		{
@@ -460,7 +403,7 @@ namespace
 		std::snprintf( msg, sizeof( msg ),
 			"refused: mutating-verb rate limit exceeded (max %d calls per %d ms) -- "
 			"retry after the current window rolls over",
-			AgentLoopbackHttpServer::kMutatingRateLimitMaxCalls,
+			maxCalls,
 			AgentLoopbackHttpServer::kMutatingRateLimitWindowMs );
 
 		JsonValue err = JsonValue::MakeObject();
@@ -821,6 +764,125 @@ namespace
 	}
 }
 
+namespace
+{
+	bool IsLowerHex( const std::string& s )
+	{
+		for( char c : s ) {
+			if( !( ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'f' ) ) ) return false;
+		}
+		return true;
+	}
+
+	std::vector<unsigned char> HexDecode( const std::string& hex )
+	{
+		std::vector<unsigned char> out;
+		for( std::size_t i = 0; i + 1 < hex.size(); i += 2 ) {
+			auto nib = []( char c ) -> unsigned char {
+				return static_cast<unsigned char>( c <= '9' ? c - '0' : c - 'a' + 10 );
+			};
+			out.push_back( static_cast<unsigned char>( ( nib( hex[i] ) << 4 ) | nib( hex[i + 1] ) ) );
+		}
+		return out;
+	}
+
+	std::string Sha256HexOf( const std::string& data )
+	{
+		RISE::RISECBOR64::SHA256Accumulator acc;
+		acc.Update( reinterpret_cast<const unsigned char*>( data.data() ), data.size() );
+		return acc.FinalHex();
+	}
+}
+
+std::string AgentLoopbackHttpServer::HmacSha256Hex( const std::string& key, const std::string& message )
+{
+	// RFC 2104 over SHA-256 (block 64 bytes).
+	std::string k = key;
+	if( k.size() > 64 ) {
+		const std::vector<unsigned char> d = HexDecode( Sha256HexOf( k ) );
+		k.assign( d.begin(), d.end() );
+	}
+	k.resize( 64, '\0' );
+	std::string ipad( 64, '\0' ), opad( 64, '\0' );
+	for( std::size_t i = 0; i < 64; ++i ) {
+		ipad[i] = static_cast<char>( static_cast<unsigned char>( k[i] ) ^ 0x36 );
+		opad[i] = static_cast<char>( static_cast<unsigned char>( k[i] ) ^ 0x5c );
+	}
+	const std::vector<unsigned char> inner = HexDecode( Sha256HexOf( ipad + message ) );
+	return Sha256HexOf( opad + std::string( inner.begin(), inner.end() ) );
+}
+
+std::string AgentLoopbackHttpServer::ClientMac( const std::string& token, const std::string& nonce )
+{
+	return HmacSha256Hex( token, "rise-client\n" + nonce );
+}
+
+std::string AgentLoopbackHttpServer::ServerProof( const std::string& token, const std::string& nonce, int status,
+                                                  const std::string& sessionId, const std::string& responseBody )
+{
+	// Status and Mcp-Session-Id are bound too: a response re-labelled after
+	// signing (an error passed off as 200, another session's id) fails.
+	return HmacSha256Hex( token, "rise-server\n" + nonce + "\n" + std::to_string( status ) + "\n" +
+	                             sessionId + "\n" + Sha256HexOf( responseBody ) );
+}
+
+std::string AgentLoopbackHttpServer::RandomHex( std::size_t bytes )
+{
+	std::vector<unsigned char> raw( bytes ? bytes : 1 );
+	FillCryptoRandom( raw.data(), raw.size() );
+	return HexEncode( raw.data(), raw.size() );
+}
+
+bool AgentLoopbackHttpServer::VerifyServerProof( const std::string& token, const std::string& nonce, int status,
+                                                 const std::string& sessionId, const std::string& responseBody,
+                                                 const std::string& proof )
+{
+	return ConstantTimeEquals( proof, ServerProof( token, nonce, status, sessionId, responseBody ) );
+}
+
+bool AgentLoopbackHttpServer::ParseHmacAuthorization( const std::string& value, std::string& nonce, std::string& mac )
+{
+	const std::string kScheme = "RISE-HMAC ";
+	if( value.size() <= kScheme.size() || !EqualsIgnoreCase( value.substr( 0, kScheme.size() ), kScheme ) ) return false;
+	nonce.clear();
+	mac.clear();
+	std::string rest = value.substr( kScheme.size() );
+	std::size_t pos = 0;
+	while( pos < rest.size() ) {
+		std::size_t comma = rest.find( ',', pos );
+		if( comma == std::string::npos ) comma = rest.size();
+		std::string item = rest.substr( pos, comma - pos );
+		const std::size_t a = item.find_first_not_of( " \t" );
+		const std::size_t b = item.find_last_not_of( " \t" );
+		item = ( a == std::string::npos ) ? std::string() : item.substr( a, b - a + 1 );
+		if( item.compare( 0, 6, "nonce=" ) == 0 ) nonce = item.substr( 6 );
+		else if( item.compare( 0, 4, "mac=" ) == 0 ) mac = item.substr( 4 );
+		pos = comma + 1;
+	}
+	return nonce.size() >= 32 && nonce.size() <= 128 && IsLowerHex( nonce ) && mac.size() == 64 && IsLowerHex( mac );
+}
+
+bool AgentLoopbackHttpServer::SendWithProof_( SOCKET client, const std::string& response )
+{
+	if( mProofNonce.empty() ) return SendAll( client, response, MakeResponseWriteDeadline() );
+	const std::size_t headEnd = response.find( "\r\n\r\n" );
+	const std::size_t statusEnd = response.find( "\r\n" );
+	if( headEnd == std::string::npos || statusEnd == std::string::npos ) {
+		return SendAll( client, response, MakeResponseWriteDeadline() );
+	}
+	// Sign what the client will read: the status code, the Mcp-Session-Id
+	// header (empty when absent) and the body.
+	const std::string head = response.substr( 0, headEnd + 2 );   // keeps the last header's CRLF
+	const std::size_t sp = head.find( ' ' );
+	const int status = ( sp != std::string::npos && sp < statusEnd ) ? std::atoi( head.c_str() + sp + 1 ) : 0;
+	std::string sessionId;
+	FindHeader( head, "Mcp-Session-Id", sessionId );
+	std::string out = response;
+	out.insert( statusEnd + 2, std::string( kProofHeader ) + ": " +
+		ServerProof( mBearerToken, mProofNonce, status, sessionId, response.substr( headEnd + 4 ) ) + "\r\n" );
+	return SendAll( client, out, MakeResponseWriteDeadline() );
+}
+
 bool AgentLoopbackHttpServer::ForTest_ConstantTimeEquals( const std::string& a, const std::string& b )
 {
 	return ConstantTimeEquals( a, b );
@@ -828,6 +890,7 @@ bool AgentLoopbackHttpServer::ForTest_ConstantTimeEquals( const std::string& a, 
 
 AgentLoopbackHttpServer::AgentLoopbackHttpServer( AgentMcpAdapter* adapter, const std::string& path )
 	: mAdapter( adapter )
+	, mHost( nullptr )
 	, mPath( path )
 	, mBearerToken( GenerateBearerToken() )   // per-launch CSPRNG token -- see GenerateBearerToken()'s doc
 	, mListenSock( kBadSocket )   // std::atomic<SOCKET> -- see the .h's doc on the Stop()/Serve() shutdown race this guards
@@ -841,7 +904,138 @@ AgentLoopbackHttpServer::AgentLoopbackHttpServer( AgentMcpAdapter* adapter, cons
 	, mRateWindowCount( 0 )
 	, mRateWindowValid( false )
 	, mRateLimitClockFn( nullptr )
+	, mNextClientOrdinal( 1 )
+	, mSessionClockFn( nullptr )
 {
+	// Doc 92 S6: HTTP waits are poll-only (the loop is serial).
+	if( mAdapter && mAdapter->WaitCapMs() > kHttpWaitCapMs ) mAdapter->SetWaitCapMs( kHttpWaitCapMs );
+}
+
+AgentLoopbackHttpServer::AgentLoopbackHttpServer( IMcpSessionHost* host, const std::string& path )
+	: mAdapter( nullptr )
+	, mHost( host )
+	, mPath( path )
+	, mBearerToken( GenerateBearerToken() )
+	, mListenSock( kBadSocket )
+	, mBoundPort( 0 )
+	, mBoundAddress()
+	, mStopRequested( false )
+	, mInsideHandleLine( false )
+	, mTotalRequestDeadlineMs( kDefaultTotalRequestDeadlineMs )
+	, mTotalResponseWriteDeadlineMs( kDefaultTotalResponseWriteDeadlineMs )
+	, mRateWindowStartMs( 0 )
+	, mRateWindowCount( 0 )
+	, mRateWindowValid( false )
+	, mRateLimitClockFn( nullptr )
+	, mNextClientOrdinal( 1 )
+	, mSessionClockFn( nullptr )
+{
+}
+
+void AgentLoopbackHttpServer::ForTest_SetSessionClockFn( std::int64_t (*fn)() )
+{
+	mSessionClockFn = fn;
+}
+
+std::int64_t AgentLoopbackHttpServer::NowSessionMs() const
+{
+	return mSessionClockFn ? mSessionClockFn() : RealNowMs();
+}
+
+std::string AgentLoopbackHttpServer::SanitizeClientName( const std::string& raw )
+{
+	std::string out;
+	for( std::size_t i = 0; i < raw.size() && out.size() < kMaxClientNameChars; ++i ) {
+		const unsigned char c = static_cast<unsigned char>( raw[i] );
+		if( ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) || ( c >= '0' && c <= '9' ) ||
+		    c == '.' || c == '_' || c == '-' ) out.push_back( static_cast<char>( c ) );
+	}
+	return out.empty() ? std::string( "client" ) : out;
+}
+
+int AgentLoopbackHttpServer::RateLimitMaxCalls() const
+{
+	McpSessionClass cls = McpSessionClass::InProcess;
+	if( mHost ) cls = mHost->SessionClass();
+	else if( mAdapter ) cls = mAdapter->SessionClass();
+	return cls == McpSessionClass::GuiFull ? kMutatingRateLimitMaxCallsFull : kMutatingRateLimitMaxCalls;
+}
+
+AgentLoopbackHttpServer::Session* AgentLoopbackHttpServer::FindSession( const std::string& id )
+{
+	for( auto it = mSessions.begin(); it != mSessions.end(); ++it ) {
+		// Session ids are correlation values, not credentials (the bearer token
+		// authenticates), but compare in constant time anyway: it is free.
+		if( ConstantTimeEquals( it->id, id ) ) {
+			it->lastUsedMs = NowSessionMs();
+			mSessions.splice( mSessions.begin(), mSessions, it );
+			return &mSessions.front();
+		}
+	}
+	return nullptr;
+}
+
+bool AgentLoopbackHttpServer::CloseSession( const std::string& id )
+{
+	for( auto it = mSessions.begin(); it != mSessions.end(); ++it ) {
+		if( ConstantTimeEquals( it->id, id ) ) {
+			const std::string closedId = it->id, closedLabel = it->label;
+			mSessions.erase( it );   // destroys the adapter (and its AgentSession)
+			if( mHost ) mHost->OnSessionClosed( closedId, closedLabel );
+			return true;
+		}
+	}
+	return false;
+}
+
+void AgentLoopbackHttpServer::CloseAllSessions()
+{
+	while( !mSessions.empty() ) CloseSession( mSessions.back().id );
+}
+
+void AgentLoopbackHttpServer::ExpireIdle()
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	ExpireIdleSessions();
+}
+
+unsigned int AgentLoopbackHttpServer::NextClientOrdinal() const
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	return mNextClientOrdinal;
+}
+
+void AgentLoopbackHttpServer::ExpireIdleSessions()
+{
+	const std::int64_t now = NowSessionMs();
+	for( ;; ) {
+		// back = least recently used
+		if( mSessions.empty() || ( now - mSessions.back().lastUsedMs ) < kSessionIdleExpiryMs ) return;
+		CloseSession( mSessions.back().id );
+	}
+}
+
+AgentLoopbackHttpServer::Session* AgentLoopbackHttpServer::CreateSession( const std::string& clientName )
+{
+	if( !mHost ) return nullptr;
+	// Create first, evict after: a host that refuses must not cost a live session.
+	std::unique_ptr<AgentMcpAdapter> adapter = mHost->CreateAdapter( clientName );
+	if( !adapter ) return nullptr;
+	while( mSessions.size() >= kMaxSessions ) CloseSession( mSessions.back().id );   // LRU eviction
+	adapter->SetWaitCapMs( std::min( adapter->WaitCapMs(), kHttpWaitCapMs ) );
+	char label[64];
+	std::snprintf( label, sizeof( label ), "harness:%s#%u", clientName.c_str(), mNextClientOrdinal++ );
+	if( AgentSession* s = adapter->Session() ) s->SetSessionLabel( label );
+	adapter->SetHostLabel( label );   // doc 94 Q2: a sessionless (no-scene) adapter still names its client
+	unsigned char raw[16];
+	FillCryptoRandom( raw, sizeof( raw ) );
+	Session sess;
+	sess.id = HexEncode( raw, sizeof( raw ) );
+	sess.label = label;
+	sess.adapter = std::move( adapter );
+	sess.lastUsedMs = NowSessionMs();
+	mSessions.push_front( std::move( sess ) );
+	return &mSessions.front();
 }
 
 void AgentLoopbackHttpServer::ForTest_SetTotalRequestDeadlineMs( int ms )
@@ -887,12 +1081,59 @@ bool AgentLoopbackHttpServer::CheckAndConsumeMutatingRateLimit()
 	}
 
 	++mRateWindowCount;
-	return mRateWindowCount <= kMutatingRateLimitMaxCalls;
+	return mRateWindowCount <= RateLimitMaxCalls();
 }
 
 AgentLoopbackHttpServer::~AgentLoopbackHttpServer()
 {
 	Stop();
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	CloseAllSessions();
+}
+
+std::size_t AgentLoopbackHttpServer::SessionCount() const
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	return mSessions.size();
+}
+
+void AgentLoopbackHttpServer::DropAllSessions( const std::function<void()>& whileLocked )
+{
+	// Waits for the serve thread's in-flight dispatch (it holds this lock
+	// from session lookup to the end of HandleLine), then destroys every
+	// adapter here.  The caller must not hold anything a dispatch can wait
+	// on (doc 92 S8: the GUI's main thread holds nothing an agent verb needs).
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	CloseAllSessions();
+	if( whileLocked ) whileLocked();
+}
+
+void AgentLoopbackHttpServer::DropAllSessionsKeeping( const std::string& keepLabel, const std::function<void()>& whileLocked,
+                                                      const std::function<std::unique_ptr<AgentMcpAdapter>()>& rebuild )
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	// Every other session closes as in DropAllSessions.
+	for( auto it = mSessions.begin(); it != mSessions.end(); ) {
+		if( it->label == keepLabel ) { ++it; continue; }
+		const std::string closedId = it->id, closedLabel = it->label;
+		it = mSessions.erase( it );
+		if( mHost ) mHost->OnSessionClosed( closedId, closedLabel );
+	}
+	// The kept one's adapter and AgentSession go too, while the old scene is still the host's (what its
+	// session started there ends with it, as for any closed session); only its id and label stay.
+	Session* kept = mSessions.empty() ? nullptr : &mSessions.front();
+	if( kept ) {
+		kept->adapter.reset();
+		if( mHost ) mHost->OnSessionClosed( kept->id, kept->label );
+	}
+	if( whileLocked ) whileLocked();
+	if( !kept ) return;
+	std::unique_ptr<AgentMcpAdapter> adapter = rebuild ? rebuild() : std::unique_ptr<AgentMcpAdapter>();
+	if( !adapter ) { mSessions.clear(); return; }
+	adapter->SetWaitCapMs( std::min( adapter->WaitCapMs(), kHttpWaitCapMs ) );
+	if( AgentSession* s = adapter->Session() ) s->SetSessionLabel( kept->label );
+	adapter->SetHostLabel( kept->label );
+	kept->adapter = std::move( adapter );
 }
 
 bool AgentLoopbackHttpServer::Bind( unsigned short port )
@@ -1090,7 +1331,7 @@ void AgentLoopbackHttpServer::Serve()
 	}
 }
 
-std::string AgentLoopbackHttpServer::DispatchGuarded( const std::string& body )
+std::string AgentLoopbackHttpServer::DispatchGuarded( AgentMcpAdapter* adapter, const std::string& body )
 {
 	// Reentrancy guard: exchange-to-true and check what was there before.
 	// If it was ALREADY true, some other call path entered HandleLine
@@ -1114,7 +1355,7 @@ std::string AgentLoopbackHttpServer::DispatchGuarded( const std::string& body )
 
 	std::string response;
 	try {
-		response = mAdapter->HandleLine( body );
+		response = adapter->HandleLine( body );
 	} catch( ... ) {
 		// HandleLine itself is documented to never throw, but this guard
 		// exists specifically to keep the reentrancy flag correct even if
@@ -1356,7 +1597,17 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	{
 		std::string authValue;
 		bool authOk = false;
+		mProofNonce.clear();
 		if( FindHeader( head, "Authorization", authValue ) ) {
+			// Doc 92 S8: `RISE-HMAC nonce=<hex>, mac=<hex>` proves knowledge of
+			// the token without sending it (the `rise mcp` proxy); the response
+			// then carries X-RISE-Proof so the proxy can tell this server from
+			// a process squatting the port.
+			std::string nonce, mac;
+			if( ParseHmacAuthorization( authValue, nonce, mac ) ) {
+				authOk = ConstantTimeEquals( mac, ClientMac( mBearerToken, nonce ) );
+				if( authOk ) mProofNonce = nonce;
+			}
 			const std::string kSchemePrefix = "Bearer ";
 			if( authValue.size() > kSchemePrefix.size() &&
 			    EqualsIgnoreCase( authValue.substr( 0, kSchemePrefix.size() ), kSchemePrefix ) ) {
@@ -1383,31 +1634,76 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		}
 	}
 
+	// Doc 92 S6: a sessioned server also serves DELETE (close the session).
 	const bool isPost = ( method == "POST" );
+	const bool isDelete = ( method == "DELETE" ) && mHost != nullptr;
 
-	if( !isPost ) {
+	if( !isPost && !isDelete ) {
 		const std::string resp = PlainError( "405 Method Not Allowed", "only POST is served" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 405, head.size(), resp.size() );
 		return;
 	}
 
 	if( path != mPath ) {
 		const std::string resp = PlainError( "404 Not Found", "unknown path" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 404, head.size(), resp.size() );
 		return;
 	}
 
+	// Doc 92 S8: the session map is shared with DropAllSessions (any thread).
+	// Held only around map work and the dispatch, never across a socket read
+	// or write, so a waiting DropAllSessions waits for one call at most.
+	std::unique_lock<std::mutex> sessLock( mSessionMutex, std::defer_lock );
+	if( mHost ) {
+		sessLock.lock();
+		ExpireIdleSessions();
+		sessLock.unlock();
+	}
+
+	if( isDelete ) {
+		std::lock_guard<std::mutex> lk( mSessionMutex );
+		std::string sid;
+		std::string resp;
+		int status = 200;
+		if( !FindHeader( head, "Mcp-Session-Id", sid ) || sid.empty() ) {
+			resp = PlainError( "400 Bad Request", "missing Mcp-Session-Id" );
+			status = 400;
+		} else if( CloseSession( sid ) ) {
+			resp = BuildHttpResponse( "200 OK", "application/json", std::string() );
+		} else {
+			resp = PlainError( "404 Not Found", "unknown or expired Mcp-Session-Id" );
+			status = 404;
+		}
+		SendWithProof_( client, resp );
+		LogRequest( method, path, status, head.size(), resp.size() );
+		return;
+	}
+
+	// Doc 92 S6: a client that names an MCP-Protocol-Version we do not speak
+	// gets 400 (absent is allowed: initialize carries none, and the spec lets
+	// a server assume 2025-03-26 when it is missing).
+	{
+		std::string protoValue;
+		if( FindHeader( head, "MCP-Protocol-Version", protoValue ) &&
+		    !AgentMcpAdapter::SupportsProtocolVersion( protoValue ) ) {
+			const std::string resp = PlainError( "400 Bad Request", "unsupported MCP-Protocol-Version" );
+			SendWithProof_( client, resp );
+			LogRequest( method, path, 400, head.size(), resp.size() );
+			return;
+		}
+	}
+
 	if( contentLength == -1 ) {
 		const std::string resp = PlainError( "400 Bad Request", "missing Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
 	if( contentLength == -2 ) {
 		const std::string resp = PlainError( "400 Bad Request", "malformed Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
@@ -1417,7 +1713,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		// pre-validated to be digits-only) -- kept as defense in depth
 		// rather than trusting the parse implicitly.
 		const std::string resp = PlainError( "400 Bad Request", "invalid Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
@@ -1429,7 +1725,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		// for it or exhaust memory -- see AgentLoopbackHttpTest.cpp's
 		// oversized-body case.
 		const std::string resp = PlainError( "413 Payload Too Large", "Content-Length exceeds the server cap" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 413, head.size(), resp.size() );
 		return;
 	}
@@ -1451,7 +1747,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			// (a slow-loris drip can just as easily target the body as the
 			// headers).
 			const std::string resp = PlainError( "408 Request Timeout", "request exceeded the server's total read deadline" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 408, head.size() + body.size(), resp.size() );
 			return;
 		}
@@ -1461,10 +1757,86 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			// rejection, no hang (bounded by the per-recv socket
 			// timeout set in Serve()), no crash.
 			const std::string resp = PlainError( "400 Bad Request", "truncated request body" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 400, head.size() + need, resp.size() );
 			return;
 		}
+	}
+
+	// ---- Doc 92 S6: pick the adapter.  Sessionless: the one adapter.
+	// Sessioned: `initialize` creates a session (and returns its id);
+	// everything else must present a live Mcp-Session-Id. ----
+	AgentMcpAdapter* adapter = mAdapter;
+	std::string extraHeaders;
+	// Doc 92 S8: EndDispatch for every accepted request, on every path out.
+	// Release() ends it as soon as the dispatch returns -- BEFORE the response
+	// write -- so a Stop or swap during a slow write never cancels an agent
+	// render that started after this harness call finished.  The host's
+	// seq_cst pairing (flag set before the `detaching` check; the swap sets
+	// `detaching` before reading the flag) is unaffected: clearing the flag
+	// only ever follows the completed call.
+	struct EndDispatchGuard
+	{
+		IMcpSessionHost* host = nullptr;
+		void Release() { if( host ) host->EndDispatch(); host = nullptr; }
+		~EndDispatchGuard() { Release(); }
+	} endDispatch;
+	if( mHost ) {
+		sessLock.lock();   // held to the end of the dispatch (released before the send)
+		if( !mHost->AcceptDispatch() ) {
+			sessLock.unlock();
+			const std::string resp = PlainError( "503 Service Unavailable", "RISE is switching scenes; re-initialize" );
+			SendWithProof_( client, resp );
+			LogRequest( method, path, 503, head.size() + need, resp.size() );
+			return;
+		}
+		endDispatch.host = mHost;
+		bool isInitialize = false;
+		std::string clientName;
+		{
+			JsonValue env;
+			std::string perr;
+			if( JsonParse( body, env, perr ) && env.isObject() ) {
+				const JsonValue* mv = env.find( "method" );
+				isInitialize = mv && mv->isString() && mv->asString() == "initialize";
+				if( isInitialize ) {
+					const JsonValue* pv = env.find( "params" );
+					const JsonValue* ci = ( pv && pv->isObject() ) ? pv->find( "clientInfo" ) : nullptr;
+					const JsonValue* nv = ( ci && ci->isObject() ) ? ci->find( "name" ) : nullptr;
+					if( nv && nv->isString() ) clientName = nv->asString();
+				}
+			}
+		}
+		Session* sess = nullptr;
+		if( isInitialize ) {
+			sess = CreateSession( SanitizeClientName( clientName ) );
+			if( !sess ) {
+				sessLock.unlock();
+				const std::string resp = PlainError( "503 Service Unavailable", "could not create a session" );
+				SendWithProof_( client, resp );
+				LogRequest( method, path, 503, head.size() + need, resp.size() );
+				return;
+			}
+			extraHeaders = "Mcp-Session-Id: " + sess->id + "\r\n";
+		} else {
+			std::string sid;
+			if( !FindHeader( head, "Mcp-Session-Id", sid ) || sid.empty() ) {
+				sessLock.unlock();
+				const std::string resp = PlainError( "400 Bad Request", "missing Mcp-Session-Id (send initialize first)" );
+				SendWithProof_( client, resp );
+				LogRequest( method, path, 400, head.size() + need, resp.size() );
+				return;
+			}
+			sess = FindSession( sid );
+			if( !sess ) {
+				sessLock.unlock();
+				const std::string resp = PlainError( "404 Not Found", "unknown or expired Mcp-Session-Id (re-initialize)" );
+				SendWithProof_( client, resp );
+				LogRequest( method, path, 404, head.size() + need, resp.size() );
+				return;
+			}
+		}
+		adapter = sess->adapter.get();
 	}
 
 	// ---- Secure-MCP slice 6: mutating-verb rate limit, checked AFTER the
@@ -1475,26 +1847,32 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	{
 		std::string rateLimitToolName;
 		if( IsMutatingMcpToolCall( body, rateLimitToolName ) && !CheckAndConsumeMutatingRateLimit() ) {
-			const std::string rpcErr = MakeRateLimitExceededError( body, rateLimitToolName );
+			if( sessLock.owns_lock() ) sessLock.unlock();
+			const std::string rpcErr = MakeRateLimitExceededError( body, rateLimitToolName, RateLimitMaxCalls() );
 			const std::string resp = BuildHttpResponse( "200 OK", "application/json", rpcErr );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 200, head.size() + need, resp.size() );
 			return;
 		}
 	}
 
 	// ---- Dispatch through the (guarded) adapter. ----
-	const std::string adapterResponse = DispatchGuarded( body );
+	std::string adapterResponse = DispatchGuarded( adapter, body );
+	endDispatch.Release();                         // the harness call is over; only the write remains
+	if( sessLock.owns_lock() ) sessLock.unlock();   // the adapter is not touched past here
+	// Doc 94 Q2: the host may wait here, holding nothing, for what the call started (a scene load).
+	if( mHost ) adapterResponse = mHost->AfterDispatch( adapterResponse );
 
 	// AgentMcpAdapter::HandleLine returns an EMPTY string for a true MCP
-	// notification (no `id` field) -- the stdio transport's contract is
-	// "skip writing a line" for that case, but HTTP is a strict
-	// request/response protocol: this connection is owed SOME response.
-	// A notification therefore gets a 200 with an empty JSON object body
-	// -- a harmless, spec-legal "acknowledged, nothing to report" answer
-	// rather than leaving the client's HTTP request hanging forever.
-	const std::string responseBody = adapterResponse.empty() ? std::string( "{}" ) : adapterResponse;
-	const std::string httpResp = BuildHttpResponse( "200 OK", "application/json", responseBody );
-	SendAll( client, httpResp, MakeResponseWriteDeadline() );
+	// notification (no `id` field).  Streamable HTTP (doc 92 S6): a
+	// notification is answered 202 Accepted with NO body.
+	if( adapterResponse.empty() ) {
+		const std::string accepted = BuildHttpResponse( "202 Accepted", "application/json", std::string(), extraHeaders );
+		SendWithProof_( client, accepted );
+		LogRequest( method, path, 202, head.size() + need, accepted.size() );
+		return;
+	}
+	const std::string httpResp = BuildHttpResponse( "200 OK", "application/json", adapterResponse, extraHeaders );
+	SendWithProof_( client, httpResp );
 	LogRequest( method, path, 200, head.size() + need, httpResp.size() );
 }

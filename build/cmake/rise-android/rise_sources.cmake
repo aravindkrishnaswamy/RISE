@@ -377,8 +377,12 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Agent/AgentChatCodecs.cpp"
     "${RISE_LIB}/Agent/AgentChatLoop.cpp"
     "${RISE_LIB}/Agent/AgentSimulation.cpp"
+    "${RISE_LIB}/Agent/AgentAppState.cpp"
     "${RISE_LIB}/Agent/AgentEvalRunner.cpp"
+    "${RISE_LIB}/Agent/AgentDiscoveryRecord.cpp"
+    "${RISE_LIB}/Agent/AgentHarnessEndpoint.cpp"
     "${RISE_LIB}/Agent/AgentLoopbackHttpServer.cpp"
+    "${RISE_LIB}/Agent/AgentMcpStdioProxy.cpp"
     "${RISE_LIB}/Agent/AgentMcpAdapter.cpp"
     "${RISE_LIB}/Agent/AgentRpc.cpp"
     "${RISE_LIB}/Agent/AgentSession.cpp"
@@ -386,6 +390,10 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Agent/ChatTrajectory.cpp"
     "${RISE_LIB}/Agent/InMemoryRasterizerOutput.cpp"
     "${RISE_LIB}/Agent/Json.cpp"
+    "${RISE_LIB}/Agent/ImageFileCheck.cpp"
+    "${RISE_LIB}/Agent/ProjectRootJail.cpp"
+    "${RISE_LIB}/Agent/AgentSceneLifecycle.cpp"
+    "${RISE_LIB}/Agent/RenderJobManager.cpp"
     "${RISE_LIB}/Agent/SchemaGen.cpp"
     # Eval-harness slice E4: Android has no in-tree platform-TLS leg (no
     # CFNetwork/WinHTTP), so it compiles the honest "unsupported" stub -- the

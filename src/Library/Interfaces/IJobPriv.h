@@ -93,6 +93,12 @@ namespace RISE
 		//! Param edit only: the caller ADDRESSED a specific occurrence (propose_patch's `occurrence`) -- the
 		//! batch's undo record then applies base's occurrence-drift guard to it (see CstBatchUndoOp).
 		bool        occAddressed = false;
+		//! Doc 93 P4: a COMPANION exists only for other elements of the batch -- an element's root object, made
+		//! for the first object under it; the detach of a CSG operand, made for the composite.  It lands only if
+		//! an element that `needs` what it `provides` does, so a refused object leaves nothing behind.
+		bool                     companion = false;
+		std::string              provides;   //!< companion: the name others need it by
+		std::vector<std::string> needs;      //!< EVERY companion this element relies on, whoever it was made for (those not in the batch are ignored)
 	};
 
 	//! Batched agent edits (2026-10-16, review round 3): the OPERATION-LEVEL inverse of ONE landed batch element,
@@ -186,6 +192,57 @@ namespace RISE
 	//! IJobPriv::ApplyCstEditBatch's "isolation budget exhausted" return: NOTHING was committed, and the caller
 	//! must fall back to committing the elements one at a time through the single primitives.
 	const int kCstEditBatchNeedsSequential = -3;
+
+	//! Doc 92 S7 review round 2: a COMMIT VETO.  An agent session that polices what may be committed (output-path
+	//! containment) installs one on ITS OWN THREAD for the duration of an agent call (ScopedCstCommitVeto).  Every
+	//! Job commit point an agent edit can reach -- the shared full re-derive (RederiveCstDocumentFull_: inserts,
+	//! removes, whole-document swaps, batches, D2 param edits, the isolation commit and the per-element fallback)
+	//! and the param-edit entry (DeriveEditedCstDocument_, before its incremental fast path touches the live Job)
+	//! -- asks it about the EXACT document it is about to retain, after any batch isolation has dropped elements.
+	//! Thread-local, so a GUI user's own edits on another thread are never judged by it; the SceneEditController
+	//! commits an agent's edits on the calling thread, so the live (GUI) and headless paths both pass through it.
+	//! "" = allow; otherwise the commit is refused (head and live scene untouched).
+	class ICstCommitVeto
+	{
+	public:
+		virtual ~ICstCommitVeto() {}
+		virtual std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const = 0;
+		//! Doc 92 S9 (S7 security check, P2): the scene directory this veto's verdicts assume -- the Job's
+		//! load-identity directory when it was armed (CanonicalSceneIdentityDirectory) -- or false when it pins
+		//! none.  While a pinning veto is installed, a Job refuses every commit once its own load identity has
+		//! moved to ANOTHER directory (a Save-As, a reopen): relative output paths the veto judged against the
+		//! old directory would now resolve somewhere it never looked.
+		virtual bool PinnedIdentityDirectory( std::string& /*dir*/ ) const { return false; }
+		//! Doc 93 P2: true once this veto will refuse every further commit (a harness's access was revoked).
+		//! A long agent batch polls it to stop early instead of preparing edits that cannot land.
+		virtual bool CommitsEnded() const { return false; }
+	};
+	//! The canonical directory of a scene identity path ("" for an empty path): the parent directory, made
+	//! absolute and weakly canonical, without a trailing separator.  The one spelling a pin and a Job compare.
+	std::string CanonicalSceneIdentityDirectory( const std::string& sceneFilePath );
+	//! The innermost veto installed on the calling thread (null when none).
+	const ICstCommitVeto* CurrentCstCommitVeto();
+	//! Install `veto` for this scope on this thread; restores the previous state on exit.  Scopes NEST AND
+	//! COMBINE (doc 92 S9, S7 security check P3): a commit is refused when ANY installed veto refuses, and a null
+	//! `veto` adds nothing (it never suspends an outer one) -- an approval with an unarmed proposal inside an armed
+	//! session's call is still judged by the session's veto.
+	class ScopedCstCommitVeto
+	{
+	public:
+		explicit ScopedCstCommitVeto( const ICstCommitVeto* veto );
+		~ScopedCstCommitVeto();
+		const ICstCommitVeto*      Veto() const  { return mVeto; }
+		const ScopedCstCommitVeto* Outer() const { return mOuter; }
+	private:
+		ScopedCstCommitVeto( const ScopedCstCommitVeto& );             // deleted
+		ScopedCstCommitVeto& operator=( const ScopedCstCommitVeto& );  // deleted
+		const ICstCommitVeto*      mVeto;
+		const ScopedCstCommitVeto* mOuter;
+	};
+	//! The last refusal a veto gave on this thread, and clears it ("" when none since the last call).
+	std::string TakeLastCstCommitVetoMessage();
+	//! How many commits a veto has refused on this thread (monotonic; a caller compares before/after).
+	unsigned long CstCommitVetoRefusalCount();
 
 	//! The ONE wording (and raw code) of a chunk insert that landed cleanly through a full re-derive -- written by
 	//! the headless fold (AgentSession.cpp FoldChunkCode) and every controller fold (SceneEditController.cpp), and
@@ -471,7 +528,7 @@ namespace RISE
 		//! time maps.  Caller holds the scene stable (the editor's mutex).
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual bool DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-			bool availability ) = 0;
+			bool availability ) const = 0;
 
 		//! Simulation M4: every declared simulation with its expected cache
 		//! key against the scene, its state against its cache on disk
@@ -485,6 +542,37 @@ namespace RISE
 
 		//! Internal lifecycle query, appended after existing private virtual slots.
 		virtual bool HasTimeVaryingAssets() { return false; }
+
+		//! Doc 92 S11: the identity simulation caches resolve against -- the
+		//! scene file whose path keys the default cache directory and the
+		//! directory a relative `cache` joins (LoadAsciiSceneViaCst sets both
+		//! from the loaded file).  Empty strings when none.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual void GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const = 0;
+
+		//! Doc 92 S11: PIN that identity before a load, so LoadAsciiSceneViaCst
+		//! keeps it instead of deriving it from the file it reads.  The render-
+		//! job worker loads a snapshot from its private job directory but must
+		//! resolve caches exactly as the original scene's Job did.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory ) = 0;
+
+		//! Doc 94 Q3 leftovers: the Document half of a panel step's inverse (the Film inspector and presets, the
+		//! Environment panel) -- Document-only, NO re-derive (the caller replays the live state, as the forward
+		//! edit did).  Resolves the sole unnamed chunk of `kind` (the `film` singleton, the active rasterizer) and,
+		//! only when its text is exactly `expectText`, puts `newText` in its place.  An empty `expectText` means
+		//! the chunk is absent now: `newText` is appended at the end as "\n" + chunk + "\n" (ApplyCstFilmEdit's
+		//! insert).  An empty `newText` removes it, only when it is the document's tail "\n" + chunk + "\n" (what
+		//! that insert made, matched by its bytes).  Returns 1 when done; -1 when the chunk is missing, not
+		//! unique, or holds other text; -2 when it holds the text but is no longer that tail -- then NOTHING
+		//! changed: the caller refuses rather than overwrite anything.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual int ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText,
+			const std::string& newText ) = 0;
+
+		//! Doc 94 Q3 leftovers: the text of the sole unnamed chunk of `kind` ("" when absent or not unique).
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual std::string CstSingletonChunkText( const char* kind ) const = 0;
 	};
 
 

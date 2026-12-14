@@ -285,6 +285,8 @@ static void Check( bool c, const std::string& w )
 #include <unistd.h>
 #include <fcntl.h>
 
+#include <sys/stat.h>   // doc 92 S8: mkdir for the empty record directory
+
 // Same tiny inline native-v7 scene the raw-JSON-RPC stdio smoke test uses.
 static const char* const kScene =
 	"RISE ASCII SCENE 7\n"
@@ -305,6 +307,178 @@ static void SplitLines( const std::string& blob, std::vector<std::string>& out )
 		else cur += c;
 	}
 	if( !cur.empty() ) out.push_back( cur );
+}
+
+// S2 (doc 92): spawn the real binary with `args`, feed it `requests`, return its
+// stdout lines.  The child keeps the PROCESS-DEFAULT build-plan gate (ON).
+static bool SpawnRise( const char* kBin, const std::vector<std::string>& args,
+                       const std::string& requests, std::vector<std::string>& outLines, int& exitCode )
+{
+	int inPipe[2] = { -1, -1 }, outPipe[2] = { -1, -1 };
+	if( pipe( inPipe ) != 0 || pipe( outPipe ) != 0 ) return false;
+	const pid_t pid = fork();
+	if( pid < 0 ) return false;
+	if( pid == 0 ) {
+		dup2( inPipe[0], STDIN_FILENO );
+		dup2( outPipe[1], STDOUT_FILENO );
+		const int devnull = open( "/dev/null", O_WRONLY );
+		if( devnull >= 0 ) dup2( devnull, STDERR_FILENO );
+		close( inPipe[0] );  close( inPipe[1] );
+		close( outPipe[0] ); close( outPipe[1] );
+		if( devnull >= 0 ) close( devnull );
+		unsetenv( "RISE_MEDIA_PATH" );
+		std::vector<char*> argv;
+		argv.push_back( const_cast<char*>( kBin ) );
+		for( const std::string& a : args ) argv.push_back( const_cast<char*>( a.c_str() ) );
+		argv.push_back( nullptr );
+		execv( kBin, argv.data() );
+		_exit( 127 );
+	}
+	close( inPipe[0] );
+	close( outPipe[1] );
+	const ssize_t wrote = write( inPipe[1], requests.data(), requests.size() );
+	(void)wrote;
+	close( inPipe[1] );
+	std::string blob;
+	char buf[4096];
+	ssize_t n;
+	while( ( n = read( outPipe[0], buf, sizeof( buf ) ) ) > 0 ) blob.append( buf, (size_t)n );
+	close( outPipe[0] );
+	int status = 0;
+	waitpid( pid, &status, 0 );
+	exitCode = WIFEXITED( status ) ? WEXITSTATUS( status ) : -1;
+	SplitLines( blob, outLines );
+	return true;
+}
+
+// S2 (doc 92): headless MCP sessions pin REFINING; raw --agent-stdio does not.
+static void RunS2StarterChecks( const char* kBin )
+{
+	const std::string starter = "scenes/Templates/empty_starter.RISEscene";
+	const std::string insertText = "sphere_geometry\\n{\\n\\tname s2_sph\\n\\tradius 0.5\\n}\\n";
+	const std::string mcpInit =
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\n"
+		"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+	const std::string mcpInsert = mcpInit +
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"" + insertText + "\"}}}\n";
+
+	// (a) --agent-stdio --mcp with commit autonomy: the insert lands, no file_build_plan.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--mcp", "--agent-autonomy=commit", starter }, mcpInsert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2, "S2 --agent-stdio --mcp on empty_starter answers initialize + insert_chunk" );
+		if( lines.size() == 2 ) {
+			Check( lines[1].find( "file_build_plan" ) == std::string::npos,
+			       "S2 headless MCP insert_chunk is NOT refused with the build-plan text" );
+			Check( lines[1].find( "\"isError\":false" ) != std::string::npos &&
+			       lines[1].find( "applied\\\":true" ) != std::string::npos,
+			       "S2 headless MCP insert_chunk{sphere_geometry} on empty_starter applies" );
+		}
+	}
+	// (b) raw --agent-stdio (no --mcp): UNCHANGED -- the build-plan gate still refuses.
+	{
+		const std::string raw =
+			"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"insert_chunk\",\"params\":{\"chunkText\":\"" + insertText + "\"}}\n";
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--agent-autonomy=commit", starter }, raw, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 1, "S2 raw --agent-stdio on empty_starter answers insert_chunk" );
+		if( lines.size() == 1 )
+			Check( lines[0].find( "file_build_plan" ) != std::string::npos,
+			       "S2 raw --agent-stdio (no --mcp) is UNCHANGED: insert_chunk still refused naming file_build_plan" );
+	}
+}
+
+// Doc 92 S8: the `rise mcp` subcommand (headless --scene, and proxy mode
+// with no RISE window), through the REAL binary.
+static void RunS8McpSubcommandChecks( const char* kBin )
+{
+	const std::string starter = "scenes/Templates/empty_starter.RISEscene";
+	const std::string insertText = "sphere_geometry\\n{\\n\\tname s8_sph\\n\\tradius 0.5\\n}\\n";
+	const std::string init =
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\n"
+		"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+	const std::string insert = init +
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"" + insertText + "\"}}}\n";
+
+	// (a) `rise mcp --scene <file>`: clean stdout, Headless instructions, commits by default.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--scene", starter }, insert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2, "S8 `rise mcp --scene` answers initialize + insert_chunk and exits 0" );
+		if( lines.size() == 2 ) {
+			JsonValue env; std::string err;
+			Check( JsonParse( lines[0], env, err ) && env.get( "id" ).asNumber( -1 ) == 1.0 &&
+			       env.get( "result" ).get( "instructions" ).asString().find( "headless" ) != std::string::npos,
+			       "S8 `rise mcp --scene`: the first stdout line is the initialize response (Headless class)" );
+			Check( lines[1].find( "\"isError\":false" ) != std::string::npos && lines[1].find( "applied\\\":true" ) != std::string::npos,
+			       "S8 `rise mcp --scene` commits by default: insert_chunk applies" );
+		}
+	}
+	// (a2) `rise mcp --new <file>` is headless too: a render, which logs, leaves stdout to the protocol.
+	for( const bool joined : { false, true } ) {
+		std::string file = RISE::TestSupport::ScratchBaseDir();
+		if( !file.empty() && file.back() != '/' ) file += '/';
+		file += "rise_cli_new_" + std::to_string( (long)getpid() ) + ( joined ? "b" : "a" ) + ".RISEscene";
+		std::remove( file.c_str() );
+		const std::string req = insert +
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"width\":32,\"height\":24,\"samples\":1}}}\n";
+		std::vector<std::string> args = { "mcp" };
+		if( joined ) args.push_back( "--new=" + file ); else { args.push_back( "--new" ); args.push_back( file ); }
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, args, req, lines, rc );
+		std::remove( file.c_str() );
+		std::string stray;
+		for( const std::string& l : lines ) { JsonValue env; std::string err; if( !JsonParse( l, env, err ) && stray.empty() ) stray = l; }
+		Check( ran && rc == 0 && lines.size() == 3 && stray.empty(),
+		       std::string( "`rise mcp --new" ) + ( joined ? "=" : " " ) + "<file>` with a render writes protocol frames only (" +
+		       std::to_string( lines.size() ) + " lines; first stray: " + stray.substr( 0, 120 ) + ")" );
+	}
+	// (b) --read-only refuses the same insert.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--scene", starter, "--read-only" }, insert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2 && lines[1].find( "\"isError\":true" ) != std::string::npos,
+		       "S8 `rise mcp --scene --read-only` refuses insert_chunk" );
+		Check( lines.size() == 2 && lines[1].find( "relaunch without --read-only" ) != std::string::npos &&
+		       lines[1].find( "--agent-autonomy=commit" ) == std::string::npos,
+		       "S12 `rise mcp --read-only` refusal says to relaunch without --read-only, not the --agent-stdio flag" );
+	}
+	// (b2) `--agent-stdio --mcp` (default Read) keeps the --agent-autonomy wording.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--mcp", starter }, insert, lines, rc );
+		Check( ran && lines.size() == 2 && lines[1].find( "relaunch with --agent-autonomy=commit" ) != std::string::npos &&
+		       lines[1].find( "--read-only" ) == std::string::npos,
+		       "S12 `--agent-stdio --mcp` Read refusal still says relaunch with --agent-autonomy=commit" );
+	}
+	// (c) a bad argument exits 2 with nothing on stdout.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--bogus" }, "", lines, rc );
+		Check( ran && rc == 2 && lines.empty(), "S8 `rise mcp --bogus` exits 2 and writes nothing to stdout" );
+	}
+	// (d) proxy mode with no RISE window (an empty private record directory).
+	{
+		std::string dir = RISE::TestSupport::ScratchBaseDir();
+		if( !dir.empty() && dir.back() != '/' ) dir += '/';
+		dir += "rise_s8_cli_records_" + std::to_string( (long)getpid() );
+		mkdir( dir.c_str(), 0700 );
+		setenv( "RISE_HARNESS_DIR", dir.c_str(), 1 );
+		const std::string req = init +
+			"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_document\",\"arguments\":{}}}\n";
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp" }, req, lines, rc );
+		unsetenv( "RISE_HARNESS_DIR" );
+		rmdir( dir.c_str() );
+		Check( ran && rc == 0 && lines.size() == 2, "S8 `rise mcp` with no window answers initialize + one call" );
+		if( lines.size() == 2 ) {
+			Check( lines[0].find( "\"listChanged\":true" ) != std::string::npos,
+			       "S8 `rise mcp` waiting mode answers initialize locally (tools.listChanged)" );
+			Check( lines[1].find( "\"isError\":true" ) != std::string::npos &&
+			       lines[1].find( "Open RISE, then Settings" ) != std::string::npos,
+			       "S8 `rise mcp` waiting mode: a tool call returns 'Open RISE, then Settings -> Harness access.'" );
+		}
+	}
 }
 
 int Run()
@@ -424,6 +598,11 @@ int Run()
 		       "initialize response carries protocolVersion 2025-03-26" );
 		Check( ok && env.get( "result" ).get( "serverInfo" ).get( "name" ).asString() == "rise",
 		       "initialize response carries serverInfo.name == \"rise\"" );
+		{
+			const std::string ins = ok ? env.get( "result" ).get( "instructions" ).asString() : std::string();
+			Check( !ins.empty() && ins.size() <= 1200 && ins.find( "headless" ) != std::string::npos,
+			       "S1 initialize carries the Headless-class instructions (<= 1200 bytes)" );
+		}
 	}
 
 	// (2) The SECOND response line is tools/list (id==2), NOT the
@@ -436,8 +615,16 @@ int Run()
 		       "SECOND response echoes id==2 (tools/list -- the notification in between produced no line)" );
 		if( ok ) {
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
-			Check( tools.isArray() && tools.size() == 54,
-			       "tools/list response lists exactly the 54 agent verbs" );   // simulation M5 (2026-11-23): +8 sim_* verbs; GUI status pass (2026-11-26): +3
+			Check( tools.isArray() && tools.size() == 58,
+			       "tools/list response lists exactly the 58 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P2's five clean-room verbs + P3's three image verbs + P1's sim_bake + P4's four staged-build verbs + doc 94's app_state/read_log)" );
+			bool hasHidden = false, hasAppState = false;
+			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				if( n == "resolve_proposal" || n == "list_proposals" || n == "undo" || n == "redo" || n == "timeline" ) hasHidden = true;
+				if( n == "app_state" ) hasAppState = true;
+			}
+			Check( !hasHidden, "Headless tools/list hides resolve_proposal, list_proposals, undo, redo and timeline" );
+			Check( hasAppState, "Headless tools/list lists app_state (doc 94 Q1)" );
 		}
 	}
 
@@ -456,6 +643,9 @@ int Run()
 	}
 
 	std::remove( scenePath.c_str() );
+
+	RunS2StarterChecks( kBin );
+	RunS8McpSubcommandChecks( kBin );
 
 	std::printf( "=== AgentMcpStdioSmokeTest: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

@@ -4,6 +4,7 @@
 #include <new>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 #include <functional>
 #include <limits>
@@ -214,5 +215,47 @@ int main() {
         return Point3Ops::Transform(object->GetFinalTransformMatrix(),Point3(0,0,0));
     });
     object->release();
+    {
+        // Keys inserted in time order cost a constant each, not a rebuild of the whole timeline.
+        auto build=[&](int n,bool inOrder,IKeyframable& light)->std::pair<size_t,std::vector<Scalar>> {
+            Timeline timeline(&light,"energy");
+            allocations=0;counting=true;
+            for(int i=0;i<n;++i) {
+                // Out of order: the even keys first, then the odd ones between them.
+                const int k=inOrder?i:(2*i<n?2*i:2*(i-(n+1)/2)+1);
+                char value[32];std::snprintf(value,sizeof(value),"%d",k*k%97+1);
+                if(!timeline.InsertKeyframe(value,k,nullptr)) ++failures;
+            }
+            counting=false;
+            const size_t used=allocations;
+            std::vector<Scalar> got;
+            for(int i=0;i<4*(n-1);++i) {
+                timeline.EvaluateAtTime(i/4.0);
+                got.push_back(dynamic_cast<ILightPriv&>(light).emissionEnergy());
+            }
+            return {used,got};
+        };
+        auto* light=new PointLight(1,RISEPel(1,1,1),false);
+        const auto small=build(250,true,*light),large=build(2000,true,*light),shuffled=build(250,false,*light);
+        std::printf("in-order insertion: %zu allocations for 250 keys, %zu for 2000\n",small.first,large.first);
+        if(large.first>12*small.first) { std::printf("FAIL: in-order insertion cost grows faster than the key count\n");++failures; }
+        if(small.second!=shuffled.second) { std::printf("FAIL: insertion order changes an interpolated value\n");++failures; }
+        // A cosine key interpolates through the runtime list, which must follow the same order.
+        std::vector<Scalar> cosine[2];
+        for(int order=0;order<2;++order) {
+            auto* interpolator=new CosineInterpolator<KeyframeParameterDispatch>();
+            Timeline timeline(light,"energy");
+            const int inOrder[]={0,1,2,3,4},mixed[]={3,0,4,1,2};
+            for(int i=0;i<5;++i) {
+                const int k=order?mixed[i]:inOrder[i];
+                char value[32];std::snprintf(value,sizeof(value),"%d",k*k+1);
+                if(!timeline.InsertKeyframe(value,k,interpolator)) ++failures;
+            }
+            interpolator->release();
+            for(int i=0;i<=16;++i) { timeline.EvaluateAtTime(i/4.0);cosine[order].push_back(light->emissionEnergy()); }
+        }
+        if(cosine[0]!=cosine[1] || cosine[0][8]!=5) { std::printf("FAIL: the runtime list is out of step with the keys\n");++failures; }
+        light->release();
+    }
     std::printf("%d failures\n",failures);return failures?1:0;
 }

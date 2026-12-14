@@ -16,6 +16,7 @@ current references, active plans, and historical design records.
 - Agent quickstart and invariants: [AGENTS.md](AGENTS.md)
 - Implementation roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 - Docs catalog and deep dives: [docs/README.md](docs/README.md)
+- Connect an external AI harness over MCP: [docs/EXTERNAL_HARNESS.md](docs/EXTERNAL_HARNESS.md)
 - Scene taxonomy: [scenes/README.md](scenes/README.md)
 - Core library overview: [src/Library/README.md](src/Library/README.md)
 - Interface taxonomy: [src/Library/Interfaces/README.md](src/Library/Interfaces/README.md)
@@ -107,7 +108,7 @@ without a Metal device module, because the Homebrew fallback is built
 CPU-device-only and would silently ship a DMG that cannot denoise on the GPU.
 
 The current dependency stack produces an Apple Silicon (`arm64`) app and uses
-the Xcode project's deployment target (currently macOS 26.2). The default uses
+the Xcode project's deployment target (currently macOS 27.0). The default uses
 an ad-hoc signature. For public distribution, provide a Developer ID
 Application identity and a `notarytool` keychain profile; the script then
 signs, notarizes, and staples the DMG:

@@ -70,6 +70,10 @@ namespace RISE
 			std::string toolDefsHash;           //!< hash of the tool-def fingerprint (hex)
 			std::string scenePath;              //!< the scene path at session start ("" if unknown)
 			long long   sceneHeadVersion = -1;  //!< scene head revision at start (-1 = unknown)
+			//! Doc 92 S14: an MCP session's `initialize` {protocolVersion,
+			//! clientInfo} as a JSON object literal; serialized as
+			//! "mcp.client" ONLY when non-empty, so in-app records are unchanged.
+			std::string mcpClientJson;
 		};
 
 		//! run_type "user": one user message.
@@ -153,6 +157,10 @@ namespace RISE
 			int64_t     latencyMs = 0;         //!< dispatch latency (host clock deltas)
 			long long   headVersionAfter = -1; //!< head revision the envelope reported (-1 = none)
 			bool        error = false;         //!< the envelope carried a JSON-RPC error
+			//! Doc 92 S14: byte size of the MCP response LINE as sent on the wire
+			//! (before image elision); -1 = not an MCP record.  Serialized as
+			//! "mcp.response_bytes" only when >= 0.
+			long long   mcpResponseBytes = -1;
 		};
 
 		//! run_type "history_edit": one loop-driven change to the history the
@@ -379,6 +387,52 @@ namespace RISE
 		//! output that was never deduped in the first place.
 		std::string ExpandTrajectoryResponseBody( const std::string& bodyJson,
 		                                          TrajectoryDedupExpandState& state );
+
+		//! Doc 92 S14: the SERVER-SIDE trajectory of one MCP session, in the
+		//! ChatTrajectory schema, so tools/trajectory_census.py and the eval
+		//! checks read an external harness's session without its cooperation.
+		//! Records initialize {protocolVersion, clientInfo} on the `session`
+		//! record and every `tools/call` as a `tool` record (name, args, the
+		//! result as an ordinary {result|error} envelope, latency, head
+		//! revision, error flag, wire bytes).  No model text exists on this
+		//! side.  Base64 runs (PNG payloads) are elided from args and results,
+		//! so a trajectory is bounded by the tool traffic.  Secrets: the usual
+		//! unconditional key/Bearer redaction, plus every string passed in
+		//! `secrets` is scrubbed verbatim (e.g. a harness bearer token).
+		class McpTrajectoryRecorder
+		{
+		public:
+			McpTrajectoryRecorder( std::function<void(const std::string&)> sink,
+			                       const ChatTrajectoryConfig& config,
+			                       const std::vector<std::string>& secrets = std::vector<std::string>() );
+			~McpTrajectoryRecorder();
+
+			//! Epoch-ms from the injected clock (the caller's start stamp).
+			int64_t NowMs() const;
+
+			//! Record one exchange.  Only `initialize` and `tools/call`
+			//! requests produce records; everything else is ignored.  Never throws.
+			void Observe( const std::string& requestLine, const std::string& responseLine, int64_t startMs );
+
+			//! Emit the document_snapshot ("session_end") when `haveDocument`,
+			//! then the summary.  Idempotent.
+			void Finish( const std::string& status, bool haveDocument,
+			             const std::string& documentText, uint64_t headUuid, uint64_t headRevision );
+
+			int NToolCalls() const;
+			const std::string& TraceId() const;
+
+		private:
+			McpTrajectoryRecorder( const McpTrajectoryRecorder& );
+			McpTrajectoryRecorder& operator=( const McpTrajectoryRecorder& );
+			struct Impl;
+			Impl* mImpl;
+		};
+
+		//! Replace every base64-alphabet string value of >= 1024 chars in the
+		//! JSON text `json` with "<elided N bytes base64>".  Unparseable
+		//! input is returned unchanged.
+		std::string ElideBase64InJson( const std::string& json );
 
 		class ChatTrajectoryRecorder
 		{

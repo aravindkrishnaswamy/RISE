@@ -433,8 +433,11 @@ struct SceneEditorPanel: View {
                 viewModel.saveEditorFile()
             }
 
+            // Doc 94 Q2 follow-up P2: nothing to save when the text is clean, and a
+            // clean editor must never be one click away from writing over the scene.
             editorPill("Save & Reload",
-                       disabled: viewModel.renderState == .cancelling
+                       disabled: !viewModel.isEditorDirty
+                                 || viewModel.renderState == .cancelling
                                  || viewModel.renderState == .loading
                                  || viewModel.loadedFilePath == nil,
                        help: viewModel.loadedFilePath == nil

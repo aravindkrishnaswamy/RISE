@@ -3186,7 +3186,9 @@ namespace RISE
 		//! Un-install the global (environment) radiance map from the live
 		//! scene.  Backs the editor's RemoveEnvironment: a rasterizer rebuild
 		//! with radiance_map "none" does NOT clear the previously-installed map
-		//! (setup only installs one), so this is the explicit clear path.
+		//! (setup only installs one), so this is the explicit clear path.  A
+		//! procedural sky's map (hosek_wilkie_skylight), when the scene has
+		//! one, is installed again instead -- what a fresh load would do.
 		/// \return TRUE if a scene was present to clear, FALSE otherwise
 		virtual bool ClearGlobalRadianceMap() { return false; }
 

@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "AgentDiagnostic.h"
+#include "ProjectRootJail.h"   // Doc 92 S7: OutputPathContext (held by value)
 
 #include "../Cst/Cst.h"   // Facet 5 slice 1a: RISE::Cst::CstHeadVersion (the (uuid,revision) optimistic-concurrency identity)
 #include "../Rendering/InteractivePelRasterizer.h"   // GUI render modes P1: RISE::Implementation::ViewportRenderMode (AgentRenderTarget::ViewMode's payload -- needs the complete enum for AgentRenderParams::viewMode's default member initializer)
@@ -54,7 +55,8 @@ namespace RISE
 	class IJobPriv;
 	class SceneEditController;   // Facet 5 slice 1b: LIVE mode routes ProposePatch through the controller's render-safe edit path (fwd-decl only -- no header dep)
 
-	namespace Agent { class InMemoryRasterizerOutput; }   // preview-render: cached sink for read_image's maxEdge downscale (fwd-decl only -- no header dep)
+	namespace Agent { class InMemoryRasterizerOutput; }
+	namespace Agent { struct WindowViewCall; }   // doc 94 Q5: AgentAppState.h   // preview-render: cached sink for read_image's maxEdge downscale (fwd-decl only -- no header dep)
 
 	namespace Agent
 	{
@@ -75,13 +77,13 @@ namespace RISE
 		//! contract; duplicated rather than exported because the eval
 		//! runner's copy is a file-local helper in an anonymous namespace).
 		//!
-		//! READ-SIDE HYGIENE: compare_to_reference can ONLY see images the
-		//! host explicitly registered via AgentSession::SetReferenceImages
-		//! -- there is no wire parameter that names a filesystem path or
-		//! arbitrary bytes.  This mirrors read_skill's bare-name rule (a
-		//! caller picks a NAME off a host-curated index; it never supplies
-		//! a path the host then opens) -- a remote/agent caller cannot use
-		//! this verb to read an arbitrary file off the host's disk.
+		//! READ-SIDE HYGIENE: compare_to_reference can ONLY see images that
+		//! were registered under a name -- by the host via
+		//! AgentSession::SetReferenceImages, or (doc 93 P3, an ARMED external
+		//! MCP session only) by AgentSession::SetReferenceImageFromFile, which
+		//! reads a PNG/JPEG through the project-root jail, bounds it and
+		//! re-encodes it.  The compare verb itself has no parameter that names
+		//! a path or carries bytes.
 		struct AgentReferenceImage
 		{
 			std::string name;
@@ -381,6 +383,9 @@ namespace RISE
 		//!                                   registered chunk type.
 		//!
 		//!     propose_patch / propose_patches ONLY:
+		//!       "ambiguous_target"          (external sessions) the `target` names
+		//!                                   several chunks: `suggestions` are their
+		//!                                   kinds, one of which to pass as `kind`
 		//!       "unknown_target"            the `target` entity name does not
 		//!                                   resolve to any chunk in the head
 		//!                                   (restricted to `kind` when given).
@@ -431,6 +436,9 @@ namespace RISE
 			std::string              value;
 			std::string              reason;
 			std::vector<std::string> suggestions;
+			//! Doc 93 P4, external sessions: the derive's own words, with reason "derive_failed" -- the
+			//! static analysis found nothing and param/value cannot say it.
+			std::string              detail;
 		};
 
 		//! Model-B F5 slice S2: the structured result of InsertChunk /
@@ -1322,6 +1330,16 @@ namespace RISE
 			bool                       agentResolutionCapped = false;
 			unsigned int               filmWidth = 0;
 			unsigned int               filmHeight = 0;
+			//! The LIVE Film's dims the capped render scaled down from, set
+			//! iff `agentResolutionCapped` AND they differ from
+			//! `filmWidth`/`filmHeight`.  They differ in the GUI window, where
+			//! Job::SetViewportFit shrinks the live Film to the viewport (the
+			//! authored 1280x720 is a live 800x450 there); `filmWidth`/
+			//! `filmHeight` stay the AUTHORED dims (read from the head
+			//! document's `film` chunk) so they agree with read_document.
+			//! 0 = not applicable.  Same aspect as the authored Film.
+			unsigned int               liveFilmWidth = 0;
+			unsigned int               liveFilmHeight = 0;
 			bool                       agentSamplesCapped = false;
 			//! G1 (2026-08-10): the measured facts about an `isolate` render.
 			//! ALL default to the "no isolation happened" values and stay
@@ -2037,6 +2055,36 @@ namespace RISE
 			std::string hook;
 		};
 
+		//! Doc 92 S4: one `##` section of a skill -- `slug` is the lowercase
+		//! dash-joined heading (the `section` argument), `title` the heading
+		//! text, `bytes` the section's size (heading line through the line
+		//! before the next `##` heading; fenced code never counts as a heading).
+		struct AgentSkillSection
+		{
+			std::string slug;
+			std::string title;
+			std::size_t bytes = 0;
+		};
+
+		//! Doc 92 S4: one PIECE of a document, as `read_document`'s outline /
+		//! chunks / kinds paging sees it.  The pieces partition the document: each
+		//! chunk piece is the chunk's verbatim bytes PRECEDED by whatever non-chunk
+		//! bytes (header, comments, blank lines) sit between it and the previous
+		//! chunk; a final piece with an empty keyword carries any trailing
+		//! non-chunk bytes.  Concatenating every piece's `text` in order is the
+		//! document, byte for byte.  `name` is the chunk's `name` parameter ("" for
+		//! an unnamed singleton or the tail), `bytes == text.size()`, `index` the
+		//! piece's position in document order.
+		struct AgentDocChunk
+		{
+			std::string keyword;
+			std::string name;
+			std::string text;
+			std::size_t bytes = 0;
+			std::size_t index = 0;
+			std::size_t leadBytes = 0;   //!< of `bytes`, the non-chunk bytes before the chunk
+		};
+
 		//! Facet 5 slice S1: the result of ReadSkill.  Progressive
 		//! disclosure: an EMPTY requested name returns the INDEX (`index`
 		//! filled, `markdown` empty); a named request returns the full
@@ -2047,7 +2095,10 @@ namespace RISE
 			bool                         ok = false;
 			std::string                  error;      //!< filled iff !ok
 			std::string                  name;       //!< the requested name (named fetch)
-			std::string                  markdown;   //!< the full skill markdown (named fetch)
+			std::string                  markdown;   //!< the skill markdown (named fetch): the whole file, or just the requested `section`
+			std::string                  section;    //!< doc 92 S4: the requested `##` section slug (empty for a whole-file fetch)
+			std::size_t                  totalBytes = 0;                //!< doc 92 S4: whole-file size (named fetch), whatever `markdown` holds
+			std::vector<AgentSkillSection> sections;                    //!< doc 92 S4: the file's `##` section index (named fetch; empty for a tool guide with no sections)
 			std::vector<AgentSkillEntry> index;      //!< the index (empty-name fetch)
 			std::string                  note;       //!< index-only advisory: set whenever the index comes back EMPTY (never silent -- an empty index means a miswired install), and worded to distinguish a MISSING skills root from a present-but-empty one
 		};
@@ -2544,6 +2595,11 @@ namespace RISE
 		                                              std::string* outName = nullptr,
 		                                              std::string* outParam = nullptr );
 
+		//! Doc 92 S7 review P1-1: "" when a propose_patch `value`, written by
+		//! the CST editor, re-parses as exactly the tokens written; otherwise
+		//! the refusal clause.  ProposePatchImpl_ applies it to EVERY session.
+		std::string WhyPatchValueDoesNotRoundTrip( const std::string& value );
+
 		std::string CheckDeprecatedParamBanForPatch( const std::string& headText,
 		                                             const std::string& target,
 		                                             const std::string& kind,
@@ -2646,7 +2702,12 @@ namespace RISE
 			static std::unique_ptr<AgentSession> WrapJob( IJobPriv* job,
 			                                               AgentAuthority authority = AgentAuthority::Owner,
 			                                               std::shared_ptr<AgentImageCache> sharedImageCache =
-			                                                   std::shared_ptr<AgentImageCache>() );
+			                                                   std::shared_ptr<AgentImageCache>(),
+			                                               SceneEditController* controller = nullptr );
+			//! `controller` (doc 93 P4): attached from the start.  A session
+			//! constructed on a thread other than the one that commits (the harness
+			//! endpoint's serve thread) must pass it: construction classifies the
+			//! retained Document, which only the controller's lock keeps alive.
 
 			//! Allocate a cache for a group of sessions that should share one
 			//! view of "the last render" (the GUIs' three in-app sessions).
@@ -2661,6 +2722,16 @@ namespace RISE
 			//! authority (Owner / External).  Wire-immutable -- never
 			//! changed after construction.
 			AgentAuthority Authority() const { return mAuthority; }
+
+			//! Doc 93 P4: this session serves an external harness (AgentMcpAdapter
+			//! says so for every class but InProcess; the host's call, never the
+			//! wire's).  Two things follow.  Such a session runs on the endpoint's serve
+			//! thread, so every read of the live managers is parked (ReadLiveScene_).
+			//! And the staged build is an OFFER: filing a plan turns on its bookkeeping,
+			//! and nothing is ever refused for the sake of it, whatever the session's
+			//! mode and whatever the launch switches say (ConstructionCompulsionActive_).
+			void SetExternalHarness() { mExternalHarness = true; }
+			bool IsExternalHarness() const { return mExternalHarness; }
 
 			//! Secure-MCP slice 5c: a human-readable, caller-supplied label
 			//! naming WHO this session speaks for -- stamped into every
@@ -2680,6 +2751,278 @@ namespace RISE
 			//! byte-for-byte the pre-5c behaviour).
 			const std::string& SessionLabel() const { return mSessionLabel; }
 			void SetSessionLabel( const std::string& label ) { mSessionLabel = label; }
+
+			//! Doc 92 S9: the wire verb this session is serving ("" between calls).
+			//! AgentRpcDispatcher sets it around every call (ScopedCurrentVerb), so a
+			//! commit deep inside a composite -- sim_param_set's patch, a scaffold's
+			//! swap -- is attributed to the verb the harness actually called.
+			const std::string& CurrentVerb() const { return mCurrentVerb; }
+			class ScopedCurrentVerb
+			{
+			public:
+				ScopedCurrentVerb( AgentSession* s, const std::string& verb )
+				: mS( s ), mPrev( s ? s->mCurrentVerb : std::string() ) { if( mS ) mS->mCurrentVerb = verb; }
+				~ScopedCurrentVerb() { if( mS ) mS->mCurrentVerb = mPrev; }
+			private:
+				ScopedCurrentVerb( const ScopedCurrentVerb& );
+				ScopedCurrentVerb& operator=( const ScopedCurrentVerb& );
+				AgentSession* mS;
+				std::string   mPrev;
+			};
+
+			//! Doc 92 S9: is this session a harness session (label `harness:<name>#k`,
+			//! set by AgentLoopbackHttpServer from the sanitized clientInfo.name)?  Only
+			//! those attribute their commits: the controller labels the undo step
+			//! "<name>: <verb> <what>" and records it in the activity feed
+			//! (SceneEditController::ListAgentActivity).  Every other session
+			//! (in-app chat, tests, headless) commits exactly as before.
+			bool IsHarnessLabelled() const { return mSessionLabel.size() > 8 && mSessionLabel.compare( 0, 8, "harness:" ) == 0; }
+
+			//! Doc 92 S9: one more commit veto the HOST supplies -- the harness
+			//! endpoint's revocation latch -- installed beside output-path containment
+			//! around every commit this session makes (CommitVetoScope_).  Once it
+			//! refuses, nothing this session commits can land, even a call already in
+			//! flight when the user revoked access.  Set before the first request.
+			void SetHostCommitVeto( std::shared_ptr<const ICstCommitVeto> veto ) { mHostCommitVeto = std::move( veto ); }
+
+			//! Doc 92 S7 (output-path containment, docs/agentic-redesign/
+			//! 92-external-harness-surface.md §3.4): ARM the commit-time
+			//! check that refuses any edit introducing or changing a
+			//! `ParameterDescriptor::outputPath` value (a simulation `cache`,
+			//! `file_rasterizeroutput.pattern`, the hyperspectral
+			//! `output_prefix` / `checkpoint_prefix`) unless it stays inside
+			//! the project root -- see ProjectRootJail.h's
+			//! CheckOutputPathDelta for the rule.  AgentMcpAdapter arms every
+			//! non-InProcess session class at construction, so nothing on the
+			//! wire can disarm it; an unarmed session (the in-app chat, tests,
+			//! raw `--agent-stdio`) behaves exactly as before.  The no-arg form
+			//! roots the jail at the loaded scene's directory (empty -- every
+			//! relative cache / working-directory value refused -- when the
+			//! Job has no scene file); `root` overrides it.  Arming captures
+			//! the current document's flagged values as the BASELINE: what the
+			//! user authored stays editable and restorable.  Arming twice
+			//! re-captures (the second call wins).
+			void ArmOutputPathContainment();
+			void ArmOutputPathContainment( const std::string& root );
+			bool OutputPathContainmentArmed() const { return mOutputPathArmed; }
+
+			//! Doc 92 S7 round 3 (P2-b): the scene path the HOST declares for this session, which arming
+			//! uses INSTEAD of the Job's load identity.  The GUI declares "" for an untitled scene -- whose
+			//! Job was loaded from the app bundle's starter, so its load identity names the signed bundle --
+			//! and an empty declared path means NO root and no scene directory: every new output value is
+			//! refused.  Call before arming (AgentHarnessEndpoint does, before building the adapter).
+			void SetDeclaredScenePath( const std::string& path ) { mHasDeclaredScenePath = true; mDeclaredScenePath = path; }
+			//! Doc 94 Q1: the scene path the host declared ("" = untitled), and whether one was declared (a
+			//! window's session; headless sessions report their load identity instead).
+			bool HasDeclaredScenePath() const { return mHasDeclaredScenePath; }
+			const std::string& DeclaredScenePath() const { return mDeclaredScenePath; }
+			//! Doc 94 Q3: has the host ended this session's commits (the revoke latch)?  Asked by a shared
+			//! undo or redo at the last moment before its step.
+			bool HostCommitsEnded() const { return HostEnded_(); }
+			//! Doc 94 Q3: record the head a shared undo or redo starts from, as every mutating verb does,
+			//! so revert_to_revision can come back to it.
+			void CaptureHeadForRevert() { CaptureHeadRevisionSnapshot_(); }
+			//! Doc 94 Q3 fix round: the commit-time output-path check (null when containment is not armed), for a
+			//! shared undo or redo to install around its step on the calling thread (ScopedCstCommitVeto).
+			const ICstCommitVeto* OutputPathCommitCheck() const { return mOutputPathArmed ? mOutputPathVeto.get() : nullptr; }
+			//! Doc 94 Q7: the host's commit veto (the revoke latch; null when none), for a verb that commits on the
+			//! calling thread outside the session's own commit scope (graph) to install beside the output-path check.
+			const ICstCommitVeto* HostCommitCheck() const { return mHostCommitVeto.get(); }
+			//! The project root this session was armed with ("" when unarmed
+			//! or unknown).  S10/S11 open their ProjectRootJail on it.
+			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
+			//! The same root by identity, taken when the session was armed:
+			//! what every jail is opened on, so a directory renamed away and
+			//! replaced (by a symlink or another directory) is refused rather
+			//! than followed.  Unset when there was no root to pin.
+			const JailRootPin& ProjectRootPin() const { return mRootPin; }
+
+			//! Test seam: the containment verdict for turning the CURRENT head
+			//! into `candidateText` ("" = allowed; always "" when unarmed).
+			//! The same check every whole-document swap verb runs.
+			std::string ForTest_CheckOutputPathDeltaForCandidate( const std::string& candidateText ) const
+			{
+				return CheckOutputPathDeltaForCandidate_( candidateText );
+			}
+
+			//! Test seam (doc 92 S7 round 2): turn OFF the pre-commit output-path checks (the per-funnel
+			//! checks and the propose_patches up-front scan), leaving ONLY the commit veto, so a test can
+			//! prove the veto alone stops what actually lands.  Never called outside tests.
+			void ForTest_SetOutputPathPrechecks( bool enabled ) { mOutputPathPrechecks = enabled; }
+
+			//==============================================================
+			// Doc 92 S10: scene lifecycle verbs (AgentSceneLifecycle.cpp).
+			// Both need an ARMED session (an external MCP class: a project
+			// root and the output-path veto) at Owner authority; an unarmed
+			// session -- in-app, tests, raw --agent-stdio -- refuses them.
+			//==============================================================
+
+			//! save_scene's outcome.  `ok` false = refused (`message` says
+			//! why; nothing written).  Otherwise `status` is "saved",
+			//! "unchanged" (the file already holds these bytes) or "conflict"
+			//! (the head is not `expected`; nothing written).
+			struct AgentSaveSceneResult
+			{
+				bool                      ok = false;
+				std::string               status;
+				std::string               message;
+				std::string               path;            //!< the file written (absolute)
+				bool                      copy = false;    //!< copyTo (a new file) vs in place
+				RISE::Cst::CstHeadVersion headVersion;     //!< the head written (the current one on conflict)
+				std::string               backupPath;      //!< in place: <scene>.harness-bak ("" if none)
+				bool                      backupCreated = false;
+				bool                      retriable = false;   //!< a transient GUI gate refused (render / save in flight)
+			};
+
+			//! save_scene{baseHeadVersion?, copyTo?}.  The Document written is
+			//! the head snapshot this call judged with
+			//! OutputPathCommitVeto::CheckForSave -- never caller-supplied
+			//! text.  In place: the open scene (a GUI scene through
+			//! SceneEditController::RequestSave(path, &judgedVersion), so the
+			//! external-modification guard, dirty state and load identity
+			//! behave as a user save; headless through SaveEngine on the
+			//! session path, then the load identity is refreshed).  Before an
+			//! in-place write, unless the file holds exactly what this session
+			//! last wrote or last backed up, its current bytes go to a NEW
+			//! backup (<scene>.harness-bak, else .harness-bak.1 .. .32),
+			//! created atomically and exclusively through the jail -- the
+			//! pre-session file on the first save, a user's own save between
+			//! harness saves on the next one; no in-place write happens without
+			//! such a backup (fix round P1, final polish).  An untitled scene
+			//! (declared path "") is refused.  copyTo: a path RELATIVE to the
+			//! project root, `.RISEscene`, created through ProjectRootJail
+			//! (O_NOFOLLOW per component, missing directories made inside the
+			//! jail) and the SaveEngine dirfd overload (exclusive publish:
+			//! never over an existing entry).  copyTo never touches the
+			//! window's path, dirty state or load identity.
+			AgentSaveSceneResult SaveScene( const RISE::Cst::CstHeadVersion* expected, const std::string& copyTo );
+
+			//! new_scene's outcome (the replacement session is returned
+			//! separately).
+			struct AgentNewSceneResult
+			{
+				bool                      ok = false;
+				std::string               message;
+				std::string               path;    //!< the created file (absolute)
+				std::string               root;    //!< the project root (unchanged)
+				RISE::Cst::CstHeadVersion headVersion;
+			};
+
+			//! new_scene{path, template?, discardUnsaved?}: create `rel`
+			//! (relative to this session's project root, `.RISEscene`, must
+			//! not exist) from the empty starter and return a NEW session on
+			//! it -- same authority, pinned Refining, same label, armed on the
+			//! SAME root with the new file's directory and its baseline.  The
+			//! caller (AgentRpcDispatcher) swaps it in.  Null + `out.message`
+			//! on refusal: a GUI (controller / declared-path) session, an
+			//! unarmed or non-Owner session, unsaved changes without
+			//! `discardUnsaved`, a template other than "empty", or a jail
+			//! refusal.
+			std::unique_ptr<AgentSession> NewScene( const std::string& rel, const std::string& templateName,
+			                                        bool discardUnsaved, AgentNewSceneResult& out );
+
+			//==============================================================
+			// Doc 94 Q2: the WINDOW's scene, opened, created and closed by a
+			// Full-control harness (open_scene, new_scene, close_scene).  The
+			// session checks what it can see (posture, root, the path through
+			// the jail) and hands the request to its host
+			// (AgentHarnessEndpoint), which asks the window's thread and
+			// answers within a bounded wait.  The window never discards
+			// unsaved work for a harness: such a request is refused.  On
+			// success the session is REPLACED by the endpoint (a fresh one on
+			// the new scene, same client session id and label); nothing of
+			// this one -- tickets, plan, revert ring, head -- carries over.
+			//==============================================================
+
+			struct WindowSceneRequest
+			{
+				enum class Kind { Open, New, Close };
+				Kind        kind = Kind::Open;
+				std::string rel;       //!< root-relative path (Open / New)
+				std::string absPath;   //!< the canonical root + "/" + rel (Open / New)
+				std::string label;     //!< the requesting session's label
+				JailRootPin rootPin;   //!< the requesting session's root, by identity
+			};
+			struct WindowSceneOutcome
+			{
+				bool        ok = false;
+				bool        retriable = false;
+				std::string status;    //!< "opening", "creating", "closed" when ok
+				std::string message;
+				std::string path;      //!< the file (Open / New)
+			};
+			typedef std::function<WindowSceneOutcome( const WindowSceneRequest& )> WindowSceneHost;
+			//! Installed by AgentHarnessEndpoint on GuiFull sessions only.
+			void SetWindowSceneHost( WindowSceneHost host ) { mWindowSceneHost = std::move( host ); }
+			bool HasWindowSceneHost() const { return static_cast<bool>( mWindowSceneHost ); }
+			//! Doc 94 root approval (follow-up, 2026-12-12): an ABSOLUTE open_scene / new_scene path outside the
+			//! root is not refused outright; the host is asked about the folder.  `dir` is the scene's directory,
+			//! canonical (it may not exist for new_scene), `rootArg` the harness's optional broader folder as
+			//! given ("" = none).  The host answers `proceed` with the root to use (a folder the user allowed,
+			//! containing `dir`), or the outcome to answer now (awaiting the user, declined, refused).
+			struct WindowRootGate
+			{
+				bool               proceed = false;
+				JailRootPin        pin;
+				WindowSceneOutcome answer;
+			};
+			typedef std::function<WindowRootGate( WindowSceneRequest::Kind kind, const std::string& dir,
+			                                      const std::string& rootArg, const std::string& label )> WindowRootHost;
+			//! What app_state says of a pending root request (`state` "waiting" or "declined"); false = none.
+			struct WindowRootRequestView
+			{
+				std::string folder, label, state;
+			};
+			typedef std::function<bool( WindowRootRequestView& )> WindowRootRequestReader;
+			//! Installed by AgentHarnessEndpoint on GuiFull sessions only, beside SetWindowSceneHost.
+			void SetWindowRootHost( WindowRootHost host, WindowRootRequestReader reader )
+			{
+				mWindowRootHost = std::move( host );
+				mWindowRootRequestReader = std::move( reader );
+			}
+			const WindowRootRequestReader& GetWindowRootRequestReader() const { return mWindowRootRequestReader; }
+			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).  `path` is
+			//! relative to the project root, or absolute (root approval, above); `rootArg` see WindowRootGate.
+			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& path,
+			                                       const std::string& rootArg = std::string() );
+			//! Doc 94 Q5: how a Full-control session asks the window to change its view or selection
+			//! (view, select).  The call (AgentAppState.h: the request, the asking label, the answer) is
+			//! carried out on the window's main thread within a bounded wait.  GuiFull sessions only.
+			typedef std::function<void( WindowViewCall& )> WindowViewHost;
+			void SetWindowViewHost( WindowViewHost host ) { mWindowViewHost = std::move( host ); }
+			const WindowViewHost& GetWindowViewHost() const { return mWindowViewHost; }
+			//! The same checks without a session (doc 94 Q2 follow-up: a window with no scene open): the
+			//! path through the jail on `rootPin` (unset: refused with `noRootMessage`), then `host`.
+			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const WindowRootHost& rootHost,
+			                                                 const std::string& label, const JailRootPin& rootPin,
+			                                                 WindowSceneRequest::Kind kind, const std::string& path,
+			                                                 const std::string& rootArg, const std::string& noRootMessage );
+			//! Doc 94 Q2: the root a host DECLARES by identity (the directory of the scene the USER opened,
+			//! kept when a harness opens another scene under it), used by ArmOutputPathContainment()
+			//! instead of the declared scene's own directory.  The pin is adopted as is: a root moved or
+			//! replaced since it was taken is refused by every jail Open.  Call before arming.
+			void SetDeclaredProjectRoot( const JailRootPin& pin ) { mDeclaredRootPin = pin; }
+			//! The starter scene written to `rel` under the root `pin` (missing directories made inside
+			//! the jail), nothing loaded: new_scene's file for the window.  False + `error`.
+			static bool WriteStarterSceneFile( const JailRootPin& pin, const std::string& rel,
+			                                   std::string& outAbsPath, std::string& error );
+			//! Why `rel` cannot be opened as the window's scene under the root `pin` ("" = it can): a
+			//! regular, singly linked `.RISEscene` reached without a symbolic link.  `outAbsPath` is set
+			//! when it can, and (review P1-1) the leaf's identity, which the endpoint compares with what the
+			//! window actually loaded.
+			static std::string WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
+			                                        std::string& outAbsPath, std::uint64_t* outDev = nullptr,
+			                                        std::uint64_t* outIno = nullptr );
+			//! Review P1-1: arm with NO project root although the scene has a path (its path stays what
+			//! app_state reports); `why` is what open_scene / new_scene say.  Call before arming.
+			void SetNoProjectRoot( const std::string& why ) { mNoRootReason = why; mDeclaredNoRoot = true; }
+
+			//! (CreateFromStarter, declared after AgentSessionMode, is the
+			//! file-creating primitive NewScene and `rise mcp --new` share.)
+
+			//! The compiled-in empty starter (byte-identical to
+			//! scenes/Templates/empty_starter.RISEscene; a test pins it).
+			static const char* EmptyStarterSceneText();
 
 			//! Fix-round-1 P1-A: drains any OUTSTANDING async render before
 			//! this session is destroyed.  RenderAsync's submitted closure
@@ -2727,6 +3070,9 @@ namespace RISE
 			//! wrapped Job and the live controller (null when headless).
 			IJobPriv* SimulationJob() const { return mJob; }
 			SceneEditController* SimulationController() const { return mController; }
+			//! The Job's simulation-cache identity, read under the commit lock when a
+			//! controller is attached (a Save As in the window rewrites both strings).
+			void ReadSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
 
 			//! The canonical `.RISEscene` text of the head -- SerializeCst of
 			//! the retained CST Document.  Returns "" when the Job retains no
@@ -3013,7 +3359,59 @@ namespace RISE
 			//! trusted-OPERATOR surface (the root comes from the operator's
 			//! environment above, never from agent input; the agent only picks
 			//! names off the operator's own index).
-			static AgentSkillResult ReadSkill( const std::string& name = std::string() );
+			//!
+			//! TOOL GUIDES (doc 92 S3): a name of the form "tool:<verb>" is
+			//! served from the SIBLING directory `skills/tools/<verb>.md`
+			//! (the skills root's parent + "tools/"), never listed in the
+			//! index.  <verb> must be [a-z0-9_]+ and must exist as a regular
+			//! *.md file in that directory (same membership gate).  The long
+			//! prose the MCP tools/list diet removed from descriptions lives
+			//! there.
+			//!
+			//! SECTIONS (doc 92 S4): a named fetch always fills `sections` (the
+			//! `##` index) and `totalBytes`.  A non-empty `section` (a `##`
+			//! heading slug) narrows `markdown` to that one section; an unknown
+			//! slug is ok=false and lists the valid ones.  The size guard for
+			//! whole-skill reads lives in the transport (AgentRpcDispatcher),
+			//! not here, so in-process callers keep the whole file.
+			//!
+			//! EXTERNAL-ONLY SKILLS (doc 93 P6): `externalSurface` is true only for
+			//! the dispatcher of an external MCP session.  A skill that is meant for
+			//! external harnesses alone (kExternalOnlySkills in AgentSession.cpp:
+			//! working-with-rise, the working rules the in-app system prompt already
+			//! carries) is then listed FIRST in the index and fetchable; without the
+			//! flag it is neither listed nor fetchable, so the in-app index, the
+			//! system prompt built from it and every in-app test see exactly the
+			//! skills they saw before the file existed.
+			static AgentSkillResult ReadSkill( const std::string& name = std::string(),
+			                                   const std::string& section = std::string(),
+			                                   bool externalSurface = false );
+
+			//! Doc 92 S5: the bare verbs that have a tool guide
+			//! (skills/tools/<verb>.md), sorted.  Empty when the guides root is
+			//! absent.
+			static std::vector<std::string> ListToolGuides();
+
+			//! Doc 92 S4: the resolved skills root (always ends in '/'), the SAME
+			//! precedence ReadSkill uses: $RISE_SKILLS_PATH, then $RISE_MEDIA_PATH
+			//! + "skills/agent/", then the EXECUTABLE-relative roots
+			//! (<exe>/../Resources/skills/agent/ in a macOS bundle,
+			//! <exe>/../skills/agent/ for bin/rise, <exe>/skills/agent/), and only
+			//! last "./skills/agent/" -- the caller's cwd, which a harness-run
+			//! repo can plant.  The exe-relative tier requires the directory to
+			//! exist.
+			static std::string SkillsRootPath();
+
+			//! TEST HOOK: pretend the executable lives in `exeDir` (a directory;
+			//! "" restores the real one).  Process-global; tests only.
+			static void SetSkillsExeDirOverrideForTest( const std::string& exeDir );
+
+			//! Doc 92 S4: split document `text` into pieces (see AgentDocChunk): the
+			//! pieces partition `text`, so their texts concatenate to it exactly.
+			//! `*outNonChunkBytes`, when non-null, receives how many of those bytes
+			//! are non-chunk (header, comments, whitespace).
+			static std::vector<AgentDocChunk> SplitDocumentChunks( const std::string& text,
+			                                                       std::size_t* outNonChunkBytes = nullptr );
 
 			//! S0.2: the SINGLE-SOURCE rendering of a ReadSkill("") index
 			//! into the stable "name -- hook" lines (one per entry,
@@ -3225,6 +3623,8 @@ namespace RISE
 			//!
 			//! `chunkTexts` empty -> returns an empty vector (no-op); no
 			//! InsertChunk call is made.
+			//! External sessions (doc 93 P4): `baseOrNull` covers the WHOLE call.  A stale one answers
+			//! `conflict` for every element with nothing written, and it is compared again at the commit.
 			std::vector<AgentChunkResult> InsertChunks( const std::vector<std::string>& chunkTexts,
 			                                            const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
@@ -3341,8 +3741,8 @@ namespace RISE
 			//! sphere chain swept along a model-authored path -- the
 			//! family whose "creative essence" is the path, so it takes
 			//! `points`/`taper` instead of `aspect`) and VolumeBank (an
-			//! elongated atmospheric volume -- container + near-invisible
-			//! dielectric shell + painter-driven heterogeneous medium,
+			//! elongated atmospheric volume -- container + invisible
+			//! null boundary + painter-driven heterogeneous medium,
 			//! ready-wired -- the one family that DOES emit a material and
 			//! a standard_object; see InsertGeometryScaffold's doc for
 			//! why).  See docs/agentic-redesign/50-agentic-surface.md
@@ -3560,7 +3960,7 @@ namespace RISE
 			//!     coordinate as an endpoint).  See BuildBlendedChain's own
 			//!     comment for the interpolation + jitter details.
 			//!   - volume_bank (E3): an elongated atmospheric volume --
-			//!     container geometry + a near-invisible dielectric
+			//!     container geometry + a null_boundary_material
 			//!     boundary material + a painter-driven heterogeneous
 			//!     medium, ready-wired.  REQUIRES `family`, `name`, `size`
 			//!     (>0, overall scale), `aspect` (>0: elongation), `detail`
@@ -4049,6 +4449,11 @@ namespace RISE
 				std::string                     message;
 				//! G3a: one entry per element, in filing order (empty when !ok).
 				std::vector<AgentElementSketch>    sketches;
+				//! External sessions, parallel to `elements`: the root object an earlier build left under this
+				//! name -- where it stands ("position 1 0 0, ...") and how many objects it carries.  "" / 0 when
+				//! there is none.
+				std::vector<std::string>           rootStands;
+				std::vector<std::size_t>           rootCarries;
 				//! G3a: the ONE composite PNG tiling every mask left-to-right,
 				//! wrapping every kElementSketchTilesPerRow tiles.  ONE image, not
 				//! N -- N inline images is N times the vision-token cost for a
@@ -4285,6 +4690,23 @@ namespace RISE
 			//! Plan and nothing is attributed, and this method is exactly what
 			//! G3a shipped.
 			AgentBuildPlanResult FileBuildPlan( const std::vector<AgentBuildPlanEntry>& elements );
+
+			//! Doc 93 P4: END the staged build and return to ordinary editing
+			//! (`file_build_plan{elements:[]}` from an external harness; nothing in-app
+			//! calls it).  Drops the plan, its sketches, the phase, the active element,
+			//! every chunk-to-element record and every outstanding hand-off ticket.  The
+			//! document is untouched: what was built stays.  False when no plan is filed.
+			//!
+			//! THE LIFE OF A PLAN in an external session.  It is session state, so each
+			//! client has its own and two never meet.  Filing again replaces it.  Nothing
+			//! about the harness's turn ending crosses the wire, so it otherwise lasts
+			//! until it is ended this way or the session goes: new_scene, a scene switch,
+			//! a Save As re-root, a change of access and a revoke all build a new
+			//! session.  Edits by the user, undo and revert_to_revision never touch the
+			//! plan, its phase or its active element; the records of chunks that left the
+			//! scene are kept but not reported, so an undo followed by a redo loses
+			//! nothing (SplitMissingChunks_).
+			bool EndBuildPlan( std::string& message );
 
 			//! Has this session filed a build plan?  Observation only -- no
 			//! gating decision reads this from outside the class.
@@ -4559,7 +4981,10 @@ namespace RISE
 			//     AgentLoopbackHttpServer.  There the EXTERNAL client owns the
 			//     model loop; nothing about a turn ending crosses the wire, and
 			//     MCP has no notification for it.  Such a session that started
-			//     empty therefore stays in BUILDING for its whole life.  That
+			//     empty therefore stays in BUILDING for its whole life -- unless
+			//     the host pins REFINING at construction, which every external
+			//     harness MCP session now does (doc 92 S2; see
+			//     WrapJobWithSessionMode).  For an unpinned session that
 			//     is stated rather than papered over: the alternative would be
 			//     a heuristic (wall-clock, call counts, sniffing text), and a
 			//     wrong guess in the refusal path is worse than a predictable
@@ -4620,27 +5045,57 @@ namespace RISE
 			static bool SceneTextCarriesForm( const std::string& sceneText );
 
 			//! WrapJob, with the session mode PINNED instead of classified
-			//! from the document.  WrapJob and LoadFromFile -- every product
-			//! surface -- classify; this exists for a caller that must place a
-			//! session in a KNOWN mode over a document that would classify the
-			//! other way.  Today that caller is the ONE test binary whose
-			//! subject IS the construction gates: a gate test needs a fixture
-			//! carrying chunks the session did NOT author (that is what a
-			//! cross-element refusal and a "pre-existing content is never
-			//! attributed" RED-PROVE are about), and such a fixture classifies
-			//! REFINING, which would make every gate under test inert and the
-			//! suite green for the wrong reason.
+			//! from the document.  WrapJob and LoadFromFile classify (an
+			//! empty starter is BUILDING, anything with form is REFINING);
+			//! this exists for a caller that must place a session in a KNOWN
+			//! mode over a document that would classify the other way.
 			//!
-			//! Nothing on the wire can reach this, and it exempts the session
-			//! from nothing: a session pinned to Building still transitions on
-			//! NoteFinalAnswer, and one pinned to Refining still never gates.
-			//! StartedEmpty() keeps reporting the DOCUMENT's real answer, so a
-			//! pinned session cannot lie about what it opened.
+			//! Product callers (doc 92 S2): every EXTERNAL-harness MCP session
+			//! pins REFINING -- the headless `--agent-stdio --mcp` and
+			//! `--agent-http` paths (via the LoadFromFile overload below) and
+			//! the GUI-hosted loopback endpoint.  An MCP session can never
+			//! leave BUILDING on its own (nothing on the wire calls
+			//! NoteFinalAnswer), so without the pin an empty starter could not
+			//! be authored without file_build_plan; the harness plans with its
+			//! own model.  The in-app chat path and raw `--agent-stdio`
+			//! JSON-RPC are unchanged.  The other caller is the test binary
+			//! whose subject IS the construction gates, which needs a
+			//! pre-populated fixture pinned to BUILDING.
+			//!
+			//! The mode is chosen by the HOST at construction; nothing on the
+			//! wire can reach it.  A session pinned to Building still
+			//! transitions on NoteFinalAnswer, and one pinned to Refining
+			//! never gates.  StartedEmpty() keeps reporting the DOCUMENT's real
+			//! answer, so a pinned session cannot lie about what it opened.
 			static std::unique_ptr<AgentSession> WrapJobWithSessionMode(
 				IJobPriv* job, AgentSessionMode mode,
 				AgentAuthority authority = AgentAuthority::Owner,
 				std::shared_ptr<AgentImageCache> sharedImageCache =
-					std::shared_ptr<AgentImageCache>() );
+					std::shared_ptr<AgentImageCache>(),
+				SceneEditController* controller = nullptr );   //!< see WrapJob
+
+			//! LoadFromFile, with the session mode pinned (see
+			//! WrapJobWithSessionMode).  Null when the scene fails to load.
+			static std::unique_ptr<AgentSession> LoadFromFile( const std::string& path,
+			                                                    AgentAuthority authority,
+			                                                    AgentSessionMode mode );
+
+			//! Doc 92 S10 (AgentSceneLifecycle.cpp).
+			//! The `new_scene` / `rise mcp --new` primitive: create `rel` under
+			//! `root` from the empty starter (O_EXCL through ProjectRootJail;
+			//! missing directories made inside the jail) and load it.  The
+			//! template is $RISE_MEDIA_PATH/scenes/Templates/empty_starter.RISEscene
+			//! when readable, else the compiled-in copy (EmptyStarterSceneText);
+			//! a template naming any output location is refused.  The session
+			//! is NOT armed (the caller arms it).  Null + `error` on failure;
+			//! `outAbsPath` is set once the file exists.  `rootPin`, when
+			//! given, is the identity `root` must still have (new_scene passes
+			//! its session's).
+			static std::unique_ptr<AgentSession> CreateFromStarter( const std::string& root, const std::string& rel,
+			                                                         AgentAuthority authority, AgentSessionMode mode,
+			                                                         std::string& outAbsPath, std::string& error,
+			                                                         const JailRootPin* rootPin = nullptr );
+
 
 			//! The structured result of FinishElement.  `ok` false means the
 			//! call did nothing at all -- no phase change, no attribution
@@ -4666,6 +5121,9 @@ namespace RISE
 				//! How many attributed objects were candidates; > 1 means the
 				//! largest-bounding-box one was picked and the message says so.
 				unsigned int isolateCandidates = 0;
+				//! External sessions: recorded chunks the scene no longer has (the user
+				//! removed them, or an undo did); `chunks` leaves them out.
+				std::vector<std::string> missingChunks;
 				//! true iff at least one isolate render was attempted and
 				//! SUCCEEDED, i.e. iff `png` carries pixels.
 				bool         rendered = false;
@@ -4695,6 +5153,9 @@ namespace RISE
 				unsigned int width = 0;
 				unsigned int height = 0;
 				std::string  message;
+				//! !ok only: the scene could not be read just now (an edit or a
+				//! render is open in the window); the same call can succeed later.
+				bool         retriable = false;
 			};
 
 			//! Close the active element and advance: to the next element with
@@ -4774,6 +5235,7 @@ namespace RISE
 				std::vector<std::string> chunks;   //!< already attributed to it
 				std::vector<std::string> unfinished; //!< elements with no finish recorded, plan order
 				std::string message;
+				std::vector<std::string> missingChunks;   //!< see AgentFinishElementResult
 			};
 
 			//! Re-enter `element`'s window from ANY phase, including Compose.
@@ -4864,9 +5326,9 @@ namespace RISE
 				unsigned int               width = 0;
 				unsigned int               height = 0;
 				std::vector<unsigned char> png;           //!< the same image, PNG-encoded
-				std::string                providerName;  //!< which provider generated it
-				std::string                modelId;       //!< which image model
-				std::string                sourceMimeType;//!< what the provider actually sent
+				std::string                providerName;  //!< which provider generated it ("" = the harness's own file, doc 93 P3)
+				std::string                modelId;       //!< which image model ("" likewise)
+				std::string                sourceMimeType;//!< what the provider actually sent, or the file's sniffed type
 			};
 
 			//! One image-generation attempt's outcome, as the HOST reports it
@@ -4933,6 +5395,12 @@ namespace RISE
 				unsigned int               height = 0;
 				std::vector<unsigned char> png;
 				std::string                message;
+				//! Doc 93 P3 (ImagineSceneFromFile only): true iff the call
+				//! named no image, so the caller was told how to supply one.
+				bool                       needsImage = false;
+				//! Doc 93 P3: a refusal's category ("" on ok); see
+				//! AgentProjectImage::reason.
+				std::string                reason;
 			};
 
 			//! Ask the provider for an image of `description` and hold it as
@@ -4941,6 +5409,79 @@ namespace RISE
 			//! host-installed generator.  See the block above for the
 			//! capability, replacement and anti-stranding contracts.
 			AgentImagineResult ImagineScene( const std::string& description );
+
+			//----------------------------------------------------------------
+			// Doc 93 P3: IMAGES AN EXTERNAL HARNESS SUPPLIES AS FILES.
+			//
+			// RISE never spends the user's provider key for a harness, so
+			// the harness makes (or already has) the picture, saves it under
+			// the project root, and names it by path.  Both verbs below read
+			// it the same way (LoadProjectImage_): through
+			// ProjectRootJail::ReadFileBytes; then CheckImageFile
+			// (ImageFileCheck.h), which decides the type by content, caps the
+			// dimensions and bounds the decoder's work from the file's
+			// structure alone; then one decode and one re-encode, so what the
+			// session keeps is a small RGB PNG of its own and no file byte
+			// survives.  The worst accepted file loads in about a second (doc
+			// 93, P3 as built): the GUI's main thread waits for the call in
+			// flight when access is revoked or the scene switches.
+			// Available only to an armed external MCP session with a project
+			// root: an untitled scene has none and is told to save first.
+			//
+			// LIFETIME.  Both the references and the scene target are
+			// members of THIS session and go with it: closing the client
+			// session, Revoke, an access change, and a Save-As re-root all
+			// destroy the session, and new_scene replaces it with a fresh one
+			// that inherits neither.
+			//----------------------------------------------------------------
+
+			//! The largest image file read, and the largest pixel count
+			//! decoded (4096 x 4096).
+			static constexpr std::size_t        kProjectImageMaxFileBytes = 16u * 1024u * 1024u;
+			static constexpr unsigned long long kProjectImageMaxPixels    = 4096ull * 4096ull;
+			//! The shortest edge accepted, in the file AND in the reduced copy:
+			//! the long edge must be less than (kept edge / 16) times the short
+			//! one, i.e. under 16:1 for a reference and 32:1 for a target.
+			static constexpr unsigned int       kProjectImageMinEdge      = 16;
+			//! References a harness may hold at once, and the long edge each
+			//! is reduced to.  compare_to_reference renders at the
+			//! reference's own size, so this IS the agent-surface preview cap
+			//! (kAgentSurfaceMaxRenderEdge) applied to a size the caller now
+			//! chooses; it also bounds the set's bytes: at most 8 images of
+			//! 256 x 256 RGB.
+			static constexpr std::size_t        kReferenceImagesMax       = 8;
+			static constexpr unsigned int       kFileReferenceMaxEdge     = kAgentSurfaceMaxRenderEdge;
+			static constexpr std::size_t        kReferenceNameMaxBytes    = 64;
+			//! The longest `description` ImagineSceneFromFile keeps.
+			static constexpr std::size_t        kImagineDescriptionMaxBytes = 8192;
+
+			struct AgentSetReferenceImageResult
+			{
+				bool                     ok = false;
+				std::string              status;   //!< "registered" | "replaced" | "removed"; "" when !ok
+				std::string              reason;   //!< the refusal's category when !ok
+				std::string              name;
+				unsigned int             width = 0, height = 0;               //!< as kept (what a comparison renders at)
+				unsigned int             sourceWidth = 0, sourceHeight = 0;   //!< as decoded from the file
+				std::vector<std::string> references;                          //!< every registered name afterwards
+				std::string              message;
+			};
+
+			//! Register the image file at `path` as reference `name`, or
+			//! replace the one already there.  A refusal changes nothing: a
+			//! failed replacement keeps the old image.
+			AgentSetReferenceImageResult SetReferenceImageFromFile( const std::string& name, const std::string& path );
+
+			//! Drop reference `name`.
+			AgentSetReferenceImageResult RemoveReferenceImage( const std::string& name );
+
+			//! imagine_scene for an external session: hold the image file at
+			//! `imagePath` as this session's scene target, described by
+			//! `description`.  Everything after the load is ImagineScene's own
+			//! path (StoreSceneTarget_).  An empty `imagePath` changes nothing
+			//! and says what to do (`needsImage`).  No provider is called and
+			//! none is named in the result.
+			AgentImagineResult ImagineSceneFromFile( const std::string& description, const std::string& imagePath );
 
 			//! The current scene target, or null when none has been imagined.
 			//! SINGLE-THREADED-CALLER, exactly like the build-plan state: the
@@ -5215,6 +5756,15 @@ namespace RISE
 				bool        bboxValid = false;
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
+				//! Doc 93 P2/P4: the element's root object, set only for a hand-off.
+				//! With no plan filed it, not place_element, is how the caller
+				//! places the element.
+				std::string rootObject;
+				//! That root existed before this call (an earlier build of the same
+				//! element), so the new objects stand wherever it stands.
+				bool        rootReused = false;
+				//! Its authored transform, as (parameter, value) text.
+				std::vector<std::pair<std::string, std::string> > rootTransform;
 				std::string message;
 			};
 
@@ -5288,6 +5838,13 @@ namespace RISE
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
 				std::string message;
+				bool        retriable = false;   //!< !ok only: the window was busy; the same call can succeed later
+				//! External sessions: the head the placement was made on no longer is the
+				//! head (or is not the caller's base); nothing was changed.
+				bool        conflict = false;
+				//! External sessions: the head this placement left -- never one read back
+				//! later -- or, when nothing changed, the one it was judged against.
+				RISE::Cst::CstHeadVersion headVersion;
 			};
 
 			//! Place `element` by writing ONE local transform onto its ROOT
@@ -5349,7 +5906,8 @@ namespace RISE
 			AgentPlaceElementResult PlaceElement( const std::string& element,
 			                                      const std::string& position,
 			                                      const std::string& scale = std::string(),
-			                                      const std::string& orientation = std::string() );
+			                                      const std::string& orientation = std::string(),
+			                                      const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
 			//----------------------------------------------------------------
 			// ARC 81 (2026-08-12): `light_scene` -- A CLEAN-ROOM LIGHTING PASS.
@@ -6245,6 +6803,145 @@ namespace RISE
 			//! plus TWO small internal identity passes (before and after).
 			AgentFrameSceneResult FrameScene( const std::string& notes = std::string() );
 
+			//----------------------------------------------------------------
+			// DOC 93 P2 (2026-12-10): THE COMPLETION HAND-OFF.
+			//
+			// An external harness has no host AgentTextCompleter, and RISE never
+			// spends the user's provider key for one.  Instead each of the five
+			// clean-room verbs can PAUSE at the completion: it returns the exact
+			// prompt the in-app path would send, plus a ticket, and the same verb
+			// resumes when the harness sends its own answer back.
+			//
+			// ONE IMPLEMENTATION, TWO DRIVERS.  Each verb is a pass: Begin_
+			// (checks, measurements, first prompt), Answer_ (extract, judge,
+			// insert; maybe ask again) and Finish_ (measure, report).  The in-app
+			// verb runs the three in a loop around mTextCompleter.complete(); the
+			// hand-off runs the same three across calls.
+			//
+			// A STATE MACHINE, NOT A REPLAY.  Replaying the pre-mutation steps
+			// would re-run the identity / tone renders on every call and re-ask
+			// the zero-area-light confirmation (which records state), and it
+			// cannot cover the repair step at all, because by then chunks have
+			// landed.  So the pass object is kept, in this session, between calls.
+			// Nothing is blocked, no thread is started and no lock is held while
+			// the harness thinks.
+			//
+			// THE CALL CAPS DO NOT APPLY (kLightSceneMaxPerSession and its
+			// siblings bound billed provider calls; here the harness pays).  What
+			// is bounded is the state: kHandoffMaxTickets passes, each answer at
+			// most kHandoffMaxCompletionBytes.
+			//----------------------------------------------------------------
+
+			//! Outstanding tickets kept per session; issuing one more drops the oldest.
+			static constexpr std::size_t kHandoffMaxTickets = 4;
+			//! The largest completion a hand-off accepts.
+			static constexpr std::size_t kHandoffMaxCompletionBytes = 256 * 1024;
+			//! The most chunks one completion may carry.  A whole element or lighting
+			//! design is tens of chunks; an answer past this is not one, and is refused
+			//! before any of it is inserted.
+			static constexpr std::size_t kHandoffMaxChunks = 512;
+			//! The most brace problems reported for one completion.
+			static constexpr std::size_t kHandoffMaxProblems = 32;
+			//! The longest `notes` a hand-off call may carry.  Only the first 2,000
+			//! bytes reach the prompt; this bounds what a ticket stores.
+			static constexpr std::size_t kHandoffMaxNotesBytes = 8 * 1024;
+			//! Rejection text past this is condensed in the repair prompt (a reason
+			//! shared by many chunks is stated once).
+			static constexpr std::size_t kHandoffMaxRejectionText = 32 * 1024;
+			//! The largest prompt a ticket may hold.  The five first prompts are
+			//! far below it; only a repair prompt (which quotes the rejections) can
+			//! reach it, and then no repair step is offered and the result says so.
+			static constexpr std::size_t kHandoffMaxPromptBytes = 1024 * 1024;
+
+			//! One call of a clean-room verb in hand-off form.  `ticket` empty
+			//! starts a pass; a ticket without a completion re-reads its prompt; a
+			//! ticket with one resumes the pass.
+			struct AgentHandoffCall
+			{
+				std::string ticket;
+				bool        hasCompletion = false;
+				std::string completion;
+				//! The call's other arguments (name -> canonical JSON).  Recorded
+				//! on the ticket; a later call may omit them, but one that repeats
+				//! an argument must repeat its value.
+				std::vector<std::pair<std::string, std::string> > boundArgs;
+			};
+
+			struct AgentHandoffOutcome
+			{
+				enum class Kind
+				{
+					Result,            //!< finished: the verb's result struct is final
+					NeedsCompletion,   //!< `ticket` / `step` / `prompt` ask for one
+					Refused            //!< nothing ran and nothing changed
+				};
+				Kind        kind = Kind::Refused;
+				//! NeedsCompletion only: the verb's result struct was filled too --
+				//! the optional repair step, where something already landed or was
+				//! rejected and the caller may stop here.
+				bool        hasInterimResult = false;
+				//! NeedsCompletion only: this is the optional repair step -- on the
+				//! response that offers it and on every re-read of its prompt.
+				bool        optional = false;
+				std::string ticket;
+				std::string step;       //!< "sources" | "build" | "repair"
+				std::string prompt;
+				//! Refused only: "unknown_ticket" | "ticket_used" | "ticket_expired" |
+				//! "wrong_verb" | "arguments_changed" | "head_moved" |
+				//! "completion_empty" | "completion_too_large" | "too_many_chunks" |
+				//! "invalid_utf8" | "plan_changed" | "busy" | "revoked"
+				std::string refusal;
+				bool        retriable = false;   //!< Refused only: the same call can succeed later
+				std::string message;
+				//! Result / NeedsCompletion: a head version SAFE to pass as
+				//! baseHeadVersion -- the head the pass's own last commit left, or the
+				//! ticket's when nothing landed.  It is never read back afterwards, so an
+				//! edit someone else made meanwhile turns the next guarded call into a
+				//! conflict instead of being absorbed.  Unset on a refusal.
+				RISE::Cst::CstHeadVersion headVersion;
+				//! Result / interim: the document was also edited by someone else while
+				//! the pass ran (no repair ticket is issued then).
+				bool        documentMoved = false;
+			};
+
+			//! The five verbs in hand-off form.  `out` is valid when the outcome's
+			//! kind is Result or hasInterimResult is set.
+			//! `direct` (build_element only): the element described in the call
+			//! itself, used when NO build plan has been filed; with a plan filed the
+			//! plan's entry is used, exactly as in-app, and `direct` is ignored.
+			AgentHandoffOutcome BuildElementHandoff( const AgentHandoffCall& call, const std::string& element,
+			                                         double height, const std::string& notes,
+			                                         const AgentBuildPlanEntry* direct,
+			                                         AgentBuildElementResult& out );
+			AgentHandoffOutcome LightSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentLightSceneResult& out );
+			AgentHandoffOutcome PopulateSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                          AgentPopulateSceneResult& out );
+			AgentHandoffOutcome EnvironmentSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                             AgentEnvironmentSceneResult& out );
+			AgentHandoffOutcome FrameSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentFrameSceneResult& out );
+
+			//! Forget every outstanding ticket.  Closing the session, new_scene and a
+			//! revoke destroy the session and so its tickets; re-arming the output
+			//! paths in place (ArmOutputPathContainment) calls this.
+			void DropHandoffTickets();
+			std::size_t HandoffTicketCount() const { return mHandoffTickets.size(); }
+			//! Test seam: runs after a hand-off answer passed its ticket checks and
+			//! before it is applied -- the window a co-editor's commit can fall in.
+			//! Test seam: runs after an answer's edits and before its report is written.
+			void ForTest_SetBeforeHandoffReport( std::function<void()> hook ) { mBeforeHandoffReportHook = std::move( hook ); }
+			//! Test seam: runs each time a session method has taken its copy of the
+			//! head Document and is about to walk it.  A commit made here frees the
+			//! Document the copy was taken from.
+			void ForTest_SetAfterHeadCopy( std::function<void()> hook ) { mAfterHeadCopyHook = std::move( hook ); }
+			void ForTest_SetBeforeHandoffCommit( std::function<void()> hook ) { mBeforeHandoffCommitHook = std::move( hook ); }
+			//! Test seam: runs after an insert_chunks / propose_patches call has landed
+			//! its last commit and before the results are stamped with a head version.
+			void ForTest_SetAfterBatchCommit( std::function<void()> hook ) { mAfterBatchCommitHook = std::move( hook ); }
+			//! Test seam: runs after each commit this session made (so between two of one call).
+			void ForTest_SetAfterOwnCommit( std::function<void()> hook ) { mAfterOwnCommitHook = std::move( hook ); }
+
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
 			//! session or a provider.  Splits `text` -- a builder's whole
@@ -6269,9 +6966,16 @@ namespace RISE
 			//!   * a stray `}` at depth 0 -> one entry naming the line.
 			//! Text outside any chunk (the builder's prose) is IGNORED
 			//! silently -- it is not malformed, it is just not a chunk.
-			static void ExtractChunkTexts( const std::string& text,
+			//!
+			//! BOUNDS (doc 93 P2).  The scan stops after `maxChunks` chunks or
+			//! `maxProblems` problems and says so in a last problem; the return is
+			//! false then.  Unlimited by default (the in-app callers); a hand-off
+			//! answer, which is text RISE did not ask a provider for, is bounded.
+			static bool ExtractChunkTexts( const std::string& text,
 			                               std::vector<std::string>& outChunks,
-			                               std::vector<std::string>& outProblems );
+			                               std::vector<std::string>& outProblems,
+			                               std::size_t maxChunks = static_cast<std::size_t>( -1 ),
+			                               std::size_t maxProblems = static_cast<std::size_t>( -1 ) );
 
 			//! The chunk-name prefix every chunk of `element` must start with:
 			//! the element name lowercased with every non-alphanumeric run
@@ -7660,9 +8364,9 @@ namespace RISE
 
 			//! compare_to_reference: register (or wholesale REPLACE) the set
 			//! of reference images THIS session's compare_to_reference verb
-			//! may grade against.  HOST-PROVIDED ONLY -- there is no wire
-			//! verb that lets a remote/agent caller add, remove, or rename
-			//! an entry; only the embedding host calls this (the eval
+			//! may grade against.  HOST-PROVIDED: only the embedding host
+			//! calls this (a harness's own route is
+			//! SetReferenceImageFromFile, one name at a time) (the eval
 			//! runner pre-flight-loading a scenario's prompt-attachment
 			//! images -- see AgentEvalRunner.cpp's RunScenarioDriven; a
 			//! future GUI could pass chat attachments the same way),
@@ -7678,6 +8382,9 @@ namespace RISE
 			{
 				mReferenceImages = std::move( images );
 			}
+
+			//! True when at least one reference image is registered.
+			bool HasReferenceImages() const { return !mReferenceImages.empty(); }
 
 			//! compare_to_reference: render the live head at the NAMED
 			//! reference's exact pixel dims (see AgentCompareToReferenceParams'
@@ -8023,13 +8730,71 @@ namespace RISE
 				int         vantageKind = 0;   //!< 0 SceneCamera / 1 FreeFly / 2 NamedView / 3 SceneCameraNamed
 				std::string namedView;    //!< referenced name when vantageKind==2 or 3
 			};
+			//! Doc 93 P6 (viewport parity): one camera's pose, value-typed, in the
+			//! words an external harness uses.  `kind` is "pinhole", "thin_lens",
+			//! "fisheye" or "orthographic"; `hasFov` only for a pinhole camera.
+			struct AgentCameraFacts
+			{
+				bool        valid = false;
+				std::string kind;
+				double      location[3] = { 0, 0, 0 };
+				double      lookat[3]   = { 0, 0, 0 };
+				double      up[3]       = { 0, 1, 0 };
+				bool        hasFov = false;
+				double      fov = 0;   //!< degrees
+				//! Everything else that makes two cameras draw differently, by name (orthographic
+				//! viewportScale, a thin lens's focalLength / sensorSize / fstop / focusDistance /
+				//! tilt / shift, a fisheye's scale), so a comparison does not call two views the same
+				//! because their poses agree.
+				std::vector<std::pair<std::string, double> > optics;
+			};
+			//! The camera the window's viewport pane shows, and the scene's own.
+			struct ViewportCameraFacts
+			{
+				bool              available = false;   //!< `viewport` could be read
+				std::string       reason;              //!< why not (no_controller, ...), when !available
+				unsigned int      pane = 0;            //!< the pane read
+				//! What the pane is bound to: "scene_camera" (the active camera, or one named scene camera),
+				//! "free_fly" (a transient pose the user flew to) or "named_view" (a saved view).
+				std::string       source;
+				std::string       name;                //!< the camera's or the view's name, when it has one
+				AgentCameraFacts  viewport;
+				AgentCameraFacts  scene;
+				std::string       sceneCameraName;
+			};
 			struct ViewportPanesInfo
 			{
 				int              layout = 0;      //!< 0 Single/1 TwoH/2 OnePlusTwo/3 Quad
 				unsigned int     primary = 0;
 				unsigned int     sourcePane = 0;  //!< whose pixels ReadViewport returns
 				ViewportPaneInfo panes[4];
+				//! Doc 93 P6: the camera of `sourcePane`, read in the same parked window as
+				//! the frame.  Serialized for external sessions only (AgentRpc read_viewport).
+				ViewportCameraFacts camera;
 			};
+
+			//! Doc 93 P6: the camera `render` used, in the same words.  `source` is
+			//! "scene" (the document's active camera, `name`), "override" (the caller's
+			//! `camera`, with the scene camera's up and fov where it gave none), "view"
+			//! (a named view, `name`) or "auto" (isolate / zoom / target framing chosen by
+			//! RISE; no pose).
+			struct AgentRenderCameraFacts
+			{
+				std::string      source;
+				std::string      name;
+				AgentCameraFacts camera;   //!< valid unless source == "auto"
+			};
+
+			//! Doc 93 P6: read the window's viewport camera (primary pane) and describe
+			//! the camera `params` made `render` use, in one parked read.  Returns false
+			//! when there is no controller (headless) or the park was refused (`viewport`
+			//! then says why in `reason`).  `render` is filled either way, from the scene
+			//! camera if the park was refused.  Never changes the scene.
+			bool ReadCameraFacts( const AgentRenderParams& params, ViewportCameraFacts& viewport,
+			                      AgentRenderCameraFacts& render ) const;
+			//! Doc 94 Q5: the camera `pane` shows, in one parked read (what read_viewport reports for it).  False
+			//! when there is no controller or the park was refused (`out.reason` says why).
+			bool ReadPaneCameraFacts( unsigned int pane, ViewportCameraFacts& out ) const;
 
 			//! Toolkit slice 1 (read_viewport): fetch the CURRENT live
 			//! interactive GUI viewport's pixels as PNG bytes -- the exact
@@ -8141,6 +8906,9 @@ namespace RISE
 			//!   MODEL-FACING (list every reason + retriability + what to do):
 			//!   * src/Library/Agent/AgentMcpAdapter.cpp -- the read_viewport
 			//!     tool description (the model-facing MCP schema)
+			//!   * skills/tools/read_viewport.md -- the long-form read_viewport
+			//!     tool guide (doc 92 S3 moved the full reason list out of the
+			//!     MCP description, which now only points here)
 			//!   * skills/agent/observe-modes.md -- in the "Anything when
 			//!     available:false" cell of the observe-verb table; in "Hard
 			//!     warnings" item 3's reason/retriable/action table; in the
@@ -8761,7 +9529,8 @@ namespace RISE
 			//! `sharedImageCache` null => allocate a PRIVATE cache (the
 			//! isolated default; see AgentImageCache's doc).
 			AgentSession( IJobPriv* job, bool owns, AgentAuthority authority,
-			              std::shared_ptr<AgentImageCache> sharedImageCache );
+			              std::shared_ptr<AgentImageCache> sharedImageCache,
+			              SceneEditController* controller = nullptr );
 			AgentSession( const AgentSession& );             // deleted
 			AgentSession& operator=( const AgentSession& );  // deleted
 
@@ -9255,14 +10024,131 @@ namespace RISE
 			//! surface (set once at server-start time, before any request
 			//! is served, and never mutated concurrently with a stage).
 			std::string mSessionLabel;
+			//! Doc 92 S9: see CurrentVerb() / SetHostCommitVeto().
+			std::string mCurrentVerb;
+			std::shared_ptr<const ICstCommitVeto> mHostCommitVeto;
+
+			//! Doc 92 S7: see ArmOutputPathContainment.  Set once, before the
+			//! session serves a request (AgentMcpAdapter's constructor), and
+			//! never mutated concurrently with a commit.
+			bool                  mOutputPathArmed = false;
+			bool                  mOutputPathPrechecks = true;   //!< ForTest_SetOutputPathPrechecks
+			OutputPathContext     mOutputPathContext;
+			JailRootPin           mRootPin;
+			//! Doc 92 S7 round 3: the armed context + baseline + policy, IMMUTABLE once built (re-arming builds a
+			//! new one).  Installed as the commit veto around this session's commits, and shared with every
+			//! proposal this session stages so the Owner's approval is judged against the same context.
+			std::shared_ptr<const OutputPathCommitVeto> mOutputPathVeto;
+			bool                  mHasDeclaredScenePath = false;
+			std::string           mDeclaredScenePath;
+			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
+			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
+			WindowViewHost        mWindowViewHost;     //!< doc 94 Q5: SetWindowViewHost (GuiFull only)
+			WindowRootHost        mWindowRootHost;     //!< doc 94 root approval: SetWindowRootHost (GuiFull only)
+			WindowRootRequestReader mWindowRootRequestReader;
+			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoProjectRoot
+			bool                  mDeclaredNoRoot = false;
+			//! Doc 92 S10 (fix round P1): set once this session's first in-place
+			//! save CREATED its backup; the exact jail-relative name and inode it
+			//! created (never a pre-existing entry), re-verified before every
+			//! later in-place save.
+			bool                  mHarnessBackupDone = false;
+			std::string           mHarnessBackupRel;
+			std::uint64_t         mHarnessBackupDev = 0;
+			std::uint64_t         mHarnessBackupIno = 0;
+			//! Final polish item 2: the bytes of the latest backup, and of the
+			//! last in-place write this session made.  A file holding neither
+			//! (e.g. the user saved in between) is backed up again first.
+			std::string           mHarnessLastBackupBytes;
+			bool                  mHarnessWroteScene = false;
+			std::string           mHarnessLastWritten;
+			//! The head the last pre-commit output-path check judged (the staging pin, round 3 P2-a(2)).
+			mutable bool                      mHaveOutputPathCheckHead = false;
+			mutable RISE::Cst::CstHeadVersion mOutputPathCheckHead;
+			//! Pin `p` (about to be staged) to the head its output-path check judged and attach this
+			//! session's immutable veto.  Returns "" or a conflict message when the caller's explicit base
+			//! is not the head that was checked.
+			std::string PrepareProposalForStaging_( bool& hasExplicitBaseVersion, RISE::Cst::CstHeadVersion& baseVersion,
+			                                        std::shared_ptr<const ICstCommitVeto>& commitVeto );
+
+			//! Doc 92 S7 funnel checks ("" = allowed; "" whenever unarmed).
+			//! Every one judges the FULL candidate document re-parsed from its
+			//! bytes (never a fragment), against the head as
+			//! ReadDocumentSnapshot shows it (the batch preview inside an open
+			//! batch) plus the armed baseline.
+			std::string CheckOutputPathDelta_( const RISE::Cst::Document& head,
+			                                   const RISE::Cst::Document& candidate ) const;
+			//! Apply one edit to a COPY of a document exactly as the commit
+			//! would (the batch-element primitive the batch preview uses).
+			bool ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const;
+			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
+			//! `outUnapplied` (doc 93 P4): set when the refusal is that the patch applies to nothing in the
+			//! document it was judged against, which `outDoc` then holds.
+			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch, bool* outUnapplied = nullptr,
+			                                           RISE::Cst::Document* outDoc = nullptr ) const;
+			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
+
+			//! Doc 92 S7 round 2/3: installs this session's commit veto (mOutputPathVeto -- the output-path
+			//! delta on the EXACT document a Job commit is about to retain, tree AND re-parse) on the calling
+			//! thread for one agent call; a no-op when unarmed.  FoldInto appends the veto's refusal, if one
+			//! fired, to a result message EXPLICITLY (round 3 P3: never from a destructor, which reaches the
+			//! caller only under NRVO).
+			struct CommitVetoScope_
+			{
+				explicit CommitVetoScope_( const AgentSession& s );
+				void FoldInto( std::string& message );
+				ScopedCstCommitVeto scope;
+				ScopedCstCommitVeto hostScope;   //!< doc 92 S9: the host's veto (revocation), combined with `scope`
+				std::unique_ptr<ScopedLogCapture> log;   //!< external sessions: refusals carry the reason, not "see log"
+				bool                armed;
+			};
+			//! The commit bodies, wrapped by ProposePatchImpl_ / InsertChunkImpl_ which install the veto and
+			//! fold its refusal into the result before returning (round 3 P3).
+			AgentPatchResult ProposePatchImplCore_( const AgentSetPatch& patch, std::size_t deferIndex );
+			//! Doc 92 S9: run `body` with the interactive render parked (RunPreviewRenderParked) -- the scene
+			//! inventory's manager walk must not race a main-thread re-derive.  False (with a retriable
+			//! message) when the park is refused (an open transaction / gesture / save, a coordinated render).
+			bool RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage,
+			                          int* outRefusal = nullptr );   //!< a SceneEditController::RenderRefusal
+			//! Doc 92 S9 review: the Job's load-identity path, read race-free (the controller's copy when one is
+			//! attached).  "" when none was captured.
+			std::string LoadIdentityPath_() const;
+			AgentChunkResult InsertChunkImplCore_( const std::string& chunkText,
+			                                       const RISE::Cst::CstHeadVersion* baseOrNull,
+			                                       std::size_t deferIndex );
 
 			//! compare_to_reference: the HOST-registered reference set (see
-			//! SetReferenceImages's doc).  Empty until a host registers at
-			//! least one image; single-threaded like the rest of this
-			//! class's non-Render surface (set once by the host before the
-			//! session serves requests, never mutated concurrently with a
-			//! CompareToReference call).
+			//! SetReferenceImages's doc), or the ones a harness registered
+			//! by file (SetReferenceImageFromFile).  Empty until then;
+			//! single-threaded like the rest of this class's non-Render
+			//! surface (written only by the host before the session serves
+			//! requests, or on the thread that dispatches its verbs, never
+			//! concurrently with a CompareToReference call).
 			std::vector<AgentReferenceImage> mReferenceImages;
+
+			//! Doc 93 P3: one image file, read through the project-root jail,
+			//! bounded, and decoded to tightly-packed RGB8.  `reason` is a
+			//! JailReadStatusName, or "unavailable", "no_project_root",
+			//! "not_an_image", "bad_dimensions", "too_complex", "decode_failed".
+			//! `keptMaxEdge` is the long edge the caller will reduce it to.
+			struct AgentProjectImage
+			{
+				std::vector<unsigned char> rgb;
+				unsigned int               width = 0, height = 0;
+				std::string                mimeType;
+				std::string                reason;
+				std::string                message;   //!< never quotes file content
+			};
+			bool LoadProjectImage_( const std::string& path, unsigned int keptMaxEdge, AgentProjectImage& out ) const;
+
+			//! Cap, encode and publish `rgb` as the scene target, filling
+			//! `out`'s size, png and replacedPreviousTarget: the one
+			//! downstream path of ImagineScene and ImagineSceneFromFile.
+			//! False (nothing changed) when the encode fails.
+			bool StoreSceneTarget_( const std::string& description, std::vector<unsigned char>& rgb,
+			                        unsigned int w, unsigned int h, const std::string& providerName,
+			                        const std::string& modelId, const std::string& mimeType,
+			                        AgentImagineResult& out );
 
 			//! Facet 5 slice 1b: the attached LIVE controller (null = headless
 			//! direct-Job mode).  BORROWED (never released); the caller owns it.
@@ -9805,7 +10691,8 @@ namespace RISE
 			//! matches both launch switches' TRUE defaults.  A static taking
 			//! the constructor's own parameter so the initializer list can
 			//! run it without depending on member-initialization order.
-			static bool JobStartedEmpty_( IJobPriv* job );
+			//! With a controller the head is read as a copy under its commit lock.
+			static bool JobStartedEmpty_( IJobPriv* job, SceneEditController* controller );
 
 			//! Does `doc` carry at least one form-bearing top-level chunk?
 			//! The ONE walk both SceneTextCarriesForm (which parses first) and
@@ -9823,7 +10710,7 @@ namespace RISE
 			//! the census still wants them and no user is refused by them.
 			bool ConstructionCompulsionActive_() const
 			{
-				return mSessionMode == AgentSessionMode::Building;
+				return mSessionMode == AgentSessionMode::Building && !mExternalHarness;
 			}
 
 			//! Record `name` (kind `kind`) as created under the ACTIVE element.
@@ -9868,15 +10755,26 @@ namespace RISE
 			// `outWhyNot` carries a caller-facing clause and NOTHING is
 			// parented -- the insert still proceeds, unparented, because a
 			// harness convenience must never cost the model its geometry.
+			//! `outMint` non-null (doc 93 P4, external sessions): do not create it; set *outMint when it is
+			//! missing, and the caller commits it together with the object it is for.
 			bool EnsureElementRootChunk_( const std::string& element,
 			                              std::string& outRoot,
-			                              std::string& outWhyNot );
+			                              std::string& outWhyNot,
+			                              bool* outMint = nullptr );
 
 			//! The ONE definition of when InsertChunk auto-parents a chunk to the
 			//! active element's root (87 step 5).  InsertChunk applies exactly this;
 			//! populate_scene's pre-check asks it too, so the size check sees the
 			//! parent the chunk will really land with.
 			bool InsertAutoParentActive_() const;
+			//! Doc 93 P4: may this session's edits bring companions (CstBatchEdit::companion)?
+			bool CompanionsActive_() const
+			{
+				return mExternalHarness && BuildProtocolActive_() && !mBuildPlan.empty() && !mCreatingElementRoot &&
+				       mAuthority != AgentAuthority::External;
+			}
+			//! Is `name` the root object of an element of the plan?
+			bool IsPlannedRoot_( const std::string& name ) const;
 			bool InsertWouldAutoParent_( const std::string& role, const std::string& name,
 			                             const std::string& existingParent,
 			                             std::string* outRootName ) const;
@@ -9925,6 +10823,18 @@ namespace RISE
 			//! first caller judges.  Pure; touches no document.
 			static std::string HeadTextWithOperandsDetached_( const std::string& headText,
 			                                                  const std::vector<std::string>& detach );
+
+			struct PendingBatchEdit_;
+			//! Doc 93 P4, external sessions: what must land with `chunkText` for a plan to cost it nothing --
+			//! the element's root (when missing) and the detach of a composite's operands from theirs.
+			//! Rewrites `applyText` with the root as `parent`, appends the missing companions, and sets
+			//! `needs` to every companion of the batch the chunk relies on, its own or an earlier chunk's.
+			void PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
+			                            std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
+			                            std::string& judgeText, std::string& operandOf, std::string& operandRoot );
+			//! The same for a patch that points a composite's operand at an object hanging under the
+			//! composite's own root: that object's name, "" when nothing has to be detached.
+			std::string OperandToDetachForPatch_( const AgentSetPatch& patch ) const;
 
 			//! S1 fix-round (2026-08-11): DID THIS CALL LAND?  The ONE
 			//! predicate every attribution hook below keys off, and the reason
@@ -10200,7 +11110,7 @@ namespace RISE
 			//! text ("the geometry chunk `sdf_geometry`", "an object in the
 			//! scene").
 			bool TargetIsFormBearing_( const std::string& target, const std::string& kind,
-			                           std::string& outWhat ) const;
+			                           std::string& outWhat );
 
 			//! S2 (2026-08-11): the THIRD arm of the phase refusals (design
 			//! sec 4) -- is HAND-AUTHORING this geometry chunk refused because
@@ -10851,17 +11761,21 @@ namespace RISE
 			//! destructor-time folds (BuildPlanGiveUpFold_ x2, the auto-parent
 			//! notice), moved here so they are folded AFTER the commit result
 			//! exists, in the single verb's own order.
-			struct PendingBatchEdit_
+			struct PendingBatchEdit_   // (declared ahead, with the companion planners)
 			{
 				bool                 isInsert = false;
 				std::size_t          outIndex = 0;
 				CstBatchEdit         edit;              //!< what the Job sees
 				std::string          applyText;         //!< insert: the (possibly auto-parented) chunk text
+				std::string          judgeText;         //!< insert, external: what a refusal is explained from -- the
+				                                        //!< chunk without the root RISE would have made for it; "" = applyText
 				AgentSetPatch        patch;             //!< patch: the element as submitted
 				bool                 haveOrphanPreDoc = false;
 				RISE::Cst::Document  orphanPreDoc;      //!< patch: the preview immediately BEFORE it
 				RISE::Cst::Document  orphanPostDoc;     //!< patch: the preview immediately AFTER it (shares NodeIds)
 				std::string          autoParentNotice;  //!< insert only
+				std::string          operandOf;         //!< insert, external: the composite already in the batch that names this object as an operand
+				std::string          operandRoot;       //!< ... and the element root this object would have hung under
 				std::string          s1Notice;
 				std::string          g2Notice;
 				std::string          attrName;          //!< patch: AttributePatchOnApply_'s name/kind
@@ -10876,6 +11790,10 @@ namespace RISE
 				std::vector<AgentPatchResult>*  patchOut = nullptr;
 				std::vector<PendingBatchEdit_>  pending;
 				bool                            flushedAny = false;
+				//! Doc 93 P6: objects left unparented because a composite in the batch names them as operands:
+				//! {result index, composite, element root}.  See ParentOrphanedOperands_.
+				struct OperandNote_ { std::size_t index; std::string composite; std::string root; };
+				std::vector<OperandNote_>       operandNotes;
 				//! The INCREMENTAL preview (review P2-E): a persistent copy of
 				//! the head as of `previewBase`, with every deferred element
 				//! applied as it was deferred; `previewText` caches its
@@ -10886,6 +11804,18 @@ namespace RISE
 				std::size_t                     previewTextFor = static_cast<std::size_t>( -1 );
 				std::string                     previewText;
 			};
+
+			//! A composite sent BEFORE its operands keeps them from hanging under the element's root while it is
+			//! in the batch.  If it is then refused they stay outside the element (place_element will not move
+			//! them), so the note on each says that and what to do, instead of claiming they are operands of a
+			//! composite that never landed.  Nothing to do for a composite that landed.
+			void ExplainOrphanedOperands_( std::vector<AgentChunkResult>& results,
+			                               const std::vector<EditBatchCollector_::OperandNote_>& notes );
+
+			//! Doc 93 P4: insert a clean-room answer.  In-app, InsertChunks: its policy scans refuse the whole
+			//! batch, and the repair retry sends it again.  A hand-off (`handoff`) refuses a banned chunk by
+			//! itself, with the ban's own reason, and lands the rest.  One result per chunk, in order.
+			std::vector<AgentChunkResult> InsertAnswerChunks_( const std::vector<std::string>& submit, bool handoff );
 
 			//! Batched agent edits (2026-10-16): COMMIT every deferred element
 			//! of the open batch -- ONE SceneEditController::ApplyAgentEditBatch
@@ -10900,6 +11830,11 @@ namespace RISE
 			//! from inside a gate -- e.g. the element-root mint), so document
 			//! order always equals call order.  No-op when nothing is deferred.
 			void FlushEditBatch_();
+			//! Doc 93 P4: the companions element `k` needs that are in the batch and have not landed.
+			//! The companion that takes `operand` (a chunk of `kind`) off its parent.
+			static PendingBatchEdit_ DetachCompanion_( const std::string& operand, const std::string& kind );
+			static std::vector<std::size_t> NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
+			                                                   const std::vector<char>& companionIn, std::size_t k );
 			static bool LaterLandedPatchWritesSameSlot_( const std::vector<PendingBatchEdit_>& pend,
 			                                             const std::vector<char>& landed, std::size_t k );
 
@@ -11034,12 +11969,150 @@ namespace RISE
 			                                   const std::string& notes,
 			                                   const std::string& rejectionText ) const;
 
+			//----------------------------------------------------------------
+			// Doc 93 P2: the resumable form of the five clean-room verbs (see the
+			// public block above AgentHandoffCall).  The structs are defined in
+			// the .cpp, beside the verbs.
+			//----------------------------------------------------------------
+			struct CleanRoomPass_;
+			struct BuildElementPass_;
+			struct LightScenePass_;
+			struct PopulateScenePass_;
+			struct EnvironmentScenePass_;
+			struct FrameScenePass_;
+			struct HandoffTicket_;
+
+			//! Begin_: the do-nothing checks, the BEFORE measurements and the first
+			//! prompt.  False = no completion is wanted and the pass's `out` is final.
+			//! Answer_: judge and insert one answer.  True = another completion is
+			//! wanted (`step` / `prompt` name it).
+			//! Finish_: measure and write the report into `out`.
+			bool Begin_( BuildElementPass_& p );
+			bool Answer_( BuildElementPass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( BuildElementPass_& p );
+			bool Begin_( LightScenePass_& p );
+			bool Answer_( LightScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( LightScenePass_& p );
+			bool Begin_( PopulateScenePass_& p );
+			bool Answer_( PopulateScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( PopulateScenePass_& p );
+			bool Begin_( EnvironmentScenePass_& p );
+			bool Answer_( EnvironmentScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( EnvironmentScenePass_& p );
+			bool Begin_( FrameScenePass_& p );
+			bool Answer_( FrameScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( FrameScenePass_& p );
+
+			//! The in-app driver: Begin_, then complete()/Answer_ until no more is
+			//! wanted, then Finish_.
+			template <class PassT> void RunWithCompleter_( PassT& p );
+			//! The hand-off driver: one leg of the same loop per call.  Fills `out`
+			//! from the pass when the outcome carries a result.
+			template <class PassT, class ResultT>
+			AgentHandoffOutcome RunHandoff_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<PassT>& fresh, ResultT& out );
+
+			//! Outstanding hand-offs, oldest first, and the last few retired ids
+			//! with the reason (so a reused ticket is told why, not just "unknown").
+			std::vector<std::shared_ptr<HandoffTicket_> > mHandoffTickets;
+			std::vector<std::pair<std::string, std::string> > mRetiredHandoffs;
+			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
+			std::function<void()> mBeforeHandoffReportHook;   //!< ForTest_SetBeforeHandoffReport
+			std::function<void()> mAfterBatchCommitHook;      //!< ForTest_SetAfterBatchCommit
+			std::function<void()> mAfterOwnCommitHook;        //!< ForTest_SetAfterOwnCommit
+
+			//! While a hand-off answer is applied: the head THIS session last left.
+			//! `head` starts as the ticket's and moves only with the pass's own commits,
+			//! each reported with the version it produced under the commit lock
+			//! (NoteOwnCommit_), so an edit someone else lands is never mistaken for
+			//! the pass's own.  `foreign` = a commit of the pass followed such an edit.
+			struct OwnHead_
+			{
+				RISE::Cst::CstHeadVersion head;
+				bool landed  = false;
+				bool foreign = false;
+				//! While set, a foreign head refuses the commit even after something
+				//! landed (environment_scene's dome binding).
+				bool exact   = false;
+			};
+			OwnHead_* mOwnHead = nullptr;
+			void NoteOwnCommit_( const RISE::Cst::CstHeadVersion& after )
+			{
+				if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; }
+				if( mAfterOwnCommitHook ) mAfterOwnCommitHook();
+			}
+			//! Doc 93 P4: the head version an insert_chunks / propose_patches call may
+			//! report.  Outside a hand-off it gives the call an OwnHead_ of its own
+			//! and notes an edit someone else lands between its commits.
+			struct BatchHead_;
+			//! Has the host ended this session's commits (access revoked)?
+			bool HostEnded_() const { return mHostCommitVeto && mHostCommitVeto->CommitsEnded(); }
+			std::string IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<CleanRoomPass_>& pass,
+			                                 const RISE::Cst::CstHeadVersion& head );
+			void RetireHandoffTicket_( std::string id, const char* reason );   //!< by value: `id` may be the retired ticket's own
+			//! Doc 93 P4: the plan or its active element changed.  A ticket is bound to
+			//! the document, which that does not move, but an answer is recorded against
+			//! the element that is active when it lands; so every outstanding one goes.
+			void RetireTicketsForPlanChange_();
+			bool PlanHasElement_( const std::string& element ) const;
+			//! Doc 93 P4: every object chunk of `doc` whose `parent` chain reaches `root`, in document order --
+			//! whoever made it.  That is what moving the root moves.
+			static std::vector<std::string> ObjectsUnderRoot_( const RISE::Cst::Document& doc, const std::string& root );
+			//! Doc 93 P4: move the names in `chunks` that `doc` no longer holds (as the
+			//! kind they were recorded with) to `missing`.  External sessions only: the
+			//! ledger records what this session created, while the user edits, removes
+			//! and undoes in the same document.
+			void SplitMissingChunks_( const RISE::Cst::Document& doc, std::vector<std::string>& chunks,
+			                          std::vector<std::string>& missing ) const;
+
+			//! A COPY of the head Document, taken under the controller's commit lock
+			//! when one is attached (a persistent structure: no parse, no
+			//! serialization).  The retained Document is freed by the next commit, which
+			//! the window's main thread can make at any moment, so a session method
+			//! that runs on the endpoint's serve thread walks this copy, never
+			//! mJob->GetCstDocument().  False when there is none.
+			bool ReadHeadDocumentCopy_( RISE::Cst::Document& outDoc ) const;
+			//! Doc 93 P4: the document to walk -- an external session's locked copy, kept in `copy`; in-app the
+			//! retained one, read in place as before (a copy would wait for whatever render holds the lock).
+			const RISE::Cst::Document* DocumentToWalk_( RISE::Cst::Document& copy ) const;
+			std::function<void()> mAfterHeadCopyHook;   //!< ForTest_SetAfterHeadCopy
+
+			//! Run `body`, a pure READ of the live managers / retained Document.  A
+			//! hand-off pass runs on the endpoint's serve thread while the window's
+			//! main thread may re-derive the scene, so with a controller it runs
+			//! parked (doc 92 S9's endpoint-thread read audit); false = the park was
+			//! refused (an edit is open) and `body` did not run.  In-app -- no
+			//! hand-off and no external harness -- it just runs `body`.
+			bool ReadLiveScene_( const std::function<void()>& body );
+			bool mParkLiveReads = false;
+			bool mExternalHarness = false;   //!< SetExternalHarness
+			//! Doc 93 P4: a hand-off of light_scene, populate_scene, environment_scene or frame_scene is
+			//! running.  What it adds belongs to the scene, so it is neither recorded against the active
+			//! element nor parented to its root.
+			bool mSceneWidePass = false;
+			//! Why the last refused ReadLiveScene_ was refused, as a clause ("a render
+			//! is running in the RISE window"), and whether waiting can help.
+			std::string mLiveReadRefusal;
+			bool        mLiveReadRetriable = true;
+
+			//! build_element with no plan filed: run the pass as if a one-element
+			//! plan holding the caller's description were filed and active, so the
+			//! prompt, the element root, the attribution and the bounding box all
+			//! come from the plan-based code.  The plan exists only inside the
+			//! scope; its attribution is carried on the pass between calls.
+			struct DirectElementScope_;
+			bool mDirectElementBuild = false;
+
 			//! S2: the element's realised WORLD bounding box -- the union over
 			//! the standard_objects attributed to it that the scene's object
 			//! manager can resolve (the SAME ResolveIsolateObject filter
 			//! FinishElement's isolate pick uses, so "renderable" means one
 			//! thing in this class).  Returns false when it has none.
 			bool ElementWorldBounds_( const std::string& element,
+			                          double outMin[3], double outMax[3] ) const;
+			//! The same union over the named objects.
+			bool ObjectsWorldBounds_( const std::vector<std::string>& objects,
 			                          double outMin[3], double outMax[3] ) const;
 
 			//----------------------------------------------------------------
@@ -11056,7 +12129,7 @@ namespace RISE
 			//! construction site.
 			AgentImageGenerator mImageGenerator;
 			//! The imagined whole-scene target, or null.  Written ONLY by
-			//! ImagineScene, and always by REPLACING the pointer -- the
+			//! StoreSceneTarget_, and always by REPLACING the pointer -- the
 			//! pointee is never mutated after publication, which is what
 			//! makes a held snapshot safe.
 			std::shared_ptr<const AgentSceneTarget> mSceneTarget;

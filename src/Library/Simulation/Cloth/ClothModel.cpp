@@ -1265,7 +1265,7 @@ bool ClothSystem::Solve(const BlockMatrix& a, const std::vector<double>& b, std:
 	const bool direct = options.solver == LinearSolver::Direct ||
 		(options.solver == LinearSolver::Auto && directCost_ <= (preferDirect ? 5e9 : 2e7));
 	if (direct) {
-		if (!(reuse && factorValid_)) factorValid_ = factor_.Factor(a);
+		if (!(reuse && factorValid_)) factorValid_ = factor_.Factor(a, options.abandon);
 		if (factorValid_ && a.ExtensionBlocks() == 0) {
 			factor_.Solve(b, solution);
 			++stats.directSolves;
@@ -1275,6 +1275,7 @@ bool ClothSystem::Solve(const BlockMatrix& a, const std::vector<double>& b, std:
 			// Cloth-cloth couplings outside the band: CG on the whole matrix,
 			// preconditioned by the factor of its pattern part.
 			LinearSolveStats ls;
+			ls.abandon = options.abandon;
 			const bool ok = SolveConjugateGradient(a, b, solution, options.cgTolerance, options.cgIterations, ls, factor_, pool_.get());
 			++stats.directSolves;
 			stats.cgIterations += ls.iterations;
@@ -1284,6 +1285,7 @@ bool ClothSystem::Solve(const BlockMatrix& a, const std::vector<double>& b, std:
 		if (indefinite) { *indefinite = true; solution.assign(b.size(), 0.0); return false; }
 	}
 	LinearSolveStats ls;
+	ls.abandon = options.abandon;
 	bool ok = false;
 	if (options.solver == LinearSolver::ConjugateGradient)
 		ok = SolveConjugateGradient(a, b, solution, options.cgTolerance, options.cgIterations, ls);
@@ -1360,11 +1362,13 @@ bool ClothSystem::Newton(const Potential& p, std::vector<double>& pos, const New
 	// iteration's matrix (and its factor or preconditioner) serves the whole solve.
 	const bool exactFirst = options.exactHessianFirst;
 	const bool lag = options.lagHessian;
+	const auto abandoned = [&] { return options.abandon && options.abandon->load(std::memory_order_relaxed); };
 	if (p.contact) barrier_->Candidates(*p.contact, pos, nullptr);
 	double phi = Evaluate(p, pos, &g, &h, !exactFirst);
 	bool haveH = true;   // h is the Hessian at pos (or the lagged one)
 	bool hFresh = true;  // h changed since the last linear solve
 	for (int it = 0;; ++it) {
+		if (abandoned()) { error = "abandoned"; return false; }
 		const double res = residual(g);
 		stats.residual = res;
 		if (!std::isfinite(res) || !std::isfinite(phi)) { error = "cloth Newton produced a nonfinite state"; return false; }
@@ -1385,6 +1389,7 @@ bool ClothSystem::Newton(const Potential& p, std::vector<double>& pos, const New
 		// A projected matrix (projected first) has no fallback: Solve then solves it as it can (m3a.10).
 		Solve(h, rhs, dx, options, preferDirect, stats, exactFirst ? &indefinite : nullptr, !hFresh);
 		hFresh = false;
+		if (abandoned()) { error = "abandoned"; return false; }   // dx means nothing
 		double slope = 0;
 		for (std::size_t k = 0; k < dofs; ++k) slope += g[k]*dx[k];
 		if (exactFirst && (indefinite || !(slope < 0) || !std::isfinite(slope))) {
@@ -1431,6 +1436,7 @@ bool ClothSystem::Newton(const Potential& p, std::vector<double>& pos, const New
 		int acceptedLs = -1;
 		bool accepted = false;
 		for (int ls = 0; ls < 30 && !accepted; ++ls, alpha *= 0.5) {
+			if (abandoned()) { error = "abandoned"; return false; }
 			for (std::size_t k = 0; k < dofs; ++k) trial[k] = pos[k] + alpha*dx[k];
 			const bool full = ls == 0;
 			if (full && wantH) { haveH = false; hFresh = true; }
@@ -2022,7 +2028,7 @@ bool ClothSystem::StepRecursive(double h, Scheme scheme, const NewtonOptions& op
 	stats.Add(local);
 	x = sx; v = sv; xPrev = spx; vPrev = spv; hPrev = sh; time = st; havePrev = sp;
 	// Infeasible prescribed motion is not cured by smaller steps.
-	if (fatal_ || depth >= options.maxHalvings) return false;
+	if (fatal_ || depth >= options.maxHalvings || (options.abandon && options.abandon->load(std::memory_order_relaxed))) return false;
 	++stats.halvings;
 	{
 		char when[96];

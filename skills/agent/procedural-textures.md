@@ -150,7 +150,7 @@ cancelled, never under-filter).  `fwo` is non-zero on exactly the hits
 included), so a `Po` body loses its fade only where a `P` body would
 lose its own.  Builtins: `perlin`, `fbm(p, octaves, gain,
 lacunarity)`, `turbulence`, `ridged`, `worley_f1/f2/f2f1/id(p, jitter)`,
-`cellhash`, `ramp(t, pos0,val0, ...)`, plus `mix/clamp/smoothstep/step/
+`cellhash(s)` (exactly ONE scalar argument, returns a stable 0..1 hash; a vec3 or three scalars is an error -- for a 3D cell, fold the id into one scalar, e.g. `cellhash(floor(P.x) + 31 * floor(P.y) + 947 * floor(P.z))`), `ramp(t, pos0,val0, ...)`, plus `mix/clamp/smoothstep/step/
 select/pow/abs/floor/frac/min/max/sin/cos/...` and the vec3 ops
 `vec3()`, `.x/.y/.z`, `dot`, `cross`, `length`, `normalize`.
 

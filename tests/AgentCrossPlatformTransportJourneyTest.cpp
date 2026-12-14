@@ -152,7 +152,7 @@ namespace
 		if( !loaded ) { pJob->release(); return; }
 
 		std::unique_ptr<AgentSession> sess = AgentSession::WrapJob( pJob );
-		AgentMcpAdapter adapter( std::move( sess ) );
+		AgentMcpAdapter adapter( std::move( sess ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 
 		Check( server.Bind( 0 ), "AgentLoopbackHttpServer binds ephemeral port on 127.0.0.1" );
@@ -208,6 +208,31 @@ namespace
 			const std::string rInit = SendRawLoopbackHttp( port, buildReq( "POST", "/mcp", "Bearer " + token, "http://127.0.0.1", initBody ) );
 			Check( ParseHttpStatus( rInit ) == 200 && rInit.find( "protocolVersion" ) != std::string::npos,
 				"authenticated MCP initialize returns 200 + protocolVersion" );
+
+			// S1 (doc 92): the client's 2024-11-05 is echoed, and the handshake
+			// carries the server `instructions`.
+			Check( rInit.find( "\"protocolVersion\":\"2024-11-05\"" ) != std::string::npos &&
+				rInit.find( "\"instructions\":" ) != std::string::npos,
+				"S1 HTTP initialize echoes 2024-11-05 and carries instructions" );
+
+			// S1: an image result rides as ONE image block; the text block carries
+			// the placeholder, not a second copy of the PNG.
+			const std::string renderBody =
+				"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"imageMaxEdge\":32}}}";
+			const std::string rImg = SendRawLoopbackHttp( port, buildReq( "POST", "/mcp", "Bearer " + token, "", renderBody ) );
+			Check( ParseHttpStatus( rImg ) == 200 && rImg.find( "\"type\":\"image\"" ) != std::string::npos &&
+				rImg.find( "image/png" ) != std::string::npos,
+				"S1 HTTP render{imageMaxEdge} returns an image content block" );
+			Check( rImg.find( "<omitted: see image block>" ) != std::string::npos,
+				"S1 HTTP render text block carries the base64-omitted placeholder" );
+			{
+				// Exactly one copy of the PNG: the body is not ~2x the image block.
+				const size_t dpos = rImg.find( "\"data\":\"" );
+				const size_t dend = ( dpos == std::string::npos ) ? 0 : rImg.find( '"', dpos + 8 );
+				const size_t b64Len = ( dpos != std::string::npos && dend > dpos ) ? dend - ( dpos + 8 ) : 0;
+				Check( b64Len > 100 && rImg.size() < b64Len + 4096,
+					"S1 HTTP render response holds the PNG once (body < image data + 4 KB)" );
+			}
 
 			const std::string rList = SendRawLoopbackHttp( port, buildReq( "POST", "/mcp", "Bearer " + token, "", listBody ) );
 			Check( ParseHttpStatus( rList ) == 200 && rList.find( "scene_inventory" ) != std::string::npos,

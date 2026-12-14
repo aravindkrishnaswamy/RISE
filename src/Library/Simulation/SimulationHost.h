@@ -5,6 +5,8 @@
 #define RISE_SIMULATION_HOST_H
 
 #include "SimulationSolver.h"
+#include <functional>
+#include <atomic>
 #include <condition_variable>
 #include <limits>
 #include <mutex>
@@ -155,10 +157,21 @@ public:
 	// Later generations no longer hold frames with index >= `index`.
 	void DiscardFrom(std::int64_t index);
 	std::shared_ptr<const MemoryCacheSnapshot> Current() const;
+	// What the current generation keeps in memory: every payload's allocation
+	// plus EntryOverhead for each frame and static.
+	std::uint64_t StoredBytes() const;
+	static constexpr std::uint64_t EntryOverhead=640;   // its entry, digest, tree node and control blocks
 private:
 	std::shared_ptr<MemoryCacheSnapshot> Next(const char* event, const RISECBOR64::Value& row, std::string& error) const;
 	mutable std::mutex mutex_;
 	std::shared_ptr<const MemoryCacheSnapshot> current_;
+	std::uint64_t stored_=0;
+};
+
+// What a run in memory may store (InProcessHost::SetStoreLimit).
+struct StoreLimit {
+	std::atomic<std::uint64_t> bytes{0};   // 0: no limit. May be changed or lifted at any time, from any thread
+	std::function<void()> reached;         // called at most once, on the stepping thread, with no lock held
 };
 
 // Steps one solver inside the application. Stepping happens either on the
@@ -187,12 +200,26 @@ public:
 	// new epoch of the disk cache at `root`, sealing it when the run finishes.
 	// A solver that declares a side output then gets <root>/<sideOutput>
 	// (emptied, owner-only) unless SetSideOutputDirectory chose another.
-	bool Record(const std::filesystem::path& root, std::size_t budget, std::string& error);
+	// `mustBe` (doc 94 Q6): the directory the cache writer must open (CacheWriter::RequireDirectory).
+	// `deferPublication` (doc 94 Q6 review P1): the new generation's manifest is written only by
+	// CommitRecording, so a run abandoned before it leaves the previous cache as it was.
+	bool Record(const std::filesystem::path& root, std::size_t budget, std::string& error,
+		const std::filesystem::path& mustBe = std::filesystem::path(), bool deferPublication = false);
+	// Publishes a deferred recording (CacheWriter::ReleasePublication); any thread, once.
+	bool CommitRecording(std::string& error);
 	// Optional, after Configure and before Start or RestoreCheckpoint: the
 	// directory for a solver that declares SolverDescription::sideOutput, so
 	// such a solver can also run in-process. Created owner-only if missing.
 	bool SetSideOutputDirectory(const std::filesystem::path& directory, std::string& error);
 	void SetPorts(IPortExchange* ports) { ports_ = ports; }     // not owned; set while idle
+	// Set while idle. Playing ends before a step that may store more than the
+	// limit (judged by the largest step so far, and a quarter more). The solver
+	// is between steps: when the limit is lifted the run goes on by itself,
+	// unless it was paused meanwhile. A step that
+	// would exceed it all the same is refused inside: the run has failed, and
+	// the frames before that step stay. Every stored frame stays readable.
+	void SetStoreLimit(std::shared_ptr<StoreLimit> limit) { limit_ = std::move(limit); }
+	std::uint64_t StoredBytes() const { return publisher_.StoredBytes(); }
 	bool Start(std::string& error);
 
 	// Caller-thread stepping; refused while the worker thread is playing.
@@ -205,6 +232,10 @@ public:
 	bool Play(std::string& error, std::int64_t untilIndex = (std::numeric_limits<std::int64_t>::max)());
 	void Pause();
 	bool WaitIdle(std::string& error);                         // false if the worker failed
+	// For good, from any thread: playing ends and the step in progress fails
+	// inside it (ISimulationSolver::Abandon). Frames already published stay
+	// readable; the host may only be destroyed.
+	void Abandon();
 	bool Busy() const;
 
 	std::shared_ptr<const IReadOnlyCacheSnapshot> Snapshot() const { return publisher_.Current(); }
@@ -228,10 +259,16 @@ private:
 	bool StepLocked(const AdvanceRequest& request, AdvanceResult& result, bool worker, std::string& error);
 	bool PrepareSideOutput(std::string& error);
 	void WorkerLoop();
+	std::uint64_t StoreLimitBytes() const { return limit_ ? limit_->bytes.load() : 0; }
 	std::unique_ptr<ISimulationSolver> solver_;
+	std::shared_ptr<StoreLimit> limit_;
+	bool overLimit_ = false;           // the step in progress was refused a frame (stepMutex_)
+	std::uint64_t largestStep_ = 0;    // bytes one step stored, at most so far (stepMutex_)
+	std::atomic<bool> limitTold_{false};
 	SolverDescription description_;
 	MemoryPublisher publisher_;
 	std::unique_ptr<CacheWriter> recorder_;
+	std::atomic<CacheWriter*> deferredRecorder_{nullptr};   // recorder_ while its publication is deferred
 	std::filesystem::path recordRoot_, sideOutput_;
 	IPortExchange* ports_ = nullptr;
 	bool configured_ = false, started_ = false, sideOutputReady_ = false;
@@ -243,6 +280,8 @@ private:
 	std::thread worker_;
 	bool playing_ = false, stepping_ = false, shutdown_ = false, failed_ = false;
 	bool stopPending_ = false;  // Pause requested a stop no Advance has consumed yet
+	bool waitsForRoom_ = false;   // playing ended at the store limit, and goes on when that is lifted
+	bool refusedInside_ = false;  // a frame was refused inside a step: the solver cannot go on
 	std::int64_t until_ = 0;
 	std::string workerError_;
 };

@@ -20,6 +20,22 @@
 //            --expect-key NAME=KEY  (M5, scene bake/resume: refuse, before touching any cache,
 //                                    when the scene file plans NAME with another key -- the
 //                                    loaded document and the file on disk differ: save first)
+//            --expect-configuration NAME=DIGEST (scene bake/resume: the same, for a simulation
+//                                    whose key the requesting process did not work out:
+//                                    SceneSimulationStatus::configuration, everything the key
+//                                    is made of as the scene states it)
+//            --expect-cache NAME=DIR (scene bake/resume, repeatable: a CONFINED bake.  DIR is the
+//                                    literal canonical directory the request was judged on; only
+//                                    these simulations and directories may be written)
+//            --expect-upstream NAME=UP (with --expect-cache: NAME's upstreams are exactly these)
+//            --expect-root DEVICE:INODE:PATH (with --expect-cache: PATH must be that directory,
+//                                    when the bake starts and whenever it writes)
+//            --requester LABEL      (recorded in the status sidecar: who asked)
+//            --wall-limit SECONDS, --disk-limit BYTES
+//                                   (stop at a checkpoint, resumable, when reached)
+//                                   (--expect-root, --expect-upstream, --requester and the two
+//                                    limits are refused without --expect-cache)
+//            --                     (what follows is positional, whatever it looks like)
 //
 // M5: a configuration whose Capabilities::backend needs the GPU (stated and
 // not "cpu") waits for the GPU lock before Start/Restore, with worker state
@@ -35,7 +51,9 @@
 #ifndef RISE_SIMULATION_WORKER_H
 #define RISE_SIMULATION_WORKER_H
 
+#include "SimulationCache.h"
 #include "SimulationSolver.h"
+#include <chrono>
 #include <functional>
 #include <iosfwd>
 
@@ -61,10 +79,13 @@ struct WorkerStatus {
 	std::uint64_t pid = 0;
 	std::uint64_t pidStart = 0; // ProcessStartStamp(pid) (SimulationProcess.h); 0 = unknown
 	std::string host;
+	//! Who asked for the bake (WorkerOptions::requester; optional, "" = the
+	//! user).  A reader must not trust it beyond letting a revoke stop the job.
+	std::string requester;
 };
 //! M5: the stop file a worker polls in its cache directory.
 extern const char* const kWorkerStopFileName;   // "rise-sim.stop"
-//! M5: the prefix of the error a scene bake reports when --expect-key fails.
+//! M5: the prefix of the error a scene bake reports when --expect-key, --expect-configuration or --expect-cache fails.
 extern const char* const kWorkerSceneMismatch;  // "scene mismatch"
 
 bool ReadWorkerStatus(const std::filesystem::path& cache, WorkerStatus& status, std::string& error);
@@ -74,6 +95,13 @@ bool WriteWorkerStatus(const std::filesystem::path& cache, const WorkerStatus& s
 //! effective parameters and the key of the bake).
 bool ReadWorkerJobRecord(const std::filesystem::path& cache, std::string& solver, std::string& version,
 	RISECBOR64::Value& effectiveParameters, std::string& key, std::string& error);
+//! rise-sim.scene.cbor: the key a scene bake worked out for a SceneSimulationStatus::configuration, so
+//! that a process which does not configure the solver (too large for it) can tell that the cache is
+//! current.  It vouches only for a cache that holds `key`.
+bool ReadSceneConfigurationRecord(const std::filesystem::path& cache, std::string& configuration, std::string& key,
+	std::string& error);
+bool WriteSceneConfigurationRecord(const std::filesystem::path& cache, const std::string& configuration,
+	const std::string& key, std::string& error);
 
 // Solver parameters as `rise-sim bake` reads them: a JSON object (integral
 // numbers become integers) or a canonical CBOR map. Also used by the
@@ -107,6 +135,41 @@ struct WorkerOptions {
 	std::filesystem::path gpuLock;            // empty: RISE_SIM_GPU_LOCK or DefaultGpuLockPath()
 	bool noUpstream = false;                  // scene bake: only the named simulations
 	std::vector<std::pair<std::string, std::string>> expectKeys; // scene bake/resume: (simulation, key)
+	std::vector<std::pair<std::string, std::string>> expectConfigurations; // ... (simulation, configuration digest)
+	//! Scene bake/resume: (simulation, literal cache directory).  Non-empty = a
+	//! CONFINED bake: exactly these simulations may be written (a run that now
+	//! involves another set is refused), each must still resolve to its literal,
+	//! and no other cache directory is written (CacheWriteConfinement).
+	std::vector<std::pair<std::string, std::string>> expectCaches;
+	//! Confined bake: (simulation, upstream simulation); each simulation of
+	//! expectCaches must still have exactly the upstreams given here.
+	std::vector<std::pair<std::string, std::string>> expectUpstreams;
+	DirectoryIdentity expectRoot;             // confined bake: the project root, by identity
+	std::string requester;                    // recorded in the status sidecar (WorkerStatus::requester)
+	double wallLimitSeconds = 0;              // > 0: stop at a checkpoint after this much wall time
+	std::uint64_t diskLimitBytes = 0;         // > 0: stop at a checkpoint when the caches being written reach it
+};
+
+//! SIGINT or SIGTERM arrived (while WorkerMain runs): stop at the next safe point.
+bool WorkerStopSignalled();
+//! Removes a stop file left by an earlier run from `directory`.  One written
+//! since this worker started is aimed at THIS run and is kept.
+void ClearStaleStopFile(const std::filesystem::path& directory);
+
+//! WorkerOptions' wall-clock and disk limits for one run.  The wall clock
+//! counts from the worker's start; the disk limit covers everything under
+//! `directories` (side outputs included), measured every few seconds.
+class WorkerLimits {
+public:
+	WorkerLimits(const WorkerOptions& options, const std::vector<std::filesystem::path>& directories);
+	//! "" while within the limits, else the sentence the stopped job reports.
+	std::string Reached();
+private:
+	double wall_;
+	std::uint64_t disk_;
+	std::vector<std::filesystem::path> directories_;
+	std::chrono::steady_clock::time_point nextDisk_{};
+	std::string reached_;
 };
 
 //! M4: bakes one configuration with scene inputs into `cache`, as `rise-sim

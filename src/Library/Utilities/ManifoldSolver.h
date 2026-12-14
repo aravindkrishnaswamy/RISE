@@ -572,6 +572,7 @@ namespace RISE
                 const RayIntersectionGeometric*, Scalar nm = 0) const;
             std::atomic<bool> hwssExtendedWarningEmitted{false};
             mutable std::atomic<bool> mediumExtendedWarningEmitted{false};
+            mutable std::atomic<bool> policyExtendedWarningEmitted{false};
 			LightSampler* pLightSampler;
 
 			/// Optional borrowed photon-seed map set once in PreRenderSetup (null = Snell seed only).

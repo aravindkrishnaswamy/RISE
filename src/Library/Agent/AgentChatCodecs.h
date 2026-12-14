@@ -1,5 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 //
+//  FROZEN (owner decision 2026-12-10, docs/agentic-redesign/92-external-harness-surface.md S13):
+//    the in-app agent harness keeps compiling, keeps its tests green and stays
+//    available to GUI users, but is no longer grown: crash, security and
+//    regression fixes only -- no provider quirks, context-lifetime rules, new
+//    phases/gates or provider-calling verbs.  New capability lands as an MCP
+//    verb + skills/tools/ guidance + observation tools (AgentMcpAdapter).
+//    AbiAndCodeInvariantsTest (14) pins the in-app tool table (kToolDefs).
+//
 //  AgentChatCodecs.h - pure, sans-IO LLM provider wire codecs and
 //    single-turn image/text completion builders.
 //
@@ -368,6 +376,11 @@ namespace RISE
 
 		//! Provider-neutral fingerprint source over `kToolDefs` for trajectory hashing.
 		std::string ChatToolDefsFingerprint();
+
+		//! The tool names of the in-app table (`kToolDefs`), in order.  Doc 93 P6: the
+		//! parity pin (AgentMcpAdapterTest) compares it with what an external session
+		//! can route; nothing else reads it.
+		std::vector<std::string> ChatToolNames();
 
 		//--------------------------------------------------------------
 		// Provider image generation (`imagine_scene` wire helpers) and

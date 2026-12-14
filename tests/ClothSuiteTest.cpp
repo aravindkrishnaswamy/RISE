@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <limits>
 #include <random>
+#include <thread>
 
 // ============================================================================
 //  Sub-suite: ClothRigidPrimitiveTest (from ClothRigidPrimitiveTest.cpp)
@@ -1297,6 +1298,58 @@ bool DiskPublicationAvailable(const fs::path& root)
 }
 } // namespace
 
+// The index spaces of the coupling ports name every stiffness and element block.  They enter coupled caches'
+// payloads, so they must stay what the canonical CBOR of the whole list hashed to (the values are that
+// encoding's, before it was hashed as it is written).
+void IndexSpaces()
+{
+	struct Case { unsigned u, v; const char *triangulation, *bending, *load, *stiffness, *elements; };
+	for (const Case& c : {
+		Case{23, 37, "alternating", "lines", "1923f28ef1bcf8cc08e68885cbe4364026f4927826e9bd8154fe03ce577ae51c",
+			"02afe4947fc8ddda558ff257eb71a0e39a063f6037642c3dd8d1dc848575df25", "e32238fb19150b83b44de36e97b82a19462d2f466833541bfebdf4147107ec65"},
+		Case{300, 11, "consistent", "hinges", "480dedef963cfcf1238b90bcc6bf35c7a0604eeebc93b021c361b78f215dc7ec",
+			"5338fffdd56bbb447fe57c80ff7cf3da21c92a2fa2f23d35828496415ba8b7b4", "24062782cf1d4804fb5733676c35a3cdb94882545b6992648ff7f7bc8e8d3ac3"}}) {
+		auto solver = Make();
+		SolverDescription d;
+		std::string error;
+		const EvidenceDeferral quick;
+		Check(solver->Configure(Map({{"vertices_u", V::Unsigned(c.u)}, {"vertices_v", V::Unsigned(c.v)},
+			{"triangulation", V::String(c.triangulation)}, {"bending_model", V::String(c.bending)}}), EmptySceneInputs(), d, error), "configure", error);
+		unsigned seen = 0;
+		for (const auto& p : d.ports) {
+			const std::string want = p.name == "surface_load" ? c.load : p.name == "surface_stiffness" ? c.stiffness : p.name == "surface_elements" ? c.elements : "";
+			if (want.empty()) continue;
+			++seen;
+			Check(p.domain == want, "the index space of " + p.name + " is named as before", p.domain);
+		}
+		Check(seen == 3, "the three index spaces");
+	}
+}
+
+// A step of a thousand Newton iterations of a million linear ones ends soon after Abandon, and only then.
+void Abandoned()
+{
+	for (const char* linear : {"pcg", "direct", "mg_pcg"}) {
+		InProcessHost host(Make());
+		std::string error;
+		const EvidenceDeferral quick;
+		Check(host.Configure(Map({{"mode", V::String("interactive")}, {"vertices_u", V::Unsigned(161)}, {"vertices_v", V::Unsigned(161)},
+			{"substeps", V::Unsigned(1)}, {"newton_iterations", V::Unsigned(1000)}, {"cg_iterations", V::Unsigned(1000000)},
+			{"newton_tolerance", V::Float(1e-30)}, {"cg_tolerance", V::Float(1e-30)}, {"linear_solver", V::String(linear)},
+			{"pins", V::ArrayValue({Map({{"select", V::String("u0v0")}}), Map({{"select", V::String("u1v0")}})})}}), EmptySceneInputs(), error) &&
+			host.Start(error), "an expensive cloth starts", error);
+		AdvanceResult r;
+		Check(host.Step(AdvanceRequest{}, r, error) && host.Play(error), "and plays", error);
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		const bool inStep = host.Busy() && host.Position().nextIndex == 1;
+		Check(inStep, std::string("(premise) ") + linear + ": the step is going on after 0.3 s");
+		const double t0 = Seconds();
+		host.Abandon();
+		Check(!host.WaitIdle(error) && error == "abandoned" && Seconds() - t0 < 3, std::string(linear) + ": an abandoned step ends inside it",
+			error + " " + std::to_string(Seconds() - t0) + " s");
+	}
+}
+
 int Run()
 {
 	std::string error;
@@ -1305,6 +1358,8 @@ int Run()
 	const double t0 = Seconds();
 	try {
 		Description();
+		IndexSpaces();
+		Abandoned();
 		Frames();
 		StopRestore(Map(Small()), "free sheet");
 		{

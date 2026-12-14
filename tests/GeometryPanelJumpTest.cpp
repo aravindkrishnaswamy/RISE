@@ -1970,7 +1970,11 @@ int main()
 			ctrl8.Undo();
 			Check( CstValueOf( pJob8, "pnt_white_2", "painter", "color" ) == "0.8 0.8 0.8",
 				"T29d: first Undo restores pnt_white_2 colour to 0.8 0.8 0.8" );
-			Check( ctrl8.SetPropertyForCategory( Category::Film, String( "width" ), String( "48" ) )
+			// Doc 94 Q3 leftovers: the film inspector's edit is a history step now, so the unrelated edit is made
+			// out of band (a direct Job call -- what the inspector used to do), as an edit outside this history.
+			Check( pJob8->GetScene() && pJob8->GetScene()->GetFilm()
+				&& pJob8->SetFilm( 48, pJob8->GetScene()->GetFilm()->GetHeight(), pJob8->GetScene()->GetFilm()->GetPixelAR() )
+				&& pJob8->ApplyCstFilmEdit( "48", nullptr, nullptr ) == 1
 				&& pJob8->GetScene() && pJob8->GetScene()->GetFilm()
 				&& pJob8->GetScene()->GetFilm()->GetWidth() == 48,
 				"T29d: changing film width from 24 to 48 after Fork succeeds" );

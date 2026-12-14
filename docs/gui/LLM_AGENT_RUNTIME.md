@@ -1,5 +1,7 @@
 # RISE LLM / Agent Runtime — Provider Adapters, the Agent Loop, Chat UX, and Staged Autonomy
 
+> **FROZEN (2026-12-10, [doc 92](../agentic-redesign/92-external-harness-surface.md) S13):** this runtime (provider adapters, chat loop, chat UX, staged autonomy) keeps working and gets crash/security/regression fixes only; the open items below (OAuth, Linux/Android TLS, `ExternalServerHub`) are not scheduled. New agent capability lands on the MCP surface: [../EXTERNAL_HARNESS.md](../EXTERNAL_HARNESS.md).
+
 **Status:** **CORE RUNTIME SHIPPED (5 PROVIDERS ON MACOS + WINDOWS); SECURITY/OAUTH/ANDROID ITEMS OPEN.**
 - **Shipped:** Shared C++ `AgentChatLoop` + **5-provider** `AgentChatCodecs` (`Anthropic`, `Gemini`, `OpenAI`, `XAI`, `Local` OpenAI-compatible) under `src/Library/Agent/`, macOS (`ChatPanel.swift`) & Windows (`ChatPanel.{h,cpp}`) chat UIs + `ProposalCard` diff-approval cards, vision/imagine render-and-inspect loop (`render_preview`, `read_viewport`, `compare_to_reference`), prompt caching, transcript compaction, trajectories/evals, clarification requests, macOS Keychain (`AgentChatKeychain`), and Windows Credential Manager (`CredentialStore.{h,cpp}`).
 - **Still open / unbuilt:** Curated `ExternalServerHub` (consuming external MCP servers), shared C++ `ICredentialStore` library interface, OAuth sign-in flows, Linux TLS transport backend, and Android JNI chat UI + Keystore wiring.

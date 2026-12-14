@@ -23,6 +23,7 @@ struct TopBar: View {
             Spacer(minLength: 0)
             renderStatusCluster
             Spacer(minLength: 0)
+            HarnessFullControlPill(chat: viewModel.chat)   // doc 92 S9: persistent while Full control is on
             renderTransportButton
             saveStateChip
         }

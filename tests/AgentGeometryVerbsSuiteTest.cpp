@@ -2258,7 +2258,7 @@ static void TestWireSurface()
 		Check( pJob != nullptr, "D MCP: fixture derives" );
 		if( pJob ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(

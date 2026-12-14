@@ -137,6 +137,7 @@ ParameterSchema Build()
 {
 	ParameterSchema s;
 	s.solverId = RigidSolverId;
+	s.solverVersion = RigidSolverVersion();
 	s.summary = "Rigid bodies simulated by the rigid.bodies solver (mass and principal inertia from density and shape, "
 		"gravity, loads from coupling ports, impulse contact with static planes; symplectic principal-axis splitting), "
 		"baked by `rise-sim bake <scene>`; couple it to a cloth with a `simulation_group`.  Publishes `bodies` "
@@ -170,6 +171,18 @@ ParameterSchema Build()
 	F("plane", "A static plane the bodies bounce on (impulse contact, preview): `px py pz nx ny nz [restitution e] [friction mu]`");
 	s.outputs = {{"bodies", "transform.v1", "Every body's position, orientation, velocity and angular velocity"}};
 	s.translate = Translate;
+	s.estimateSetup = [](const V& parameters, std::uint64_t inputBytes) {
+		// The configuration is a record per body; a mesh body is read once, as a cloth's collider is.
+		const V* list = parameters.Find("bodies");
+		const double bodies = list && list->GetType() == V::Array ? static_cast<double>(list->GetArray().size()) : 0;
+		const double frames = EstimateParameter(parameters, "frames", 121);
+		SetupEstimate e;
+		e.configureSeconds = e.seconds = 1e-5*bodies + 2.5e-8*static_cast<double>(inputBytes);
+		e.configureBytes = static_cast<std::uint64_t>(1048576 + 4096*bodies + 40.0*static_cast<double>(inputBytes));
+		e.bytes = static_cast<std::uint64_t>(1048576 + 4096*bodies + 40.0*static_cast<double>(inputBytes) + (160*bodies + 640)*frames);
+		e.size = std::to_string(static_cast<std::uint64_t>(bodies)) + " bodies, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
+		return e;
+	};
 	return s;
 }
 } // namespace

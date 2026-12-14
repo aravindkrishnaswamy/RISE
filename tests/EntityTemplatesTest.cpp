@@ -54,6 +54,7 @@
 #endif
 #endif
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "../src/Library/Job.h"
@@ -68,6 +69,8 @@
 #include "../src/Library/Interfaces/IScalarPainterManager.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/SceneEditor/EntityTemplates.h"
+#include "../src/Library/SceneEditor/FilmIntrospection.h"
+#include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/SceneEditor/CstIntrospection.h"
 #include "../src/Library/SceneEditor/ReferenceGraph.h"
 #include "../src/Library/Parsers/ChunkParserRegistry.h"
@@ -662,6 +665,887 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2b (doc 94 Q3 fix round): Cmd-Z past a whole-document text replace.
+	// Duplicate (an inserted chunk), then Duplicate Node in the material
+	// graph (a whole-document text swap, which re-parses and merges the
+	// insert's separators), then Cmd-Z twice: the second Cmd-Z used to be
+	// refused forever ("atIndex ... out of range"), with no notice and the
+	// Edit menu still offering it.  Also: the user's Duplicate is labelled
+	// as the user's action, not "Agent Insert Chunk".
+	//------------------------------------------------------------------
+	void TestUndoPastDocumentSwap()
+	{
+		std::printf( "T2b: Cmd-Z past a Duplicate Node reaches an earlier Duplicate...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2b.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2b fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const auto text = [&]() {
+			const RISE::Cst::Document* d = pJob->GetCstDocument();
+			return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		};
+		const std::string original = text();
+
+		String dupName;
+		const SceneEditController::AgentCommitResult dup =
+			ctrl.DuplicateEntity( Category::Material, String( "mat_diffuse" ), &dupName );
+		Check( dup.applied, "T2b the user duplicates mat_diffuse (" + std::string( dup.message.c_str() ) + ")" );
+		const std::string dupLabel( ctrl.UndoLabel().c_str() );
+		Check( dupLabel == "Duplicate mat_diffuse",
+			"T2b the user's Duplicate is labelled as theirs, not as an agent's (" + dupLabel + ")" );
+		const std::string afterDup = text();
+
+		const SceneEditController::DuplicateResult node =
+			ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_albedo" ), nullptr );
+		Check( node.commit.applied, "T2b the user duplicates the painter node (" + std::string( node.commit.message.c_str() ) + ")" );
+		const std::string afterNode = text();
+
+		Check( ctrl.Undo() && text() == afterDup, "T2b the first Cmd-Z takes the Duplicate Node back" );
+		const bool second = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		Check( second && text() == original,
+			"T2b MONEY: the second Cmd-Z takes the Duplicate back, byte for byte (" + notice + ")" );
+		Check( notice.empty() && std::string( ctrl.UndoLabel().c_str() ).empty(), "T2b no notice, and nothing left to undo" );
+		Check( ctrl.Redo() && text() == afterDup, "T2b Shift-Cmd-Z brings the Duplicate back" );
+		Check( ctrl.Redo() && text() == afterNode, "T2b ... and the Duplicate Node" );
+		Check( ctrl.Undo() && ctrl.Undo() && text() == original, "T2b and both undo again" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2c (doc 94 Q3 fix round): the same for a single REMOVE's undo when the
+	// removed chunk is the document's LAST (lgt_unused ends kBaseScene).  On
+	// its own this case passed even with a stale index; T2e covers chunks in
+	// the middle, beside comments, and the order of two lights.
+	//------------------------------------------------------------------
+	void TestUndoRemovePastDocumentSwap()
+	{
+		std::printf( "T2c: Cmd-Z of a Delete past a Duplicate Node...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2c.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2c fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const auto text = [&]() {
+			const RISE::Cst::Document* d = pJob->GetCstDocument();
+			return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		};
+		const std::string original = text();
+		const SceneEditController::AgentCommitResult del = ctrl.RemoveEntity( Category::Light, String( "lgt_unused" ) );
+		Check( del.applied, "T2c the user deletes lgt_unused (" + std::string( del.message.c_str() ) + ")" );
+		const std::string delLabel( ctrl.UndoLabel().c_str() );
+		Check( delLabel == "Delete lgt_unused", "T2c the user's Delete is labelled as theirs (" + delLabel + ")" );
+		const SceneEditController::DuplicateResult node =
+			ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_albedo" ), nullptr );
+		Check( node.commit.applied, "T2c the user duplicates the painter node" );
+		Check( ctrl.Undo(), "T2c the first Cmd-Z takes the Duplicate Node back" );
+		const bool second = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		const std::string now = text();
+		Check( second && now.find( "lgt_unused" ) != std::string::npos,
+			"T2c MONEY: the second Cmd-Z brings the light back (" + notice + ")" );
+		Check( now == original, "T2c ... byte for byte" );
+		Check( ctrl.Redo() && text().find( "lgt_unused" ) == std::string::npos, "T2c Shift-Cmd-Z deletes it again" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2d (doc 94 Q3 follow-up): a removed chunk is never put back somewhere
+	// else.  A record with no anchor (pushed by hand here; the remove path
+	// always anchors) whose recorded position no longer derives refuses,
+	// leaves the document as it is, keeps the step, and says so -- the old
+	// end-of-document fallback moved the chunk silently.
+	//------------------------------------------------------------------
+	void TestUndoRemoveAtStalePosition()
+	{
+		std::printf( "T2d: Cmd-Z of a Delete with no usable position refuses, with a notice...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2d.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2d fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const String bytes( "lambertian_material\n{\nname mat_extra\nreflectance pnt_albedo\n}\n" );
+		ctrl.Editor().PushAgentChunkCrudEdit( /*isInsert*/ false, String( "mat_extra" ), String( "lambertian_material" ),
+		                                      bytes, /*docIndex*/ 0, /*wasRasterizer*/ false );
+		const RISE::Cst::Document* d0 = pJob->GetCstDocument();
+		const std::string before = d0 ? RISE::Cst::SerializeCst( *d0 ) : std::string();
+		const bool undone = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		const RISE::Cst::Document* d = pJob->GetCstDocument();
+		const std::string now = d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		Check( !undone && now == before && !notice.empty() && ctrl.Editor().History().UndoDepth() == 1,
+		       "T2d MONEY: refused, document unchanged, step kept, and a notice (" + notice + ")" );
+		Check( !NameInCategory( ctrl, Category::Material, "mat_extra" ), "T2d ... and nothing was put back anywhere" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// Doc 94 Q3 follow-up: a Delete's undo puts the chunk back exactly
+	// where it was, byte for byte, after whole-document re-parses merged
+	// the trivia around it.  The fixture has comments that belong between
+	// chunks and two lights whose order matters.
+	//------------------------------------------------------------------
+	const char* const kAnchorScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"# painters\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_b\ncolor 0.2 0.4 0.6\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_c\ncolor 0.9 0.1 0.1\n}\n"
+		"# the material\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"lambertian_material\n{\nname mat_two\nreflectance pnt_b\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n\n"
+		"omni_light\n{\nname lgt_unused\npower 3\ncolor 1 1 1\nposition 0 3 0\n}\n"
+		"# trailing comment\n"
+		"omni_light\n{\nname lgt_two\npower 2\ncolor 1 1 1\nposition 0 -3 0\n}\n\n"
+		"sphere_geometry\n{\nname sph_last\nradius 0.2\n}\n";
+
+	//! kAnchorScene with no `film` chunk (16 of the corpus's scenes have none) and a comment block at the end.
+	std::string FilmlessAnchorScene()
+	{
+		std::string s( kAnchorScene );
+		const std::string film = "film\n{\nwidth 24\nheight 24\n}\n\n";
+		s.erase( s.find( film ), film.size() );
+		s += "spot_light\n{\nname lgt_spot\npower 2\ncolor 1 1 1\nposition 0 2 2\ntarget 0 0 0\ninner 20\nouter 30\n}\n"
+		     "# end comment\n\n";
+		return s;
+	}
+
+	std::string DocText( Job* pJob )
+	{
+		const RISE::Cst::Document* d = pJob->GetCstDocument();
+		return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+	}
+
+	//! Undo everything, then redo everything; false (with `why`) on the first step that is not exact.
+	bool UndoRedoAllExact( SceneEditController& ctrl, Job* pJob, const std::string& original, std::string& why )
+	{
+		const std::string final_ = DocText( pJob );
+		std::vector<std::string> states;   // the document before each undo (= after each redo)
+		while( ctrl.Editor().History().UndoDepth() > 0 ) {
+			states.push_back( DocText( pJob ) );
+			if( !ctrl.Undo() ) { why = "an undo was refused: " + ctrl.ConsumeHistoryNotice(); return false; }
+		}
+		if( DocText( pJob ) != original ) { why = "undo-all did not restore the original bytes"; return false; }
+		while( ctrl.Editor().History().RedoDepth() > 0 ) {
+			if( !ctrl.Redo() ) { why = "a redo was refused: " + ctrl.ConsumeHistoryNotice(); return false; }
+			if( states.empty() || DocText( pJob ) != states.back() ) { why = "a redo did not restore that step's bytes"; return false; }
+			states.pop_back();
+		}
+		if( DocText( pJob ) != final_ ) { why = "redo-all did not restore the final bytes"; return false; }
+		return true;
+	}
+
+	//! The reviewer's two repros.
+	void TestDeleteUndoAnchored()
+	{
+		std::printf( "T2e: a Delete's undo comes back where it was, byte for byte...\n" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2e1.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, "T2e fixture loads" );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_c" ) ).applied, "T2e (1) Delete pnt_c" );
+			Check( ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_b" ), nullptr ).commit.applied, "T2e (1) Duplicate Node pnt_b" );
+			Check( ctrl.Undo() && ctrl.Undo(), "T2e (1) Cmd-Z twice" );
+			const std::string now = DocText( pJob );
+			Check( now == original, "T2e (1) MONEY: pnt_c is back before `# the material`, the document byte for byte" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2e2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( ctrl.DuplicateEntity( Category::Material, String( "mat_two" ), nullptr ).applied, "T2e (2) Duplicate mat_two" );
+			Check( ctrl.RemoveEntity( Category::Light, String( "lgt_unused" ) ).applied, "T2e (2) Delete lgt_unused" );
+			Check( ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_b" ), nullptr ).commit.applied, "T2e (2) Duplicate Node" );
+			Check( ctrl.Undo() && ctrl.Undo() && ctrl.Undo(), "T2e (2) Cmd-Z three times" );
+			const std::string now = DocText( pJob );
+			Check( now.find( "name lgt_unused" ) < now.find( "# trailing comment" ) &&
+			       now.find( "# trailing comment" ) < now.find( "name lgt_two" ),
+			       "T2e (2) lgt_unused is back before `# trailing comment` and lgt_two (the light order holds)" );
+			Check( now == original, "T2e (2) MONEY: the document byte for byte" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//! The reviewer's randomized probe, deterministic: fixed seeds, mixed Duplicate / Delete / Duplicate Node
+	//! steps on kAnchorScene; after every step, undo-all must give the original bytes and redo-all that
+	//! step's bytes.  (Light property edits are not among the steps: see the light-formatting note.)
+	void TestMixedSequenceProbe()
+	{
+		std::printf( "T2f: randomized mixed sequences, every step exact...\n" );
+		const unsigned kSeeds[] = { 1u, 7u, 13u, 42u, 101u, 202u, 303u, 404u, 555u, 909u,
+		                            11u, 23u, 37u, 59u, 71u, 97u, 131u, 257u, 613u, 1024u };
+		const int kSteps = 24;
+		int exactSteps = 0, inexactSteps = 0, opsApplied = 0, envOps = 0;
+		const std::string filmless = FilmlessAnchorScene();
+		for( int fixture = 0; fixture < 2; ++fixture )
+		for( const unsigned seed : kSeeds ) {
+			const std::string tmp = TempPath( "entitytemplates_probe.RISEscene" );
+			Job* pJob = LoadScene( fixture == 0 ? kAnchorScene : filmless.c_str(), tmp );
+			if( !pJob ) { Check( false, "T2f fixture loads" ); return; }
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				const std::string original = DocText( pJob );
+				unsigned state = seed;
+				const auto rnd = [&]( unsigned n ) { state = state * 1103515245u + 12345u; return ( state >> 16 ) % n; };
+				const auto names = [&]( Category cat ) {
+					std::vector<std::string> out;
+					for( unsigned i = 0; i < ctrl.CategoryEntityCount( cat ); ++i ) {
+						const std::string n( ctrl.CategoryEntityName( cat, i ).c_str() );
+						if( !n.empty() && n != "none" ) out.push_back( n );
+					}
+					return out;
+				};
+				for( int step = 0; step < kSteps; ++step ) {
+					const unsigned before = ctrl.Editor().History().UndoDepth();
+					const unsigned op = rnd( 5 );
+					const Category cat = ( op % 2 ) ? Category::Painter : ( op == 4 ? Category::Light : Category::Material );
+					const std::vector<std::string> pool = names( cat );
+					if( pool.empty() ) continue;
+					const String target( pool[ rnd( static_cast<unsigned>( pool.size() ) ) ].c_str() );
+					if( op == 0 || op == 1 ) ctrl.DuplicateEntity( cat, target, nullptr );
+					else if( op == 2 || op == 3 )
+						ctrl.DuplicateGraphNode( op == 3 ? RISE::ChunkCategory::Painter : RISE::ChunkCategory::Material, target, nullptr );
+					else ctrl.RemoveEntity( cat, target );   // refused while referenced: no step
+					if( rnd( 3 ) == 0 && op != 4 ) {
+						const std::vector<std::string> lights = names( Category::Light );
+						const std::vector<std::string> painters = names( Category::Painter );
+						if( !painters.empty() ) ctrl.RemoveEntity( Category::Painter, String( painters[ rnd( static_cast<unsigned>( painters.size() ) ) ].c_str() ) );
+						else if( !lights.empty() ) ctrl.RemoveEntity( Category::Light, String( lights[0].c_str() ) );
+					}
+					// Doc 94 Q3 leftovers: the Environment panel's actions, each one step.
+					if( rnd( 2 ) == 0 ) {
+						SceneEditController::EnvironmentInfo env;
+						ctrl.GetEnvironment( env );
+						const std::string hdri = TempPath( rnd( 2 ) ? "probe_env_a.hdr" : "probe_env_b.exr" );
+						const unsigned envBefore = ctrl.Editor().History().UndoDepth();
+						switch( rnd( 10 ) ) {
+							case 0:  if( !env.hasEnvironment ) ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ); break;
+							case 1:  ctrl.SetEnvironmentScale( 0.5 + 0.25 * rnd( 8 ) ); break;
+							case 2:  ctrl.SetEnvironmentOrient( 10.0 * rnd( 9 ), 15.0 * rnd( 6 ), 0.0 ); break;
+							case 3:  ctrl.SetEnvironmentBackground( !env.background ); break;
+							case 4:  ctrl.SetEnvironmentFile( String( hdri.c_str() ) ); break;
+							case 5:  ctrl.RemoveEnvironment(); break;
+							case 6:  ctrl.SetPropertyForCategory( Category::Film, String( rnd( 2 ) ? "width" : "height" ),
+							                                      String( std::to_string( 16 + 4 * rnd( 6 ) ).c_str() ) ); break;
+							case 7:  ctrl.SetPropertyForCategory( Category::Film, String( "pixelAR" ), String( rnd( 2 ) ? "1.5" : "1" ) ); break;
+							case 8: {   // a light template (the Hosek-Wilkie sky among them)
+								const unsigned n = EntityTemplates::Count( Category::Light );
+								if( n ) ctrl.InstantiateEntityTemplate( Category::Light, rnd( n ), nullptr );
+								break;
+							}
+							default: {
+								const FilmPreset* fp = FilmIntrospection::PresetAt( rnd( 2 ) );
+								if( fp ) ctrl.SetSelection( Category::Film, String( fp->label ) );
+								break;
+							}
+						}
+						if( ctrl.Editor().History().UndoDepth() > envBefore ) ++envOps;
+					}
+					if( ctrl.Editor().History().UndoDepth() == before ) continue;
+					++opsApplied;
+					std::string why;
+					if( UndoRedoAllExact( ctrl, pJob, original, why ) ) ++exactSteps;
+					else {
+						++inexactSteps;
+						Check( false, std::string( fixture ? "T2f [film-less] seed " : "T2f seed " ) + std::to_string( seed ) +
+						       " step " + std::to_string( step ) + ": " + why );
+						break;
+					}
+				}
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		std::printf( "  probe: 2 fixtures x %d seeds, %d operations landed (%d of them with an environment, film or light-template step), %d steps checked exact, %d inexact\n",
+		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, envOps, exactSteps, inexactSteps );
+		Check( inexactSteps == 0 && exactSteps >= 50, "T2f MONEY: every step of every sequence undoes and redoes exactly (" +
+		       std::to_string( exactSteps ) + " steps)" );
+	}
+
+	//------------------------------------------------------------------
+	// T2g (doc 94 Q3 follow-up): a light property edit's undo writes back the
+	// chunk's own text (`power 3.0`), not the live light's (`power 3`) -- for
+	// a light from the file and for one a template added.
+	//------------------------------------------------------------------
+	void TestLightEditUndoExact()
+	{
+		std::printf( "T2g: a light property edit undoes byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2g.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2g fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, String( "lgt_unused" ) );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "power" ), String( "5" ) ) &&
+		       DocText( pJob ) != original, "T2g (premise) the user sets lgt_unused's power" );
+		Check( ctrl.Undo() && DocText( pJob ) == original, "T2g MONEY: undo gives `power 3.0` back, byte for byte" );
+		Check( ctrl.Redo() && ctrl.Undo() && DocText( pJob ) == original, "T2g ... and again after a redo" );
+
+		String added;
+		Check( ctrl.InstantiateEntityTemplate( Category::Light, 0, &added ).applied, "T2g (premise) a template adds a light" );
+		const std::string withTemplate = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, added );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "power" ), String( "7" ) ) &&
+		       DocText( pJob ) != withTemplate, "T2g (premise) the user sets the template light's power" );
+		Check( ctrl.Undo() && DocText( pJob ) == withTemplate, "T2g MONEY: the template light's undo is byte for byte too" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2h / T2i (doc 94 Q3 leftovers): two unnamed rasterizers with a painter
+	// between them.  Out of band (a direct Job call, no history) the FIRST
+	// rasterizer goes: "the first pathtracing_pel_rasterizer" now names the
+	// other one.  The painter's Delete-undo (T2h) and its Redo (T2i) must
+	// anchor on the chunk after it, by its exact bytes, not on "the first".
+	//------------------------------------------------------------------
+	const char* const kTwoRasterizerScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 4\npixel_filter box\noidn_denoise false\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_mid\ncolor 0.3 0.3 0.3\n}\n"
+		"# kept with the painter's neighbour\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n";
+	const char* const kFirstRasterizer = "pathtracing_pel_rasterizer\n{\nsamples 4\npixel_filter box\noidn_denoise false\n}\n\n";
+
+	//! Out of band: remove the first rasterizer's text from the Document (no history), and rebind the editor.
+	bool RemoveFirstRasterizerOutOfBand( SceneEditController& ctrl, Job* pJob )
+	{
+		std::string text = DocText( pJob );
+		const std::size_t at = text.find( kFirstRasterizer );
+		if( at == std::string::npos ) return false;
+		text.erase( at, std::strlen( kFirstRasterizer ) );
+		char diag[256];
+		const int code = pJob->ApplyCstReplaceDocumentText( text.c_str(), /*restoreActiveRasterizer*/ false, diag, sizeof( diag ) );
+		ctrl.Editor().RebindScene( *pJob->GetScene() );
+		ctrl.Editor().SetMaterialManager( pJob->GetMaterials() );
+		ctrl.Editor().SetShaderManager( pJob->GetShaders() );
+		ctrl.Editor().SetPainterManager( pJob->GetPainters() );
+		ctrl.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+		ctrl.Editor().SetJob( pJob );
+		return code == 2 || code == 3;
+	}
+
+	void TestDeleteUndoAmbiguousNeighbour()
+	{
+		std::printf( "T2h/T2i: a Delete's undo and redo next to a twin-identity neighbour removed out of band...\n" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2h.RISEscene" );
+			Job* pJob = LoadScene( kTwoRasterizerScene, tmp );
+			Check( pJob != nullptr, "T2h fixture loads" );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			std::string expect = DocText( pJob );
+			expect.erase( expect.find( kFirstRasterizer ), std::strlen( kFirstRasterizer ) );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_mid" ) ).applied, "T2h the user deletes pnt_mid" );
+			Check( RemoveFirstRasterizerOutOfBand( ctrl, pJob ), "T2h (premise) the first rasterizer goes, out of band" );
+			const bool undone = ctrl.Undo();
+			const std::string notice = ctrl.ConsumeHistoryNotice();
+			const std::string now = DocText( pJob );
+			Check( undone && now.find( "name pnt_mid" ) < now.find( "samples 8" ),
+			       "T2h MONEY: pnt_mid comes back BEFORE the remaining rasterizer (" + notice + ")" );
+			Check( now == expect, "T2h ... byte for byte where it was" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2i.RISEscene" );
+			Job* pJob = LoadScene( kTwoRasterizerScene, tmp );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_mid" ) ).applied, "T2i the user deletes pnt_mid" );
+			const std::string afterDelete = DocText( pJob );
+			Check( ctrl.Undo(), "T2i Cmd-Z puts it back" );
+			Check( RemoveFirstRasterizerOutOfBand( ctrl, pJob ), "T2i (premise) the first rasterizer goes, out of band" );
+			std::string expect = afterDelete;
+			expect.erase( expect.find( kFirstRasterizer ), std::strlen( kFirstRasterizer ) );
+			Check( ctrl.Redo(), "T2i Shift-Cmd-Z" );
+			Check( DocText( pJob ) == expect,
+			       "T2i MONEY: the redo takes out exactly the bytes the Delete took, anchored on the chunk after" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//------------------------------------------------------------------
+	// T2j (doc 94 Q3 leftovers): a Redo that must anchor from the chunk
+	// AFTER.  An unnamed `timeline` is removed (keyword-addressed: the only
+	// one), and undone; then, out of band, a second timeline is put right
+	// after the chunk before it -- the chunk-before side no longer holds, and
+	// "the timeline" is ambiguous, so the by-name erase the redo used to fall
+	// back to refuses.  The anchored redo takes out exactly the Delete's
+	// bytes from the chunk-after side.
+	//------------------------------------------------------------------
+	const char* const kTimelineScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n\n"
+		"animation_options\n{\ntime_start 0\ntime_end 10\nnum_frames 11\n}\n\n"
+		"timeline\n{\nelement_type object\nelement obj_sph\nparam position\n\ntime 0\nvalue 0 0 0\n\ntime 10\nvalue 0.2 0 0\n}\n\n"
+		"omni_light\n{\nname lgt_after\npower 2\ncolor 1 1 1\nposition 0 3 0\n}\n";
+
+	void TestRedoFromTheChunkAfter()
+	{
+		std::printf( "T2j: a Delete's redo anchored on the chunk after...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2j.RISEscene" );
+		Job* pJob = LoadScene( kTimelineScene, tmp );
+		Check( pJob != nullptr, "T2j fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const SceneEditController::AgentCommitResult rm = ctrl.ApplyAgentRemoveChunk( String( "timeline" ), String( "timeline" ), nullptr );
+		Check( rm.applied, "T2j the timeline is removed: " + std::string( rm.message.c_str() ) );
+		const std::string afterDelete = DocText( pJob );
+		Check( ctrl.Undo(), "T2j Cmd-Z puts it back" );
+		// Out of band: a second timeline right after animation_options (no history).
+		const std::string marker = "num_frames 11\n}";
+		const std::string extra = "\ntimeline\n{\nelement_type object\nelement obj_sph\nparam position\n\ntime 0\nvalue 0 0 0\n\ntime 10\nvalue 0 0.3 0\n}";
+		std::string text = DocText( pJob );
+		const std::size_t at = text.find( marker );
+		Check( at != std::string::npos, "T2j (premise) animation_options found" );
+		if( at == std::string::npos ) { pJob->release(); return; }
+		text.insert( at + marker.size(), extra );
+		char diag[256];
+		const int code = pJob->ApplyCstReplaceDocumentText( text.c_str(), true, diag, sizeof( diag ) );
+		ctrl.Editor().RebindScene( *pJob->GetScene() );
+		ctrl.Editor().SetMaterialManager( pJob->GetMaterials() );
+		ctrl.Editor().SetShaderManager( pJob->GetShaders() );
+		ctrl.Editor().SetPainterManager( pJob->GetPainters() );
+		ctrl.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+		ctrl.Editor().SetJob( pJob );
+		Check( code == 2 || code == 3, "T2j (premise) the out-of-band timeline landed: " + std::string( diag ) );
+		std::string expect = afterDelete;
+		expect.insert( expect.find( marker ) + marker.size(), extra );
+		const bool redone = ctrl.Redo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		Check( redone && DocText( pJob ) == expect,
+		       "T2j MONEY: the redo takes out exactly the Delete's bytes, anchored on the chunk after (" + notice + ")" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2k (doc 94 Q3 leftovers): a light edit of a multi-value parameter
+	// written with irregular spacing (`position   0  -3  0`) undoes to the
+	// line's own bytes.  The value replay single-spaced it, and an earlier
+	// Duplicate's undo then refused (the copy no longer had its bytes).
+	//------------------------------------------------------------------
+	void TestLightEditIrregularSpacing()
+	{
+		std::printf( "T2k: a light edit of an irregularly spaced vector undoes byte for byte...\n" );
+		std::string scene( kAnchorScene );
+		const std::string from = "position 0 -3 0";
+		scene.replace( scene.find( from ), from.size(), "position   0  -3  0" );
+		const std::string tmp = TempPath( "entitytemplates_t2k.RISEscene" );
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, "T2k fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		String copy;
+		Check( ctrl.DuplicateEntity( Category::Light, String( "lgt_two" ), &copy ).applied, "T2k the user duplicates lgt_two" );
+		const std::string afterDuplicate = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, copy );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "position" ), String( "1 2 3" ) ), "T2k (premise) the copy moves" );
+		Check( ctrl.Undo() && DocText( pJob ) == afterDuplicate, "T2k MONEY: the move undoes to `position   0  -3  0`, byte for byte" );
+		Check( ctrl.Redo() && ctrl.Undo() && DocText( pJob ) == afterDuplicate, "T2k ... and again after a redo" );
+		Check( ctrl.Undo() && DocText( pJob ) == original, "T2k MONEY: and the Duplicate still undoes" );
+		ctrl.ForTest_SetSelection( Category::Light, String( "lgt_two" ) );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "position" ), String( "4 5 6" ) ) &&
+		       ctrl.Undo() && DocText( pJob ) == original, "T2k the original light's move undoes byte for byte too" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2l (doc 94 Q3 leftovers): every Environment panel action -- add,
+	// intensity, rotation, background, swap file, remove -- is ONE labelled
+	// history step whose undo and redo give the document back byte for byte
+	// (and the live environment with it).  The radiance_* edits used to
+	// record nothing: an undo left the rasterizer's text changed.
+	//------------------------------------------------------------------
+	void TestEnvironmentStepsUndo()
+	{
+		std::printf( "T2l: the Environment panel's actions undo and redo byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2l.RISEscene" );
+		Job* pJob = LoadScene( kAnchorScene, tmp );
+		Check( pJob != nullptr, "T2l fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		const std::string hdriA = TempPath( "t2l_env_a.hdr" );
+		const std::string hdriB = TempPath( "t2l_env_b.exr" );
+		struct Step { const char* label; std::function<bool()> run; };
+		const std::vector<Step> steps = {
+			{ "Add Environment",             [&]{ return ctrl.AddEnvironment( String( hdriA.c_str() ), nullptr ).applied; } },
+			{ "Set Environment Intensity",   [&]{ return ctrl.SetEnvironmentScale( 2.5 ); } },
+			{ "Rotate Environment",          [&]{ return ctrl.SetEnvironmentOrient( 30.0, 45.0, 0.0 ); } },
+			{ "Hide Environment Background", [&]{ return ctrl.SetEnvironmentBackground( false ); } },
+			{ "Set Environment",             [&]{ return ctrl.SetEnvironmentFile( String( hdriB.c_str() ) ); } },
+			{ "Remove Environment",          [&]{ return ctrl.RemoveEnvironment(); } },
+		};
+		for( const Step& st : steps ) {
+			const std::string label( st.label );
+			const std::string before = DocText( pJob );
+			SceneEditController::EnvironmentInfo envBefore;
+			ctrl.GetEnvironment( envBefore );
+			const unsigned depth = ctrl.Editor().History().UndoDepth();
+			Check( st.run(), "T2l (premise) " + label + " applies" );
+			const std::string after = DocText( pJob );
+			SceneEditController::EnvironmentInfo envAfter;
+			ctrl.GetEnvironment( envAfter );
+			Check( after != before, "T2l (premise) " + label + " changed the document" );
+			// ONE step: one record, or one composite (Add: the painter insert and the bind) -- a single Undo below
+			// gives `before` back.
+			Check( ctrl.Editor().History().UndoDepth() > depth, "T2l MONEY: " + label + " is recorded" );
+			Check( std::string( ctrl.UndoLabel().c_str() ).find( label ) != std::string::npos,
+			       "T2l " + label + " is labelled (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+			Check( ctrl.Undo() && DocText( pJob ) == before, "T2l MONEY: " + label + " undoes byte for byte" );
+			SceneEditController::EnvironmentInfo envUndone;
+			ctrl.GetEnvironment( envUndone );
+			Check( envUndone.hasEnvironment == envBefore.hasEnvironment && envUndone.scale == envBefore.scale &&
+			       envUndone.background == envBefore.background &&
+			       std::string( envUndone.painterName.c_str() ) == std::string( envBefore.painterName.c_str() ),
+			       "T2l " + label + "'s undo gives the live environment back too" );
+			Check( ctrl.Redo() && DocText( pJob ) == after, "T2l MONEY: " + label + " redoes byte for byte" );
+			SceneEditController::EnvironmentInfo envRedone;
+			ctrl.GetEnvironment( envRedone );
+			// (After a Remove the live radiance_scale / _background keep their values while the document drops
+			// them -- they act on no map; the redo, a re-derive, reads the document's defaults.  So only a bound
+			// environment's values are compared.)
+			Check( envRedone.hasEnvironment == envAfter.hasEnvironment &&
+			       std::string( envRedone.painterName.c_str() ) == std::string( envAfter.painterName.c_str() ) &&
+			       ( !envAfter.hasEnvironment ||
+			         ( envRedone.scale == envAfter.scale && envRedone.background == envAfter.background ) ),
+			       "T2l " + label + "'s redo gives the live environment back too" );
+		}
+		std::string why;
+		Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2l the whole sequence undoes and redoes exactly: " + why );
+		// Review P3: Set file to the file already bound changes nothing -- no step, and the redo stays.
+		Check( ctrl.Undo() && ctrl.Undo(), "T2l (premise) back to a bound environment with two steps to redo" );
+		SceneEditController::EnvironmentInfo bound;
+		ctrl.GetEnvironment( bound );
+		const unsigned int undoDepth = ctrl.Editor().History().UndoDepth();
+		const unsigned int redoDepth = ctrl.Editor().History().RedoDepth();
+		const std::string label = std::string( ctrl.UndoLabel().c_str() );
+		const std::string beforeSame = DocText( pJob );
+		Check( bound.hasEnvironment && ctrl.SetEnvironmentFile( bound.file ), "T2l (premise) Set file to the bound file" );
+		Check( DocText( pJob ) == beforeSame && ctrl.Editor().History().UndoDepth() == undoDepth &&
+		       ctrl.Editor().History().RedoDepth() == redoDepth && std::string( ctrl.UndoLabel().c_str() ) == label,
+		       "T2l MONEY: the bound file again records nothing and keeps the redo (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2m (doc 94 Q3 leftovers, review P1): an Environment step's undo and
+	// redo touch only the rasterizer chunk (and the painter its Add put in),
+	// so an edit made elsewhere since -- here a film edit made out of band
+	// (a direct Job call, no history: what the Film inspector used to do) --
+	// survives both, in the text and live.  And with the film edit made in
+	// the inspector (its own step now), the reviewer's sequence undoes the
+	// film first, then the environment.
+	//------------------------------------------------------------------
+	unsigned int LiveFilmHeight( Job* pJob )
+	{
+		const IScene* scene = pJob->GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		return film ? film->GetHeight() : 0;
+	}
+
+	//! Out of band: the film's height, live and in the Document, with no history record.
+	void FilmHeightOutOfBand( Job* pJob, unsigned int h )
+	{
+		const IScene* scene = pJob->GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		if( !film ) return;
+		pJob->SetFilm( film->GetWidth(), h, film->GetPixelAR() );
+		char buf[32];
+		std::snprintf( buf, sizeof( buf ), "%u", h );
+		pJob->ApplyCstFilmEdit( nullptr, buf, nullptr );
+	}
+
+	void TestEnvironmentStepKeepsOtherEdits()
+	{
+		std::printf( "T2m: an Environment step's undo / redo keeps a film edit made since...\n" );
+		const std::string hdri = TempPath( "t2m_env.hdr" );
+		struct Case { const char* label; std::function<bool( SceneEditController& )> run; bool needsEnv; };
+		const std::vector<Case> cases = {
+			{ "Set Environment Intensity", []( SceneEditController& c ) { return c.SetEnvironmentScale( 2.5 ); }, true },
+			{ "Add Environment", [&]( SceneEditController& c ) { return c.AddEnvironment( String( hdri.c_str() ), nullptr ).applied; }, false },
+			{ "Remove Environment", []( SceneEditController& c ) { return c.RemoveEnvironment(); }, true },
+		};
+		for( const Case& cs : cases ) {
+			const std::string w = std::string( "T2m [" ) + cs.label + "] ";
+			const std::string tmp = TempPath( "entitytemplates_t2m.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, w + "fixture loads" );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				if( cs.needsEnv ) Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied, w + "(premise) an environment is bound" );
+				const std::string before = DocText( pJob );
+				Check( cs.run( ctrl ), w + "(premise) applies" );
+				const std::string after = DocText( pJob );
+				FilmHeightOutOfBand( pJob, 40 );
+				const std::string film40 = "width 24\nheight 40\n";
+				Check( DocText( pJob ).find( film40 ) != std::string::npos, w + "(premise) the film is 40 high, in the text" );
+				const bool undone = ctrl.Undo();
+				const std::string notice = ctrl.ConsumeHistoryNotice();
+				std::string expect = before;
+				expect.replace( expect.find( "width 24\nheight 24\n" ), film40.size(), film40 );
+				Check( undone && DocText( pJob ) == expect,
+				       w + "MONEY: Undo takes the step back and keeps the film edit, byte for byte (" + notice + ")" );
+				Check( LiveFilmHeight( pJob ) == 40, w + "MONEY: ... and the live film is still 40 high" );
+				FilmHeightOutOfBand( pJob, 48 );
+				const std::string film48 = "width 24\nheight 48\n";
+				expect = after;
+				expect.replace( expect.find( "width 24\nheight 24\n" ), film48.size(), film48 );
+				const bool redone = ctrl.Redo();
+				const std::string notice2 = ctrl.ConsumeHistoryNotice();
+				Check( redone && DocText( pJob ) == expect,
+				       w + "MONEY: Redo puts the step back and keeps the film edit made between, byte for byte (" + notice2 + ")" );
+				Check( LiveFilmHeight( pJob ) == 48, w + "MONEY: ... and the live film is still 48 high" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		// The rasterizer chunk itself changed since, out of band: the step refuses with a notice and overwrites nothing.
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2m3.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied && ctrl.SetEnvironmentScale( 2.5 ),
+				       "T2m (refuse) an environment, then its intensity 2.5" );
+				pJob->ApplyCstEnvironmentEdit( "radiance_scale", "7" );   // out of band: no history
+				const std::string changed = DocText( pJob );
+				const bool undone = ctrl.Undo();
+				const std::string notice = ctrl.ConsumeHistoryNotice();
+				Check( !undone && DocText( pJob ) == changed && notice.find( "no longer holds" ) != std::string::npos,
+				       "T2m MONEY (refuse): the intensity's undo refuses with a notice and changes nothing (" + notice + ")" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		// The reviewer's sequence, with the film edit made in the inspector: two steps, undone film first.
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2m2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied, "T2m (seq) an environment is bound" );
+				const std::string s0 = DocText( pJob );
+				Check( ctrl.SetEnvironmentScale( 2.5 ), "T2m (seq) Set Environment Intensity 2.5" );
+				const std::string s1 = DocText( pJob );
+				Check( ctrl.SetPropertyForCategory( Category::Film, String( "height" ), String( "40" ) ), "T2m (seq) film height 40 in the inspector" );
+				const std::string s2 = DocText( pJob );
+				Check( std::string( ctrl.UndoLabel().c_str() ).find( "Set Film Height" ) != std::string::npos,
+				       "T2m (seq) the film edit is its own labelled step (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+				Check( ctrl.Undo() && DocText( pJob ) == s1 && LiveFilmHeight( pJob ) == 24, "T2m (seq) Cmd-Z takes back the film edit" );
+				Check( ctrl.Undo() && DocText( pJob ) == s0, "T2m (seq) Cmd-Z takes back the intensity" );
+				Check( ctrl.Redo() && ctrl.Redo() && DocText( pJob ) == s2 && LiveFilmHeight( pJob ) == 40, "T2m (seq) both redo" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//------------------------------------------------------------------
+	// T2n (doc 94 Q3 leftovers): the Film inspector's width / height /
+	// pixel aspect edits and a film preset are each one labelled step,
+	// byte-exact both ways, the live film following.
+	//------------------------------------------------------------------
+	void TestFilmStepsUndo()
+	{
+		std::printf( "T2n: film inspector edits and presets undo and redo byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2n.RISEscene" );
+		Job* pJob = LoadScene( kAnchorScene, tmp );
+		Check( pJob != nullptr, "T2n fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			const FilmPreset* preset = FilmIntrospection::PresetAt( 0 );
+			Check( preset != nullptr, "T2n (premise) a film preset exists" );
+			struct Step { std::string label; std::function<bool()> run; };
+			const std::vector<Step> steps = {
+				{ "Set Film Width",              [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "width" ), String( "32" ) ); } },
+				{ "Set Film Height",             [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "height" ), String( "20" ) ); } },
+				{ "Set Film Pixel Aspect Ratio", [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "pixelAR" ), String( "1.25" ) ); } },
+				{ std::string( "Film Preset " ) + ( preset ? preset->label : "" ),
+				                                 [&]{ return preset && ctrl.SetSelection( Category::Film, String( preset->label ) ); } },
+			};
+			for( const Step& st : steps ) {
+				const std::string before = DocText( pJob );
+				const unsigned int hBefore = LiveFilmHeight( pJob );
+				const unsigned int depth = ctrl.Editor().History().UndoDepth();
+				Check( st.run(), "T2n (premise) " + st.label + " applies" );
+				const std::string after = DocText( pJob );
+				const unsigned int hAfter = LiveFilmHeight( pJob );
+				Check( after != before, "T2n (premise) " + st.label + " changed the document" );
+				Check( ctrl.Editor().History().UndoDepth() == depth + 1, "T2n MONEY: " + st.label + " is ONE history step" );
+				Check( std::string( ctrl.UndoLabel().c_str() ).find( st.label ) != std::string::npos,
+				       "T2n " + st.label + " is labelled (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+				Check( ctrl.Undo() && DocText( pJob ) == before && LiveFilmHeight( pJob ) == hBefore,
+				       "T2n MONEY: " + st.label + " undoes byte for byte, the live film with it" );
+				Check( ctrl.Redo() && DocText( pJob ) == after && LiveFilmHeight( pJob ) == hAfter,
+				       "T2n MONEY: " + st.label + " redoes byte for byte, the live film with it" );
+			}
+			const unsigned int depth = ctrl.Editor().History().UndoDepth();
+			Check( preset && ctrl.SetSelection( Category::Film, String( preset->label ) ) &&
+			       ctrl.Editor().History().UndoDepth() == depth, "T2n the same preset again changes nothing and records nothing" );
+			std::string why;
+			Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2n the whole sequence undoes and redoes exactly: " + why );
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2o (doc 94 Q3 leftovers, re-review): on a scene with no `film` chunk
+	// the first film edit appends one; a Delete's undo since re-groups the
+	// trivia before it, and the film step's undo must still take out exactly
+	// its bytes (it refused, and so did every older step).  Also: the
+	// cached camera size follows a film undo / redo.
+	//------------------------------------------------------------------
+	void TestFilmlessFilmStep()
+	{
+		std::printf( "T2o: a film step on a film-less scene undoes after a Delete's undo...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2o.RISEscene" );
+		const std::string filmlessText = FilmlessAnchorScene();
+		Job* pJob = LoadScene( filmlessText.c_str(), tmp );
+		Check( pJob != nullptr, "T2o fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( original.find( "\nfilm\n" ) == std::string::npos, "T2o (premise) no film chunk" );
+			Check( ctrl.SetPropertyForCategory( Category::Film, String( "width" ), String( "32" ) ), "T2o the user sets the film width" );
+			const std::string withFilm = DocText( pJob );
+			unsigned int w = 0, h = 0;
+			Check( ctrl.GetCameraDimensions( w, h ) && w == 32, "T2o (premise) the camera size is 32 wide" );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_c" ) ).applied, "T2o ... deletes pnt_c" );
+			Check( ctrl.Undo() && DocText( pJob ) == withFilm, "T2o Cmd-Z puts pnt_c back, byte for byte" );
+			const bool undone = ctrl.Undo();
+			const std::string notice = ctrl.ConsumeHistoryNotice();
+			Check( undone && DocText( pJob ) == original,
+			       "T2o MONEY: Cmd-Z takes the film edit back, its appended chunk with it (" + notice + ")" );
+			const IScene* scene = pJob->GetScene();
+			const unsigned int liveW = scene && scene->GetFilm() ? scene->GetFilm()->GetWidth() : 0;
+			Check( ctrl.GetCameraDimensions( w, h ) && w == liveW && liveW != 32,
+			       "T2o MONEY: the cached camera size follows the undo (" + std::to_string( w ) + " vs film " + std::to_string( liveW ) + ")" );
+			Check( ctrl.Redo() && DocText( pJob ) == withFilm && ctrl.GetCameraDimensions( w, h ) && w == 32,
+			       "T2o the redo appends it again, and the camera size follows" );
+			Check( ctrl.Redo(), "T2o ... and the Delete redoes" );
+			std::string why;
+			Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2o the whole sequence undoes and redoes exactly: " + why );
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2p (doc 94 Q3 leftovers, re-review): an Environment step's undo and
+	// redo leave the active rasterizer alone; and Remove Environment keeps a
+	// procedural sky's map, as a fresh load of the same text does.
+	//------------------------------------------------------------------
+	void TestEnvironmentStepsKeepActiveAndSky()
+	{
+		std::printf( "T2p: Environment undo keeps the active rasterizer; Remove keeps the sky...\n" );
+		const std::string hdri = TempPath( "t2p_env.hdr" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2p.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, "T2p fixture loads" );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied && ctrl.SetEnvironmentScale( 2.5 ),
+				       "T2p (premise) an environment at intensity 2.5" );
+				const std::string afterScale = DocText( pJob );
+				Check( ctrl.SetSelection( Category::Rasterizer, String( "bdpt_pel_rasterizer" ) ) &&
+				       pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer", "T2p (premise) the viewport switches to BDPT" );
+				Check( ctrl.Undo() && pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer",
+				       "T2p MONEY: the intensity's undo leaves BDPT active (" + pJob->GetActiveRasterizerName() + ")" );
+				Check( pJob->GetRasterizerParameter( "pathtracing_pel_rasterizer", "radiance_scale" ) == "1",
+				       "T2p ... and puts path tracing's intensity back" );
+				Check( ctrl.Redo() && pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer" && DocText( pJob ) == afterScale,
+				       "T2p MONEY: the redo leaves BDPT active too (" + pJob->GetActiveRasterizerName() + ")" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2p2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				int sky = -1;
+				for( unsigned i = 0; i < EntityTemplates::Count( Category::Light ); ++i ) {
+					const EntityTemplateDef* d = EntityTemplates::At( Category::Light, i );
+					if( d && d->label == std::string( "Hosek-Wilkie Sky" ) ) sky = static_cast<int>( i );
+				}
+				Check( sky >= 0 && ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied &&
+				       ctrl.InstantiateEntityTemplate( Category::Light, static_cast<unsigned>( sky ), nullptr ).applied,
+				       "T2p (premise) an environment and the Hosek-Wilkie sky template" );
+				Check( ctrl.RemoveEnvironment(), "T2p (premise) Remove Environment" );
+				const std::string text = DocText( pJob );
+				const IScene* scene = pJob->GetScene();
+				const bool liveHasMap = scene && scene->GetGlobalRadianceMap() != nullptr;
+				const std::string tmp2 = TempPath( "entitytemplates_t2p3.RISEscene" );
+				Job* fresh = LoadScene( text.c_str(), tmp2 );
+				const bool freshHasMap = fresh && fresh->GetScene() && fresh->GetScene()->GetGlobalRadianceMap() != nullptr;
+				if( fresh ) fresh->release();
+				std::remove( tmp2.c_str() );
+				Check( freshHasMap, "T2p (premise) a fresh load of the text has the sky's map" );
+				Check( liveHasMap, "T2p MONEY: Remove Environment keeps the sky's map live, as the fresh load does" );
+				Check( ctrl.Undo() && ctrl.Redo() && pJob->GetScene() && pJob->GetScene()->GetGlobalRadianceMap() != nullptr,
+				       "T2p MONEY: and so do its undo and redo" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -1012,11 +1896,6 @@ namespace
 		return v;
 	}
 
-	std::string DocText( Job* pJob )
-	{
-		const RISE::Cst::Document* d = pJob->GetCstDocument();
-		return d ? RISE::Cst::SerializeCst( *d ) : std::string();
-	}
 
 	// True iff `doc` carries a top-level chunk with keyword `kw` named
 	// `name` -- read through the SAME S11 scan the canvas seeds its nodes
@@ -1704,6 +2583,20 @@ static int RunTests()
 	TestAllTemplatesInstantiate();
 	TestObjectBootstrapMaterial();
 	TestDuplicateRoundTrip();
+	TestUndoPastDocumentSwap();
+	TestUndoRemovePastDocumentSwap();
+	TestUndoRemoveAtStalePosition();
+	TestDeleteUndoAnchored();
+	TestMixedSequenceProbe();
+	TestLightEditUndoExact();
+	TestDeleteUndoAmbiguousNeighbour();
+	TestRedoFromTheChunkAfter();
+	TestLightEditIrregularSpacing();
+	TestEnvironmentStepsUndo();
+	TestEnvironmentStepKeepsOtherEdits();
+	TestFilmStepsUndo();
+	TestFilmlessFilmStep();
+	TestEnvironmentStepsKeepActiveAndSky();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

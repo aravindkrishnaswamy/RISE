@@ -16,11 +16,19 @@
 
 #include "AgentSession.h"
 #include "AgentSimulation.h"   // Simulation M5: the sim_* verbs
+#include "AgentAppState.h"     // Doc 94 Q1/Q3: app_state, read_log, undo, redo
+#include "RenderJobManager.h"  // doc 92 S11: the render_job_* verbs
 #include "AgentDiagnostic.h"
 #include "Base64.h"
 #include "Json.h"
 #include "SchemaGen.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
 #include <cerrno>   // P1-B: errno for the strtod ERANGE overflow check
 #include <cmath>
@@ -31,6 +39,10 @@
 #include <string>
 #include <vector>
 #include "../Utilities/FiniteMath.h"
+#include "../Interfaces/IJobPriv.h"
+#include "../Interfaces/ILog.h"   // ScopedLogCapture
+#include "../SceneEditor/SceneEditController.h"     // RecordAgentActivity (doc 93 P1: a harness's bakes in the activity list)
+#include "../Simulation/SimulationBakeManager.h"   // BakeSceneSnapshot (render_job_start refuses incomplete simulations)
 
 namespace RISE
 {
@@ -116,6 +128,13 @@ namespace RISE
 				       method == "sim_list"        ||
 				       method == "sim_status"      ||
 				       method == "sim_wait"        ||
+				       // Doc 92 S11: pure reads of the render-job manager
+				       // (render_job_wait only blocks, bounded by the wait
+				       // cap).  render_job_start / render_job_cancel are NOT
+				       // here: they start or stop processes that write under
+				       // the project root, so they need Commit autonomy.
+				       method == "render_job_status" ||
+				       method == "render_job_wait"   ||
 				       // GUI status pass: pure reads (cache locations; a solver's
 				       // parameter schema with the chunk's current values).
 				       // sim_param_set is NOT here: it edits the document.
@@ -153,7 +172,7 @@ namespace RISE
 				       method == "scene_inventory" ||
 				       // compare_to_reference is a PURE READ -- it renders
 				       // (never mutates the retained Document, exactly like
-				       // render itself) and grades against a HOST-registered
+				       // render itself) and grades against a registered
 				       // reference image; available under every autonomy
 				       // posture, including Read.
 				       method == "compare_to_reference" ||
@@ -195,6 +214,18 @@ namespace RISE
 				       // unblock the autonomy layer refuses would be an
 				       // un-unlockable session.
 				       method == "imagine_scene" ||
+				       // Doc 93 P3: set_reference_image names a picture for this
+				       // session's own compare_to_reference.  Session state only --
+				       // no chunk, no head bump, no undo step, and it WRITES
+				       // nothing (it reads one image through the project-root
+				       // jail) -- so it passes the set_render_anchor test, and a
+				       // read-only session that may render and compare may also say
+				       // what to compare against.  AgentMcpAdapter still reports
+				       // readOnlyHint:false (doc 92 F15), and the HTTP limiter
+				       // counts it, with imagine_scene: loading a file can take
+				       // about a second (ImageFileCheck.h bounds it), and that
+				       // server serves one call at a time.
+				       method == "set_reference_image" ||
 				       // Doc 90 slice R1 (2026-08-22): set_render_anchor
 				       // re-points a per-session BOOKMARK (which completed
 				       // render the next render is shown beside) and touches
@@ -212,7 +243,14 @@ namespace RISE
 				       // renders this verb bookmarks, and refusing the bookmark
 				       // while allowing the renders would be an arbitrary
 				       // half-mechanism.
-				       method == "set_render_anchor";
+				       method == "set_render_anchor" ||
+				       // Doc 94 Q1: app_state and read_log READ what the window
+				       // shows (the scene, history labels, timeline, viewport,
+				       // render progress, notices; the log drawer's lines) and
+				       // change nothing: no chunk, no head bump, no undo step.
+				       // undo / redo are NOT here: they move the head.
+				       method == "app_state" ||
+				       method == "read_log";
 			}
 
 			//! Secure-MCP slice 5b: the additional verbs `Propose` autonomy lets
@@ -294,13 +332,16 @@ namespace RISE
 			//! to escape it, and a structured `data` field {verb,
 			//! autonomy:"read"} so a programmatic caller can branch on the
 			//! refusal without string-matching the message.
-			std::string MakeAutonomyRefusedError( const JsonValue& id, const std::string& verb )
+			std::string MakeAutonomyRefusedError( const JsonValue& id, const std::string& verb, bool readOnlyFlag = false )
 			{
 				JsonValue err = JsonValue::MakeObject();
 				err.set( "code", JsonValue::MakeNumber( static_cast<double>( kAutonomyRefused ) ) );
 				err.set( "message", JsonValue::MakeString(
-					"refused: this session runs with --agent-autonomy=read; mutating verbs are "
-					"unavailable (relaunch with --agent-autonomy=commit)" ) );
+					readOnlyFlag
+						? "refused: this session was started with --read-only; mutating verbs are "
+						  "unavailable (relaunch without --read-only)"
+						: "refused: this session runs with --agent-autonomy=read; mutating verbs are "
+						  "unavailable (relaunch with --agent-autonomy=commit)" ) );
 				JsonValue data = JsonValue::MakeObject();
 				data.set( "verb", JsonValue::MakeString( verb ) );
 				data.set( "autonomy", JsonValue::MakeString( "read" ) );
@@ -397,6 +438,649 @@ namespace RISE
 				return o;
 			}
 
+			//! Doc 94 Q2: open_scene / new_scene / close_scene in a window -> {ok,status?,path?,retriable,message}.
+			JsonValue WindowSceneJson_( const AgentSession::WindowSceneOutcome& w )
+			{
+				JsonValue o = JsonValue::MakeObject();
+				o.set( "ok", JsonValue::MakeBool( w.ok ) );
+				if( !w.status.empty() ) o.set( "status", JsonValue::MakeString( w.status ) );
+				if( !w.path.empty() )   o.set( "path", JsonValue::MakeString( w.path ) );
+				o.set( "retriable", JsonValue::MakeBool( w.retriable ) );
+				o.set( "message", JsonValue::MakeString( w.message ) );
+				return o;
+			}
+
+			//! Doc 92 S4: parse an OPTIONAL array-of-strings param.  Absent or
+			//! null -> outPresent=false.  Returns false (and `err`) for a
+			//! non-array or a non-string element.
+			bool ParseStringArrayParam( const JsonValue& params, const char* key,
+			                            std::vector<std::string>& out, bool& outPresent, std::string& err )
+			{
+				outPresent = false;
+				out.clear();
+				const JsonValue* v = params.find( key );
+				if( !v || v->isNull() ) return true;
+				if( !v->isArray() ) {
+					err = std::string( "Invalid params: '" ) + key + "' must be an array of strings";
+					return false;
+				}
+				outPresent = true;
+				for( std::size_t i = 0; i < v->size(); ++i ) {
+					if( !v->at( i ).isString() ) {
+						err = std::string( "Invalid params: '" ) + key + "' must be an array of strings";
+						return false;
+					}
+					out.push_back( v->at( i ).asString() );
+				}
+				return true;
+			}
+
+			//! The bytes `v` adds to the FINAL MCP response line: the MCP envelope carries
+			//! the result as a JSON STRING (content[0].text), so it is escaped a second
+			//! time.  Budgets are measured here, on the doubly-escaped size, not on the
+			//! inner result (backslash- and quote-dense text quadruples; a newline triples).
+			std::size_t WireCost( const JsonValue& v )
+			{
+				return JsonSerialize( JsonValue::MakeString( JsonSerialize( v ) ) ).size() - 2;
+			}
+
+			//! Fixed allowance on top of a page's measured content: the MCP / resource
+			//! envelope, the array brackets, the offset / next / nextUri keys.
+			const std::size_t kWireSlack = 768;
+
+			//! The wire size of read_skill's whole-skill answer (see WireCost).
+			std::size_t SkillWholeResultSize( const AgentSkillResult& sr )
+			{
+				JsonValue r = JsonValue::MakeObject();
+				r.set( "name",     JsonValue::MakeString( sr.name ) );
+				r.set( "markdown", JsonValue::MakeString( sr.markdown ) );
+				return WireCost( r ) + 256;
+			}
+
+			//! Doc 92 S4: parse an OPTIONAL non-negative integer param.
+			bool ParseUIntParam( const JsonValue& params, const char* key, std::size_t& out, bool& outPresent, std::string& err )
+			{
+				outPresent = false;
+				const JsonValue* v = params.find( key );
+				if( !v || v->isNull() ) return true;
+				const double d = v->isNumber() ? v->asNumber() : -1.0;
+				if( !v->isNumber() || d < 0.0 || d > 9007199254740991.0 || d != static_cast<double>( static_cast<std::uint64_t>( d ) ) ) {
+					err = std::string( "Invalid params: '" ) + key + "' must be a non-negative integer";
+					return false;
+				}
+				out = static_cast<std::size_t>( d );
+				outPresent = true;
+				return true;
+			}
+
+			//! Doc 92 S4: {index,keyword,name,bytes} for one piece.
+			JsonValue ChunkOutlineEntry( const AgentDocChunk& c )
+			{
+				JsonValue e = JsonValue::MakeObject();
+				e.set( "index",   JsonValue::MakeNumber( static_cast<double>( c.index ) ) );
+				e.set( "keyword", JsonValue::MakeString( c.keyword ) );
+				e.set( "name",    JsonValue::MakeString( c.name ) );
+				e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( c.bytes ) ) );
+				return e;
+			}
+
+			//! The largest prefix length of a piece's text (<= text.size()) whose wire
+			//! cost (`costOfLen`) is at most `maxCost`, cut at a line boundary when one
+			//! lies in the back half of the prefix and never inside a UTF-8 sequence.
+			//! At least one whole character is always taken.
+			std::size_t FittingPrefix( const std::string& text, std::size_t maxCost,
+			                           const std::function<std::size_t( std::size_t )>& costOfLen )
+			{
+				std::size_t lo = 0, hi = std::min( text.size(), maxCost );
+				while( lo < hi ) {                      // largest len whose cost fits
+					const std::size_t mid = lo + ( hi - lo + 1 ) / 2;
+					if( costOfLen( mid ) <= maxCost ) lo = mid;
+					else hi = mid - 1;
+				}
+				std::size_t len = lo;
+				if( len < text.size() ) {
+					const std::size_t nl = text.rfind( '\n', len == 0 ? 0 : len - 1 );
+					if( len > 0 && nl != std::string::npos && nl + 1 > len / 2 ) len = nl + 1;
+					while( len > 0 && ( static_cast<unsigned char>( text[len] ) & 0xC0 ) == 0x80 ) --len;
+				}
+				if( len == 0 ) {                        // degenerate budget: take one whole character
+					len = 1;
+					while( len < text.size() && ( static_cast<unsigned char>( text[len] ) & 0xC0 ) == 0x80 ) ++len;
+				}
+				return len;
+			}
+
+			//! Doc 92 S4: fill one PAGE of `picked` (pieces in document order) into
+			//! `result`: `outline` (entries without text) or `chunks` (with text),
+			//! starting at piece `offset`, `byteOffset` bytes into it, at most
+			//! `limit` pieces (0 = no limit), within `guard` bytes of the FINAL MCP
+			//! response line (doubly-escaped; 0 = unbounded).  When more remains the
+			//! result carries `next:{offset,byteOffset,ifHeadVersion}`; a piece larger
+			//! than the budget is returned in byte-range slices (`partial`, entry
+			//! `byteOffset`).  The caller must have set every other result field first,
+			//! so the budget accounts for them.
+			void FillDocPage( JsonValue& result, const std::vector<const AgentDocChunk*>& picked, bool outline,
+			                  std::size_t offset, std::size_t byteOffset, std::size_t limit, std::size_t guard,
+			                  const RISE::Cst::CstHeadVersion& head )
+			{
+				std::size_t used = WireCost( result ) + kWireSlack;
+				JsonValue arr = JsonValue::MakeArray();
+				bool haveNext = false;
+				std::size_t nextOffset = 0, nextByte = 0;
+				for( std::size_t i = offset; i < picked.size(); ++i ) {
+					if( limit != 0 && arr.size() >= limit ) { haveNext = true; nextOffset = i; nextByte = 0; break; }
+					const AgentDocChunk& c = *picked[i];
+					const std::size_t b = ( i == offset ) ? byteOffset : 0;
+					JsonValue e = ChunkOutlineEntry( c );
+					if( outline ) {
+						const std::size_t cost = WireCost( e ) + 1;
+						if( guard != 0 && used + cost > guard && arr.size() > 0 ) { haveNext = true; nextOffset = i; break; }
+						used += cost;
+						arr.push_back( e );
+						continue;
+					}
+					if( b != 0 ) e.set( "byteOffset", JsonValue::MakeNumber( static_cast<double>( b ) ) );
+					const std::string rest = c.text.substr( b );
+					JsonValue whole = e;
+					whole.set( "text", JsonValue::MakeString( rest ) );
+					if( b != 0 ) whole.set( "partial", JsonValue::MakeBool( false ) );   // the last slice of a sliced piece
+					const std::size_t cost = WireCost( whole ) + 1;
+					if( guard == 0 || used + cost <= guard ) {
+						used += cost;
+						arr.push_back( whole );
+						continue;
+					}
+					if( arr.size() > 0 ) { haveNext = true; nextOffset = i; nextByte = 0; break; }
+					// A piece bigger than a whole page: take a slice of it.
+					const std::size_t room = guard > used ? guard - used : 1;
+					auto costOfLen = [&]( std::size_t len ) {
+						JsonValue t = e;
+						t.set( "text", JsonValue::MakeString( rest.substr( 0, len ) ) );
+						t.set( "partial", JsonValue::MakeBool( true ) );
+						return WireCost( t ) + 1;
+					};
+					const std::size_t len = FittingPrefix( rest, room, costOfLen );
+					e.set( "text", JsonValue::MakeString( rest.substr( 0, len ) ) );
+					e.set( "partial", JsonValue::MakeBool( len < rest.size() ) );
+					arr.push_back( e );
+					if( len < rest.size() ) { haveNext = true; nextOffset = i; nextByte = b + len; }
+					else if( i + 1 < picked.size() ) { haveNext = true; nextOffset = i + 1; nextByte = 0; }
+					break;
+				}
+				result.set( "offset", JsonValue::MakeNumber( static_cast<double>( offset ) ) );
+				result.set( outline ? "outline" : "chunks", arr );
+				if( haveNext ) {
+					JsonValue nx = JsonValue::MakeObject();
+					nx.set( "offset",     JsonValue::MakeNumber( static_cast<double>( nextOffset ) ) );
+					nx.set( "byteOffset", JsonValue::MakeNumber( static_cast<double>( nextByte ) ) );
+					nx.set( "ifHeadVersion", HeadVersionJson( head ) );
+					result.set( "next", nx );
+				}
+			}
+
+			//------------------------------------------------------------------
+			// Doc 93 P2: the five clean-room verbs in HAND-OFF form (external MCP
+			// classes; AgentRpcDispatcher::SetCompletionHandoff).  The session owns
+			// the mechanism (AgentSession.h, above AgentHandoffCall); this is only
+			// its wire shape.
+			//------------------------------------------------------------------
+			struct CleanRoomCall
+			{
+				bool                              handoff = false;
+				AgentSession::AgentHandoffCall    call;
+				std::size_t                       promptOffset = 0;
+				AgentSession::AgentHandoffOutcome outcome;
+			};
+
+			//! Parse `ticket` / `completion` / `promptOffset` and record the call's
+			//! other arguments.  With `handoff` false (in-app) nothing is read: those
+			//! names are not parameters there.
+			bool ParseCleanRoomCall( bool handoff, const JsonValue& params, CleanRoomCall& c, std::string& err )
+			{
+				c.handoff = handoff;
+				if( !handoff ) return true;
+				const JsonValue* t = params.find( "ticket" );
+				if( t && !t->isNull() ) {
+					if( !t->isString() || t->asString().empty() ) {
+						err = "Invalid params: 'ticket', when present, must be the string a previous response gave";
+						return false;
+					}
+					c.call.ticket = t->asString();
+				}
+				const JsonValue* a = params.find( "completion" );
+				if( a && !a->isNull() ) {
+					if( !a->isString() ) {
+						err = "Invalid params: 'completion' must be a string -- the answer to the ticket's prompt";
+						return false;
+					}
+					c.call.hasCompletion = true;
+					c.call.completion    = a->asString();
+				}
+				bool haveOffset = false;
+				if( !ParseUIntParam( params, "promptOffset", c.promptOffset, haveOffset, err ) ) return false;
+				if( c.call.ticket.empty() && ( c.call.hasCompletion || haveOffset ) ) {
+					err = std::string( "Invalid params: '" ) + ( c.call.hasCompletion ? "completion" : "promptOffset" ) +
+						"' needs the 'ticket' it belongs to; call without either to get one";
+					return false;
+				}
+				if( c.call.hasCompletion && haveOffset ) {
+					err = "Invalid params: 'promptOffset' reads the prompt and 'completion' answers it; send one of them";
+					return false;
+				}
+				const JsonValue* n = params.find( "notes" );
+				if( n && n->isString() && n->asString().size() > AgentSession::kHandoffMaxNotesBytes ) {
+					err = "Invalid params: 'notes' is " + std::to_string( n->asString().size() ) + " bytes; at most " +
+						std::to_string( AgentSession::kHandoffMaxNotesBytes ) + " are accepted (the prompt carries the first 2000)";
+					return false;
+				}
+				static const char* const kBound[] = { "element", "height", "pieces", "construction", "notes" };
+				for( const char* k : kBound ) {
+					const JsonValue* v = params.find( k );
+					if( !v || v->isNull() ) continue;
+					JsonValue canon = *v;
+					if( std::string( k ) == "construction" && v->isString() ) {   // "lathe" == ["lathe"]
+						canon = JsonValue::MakeArray();
+						canon.push_back( *v );
+					}
+					const std::string text = JsonSerialize( canon );
+					if( !IsValidUtf8( text ) ) {
+						err = std::string( "Invalid params: '" ) + k + "' is not valid UTF-8 text";
+						return false;
+					}
+					c.call.boundArgs.push_back( std::make_pair( std::string( k ), text ) );
+				}
+				return true;
+			}
+
+			//! Doc 93 P2: build_element without a filed plan takes the element's
+			//! description in the call: `pieces` and `construction`, both optional, by
+			//! file_build_plan's own rules.  The names and pieces are echoed into the
+			//! prompt, so their lengths are bounded.  With a plan filed the plan is the
+			//! description and repeating either here is an error, not ignored.
+			bool ParseDirectElement( const JsonValue& params, const std::string& element, bool planFiled,
+			                         AgentSession::AgentBuildPlanEntry& out, std::string& err )
+			{
+				const std::size_t kMaxElementName = 128, kMaxPieceName = 256;
+				if( element.size() > kMaxElementName ) {
+					err = "Invalid params: 'element' is over " + std::to_string( kMaxElementName ) + " bytes";
+					return false;
+				}
+				out.element = element;
+				const JsonValue* pieces = params.find( "pieces" );
+				const JsonValue* cons   = params.find( "construction" );
+				const bool havePieces = pieces && !pieces->isNull();
+				const bool haveCons   = cons && !cons->isNull();
+				if( planFiled ) {
+					if( !havePieces && !haveCons ) return true;
+					err = std::string( "Invalid params: a build plan is filed, so this element's '" ) +
+						( havePieces ? "pieces" : "construction" ) + "' come from it; leave the parameter out";
+					return false;
+				}
+				if( havePieces ) {
+					bool present = false;
+					if( !ParseStringArrayParam( params, "pieces", out.pieces, present, err ) ) return false;
+					if( out.pieces.size() > AgentSession::kBuildPlanMaxPiecesPerElement ) {
+						err = "Invalid params: 'pieces' has " + std::to_string( out.pieces.size() ) + " entries -- at most " +
+							std::to_string( AgentSession::kBuildPlanMaxPiecesPerElement ) + " are accepted";
+						return false;
+					}
+					for( std::size_t i = 0; i < out.pieces.size(); ++i ) {
+						if( !out.pieces[i].empty() && out.pieces[i].size() <= kMaxPieceName ) continue;
+						err = "Invalid params: pieces[" + std::to_string( i ) + "] must be 1 to " +
+							std::to_string( kMaxPieceName ) + " bytes";
+						return false;
+					}
+				}
+				if( haveCons ) {
+					if( cons->isString() ) out.construction.push_back( cons->asString() );
+					else {
+						bool present = false;
+						if( !ParseStringArrayParam( params, "construction", out.construction, present, err ) ) return false;
+					}
+					std::string cerr;
+					if( !AgentSession::ValidateConstructionList( out.construction, cerr ) ) {
+						err = "Invalid params: construction " + cerr;
+						return false;
+					}
+				}
+				return true;
+			}
+
+			//------------------------------------------------------------------
+			// The size of a hand-off response.  One completion can carry hundreds of
+			// chunks, each refused with a paragraph, and a chunk name can be any
+			// length, so the report is bounded here rather than field by field:
+			//   1. every string is cut (on a character boundary, saying how much);
+			//   2. a reason already stated is referred to, not repeated;
+			//   3. the list fields lose their tails, largest first, until the whole
+			//      fits, and `<field>Omitted` says how many entries are missing.
+			// Nothing is dropped without a count.
+			//------------------------------------------------------------------
+			const std::size_t kHandoffMaxString  = 2000;
+			const std::size_t kHandoffMaxMessage = 4000;
+			const std::size_t kHandoffMaxEntries = 64;
+
+			std::string CutText( const std::string& s, std::size_t maxBytes )
+			{
+				if( s.size() <= maxBytes ) return s;
+				const std::size_t n = Utf8CutLength( s, maxBytes );
+				return s.substr( 0, n ) + "... (" + std::to_string( s.size() - n ) + " more bytes)";
+			}
+
+			JsonValue CutStrings( const JsonValue& v, std::size_t maxBytes )
+			{
+				if( v.isString() ) return JsonValue::MakeString( CutText( v.asString(), maxBytes ) );
+				if( v.isArray() ) {
+					JsonValue out = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < v.size(); ++i ) out.push_back( CutStrings( v.at( i ), maxBytes ) );
+					return out;
+				}
+				if( v.isObject() ) {
+					JsonValue out = JsonValue::MakeObject();
+					for( const auto& m : v.members() ) out.set( m.first, CutStrings( m.second, maxBytes ) );
+					return out;
+				}
+				return v;
+			}
+
+			JsonValue ArrayHead( const JsonValue& a, std::size_t n )
+			{
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < a.size() && i < n; ++i ) out.push_back( a.at( i ) );
+				return out;
+			}
+
+			//! `field` of every entry that repeats an earlier entry's text becomes a
+			//! pointer to it.  `seen` is shared between the lists, so a chunkResults
+			//! message that restates a `rejected` reason points there.
+			JsonValue PointToRepeats( const JsonValue& a, const char* list, const char* field,
+			                          std::map<std::string, std::string>& seen )
+			{
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < a.size(); ++i ) {
+					const JsonValue& e = a.at( i );
+					JsonValue o = JsonValue::MakeObject();
+					for( const auto& m : e.members() ) {
+						if( m.first != field || !m.second.isString() || m.second.asString().size() < 60 ) { o.set( m.first, m.second ); continue; }
+						const std::string here = std::string( list ) + "[" + std::to_string( i ) + "]";
+						const auto it = seen.insert( std::make_pair( m.second.asString(), here ) );
+						o.set( m.first, it.second ? m.second : JsonValue::MakeString( "same as " + it.first->second ) );
+					}
+					out.push_back( o );
+				}
+				return out;
+			}
+
+			JsonValue BoundReport( const JsonValue& full, std::size_t budget )
+			{
+				if( budget == 0 ) return full;
+				// Entry caps first, so nothing below does work on what will not be sent.
+				std::vector<std::pair<std::string, JsonValue> > fields;
+				std::map<std::string, std::size_t> total;
+				std::map<std::string, std::string> seen;
+				const auto isParallel = []( const std::string& k ) { return k == "landed" || k == "landedKinds" || k == "landedAttempts"; };
+				for( const auto& m : full.members() ) {
+					JsonValue v = m.second;
+					if( v.isArray() ) {
+						total[m.first] = v.size();
+						if( m.first == "rejected" || m.first == "chunkResults" || m.first == "patchResults" ) v = ArrayHead( v, kHandoffMaxEntries );
+					}
+					if( m.first == "rejected" )          v = PointToRepeats( v, "rejected", "reason", seen );
+					else if( m.first == "chunkResults" ) v = PointToRepeats( v, "chunkResults", "message", seen );
+					else if( m.first == "patchResults" ) v = PointToRepeats( v, "patchResults", "message", seen );
+					fields.push_back( std::make_pair( m.first, CutStrings( v, m.first == "message" ? kHandoffMaxMessage : kHandoffMaxString ) ) );
+				}
+				const auto assemble = [&]() {
+					JsonValue out = JsonValue::MakeObject();
+					for( const auto& f : fields ) {
+						out.set( f.first, f.second );
+						if( f.second.isArray() && f.second.size() < total[f.first] )
+							out.set( f.first + "Omitted", JsonValue::MakeNumber( static_cast<double>( total[f.first] - f.second.size() ) ) );
+					}
+					return out;
+				};
+				JsonValue out = assemble();
+				while( WireCost( out ) > budget ) {
+					std::size_t worst = fields.size(), worstCost = 0;
+					for( std::size_t k = 0; k < fields.size(); ++k ) {
+						if( !fields[k].second.isArray() || fields[k].second.size() == 0 ) continue;
+						const std::size_t cost = WireCost( fields[k].second );
+						if( worst == fields.size() || cost > worstCost ) { worst = k; worstCost = cost; }
+					}
+					if( worst == fields.size() ) break;   // only scalars left, each already cut
+					const std::size_t keep = fields[worst].second.size() / 2;
+					const bool parallel = isParallel( fields[worst].first );   // landed / its kinds / its attempts stay aligned
+					for( auto& f : fields )
+						if( &f == &fields[worst] || ( parallel && isParallel( f.first ) ) ) f.second = ArrayHead( f.second, keep );
+					out = assemble();
+				}
+				return out;
+			}
+
+			//! The response that asks for a completion: {needsCompletion, ticket, step,
+			//! optional?, next?, nextStep, headVersion, promptBytes, promptOffset?,
+			//! prompt} and then `report`'s fields (the interim report of a repair step,
+			//! or none).  What the caller must not lose comes first.  The prompt is one
+			//! PAGE when the whole would push the MCP response over `guard` (doc 92 S4's
+			//! rule and measure; 0 = unbounded): `promptBytes` is the full length and
+			//! `next.promptOffset` is present until the last page.
+			JsonValue HandoffRequestJson( const JsonValue& report, const std::string& verb, const CleanRoomCall& c, std::size_t guard )
+			{
+				const AgentSession::AgentHandoffOutcome& o = c.outcome;
+				const std::string rest = o.prompt.substr( c.promptOffset );
+				const std::string answer = o.optional
+					? "Optional: what the pass already did stands, and you may stop here. To repair what was rejected, answer `prompt` "
+					  "in a fresh context and call " + verb + "{ticket, completion}."
+					: "Answer `prompt` in a fresh context, then call " + verb + "{ticket, completion} with the answer text verbatim.";
+				const std::string paged = "This is one page of the prompt. Call " + verb + "{ticket, promptOffset: next.promptOffset} "
+					"until `next` is absent and join the pages in order. ";
+				const auto compose = [&]( std::size_t len ) {
+					JsonValue r = JsonValue::MakeObject();
+					r.set( "needsCompletion", JsonValue::MakeBool( true ) );
+					r.set( "ticket",          JsonValue::MakeString( o.ticket ) );
+					r.set( "step",            JsonValue::MakeString( o.step ) );
+					if( o.optional ) r.set( "optional", JsonValue::MakeBool( true ) );
+					if( len < rest.size() ) {
+						JsonValue nx = JsonValue::MakeObject();
+						nx.set( "promptOffset", JsonValue::MakeNumber( static_cast<double>( c.promptOffset + len ) ) );
+						r.set( "next", nx );
+					}
+					r.set( "nextStep",    JsonValue::MakeString( len < rest.size() ? paged + answer : answer ) );
+					r.set( "headVersion", HeadVersionJson( o.headVersion ) );
+					r.set( "promptBytes", JsonValue::MakeNumber( static_cast<double>( o.prompt.size() ) ) );
+					if( c.promptOffset != 0 ) r.set( "promptOffset", JsonValue::MakeNumber( static_cast<double>( c.promptOffset ) ) );
+					r.set( "prompt", JsonValue::MakeString( rest.substr( 0, len ) ) );
+					for( const auto& m : report.members() ) r.set( m.first, m.second );
+					return r;
+				};
+				std::size_t len = rest.size();
+				if( guard != 0 ) {
+					const auto costOfLen = [&]( std::size_t n ) { return WireCost( JsonValue::MakeString( rest.substr( 0, n ) ) ); };
+					const std::size_t used = WireCost( compose( 0 ) ) + kWireSlack;   // as if paged: the longer form
+					const std::size_t room = guard > used ? guard - used : 1;
+					if( costOfLen( rest.size() ) > room ) len = FittingPrefix( rest, room, costOfLen );
+				}
+				return compose( len );
+			}
+
+			//! True (with the whole response in `reply`) when the hand-off has no verb
+			//! result to report: a refusal, a bad page, or a plain request for a
+			//! completion.
+			bool HandoffRepliesEarly( const JsonValue& id, const std::string& verb, const CleanRoomCall& c,
+			                          std::size_t guard, std::string& reply )
+			{
+				typedef AgentSession::AgentHandoffOutcome::Kind Kind;
+				if( !c.handoff ) return false;
+				const AgentSession::AgentHandoffOutcome& o = c.outcome;
+				if( o.kind == Kind::Refused ) {
+					// No headVersion: the caller has not seen the current document, so a
+					// version from here must not become its next baseHeadVersion.
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok",        JsonValue::MakeBool( false ) );
+					result.set( "status",    JsonValue::MakeString( o.refusal == "head_moved" ? "conflict" : "rejected" ) );
+					result.set( "refusal",   JsonValue::MakeString( o.refusal ) );
+					result.set( "retriable", JsonValue::MakeBool( o.retriable ) );
+					result.set( "message",   JsonValue::MakeString( o.message ) );
+					reply = MakeSuccess( id, result );
+					return true;
+				}
+				if( o.kind == Kind::Result || o.hasInterimResult ) return false;
+				if( c.promptOffset != 0 &&
+				    ( c.promptOffset >= o.prompt.size() ||
+				      ( static_cast<unsigned char>( o.prompt[c.promptOffset] ) & 0xC0 ) == 0x80 ) ) {
+					reply = MakeError( id, kInvalidParams, "Invalid params: 'promptOffset' must be a next.promptOffset this "
+						"ticket's prompt was paged with (the prompt is " + std::to_string( o.prompt.size() ) + " bytes)" );
+					return true;
+				}
+				reply = MakeSuccess( id, HandoffRequestJson( JsonValue::MakeObject(), verb, c, guard ) );
+				return true;
+			}
+
+			//! The response for a verb result: in-app, `result` untouched; a hand-off,
+			//! the bounded report with the head version it is safe to build on, behind
+			//! the repair step's ticket when there is one (half the budget each).
+			std::string CleanRoomReply( const JsonValue& id, const JsonValue& result, const std::string& verb,
+			                            const CleanRoomCall& c, std::size_t guard )
+			{
+				if( !c.handoff ) return MakeSuccess( id, result );
+				if( c.outcome.hasInterimResult )
+					return MakeSuccess( id, HandoffRequestJson( BoundReport( result, guard / 2 ), verb, c, guard ) );
+				JsonValue out = JsonValue::MakeObject();
+				out.set( "headVersion", HeadVersionJson( c.outcome.headVersion ) );
+				if( c.outcome.documentMoved ) out.set( "documentMoved", JsonValue::MakeBool( true ) );
+				const std::size_t head = WireCost( out ) + kWireSlack;
+				const JsonValue report = BoundReport( result, guard == 0 ? 0 : ( guard > head ? guard - head : 1 ) );
+				for( const auto& m : report.members() ) out.set( m.first, m.second );
+				return MakeSuccess( id, out );
+			}
+
+			//! Doc 93 P4: a staged-build verb's response.  In-app (`guard` 0) `result` is
+			//! untouched.  For an external class the text is bounded like a hand-off's
+			//! report; the one picture is not text (the adapter sends it as an image
+			//! block), so it is neither cut nor counted.
+			std::string StagedBuildReply( const JsonValue& id, const JsonValue& result, std::size_t guard )
+			{
+				if( guard == 0 ) return MakeSuccess( id, result );
+				JsonValue text = JsonValue::MakeObject(), png;
+				for( const auto& m : result.members() ) {
+					if( m.first == "png_base64" ) png = m.second;
+					else text.set( m.first, m.second );
+				}
+				JsonValue out = BoundReport( text, guard > kWireSlack ? guard - kWireSlack : 1 );
+				if( png.isString() ) out.set( "png_base64", png );
+				return MakeSuccess( id, out );
+			}
+
+			//! Doc 93 P4: what an external file_build_plan may carry, over and above the
+			//! session's own count limits (which bound the in-app one).  The strings are
+			//! stored, echoed and put into prompts.
+			const std::size_t kPlanMaxBytes        = 256 * 1024;
+			const std::size_t kPlanMaxElementName  = 128;
+			const std::size_t kPlanMaxPieceName    = 256;
+			const std::size_t kPlanMaxNoteBytes    = 2000;
+			const std::size_t kPlanMaxOutlineBytes = 16 * 1024;
+			const char* const kOutlineHelp =
+				" -- `outline` is a closed 2D polygon: at least 3 \"x y\" points separated by semicolons, x to the right and y "
+				"up, in any units, e.g. \"0 0; 1 0; 1 2; 0 2\" (a slab) or \"0 0; 2 0; 1.4 1; 1.4 3; 0.6 3; 0.6 1\" (a bottle); "
+				"a rough shape is fine";
+
+			//! True when `plan` is within them.  Two names that make the same chunk prefix
+			//! would share one root object, so they are refused here too.
+			bool CheckExternalPlan( const JsonValue& raw, const std::vector<AgentSession::AgentBuildPlanEntry>& plan, std::string& err )
+			{
+				if( !IsValidUtf8( JsonSerialize( raw ) ) ) { err = "Invalid params: 'elements' is not valid UTF-8 text"; return false; }
+				std::size_t total = 0;
+				std::map<std::string, std::size_t> prefixes;
+				for( std::size_t i = 0; i < plan.size(); ++i ) {
+					const std::string at = "Invalid params: elements[" + std::to_string( i ) + "]";
+					const auto over = [&]( const std::string& field, std::size_t bytes, std::size_t most ) {
+						if( bytes <= most ) return false;
+						err = at + "." + field + " is " + std::to_string( bytes ) + " bytes; at most " + std::to_string( most ) + " are accepted";
+						return true;
+					};
+					if( over( "element", plan[i].element.size(), kPlanMaxElementName ) || over( "note", plan[i].note.size(), kPlanMaxNoteBytes ) ||
+					    over( "outline", plan[i].outline.size(), kPlanMaxOutlineBytes ) ) return false;
+					total += plan[i].element.size() + plan[i].note.size() + plan[i].outline.size();
+					for( std::size_t p = 0; p < plan[i].pieces.size(); ++p ) {
+						if( over( "pieces[" + std::to_string( p ) + "]", plan[i].pieces[p].size(), kPlanMaxPieceName ) ) return false;
+						total += plan[i].pieces[p].size();
+					}
+					const std::string prefix = AgentSession::ElementChunkNamePrefix( plan[i].element );
+					const auto seen = prefixes.insert( std::make_pair( prefix, i ) );
+					if( !seen.second ) {
+						err = at + ".element makes the same chunk-name prefix (`" + prefix + "`) as elements[" +
+							std::to_string( seen.first->second ) + "]; give them different names";
+						return false;
+					}
+				}
+				if( total > kPlanMaxBytes ) {
+					err = "Invalid params: the plan holds " + std::to_string( total ) + " bytes of text; at most " +
+						std::to_string( kPlanMaxBytes ) + " are accepted";
+					return false;
+				}
+				return true;
+			}
+
+			//! The response to an external file_build_plan: what the caller does not know
+			//! yet (the chunk prefix, the root object, what the outline measured) and the
+			//! calls that follow, not an echo of what it sent.
+			JsonValue ExternalPlanJson( const AgentSession& s, const AgentSession::AgentBuildPlanResult& pr, bool readOnly )
+			{
+				const auto num = []( double v ) { return JsonValue::MakeNumber( v ); };
+				JsonValue r = JsonValue::MakeObject();
+				r.set( "filed", JsonValue::MakeBool( true ) );
+				r.set( "replacedPreviousPlan", JsonValue::MakeBool( pr.replacedPreviousPlan ) );
+				if( !s.ActiveElement().empty() ) r.set( "activeElement", JsonValue::MakeString( s.ActiveElement() ) );
+				r.set( "phase", JsonValue::MakeString( AgentSession::BuildPhaseName( s.BuildPhase() ) ) );
+				r.set( "message", JsonValue::MakeString( readOnly
+					? "This session is read-only: the plan is recorded and can be walked with finish_element and reopen_element, but "
+					  "nothing can be built or placed. " + pr.message : pr.message ) );
+				if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces && readOnly ) {
+					JsonValue next = JsonValue::MakeArray();   // only what this session may call
+					next.push_back( JsonValue::MakeString( "finish_element{}" ) );
+					r.set( "next", next );
+				}
+				else if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces ) {
+					const std::string first = JsonSerialize( JsonValue::MakeString( pr.elements[0].element ) );
+					JsonValue next = JsonValue::MakeArray();
+					next.push_back( JsonValue::MakeString( "build_element{element:" + first + ", height:1.0}" ) );
+					next.push_back( JsonValue::MakeString( "insert_chunks, with names starting `" +
+						AgentSession::ElementChunkNamePrefix( pr.elements[0].element ) + "`, to author it yourself" ) );
+					next.push_back( JsonValue::MakeString( "finish_element{}" ) );
+					next.push_back( JsonValue::MakeString( "place_element{element:" + first + ", position:\"0 0 0\"}" ) );
+					r.set( "next", next );
+				}
+				r.set( "elementCount", num( static_cast<double>( pr.elements.size() ) ) );
+				JsonValue arr = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < pr.elements.size(); ++i ) {
+					JsonValue o = JsonValue::MakeObject();
+					o.set( "element",    JsonValue::MakeString( pr.elements[i].element ) );
+					o.set( "prefix",     JsonValue::MakeString( AgentSession::ElementChunkNamePrefix( pr.elements[i].element ) ) );
+					o.set( "rootObject", JsonValue::MakeString( AgentSession::ElementRootName( pr.elements[i].element ) ) );
+					if( i < pr.rootStands.size() && !pr.rootStands[i].empty() ) {
+						JsonValue root = JsonValue::MakeObject();
+						root.set( "stands",  JsonValue::MakeString( pr.rootStands[i] ) );
+						root.set( "objects", num( static_cast<double>( pr.rootCarries[i] ) ) );
+						o.set( "existingRoot", root );
+					}
+					if( i < pr.sketches.size() ) {
+						o.set( "view",         JsonValue::MakeString( pr.sketches[i].view ) );
+						o.set( "pointCount",   num( static_cast<double>( pr.sketches[i].pointCount ) ) );
+						o.set( "areaFraction", num( pr.sketches[i].areaFraction ) );
+						o.set( "aspect",       num( pr.sketches[i].aspect ) );
+					}
+					arr.push_back( o );
+				}
+				r.set( "elements", arr );
+				if( !pr.compositePng.empty() ) {
+					r.set( "png_base64",      JsonValue::MakeString( Base64Encode( pr.compositePng ) ) );
+					r.set( "byteLength",      num( static_cast<double>( pr.compositePng.size() ) ) );
+					r.set( "compositeWidth",  num( static_cast<double>( pr.compositeWidth ) ) );
+					r.set( "compositeHeight", num( static_cast<double>( pr.compositeHeight ) ) );
+				}
+				return r;
+			}
+
 			//! Model-B F5 slice S2: parse the OPTIONAL `baseHeadVersion` param
 			//! shared by all 6 mutating verbs (propose_patch/propose_patches/
 			//! insert_chunk/insert_chunks/remove_chunk/remove_chunks).  Returns
@@ -408,18 +1092,19 @@ namespace RISE
 			//! double; the monotonic-from-1 counters never approach it).
 			int ParseBaseHeadVersionParam( const JsonValue& params,
 			                               RISE::Cst::CstHeadVersion& outBase,
-			                               std::string& outErr )
+			                               std::string& outErr,
+			                               const char* key = "baseHeadVersion" )
 			{
-				const JsonValue* bhv = params.find( "baseHeadVersion" );
+				const JsonValue* bhv = params.find( key );
 				if( !bhv || bhv->isNull() ) return 0;
 				if( !bhv->isObject() ) {
-					outErr = "Invalid params: 'baseHeadVersion' must be an object {uuid,revision}";
+					outErr = std::string( "Invalid params: '" ) + key + "' must be an object {uuid,revision}";
 					return -1;
 				}
 				const JsonValue* u = bhv->find( "uuid" );
 				const JsonValue* rv = bhv->find( "revision" );
 				if( !u || !u->isNumber() || !rv || !rv->isNumber() ) {
-					outErr = "Invalid params: 'baseHeadVersion' needs numeric 'uuid' and 'revision'";
+					outErr = std::string( "Invalid params: '" ) + key + "' needs numeric 'uuid' and 'revision'";
 					return -1;
 				}
 				const double ud = u->asNumber();
@@ -427,7 +1112,7 @@ namespace RISE
 				if( !RISE::IsFiniteDouble( ud ) || !RISE::IsFiniteDouble( rd ) ||
 					!( ud >= 0.0 && ud <= 9007199254740992.0 && ud == std::floor( ud ) &&
 					   rd >= 0.0 && rd <= 9007199254740992.0 && rd == std::floor( rd ) ) ) {
-					outErr = "Invalid params: 'baseHeadVersion' uuid/revision must be finite non-negative integers";
+					outErr = std::string( "Invalid params: '" ) + key + "' uuid/revision must be finite non-negative integers";
 					return -1;
 				}
 				outBase.uuid     = static_cast<std::uint64_t>( ud );
@@ -560,6 +1245,7 @@ namespace RISE
 					for( std::size_t j = 0; j < u.suggestions.size(); ++j )
 						sugg.push_back( JsonValue::MakeString( u.suggestions[j] ) );
 					e.set( "suggestions", sugg );
+					if( !u.detail.empty() ) e.set( "detail", JsonValue::MakeString( u.detail ) );   // external sessions only
 					arr.push_back( e );
 				}
 				return arr;
@@ -720,6 +1406,131 @@ namespace RISE
 				result.set( "kind",        JsonValue::MakeString( cr.kind ) );
 				if( !element.empty() ) result.set( "element", JsonValue::MakeString( element ) );
 				return result;
+			}
+
+			//! Doc 93 P6: the `camera` argument of an external session is an EFFECTIVE pose (what
+			//! `renderCamera` / `viewportCamera` report, and what a harness passes back), so it replaces
+			//! the camera's orbit (target_orientation) and roll (orientation) instead of stacking on them:
+			//! an orbited camera given location/lookat/up would otherwise be orbited a second time.
+			//! In-app, the override is what it always was.
+			AgentCameraOverride ExternalEffectiveCamera( const AgentCameraOverride& in, bool external )
+			{
+				AgentCameraOverride c = in;
+				if( external ) {
+					c.hasOrientation = true;        c.orientation = "0 0 0";
+					c.hasTargetOrientation = true;  c.targetOrientation = "0 0 0";
+				}
+				return c;
+			}
+
+			//! Doc 93 P6: one camera's pose as an external harness reads it.
+			JsonValue CameraFactsJson( const AgentSession::AgentCameraFacts& c )
+			{
+				JsonValue o = JsonValue::MakeObject();
+				o.set( "kind", JsonValue::MakeString( c.kind ) );
+				const auto vec = [&]( const double v[3] ) {
+					JsonValue a = JsonValue::MakeArray();
+					for( int i = 0; i < 3; ++i ) a.push_back( JsonValue::MakeNumber( v[i] ) );
+					return a;
+				};
+				const auto text = [&]( const double v[3] ) {
+					char b[160];
+					std::snprintf( b, sizeof( b ), "%.12g %.12g %.12g", v[0], v[1], v[2] );
+					return JsonValue::MakeString( b );
+				};
+				o.set( "location", vec( c.location ) );
+				o.set( "lookat",   vec( c.lookat ) );
+				o.set( "up",       vec( c.up ) );
+				if( c.hasFov ) o.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				if( !c.optics.empty() ) {
+					JsonValue op = JsonValue::MakeObject();
+					for( const auto& kv : c.optics ) op.set( kv.first, JsonValue::MakeNumber( kv.second ) );
+					o.set( "optics", op );
+				}
+				// Ready to pass back as render{camera} (and query_object_at / compare_to_reference): the same
+				// pose in the form that argument takes.  The camera argument sets pose and fov only, so a
+				// picture matches the one this camera draws when the active camera's kind and optics match.
+				JsonValue arg = JsonValue::MakeObject();
+				arg.set( "location", text( c.location ) );
+				arg.set( "lookat",   text( c.lookat ) );
+				arg.set( "up",       text( c.up ) );
+				if( c.hasFov ) arg.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				o.set( "cameraArgument", arg );
+				return o;
+			}
+
+			//! The window's viewport camera: the pose, what the pane is bound to (`source`:
+			//! scene_camera, free_fly or named_view; `name` where it has one) and which pane.
+			//! Not available: why.
+			JsonValue ViewportCameraJson( const AgentSession::ViewportCameraFacts& v )
+			{
+				if( !v.available ) {
+					JsonValue o = JsonValue::MakeObject();
+					o.set( "available", JsonValue::MakeBool( false ) );
+					o.set( "reason", JsonValue::MakeString( v.reason ) );
+					return o;
+				}
+				JsonValue o = CameraFactsJson( v.viewport );
+				o.set( "available", JsonValue::MakeBool( true ) );
+				o.set( "source", JsonValue::MakeString( v.source ) );
+				if( !v.name.empty() ) o.set( "name", JsonValue::MakeString( v.name ) );
+				o.set( "pane", JsonValue::MakeNumber( static_cast<double>( v.pane ) ) );
+				return o;
+			}
+
+			//! The same view: same kind, same eye, same viewing direction (not the look-at POINT, which
+			//! depends on a distance nobody renders), same up (roll), same fov and optics.
+			bool SameCameraPose( const AgentSession::AgentCameraFacts& a, const AgentSession::AgentCameraFacts& b )
+			{
+				if( !a.valid || !b.valid || a.kind != b.kind ) return false;
+				const auto nearEq = []( double x, double y ) { return std::fabs( x - y ) <= 1e-6 * ( 1.0 + std::fabs( x ) ); };
+				const auto dir = [&]( const AgentSession::AgentCameraFacts& c, double d[3] ) {
+					double n = 0;
+					for( int i = 0; i < 3; ++i ) { d[i] = c.lookat[i] - c.location[i]; n += d[i] * d[i]; }
+					n = std::sqrt( n );
+					if( n > 0 ) for( int i = 0; i < 3; ++i ) d[i] /= n;
+				};
+				// Doc 94 Q5: up as the camera's frame uses it -- its part across the viewing direction, normalized.  A
+				// stored up need not be perpendicular to the view (a named view, an override, an authored camera keep
+				// "0 1 0"), while a reported effective pose carries the frame's own; both build the same frame.
+				const auto frameUp = [&]( const AgentSession::AgentCameraFacts& c, const double d[3], double u[3] ) {
+					const double dot = c.up[0] * d[0] + c.up[1] * d[1] + c.up[2] * d[2];
+					double n = 0;
+					for( int i = 0; i < 3; ++i ) { u[i] = c.up[i] - dot * d[i]; n += u[i] * u[i]; }
+					n = std::sqrt( n );
+					if( n > 0 ) for( int i = 0; i < 3; ++i ) u[i] /= n;
+				};
+				double da[3], db[3], ua[3], ub[3];
+				dir( a, da ); dir( b, db );
+				frameUp( a, da, ua ); frameUp( b, db, ub );
+				for( int i = 0; i < 3; ++i )
+					if( !nearEq( a.location[i], b.location[i] ) || !nearEq( da[i], db[i] ) || !nearEq( ua[i], ub[i] ) ) return false;
+				if( a.hasFov && b.hasFov && !nearEq( a.fov, b.fov ) ) return false;
+				if( a.optics.size() != b.optics.size() ) return false;
+				for( std::size_t i = 0; i < a.optics.size(); ++i )
+					if( a.optics[i].first != b.optics[i].first || !nearEq( a.optics[i].second, b.optics[i].second ) ) return false;
+				return true;
+			}
+
+			//! Doc 93 P6 (viewport parity, doc 92 S9 "Deferred"): an external session
+			//! under a window adds `renderCamera` (the camera this render used) and
+			//! `viewportCamera` (the camera the window's viewport shows now), plus
+			//! `sameView` when both have a pose.  Headless has no viewport: nothing is
+			//! added.  In-app results never reach this (mExternalSurface is false).
+			void AddRenderCameraFacts( JsonValue& result, const AgentRenderParams& params, const AgentSession& session )
+			{
+				AgentSession::ViewportCameraFacts viewport;
+				AgentSession::AgentRenderCameraFacts used;
+				if( !session.ReadCameraFacts( params, viewport, used ) && viewport.reason == "no_controller" ) return;
+				if( !used.source.empty() ) {
+					JsonValue rc = used.camera.valid ? CameraFactsJson( used.camera ) : JsonValue::MakeObject();
+					rc.set( "source", JsonValue::MakeString( used.source ) );
+					if( !used.name.empty() ) rc.set( used.source == "view" ? "view" : "name", JsonValue::MakeString( used.name ) );
+					result.set( "renderCamera", rc );
+				}
+				result.set( "viewportCamera", ViewportCameraJson( viewport ) );
+				if( viewport.available && used.camera.valid )
+					result.set( "sameView", JsonValue::MakeBool( SameCameraPose( used.camera, viewport.viewport ) ) );
 			}
 
 			//! Model-B F2 slice S2b: serialize an AgentRenderResult into the
@@ -1107,14 +1918,22 @@ namespace RISE
 				out.set( "maxSamples", JsonValue::MakeNumber(
 					static_cast<double>( kAgentSurfaceMaxSamples ) ) );
 				out.set( "resolutionCapped", JsonValue::MakeBool( resolutionCapped ) );
-				// `filmWidth`/`filmHeight` (the scene's authored Film dims --
-				// what an UNCAPPED absent-dims render would have produced)
+				// `filmWidth`/`filmHeight` (the scene's AUTHORED Film dims, as
+				// read_document shows them -- what an UNCAPPED render of the
+				// file would produce)
 				// are populated ONLY for the implicit-default case; an
 				// explicit over-request needs no such echo -- the caller
 				// already knows exactly what it asked for.
 				if( rr.agentResolutionCapped ) {
 					out.set( "filmWidth",  JsonValue::MakeNumber( static_cast<double>( rr.filmWidth ) ) );
 					out.set( "filmHeight", JsonValue::MakeNumber( static_cast<double>( rr.filmHeight ) ) );
+					// Only when the live Film differs from the authored one (the GUI
+					// window screen-fits it to the viewport): what the preview
+					// was actually scaled from.
+					if( rr.liveFilmWidth ) {
+						out.set( "liveFilmWidth",  JsonValue::MakeNumber( static_cast<double>( rr.liveFilmWidth ) ) );
+						out.set( "liveFilmHeight", JsonValue::MakeNumber( static_cast<double>( rr.liveFilmHeight ) ) );
+					}
 				}
 				if( facts.explicitWidthClamped || facts.explicitHeightClamped ) {
 					out.set( "requestedWidth",  JsonValue::MakeNumber( static_cast<double>( facts.rawWidthRequested ) ) );
@@ -1307,9 +2126,26 @@ namespace RISE
 			}
 		}
 
+		JsonValue AgentRpcPaneCameraJson( const AgentSession& session, unsigned int pane )
+		{
+			AgentSession::ViewportCameraFacts facts;
+			session.ReadPaneCameraFacts( pane, facts );
+			return ViewportCameraJson( facts );
+		}
+
 		bool AgentRpcIsCleanChunkSuccess( const AgentChunkResult& cr )
 		{
 			return IsCleanChunkSuccess( cr );
+		}
+
+		bool AgentRpcVerbIsReadSafe( const std::string& method )
+		{
+			return IsReadSafeVerb( method );
+		}
+
+		bool AgentRpcVerbIsProposeSafe( const std::string& method )
+		{
+			return IsProposeSafeVerb( method );
 		}
 
 		std::string AgentRpcBatchChunkResultJsonText( const AgentChunkResult& cr, const std::string& element )
@@ -1322,13 +2158,82 @@ namespace RISE
 			: mSession( std::move( session ) )
 			, mAutonomy( autonomy )
 		{
+			static std::atomic<unsigned long long> nextRequester{ 1 };
+			mRequesterId = "session-" + std::to_string( nextRequester.fetch_add( 1 ) );
 		}
 
 		AgentRpcDispatcher::~AgentRpcDispatcher()
 		{
 		}
 
+		namespace
+		{
+			//! Doc 93 P5: after a harness's call that may have edited the document, a harness's live run is
+			//! checked against it.  sim_param_set and propose_patch did that at their commit; the other edits
+			//! (chunks, scaffolds, whole-scene passes) have no such step.  Doc 94 Q4: `timeline` edits nothing.
+			struct HarnessRunCheck
+			{
+				SceneEditController* controller = nullptr;
+				HarnessRunCheck( AgentSession* s, const std::string& verb )
+				{
+					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) && verb != "timeline" )
+						controller = s->SimulationController();
+				}
+				~HarnessRunCheck()
+				{
+					if( !controller || !controller->HarnessDrivesPlayback() ) return;
+					std::string ignored;   // TakeHarnessNotice tells the session
+					try { controller->LiveSimulationResync( ignored ); } catch( const std::exception& ) {}
+				}
+				HarnessRunCheck( const HarnessRunCheck& ) = delete;
+				HarnessRunCheck& operator=( const HarnessRunCheck& ) = delete;
+			};
+
+			//! Doc 94 Q7 fairness: every harness call that may edit the scene holds a turn the user's scrub
+			//! gives way to (SceneEditController::HarnessEditTurn), so a drag cannot lock it out of the scene
+			//! locks.  Held here, the one choke point, so a new verb has it unless it is read-safe.  Not taken
+			//! by the calls that are themselves playhead or process control (timeline, sim_seek, live start /
+			//! stop, bake / cancel: a turn would only slow the scrub they drive or wait on), nor by the
+			//! app-state reads (their scene reads are bounded and answer "busy"), nor by the window verbs
+			//! (open / close / new scene, view, select: their serve thread waits on the main queue holding no
+			//! scene lock, so a turn would only cost the playback clock).
+			bool TakesHarnessEditTurn( const std::string& verb )
+			{
+				if( IsReadSafeVerb( verb ) || verb == "app_state" || verb == "read_log" || verb == "timeline" ) return false;
+				if( verb == "open_scene" || verb == "close_scene" || verb == "new_scene" || verb == "view" || verb == "select" ) return false;
+				return !IsAgentSimulationControlVerb( verb ) || verb == "sim_param_set";
+			}
+			struct HarnessEditTurnScope
+			{
+				std::unique_ptr<SceneEditController::HarnessEditTurn> turn;
+				HarnessEditTurnScope( AgentSession* s, const std::string& verb )
+				{
+					if( s && s->IsHarnessLabelled() && s->SimulationController() && TakesHarnessEditTurn( verb ) )
+						turn.reset( new SceneEditController::HarnessEditTurn( *s->SimulationController() ) );
+				}
+				HarnessEditTurnScope( const HarnessEditTurnScope& ) = delete;
+				HarnessEditTurnScope& operator=( const HarnessEditTurnScope& ) = delete;
+			};
+		}
+
 		std::string AgentRpcDispatcher::HandleLine( const std::string& jsonRpcRequest )
+		{
+			std::string response = HandleLineInner_( jsonRpcRequest );
+			AgentSession* s = mSession.get();
+			if( !s || !s->IsHarnessLabelled() || !s->SimulationController() ) return response;
+			const std::string notice = s->SimulationController()->TakeHarnessNotice( s->SessionLabel(), /*keep=*/true );
+			if( notice.empty() ) return response;
+			JsonValue env;
+			std::string error;
+			if( !JsonParse( response, env, error ) || !env.get( "result" ).isObject() ) return response;   // with the next one
+			s->SimulationController()->TakeHarnessNotice( s->SessionLabel() );
+			JsonValue result = env.get( "result" );
+			result.set( "liveSimulation", JsonValue::MakeString( notice ) );
+			env.set( "result", result );
+			return JsonSerialize( env );
+		}
+
+		std::string AgentRpcDispatcher::HandleLineInner_( const std::string& jsonRpcRequest )
 		{
 			// The id defaults to null: a request that fails to parse (or whose
 			// envelope is invalid before we can read an id) responds with
@@ -1361,6 +2266,11 @@ namespace RISE
 					return MakeError( idValue, kInvalidRequest, "Invalid Request: missing or non-string 'method'" );
 				}
 				const std::string& m = method->asString();
+				// Doc 92 S9: name the verb being served, so a harness session's commit --
+				// however deep inside a composite -- is attributed to what the harness called.
+				AgentSession::ScopedCurrentVerb currentVerb( mSession.get(), m );
+				const HarnessRunCheck liveRunCheck( mSession.get(), m );
+				const HarnessEditTurnScope editTurn( mSession.get(), m );   // after liveRunCheck: ends before its resync
 
 				// (5) `params` is optional; when present it must be an object
 				// (this set uses named params only).  Absent -> empty object.
@@ -1419,7 +2329,7 @@ namespace RISE
 				// it gets its OWN message saying so, not resolve_proposal's
 				// Owner-only wording.
 				if( mAutonomy == AgentAutonomy::Read && !IsReadSafeVerb( m ) ) {
-					return MakeAutonomyRefusedError( idValue, m );
+					return MakeAutonomyRefusedError( idValue, m, mReadOnlyFlagWording );
 				}
 				if( mAutonomy == AgentAutonomy::Propose &&
 				    !IsReadSafeVerb( m ) && !IsProposeSafeVerb( m ) ) {
@@ -1634,6 +2544,17 @@ namespace RISE
 							"propose_patch/propose_patches/remove_chunk/remove_chunks remain available under Propose "
 							"and STAGE proposals as usual" );
 					}
+					if( m == "open_scene" || m == "close_scene" ) {   // doc 94 Q2
+						return MakeProposeAutonomyRefusedError( idValue, m,
+							"refused: this session runs with --agent-autonomy=propose; " + m +
+							" changes the window's scene and is unavailable at this posture (only under Full control)" );
+					}
+					if( m == "save_scene" || m == "new_scene" ) {
+						return MakeProposeAutonomyRefusedError( idValue, m,
+							"refused: this session runs with --agent-autonomy=propose; " + m +
+							" writes files and is unavailable at this posture (the document owner saves; a "
+							"headless session launched at --agent-autonomy=commit or `rise mcp --scene` can)" );
+					}
 					if( m == "build_element" || m == "place_element" ) {
 						return MakeProposeAutonomyRefusedError( idValue, m,
 							"refused: this session runs with --agent-autonomy=propose; " + m +
@@ -1642,7 +2563,7 @@ namespace RISE
 							"propose_patch/propose_patches/remove_chunk/remove_chunks remain available under Propose "
 							"and STAGE proposals as usual" );
 					}
-					return MakeAutonomyRefusedError( idValue, m );
+					return MakeAutonomyRefusedError( idValue, m, mReadOnlyFlagWording );
 				}
 
 				AgentSession* s = mSession.get();
@@ -1658,6 +2579,39 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "read_document" ) {
 					JsonValue result = JsonValue::MakeObject();
+
+					// Doc 92 S4 selection / paging params (all optional; absent = the
+					// old whole-document answer).
+					std::vector<std::string> wantNames, wantKinds;
+					bool haveNames = false, haveKinds = false, wantOutline = false;
+					std::size_t offset = 0, byteOffset = 0, limit = 0;
+					bool haveOffset = false, haveByte = false, haveLimit = false;
+					RISE::Cst::CstHeadVersion ifHead; bool haveIf = false;
+					{
+						std::string perr;
+						{
+							const int ib = ParseBaseHeadVersionParam( params, ifHead, perr, "ifHeadVersion" );
+							if( ib < 0 ) return MakeError( idValue, kInvalidParams, perr );
+							haveIf = ( ib == 1 );
+						}
+						if( !ParseStringArrayParam( params, "chunks", wantNames, haveNames, perr ) ||
+						    !ParseStringArrayParam( params, "kinds",  wantKinds, haveKinds, perr ) ||
+						    !ParseUIntParam( params, "offset",     offset,     haveOffset, perr ) ||
+						    !ParseUIntParam( params, "byteOffset", byteOffset, haveByte,   perr ) ||
+						    !ParseUIntParam( params, "limit",      limit,      haveLimit,  perr ) )
+							return MakeError( idValue, kInvalidParams, perr );
+						if( const JsonValue* ov = params.find( "outline" ) ) {
+							if( ov->isBool() ) wantOutline = ov->asBool();
+							else if( !ov->isNull() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'outline' must be a boolean" );
+						}
+						if( haveLimit && limit == 0 )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'limit' must be at least 1" );
+						if( wantOutline && haveByte )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' pages chunk text and cannot be combined with 'outline'" );
+					}
+					const bool paged = wantOutline || haveNames || haveKinds || haveOffset || haveByte || haveLimit || haveIf;
+
 					if( !s ) {
 						result.set( "document", JsonValue::MakeString( "" ) );
 						result.set( "hasDocument", JsonValue::MakeBool( false ) );
@@ -1671,9 +2625,123 @@ namespace RISE
 					// a version that does not match the bytes turns the
 					// optimistic-concurrency gate into a rubber stamp.
 					const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
-					result.set( "document", JsonValue::MakeString( snap.document ) );
+					const std::size_t guard = mDocumentGuardBytes;
+
+					// A cursor carries the version of the page it continues (ifHeadVersion): if the
+					// head moved, answer a conflict instead of a page spliced from two versions.
+					if( haveIf && snap.headVersion != ifHead ) {
+						JsonValue c = JsonValue::MakeObject();
+						c.set( "status", JsonValue::MakeString( "conflict" ) );
+						c.set( "conflict", JsonValue::MakeBool( true ) );
+						c.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
+						c.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+						c.set( "ifHeadVersion", HeadVersionJson( ifHead ) );
+						c.set( "message", JsonValue::MakeString( snap.headVersion.uuid != ifHead.uuid
+							? std::string( "document was reloaded since page 1; restart from offset 0" )
+							: "document changed since page 1 (rev " + std::to_string( ifHead.revision ) + " -> " +
+							  std::to_string( snap.headVersion.revision ) + "); restart from offset 0" ) );
+						return MakeSuccess( idValue, c );
+					}
+
+					bool truncatedBare = false;
+					if( !paged ) {
+						result.set( "document", JsonValue::MakeString( snap.document ) );
+						result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
+						result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+						// Budget on the FINAL serialized result, not on the raw text.
+						if( guard == 0 || WireCost( result ) + 256 <= guard )
+							return MakeSuccess( idValue, result );
+						truncatedBare = true;
+						result = JsonValue::MakeObject();
+						wantOutline = true;   // fall through to the first outline page
+					}
+
+					// Paged forms.
+					if( truncatedBare ) result.set( "document", JsonValue::MakeString( "" ) );
 					result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
 					result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+					std::size_t nonChunk = 0;
+					const std::vector<AgentDocChunk> all =
+						snap.hasDocument ? AgentSession::SplitDocumentChunks( snap.document, &nonChunk )
+						                 : std::vector<AgentDocChunk>();
+					// Selection: `kinds` filters by keyword, `chunks` by bare name or
+					// "keyword/name"; both given = the intersection; neither = every
+					// piece (including header / comment / tail text).
+					std::vector<const AgentDocChunk*> picked;
+					for( const AgentDocChunk& c : all ) {
+						if( haveKinds && std::find( wantKinds.begin(), wantKinds.end(), c.keyword ) == wantKinds.end() ) continue;
+						if( haveNames ) {
+							bool hit = false;
+							for( const std::string& w : wantNames )
+								if( !c.name.empty() && ( w == c.name || w == c.keyword + "/" + c.name ) ) { hit = true; break; }
+							if( !hit ) continue;
+						}
+						picked.push_back( &c );
+					}
+					if( offset > picked.size() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'offset' " + std::to_string( offset ) +
+							" is past the end of the " + std::to_string( picked.size() ) + " selected pieces" );
+					if( haveByte && offset < picked.size() && byteOffset > picked[offset]->bytes )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' " + std::to_string( byteOffset ) +
+							" is past the end of that piece (" + std::to_string( picked[offset]->bytes ) + " bytes)" );
+					if( haveByte && offset < picked.size() && byteOffset < picked[offset]->bytes &&
+					    ( static_cast<unsigned char>( picked[offset]->text[byteOffset] ) & 0xC0 ) == 0x80 )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' " + std::to_string( byteOffset ) +
+							" falls inside a UTF-8 character; use the next.byteOffset a previous page returned" );
+
+					result.set( "totalBytes", JsonValue::MakeNumber( static_cast<double>( snap.document.size() ) ) );
+					result.set( "pieceCount", JsonValue::MakeNumber( static_cast<double>( all.size() ) ) );
+					result.set( "matched",    JsonValue::MakeNumber( static_cast<double>( picked.size() ) ) );
+					std::string note;
+					if( truncatedBare ) {
+						result.set( "truncated", JsonValue::MakeBool( true ) );
+						note = "The document is " + std::to_string( snap.document.size() ) + " bytes, too large for one result, so its text is NOT "
+						       "included; this is page 1 of its outline. Pieces partition the document: each is one chunk preceded by the "
+						       "comments/blank lines before it (the header rides on the first). Read text with read_document{offset:N} "
+						       "(pages of consecutive pieces; pass back next.offset, next.byteOffset and next.ifHeadVersion until next is absent), "
+						       "read_document{kinds:[keyword,...]} or {chunks:[name,...]} for selected ones (same offset paging), "
+						       "{outline:true,offset:N} for the rest of the outline. A piece bigger than a page comes in slices (partial:true). "
+						       "ifHeadVersion makes a continuation fail with a conflict if the document was edited between pages.";
+					}
+					if( wantOutline && offset == 0 ) {
+						// Orientation on a big scene: per-kind totals over the selection.
+						std::vector<std::string> order;
+						std::map<std::string, std::pair<std::size_t,std::size_t> > per;   // keyword -> {count, bytes}
+						for( const AgentDocChunk* c : picked ) {
+							if( per.find( c->keyword ) == per.end() ) order.push_back( c->keyword );
+							per[c->keyword].first  += 1;
+							per[c->keyword].second += c->bytes;
+						}
+						JsonValue kinds = JsonValue::MakeArray();
+						for( const std::string& k : order ) {
+							JsonValue e = JsonValue::MakeObject();
+							e.set( "keyword", JsonValue::MakeString( k ) );
+							e.set( "count",   JsonValue::MakeNumber( static_cast<double>( per[k].first ) ) );
+							e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( per[k].second ) ) );
+							kinds.push_back( e );
+						}
+						result.set( "kindSummary", kinds );
+					}
+					if( haveNames ) {
+						JsonValue unmatched = JsonValue::MakeArray();
+						std::string hints;
+						for( const std::string& w : wantNames ) {
+							bool found = false;
+							for( const AgentDocChunk* c : picked )
+								if( w == c->name || w == c->keyword + "/" + c->name ) { found = true; break; }
+							if( found ) continue;
+							unmatched.push_back( JsonValue::MakeString( w ) );
+							for( const AgentDocChunk& c : all )
+								if( c.keyword == w && c.name.empty() ) {
+									hints += " '" + w + "' is an unnamed chunk keyword: use kinds:[\"" + w + "\"].";
+									break;
+								}
+						}
+						if( unmatched.size() > 0 ) result.set( "unmatched", unmatched );
+						note += hints;
+					}
+					if( !note.empty() ) result.set( "note", JsonValue::MakeString( note ) );
+					FillDocPage( result, picked, wantOutline, offset, byteOffset, limit, guard, snap.headVersion );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -1823,7 +2891,15 @@ namespace RISE
 						else if( !nv->isNull() )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'name' must be a string" );
 					}
-					const AgentSkillResult sr = AgentSession::ReadSkill( name );
+					std::string section;
+					if( const JsonValue* sv = params.find( "section" ) ) {
+						if( sv->isString() ) section = sv->asString();
+						else if( !sv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'section' must be a string" );
+					}
+					if( !section.empty() && name.empty() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'section' needs a skill 'name'" );
+					const AgentSkillResult sr = AgentSession::ReadSkill( name, section, mExternalSurface );
 					if( !sr.ok ) {
 						return MakeError( idValue, kInvalidParams, "Invalid params: " + sr.error );
 					}
@@ -1846,8 +2922,30 @@ namespace RISE
 						if( !sr.note.empty() )
 							result.set( "note", JsonValue::MakeString( sr.note ) );
 					}
+					else if( section.empty() && mSkillGuardBytes != 0 && SkillWholeResultSize( sr ) > mSkillGuardBytes ) {
+						// Doc 92 S4: a whole skill over the guard is a section index,
+						// not 77 KB of text.
+						result.set( "name",       JsonValue::MakeString( sr.name ) );
+						result.set( "truncated",  JsonValue::MakeBool( true ) );
+						result.set( "totalBytes", JsonValue::MakeNumber( static_cast<double>( sr.totalBytes ) ) );
+						JsonValue arr = JsonValue::MakeArray();
+						for( const AgentSkillSection& sec : sr.sections ) {
+							JsonValue e = JsonValue::MakeObject();
+							e.set( "section", JsonValue::MakeString( sec.slug ) );
+							e.set( "title",   JsonValue::MakeString( sec.title ) );
+							e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( sec.bytes ) ) );
+							arr.push_back( e );
+						}
+						result.set( "sections", arr );
+						result.set( "note", JsonValue::MakeString(
+							"This skill is " + std::to_string( sr.totalBytes ) + " bytes, too large for one result (limit " +
+							std::to_string( mSkillGuardBytes ) + " bytes), so its text is NOT included. "
+							"Read one part with read_skill{name:\"" + sr.name + "\", section:<section>} "
+							"using a slug from 'sections'." ) );
+					}
 					else {
 						result.set( "name",     JsonValue::MakeString( sr.name ) );
+						if( !sr.section.empty() ) result.set( "section", JsonValue::MakeString( sr.section ) );
 						result.set( "markdown", JsonValue::MakeString( sr.markdown ) );
 					}
 					return MakeSuccess( idValue, result );
@@ -2028,6 +3126,8 @@ namespace RISE
 						// (checked just above), so pass its real build phase
 						// through rather than ValidateText's conservative
 						// no-session default.
+						std::unique_ptr<ScopedLogCapture> reasons;   // doc 93 P4: a harness cannot "see log"
+						if( s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 						headResult.set( "diagnostics", diagnosticsArray(
 							AgentSession::ValidateText( snap.document,
 								s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -2051,6 +3151,8 @@ namespace RISE
 					// head/session loaded -- the no-head bootstrap case
 					// ValidateText's default is conservative for); when it
 					// exists, pass its real build phase through.
+					std::unique_ptr<ScopedLogCapture> reasons;   // as above
+					if( s && s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 					result.set( "diagnostics", diagnosticsArray(
 						AgentSession::ValidateText( text->asString(),
 							s && s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -2490,11 +3592,24 @@ namespace RISE
 					const std::string enumList = AgentSession::BuildPlanConstructionList();
 					const std::string viewList = AgentSession::BuildPlanViewList();
 					const JsonValue* elementsVal = params.find( "elements" );
+					// Doc 93 P4: for an external harness the plan is an offer, so it can be
+					// taken back; nothing else on the wire says that the build is over.
+					const bool external = s->IsExternalHarness();
+					if( external && elementsVal && elementsVal->isArray() && elementsVal->size() == 0 ) {
+						std::string why;
+						const bool ended = s->EndBuildPlan( why );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "filed",   JsonValue::MakeBool( false ) );
+						r.set( "ended",   JsonValue::MakeBool( ended ) );
+						r.set( "phase",   JsonValue::MakeString( AgentSession::BuildPhaseName( s->BuildPhase() ) ) );
+						r.set( "message", JsonValue::MakeString( why ) );
+						return MakeSuccess( idValue, r );
+					}
 					if( !elementsVal || !elementsVal->isArray() || elementsVal->size() == 0 ) {
 						return MakeError( idValue, kInvalidParams,
 							"Invalid params: 'elements' (non-empty array of {element, pieces, construction, "
 							"outline[, view][, note]}) is required; each element's 'construction' must be one "
-							"of: " + enumList );
+							"of: " + enumList + ( external ? std::string( kOutlineHelp ) + ". An empty array ends a filed plan" : std::string() ) );
 					}
 					// G3a: bound the plan SIZE before doing per-entry work.
 					// Unlike G2's fields, the plan's cost now grows with the
@@ -2633,7 +3748,7 @@ namespace RISE
 							std::string oerr;
 							if( !AgentSession::ValidateElementOutline( outlineVal->asString(), oerr ) ) {
 								return MakeError( idValue, kInvalidParams,
-									std::string( "Invalid params: " ) + idx + ".outline " + oerr );
+									std::string( "Invalid params: " ) + idx + ".outline " + oerr + ( external ? kOutlineHelp : "" ) );
 							}
 						}
 						// G3a: `view` is OPTIONAL and defaults to
@@ -2659,6 +3774,9 @@ namespace RISE
 						entries.push_back( entry );
 					}
 
+					std::string planErr;
+					if( external && !CheckExternalPlan( *elementsVal, entries, planErr ) )
+						return MakeError( idValue, kInvalidParams, planErr );
 					const AgentSession::AgentBuildPlanResult pr = s->FileBuildPlan( entries );
 					// G3a: every outline was validated above with the SAME
 					// predicate FileBuildPlan re-checks, so !ok is unreachable
@@ -2667,6 +3785,7 @@ namespace RISE
 					// envelope -- a silent disagreement between the two layers
 					// would otherwise look like a successful filing.
 					if( !pr.ok ) return MakeError( idValue, kInvalidParams, pr.message );
+					if( external ) return StagedBuildReply( idValue, ExternalPlanJson( *s, pr, mAutonomy == AgentAutonomy::Read ), mDocumentGuardBytes );
 					JsonValue elementsArr = JsonValue::MakeArray();
 					for( std::size_t i = 0; i < pr.elements.size(); ++i ) {
 						const AgentSession::AgentBuildPlanEntry& e = pr.elements[i];
@@ -2757,6 +3876,7 @@ namespace RISE
 					const AgentSession::AgentFinishElementResult fr = s->FinishElement();
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok",    JsonValue::MakeBool( fr.ok ) );
+					if( fr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					result.set( "phase", JsonValue::MakeString( fr.phase ) );
 					result.set( "mode",  JsonValue::MakeString(
 						AgentSession::SessionModeName( s->SessionMode() ) ) );
@@ -2775,6 +3895,12 @@ namespace RISE
 						for( std::size_t i = 0; i < fr.piecesNotNamed.size(); ++i )
 							notNamedArr.push_back( JsonValue::MakeString( fr.piecesNotNamed[i] ) );
 						result.set( "piecesNotNamed", notNamedArr );
+						if( !fr.missingChunks.empty() ) {
+							JsonValue gone = JsonValue::MakeArray();
+							for( std::size_t i = 0; i < fr.missingChunks.size(); ++i )
+								gone.push_back( JsonValue::MakeString( fr.missingChunks[i] ) );
+							result.set( "missingChunks", gone );
+						}
 						result.set( "rendered", JsonValue::MakeBool( fr.rendered ) );
 						if( !fr.isolateObject.empty() ) {
 							result.set( "isolate", JsonValue::MakeString( fr.isolateObject ) );
@@ -2803,7 +3929,7 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( fr.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -2845,9 +3971,15 @@ namespace RISE
 						for( std::size_t i = 0; i < rr2.unfinished.size(); ++i )
 							unfinishedArr.push_back( JsonValue::MakeString( rr2.unfinished[i] ) );
 						result.set( "unfinished", unfinishedArr );
+						if( !rr2.missingChunks.empty() ) {
+							JsonValue gone = JsonValue::MakeArray();
+							for( std::size_t i = 0; i < rr2.missingChunks.size(); ++i )
+								gone.push_back( JsonValue::MakeString( rr2.missingChunks[i] ) );
+							result.set( "missingChunks", gone );
+						}
 					}
 					result.set( "message", JsonValue::MakeString( rr2.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -2878,14 +4010,22 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "build_element" ) {
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					// Doc 93 P2: a call that carries a ticket resumes the pass that ticket
+					// holds, so the description is not repeated (if it is, the session
+					// checks that it matches).
+					const bool resuming = !cr.call.ticket.empty();
 					const JsonValue* elemVal = params.find( "element" );
-					if( !elemVal || !elemVal->isString() || elemVal->asString().empty() ) {
-						return MakeError( idValue, kInvalidParams,
-							"Invalid params: 'element' (non-empty string) is required -- the name of the "
-							"ACTIVE element in the filed build plan" );
+					if( !resuming && ( !elemVal || !elemVal->isString() || elemVal->asString().empty() ) ) {
+						return MakeError( idValue, kInvalidParams, cr.handoff
+							? "Invalid params: 'element' (non-empty string) is required -- the element's name"
+							: "Invalid params: 'element' (non-empty string) is required -- the name of the "
+							  "ACTIVE element in the filed build plan" );
 					}
 					const JsonValue* hVal = params.find( "height" );
-					if( !hVal || !hVal->isNumber() || !( hVal->asNumber() > 0.0 ) ) {
+					if( !resuming && ( !hVal || !hVal->isNumber() || !( hVal->asNumber() > 0.0 ) ) ) {
 						return MakeError( idValue, kInvalidParams,
 							"Invalid params: 'height' (a number greater than 0) is required -- the "
 							"element's target extent in Y, in world units" );
@@ -2902,8 +4042,18 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentBuildElementResult br =
-						s->BuildElement( elemVal->asString(), hVal->asNumber(), notes );
+					AgentSession::AgentBuildElementResult br;
+					if( cr.handoff ) {
+						AgentSession::AgentBuildPlanEntry direct;
+						std::string derr;
+						if( !resuming && !ParseDirectElement( params, elemVal->asString(), s->BuildPlanFiled(), direct, derr ) )
+							return MakeError( idValue, kInvalidParams, derr );
+						cr.outcome = s->BuildElementHandoff( cr.call, resuming ? std::string() : elemVal->asString(),
+							resuming ? 0.0 : hVal->asNumber(), notes,
+							( resuming || s->BuildPlanFiled() ) ? nullptr : &direct, br );
+					}
+					else br = s->BuildElement( elemVal->asString(), hVal->asNumber(), notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( br.ok ) );
@@ -2964,9 +4114,18 @@ namespace RISE
 							bbox.set( "height", JsonValue::MakeNumber( br.bboxMax[1] - br.bboxMin[1] ) );
 							result.set( "bbox", bbox );
 						}
+						// Doc 93 P2/P4: set for a hand-off only.
+						if( !br.rootObject.empty() ) {
+							result.set( "rootObject", JsonValue::MakeString( br.rootObject ) );
+							result.set( "rootReused", JsonValue::MakeBool( br.rootReused ) );
+							JsonValue xf = JsonValue::MakeObject();
+							for( std::size_t i = 0; i < br.rootTransform.size(); ++i )
+								xf.set( br.rootTransform[i].first, JsonValue::MakeString( br.rootTransform[i].second ) );
+							result.set( "rootTransform", xf );
+						}
 					}
 					result.set( "message", JsonValue::MakeString( br.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3030,11 +4189,22 @@ namespace RISE
 						}
 					}
 
+					// Doc 93 P4: in-app the parameter does not exist, so it is not read there.
+					const bool external = s->IsExternalHarness();
+					RISE::Cst::CstHeadVersion base;
+					std::string bErr;
+					const int b = external ? ParseBaseHeadVersionParam( params, base, bErr ) : 0;
+					if( b < 0 ) return MakeError( idValue, kInvalidParams, bErr );
 					const AgentSession::AgentPlaceElementResult prr =
-						s->PlaceElement( elemVal->asString(), posVal->asString(), scaleStr, orientStr );
+						s->PlaceElement( elemVal->asString(), posVal->asString(), scaleStr, orientStr, b == 1 ? &base : nullptr );
 
 					JsonValue result = JsonValue::MakeObject();
+					if( external ) {
+						result.set( "status", JsonValue::MakeString( prr.ok ? "applied" : prr.conflict ? "conflict" : "rejected" ) );
+						if( prr.headVersion.uuid != 0 ) result.set( "headVersion", HeadVersionJson( prr.headVersion ) );
+					}
 					result.set( "ok", JsonValue::MakeBool( prr.ok ) );
+					if( prr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					if( !prr.element.empty() ) result.set( "element", JsonValue::MakeString( prr.element ) );
 					// 87 step 5: the ROOT NODE the transform landed on.  Named
 					// rather than left implicit, because it is a real, editable
@@ -3076,7 +4246,7 @@ namespace RISE
 						result.set( "bbox", bbox );
 					}
 					result.set( "message", JsonValue::MakeString( prr.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3126,7 +4296,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentLightSceneResult lr = s->LightScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentLightSceneResult lr;
+					if( cr.handoff ) cr.outcome = s->LightSceneHandoff( cr.call, notes, lr );
+					else             lr = s->LightScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( lr.ok ) );
@@ -3222,7 +4398,7 @@ namespace RISE
 						result.set( "sources", srcArr );
 					}
 					result.set( "message", JsonValue::MakeString( lr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3259,7 +4435,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentPopulateSceneResult pr = s->PopulateScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentPopulateSceneResult pr;
+					if( cr.handoff ) cr.outcome = s->PopulateSceneHandoff( cr.call, notes, pr );
+					else             pr = s->PopulateScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( pr.ok ) );
@@ -3313,7 +4495,7 @@ namespace RISE
 							JsonValue::MakeNumber( static_cast<double>( pr.objectCountAfter ) ) );
 					}
 					result.set( "message", JsonValue::MakeString( pr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3354,7 +4536,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentEnvironmentSceneResult er = s->EnvironmentScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentEnvironmentSceneResult er;
+					if( cr.handoff ) cr.outcome = s->EnvironmentSceneHandoff( cr.call, notes, er );
+					else             er = s->EnvironmentScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( er.ok ) );
@@ -3445,7 +4633,7 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( er.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3484,7 +4672,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentFrameSceneResult fr = s->FrameScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentFrameSceneResult fr;
+					if( cr.handoff ) cr.outcome = s->FrameSceneHandoff( cr.call, notes, fr );
+					else             fr = s->FrameScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( fr.ok ) );
@@ -3563,7 +4757,7 @@ namespace RISE
 						result.set( "pushedOutOfFrame", outArr );
 					}
 					result.set( "message", JsonValue::MakeString( fr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3606,7 +4800,22 @@ namespace RISE
 							"Invalid params: 'description' (non-empty string) is required -- your own "
 							"words for what the finished scene should look like" );
 					}
-					const AgentSession::AgentImagineResult ir = s->ImagineScene( descVal->asString() );
+					// Doc 93 P3: an ARMED (external MCP) session never reaches a
+					// provider -- its picture comes from a file the harness made.
+					// Every other session takes the path it always took, and
+					// ignores `imagePath` as it ignores any unknown parameter.
+					const bool fromFile = s->OutputPathContainmentArmed();
+					std::string imagePath;
+					if( fromFile ) {
+						if( const JsonValue* ip = params.find( "imagePath" ) ) {
+							if( ip->isString() ) imagePath = ip->asString();
+							else if( !ip->isNull() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'imagePath' must be a string" );
+						}
+					}
+					const AgentSession::AgentImagineResult ir = fromFile
+						? s->ImagineSceneFromFile( descVal->asString(), imagePath )
+						: s->ImagineScene( descVal->asString() );
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok",      JsonValue::MakeBool( ir.ok ) );
 					// `imagined` is the same bool under the name a reader of
@@ -3625,6 +4834,10 @@ namespace RISE
 						result.set( "capabilityAvailable", JsonValue::MakeBool( false ) );
 					if( ir.requirementDisarmed )
 						result.set( "requirementDisarmed", JsonValue::MakeBool( true ) );
+					if( ir.needsImage )
+						result.set( "needsImage", JsonValue::MakeBool( true ) );
+					if( !ir.reason.empty() )
+						result.set( "reason", JsonValue::MakeString( ir.reason ) );
 					if( ir.ok ) {
 						result.set( "width",  JsonValue::MakeNumber( static_cast<double>( ir.width ) ) );
 						result.set( "height", JsonValue::MakeNumber( static_cast<double>( ir.height ) ) );
@@ -3636,6 +4849,60 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( ir.message ) );
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// set_reference_image {name, path | remove:true}
+				//   -> {ok, status, reason?, name?, width?, height?,
+				//       sourceWidth?, sourceHeight?, references:[names], message}
+				//   Doc 93 P3.  READ-SAFE session state (see IsReadSafeVerb): the
+				//   named picture compare_to_reference grades against, read from a
+				//   PNG/JPEG under the project root.  A wrongly SHAPED call is a
+				//   -32602; everything else (a refused path, a bad image, a full
+				//   set, an unknown name) is ok:false with a category, and
+				//   changes nothing.  Only an armed external MCP session has a
+				//   root to read from (AgentSession::LoadProjectImage_).
+				//--------------------------------------------------------------
+				if( m == "set_reference_image" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					const JsonValue* nameVal = params.find( "name" );
+					if( !nameVal || !nameVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'name' (string) is required" );
+					bool remove = false;
+					if( const JsonValue* rv = params.find( "remove" ) ) {
+						if( rv->isBool() ) remove = rv->asBool();
+						else if( !rv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'remove' must be a boolean" );
+					}
+					std::string path;
+					bool hasPath = false;
+					if( const JsonValue* pv = params.find( "path" ) ) {
+						if( pv->isString() ) { path = pv->asString(); hasPath = true; }
+						else if( !pv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' must be a string" );
+					}
+					if( hasPath == remove )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: pass exactly one of 'path' (register or replace) and 'remove':true" );
+					const AgentSession::AgentSetReferenceImageResult rr = remove
+						? s->RemoveReferenceImage( nameVal->asString() )
+						: s->SetReferenceImageFromFile( nameVal->asString(), path );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok", JsonValue::MakeBool( rr.ok ) );
+					if( !rr.status.empty() ) result.set( "status", JsonValue::MakeString( rr.status ) );
+					if( !rr.reason.empty() ) result.set( "reason", JsonValue::MakeString( rr.reason ) );
+					if( !rr.name.empty() )   result.set( "name",   JsonValue::MakeString( rr.name ) );
+					if( rr.width != 0 ) {
+						result.set( "width",        JsonValue::MakeNumber( static_cast<double>( rr.width ) ) );
+						result.set( "height",       JsonValue::MakeNumber( static_cast<double>( rr.height ) ) );
+						result.set( "sourceWidth",  JsonValue::MakeNumber( static_cast<double>( rr.sourceWidth ) ) );
+						result.set( "sourceHeight", JsonValue::MakeNumber( static_cast<double>( rr.sourceHeight ) ) );
+					}
+					JsonValue refs = JsonValue::MakeArray();
+					for( const std::string& n : rr.references ) refs.push_back( JsonValue::MakeString( n ) );
+					result.set( "references", refs );
+					result.set( "message", JsonValue::MakeString( rr.message ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -4235,6 +5502,152 @@ namespace RISE
 						result.set( "removedObjects", arr );
 					}
 					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// save_scene {baseHeadVersion?, copyTo?}
+				//   -> {ok,status,path,copy,headVersion,backupPath?,backupCreated?,
+				//       retriable,message}
+				//   Doc 92 S10: write the head in place (the open scene's own
+				//   file) or as a NEW file `copyTo` (relative to the project
+				//   root, through ProjectRootJail) -- see AgentSession::SaveScene.
+				//   status is "saved", "unchanged" or "conflict" (a stale
+				//   baseHeadVersion, nothing written); a refusal is ok=false with
+				//   the reason in `message`, a SUCCESSFUL response (the
+				//   revert_to_revision convention).  Not idempotent: a repeated
+				//   copyTo is refused (the file exists).
+				//--------------------------------------------------------------
+				if( m == "save_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					std::string copyTo;
+					if( const JsonValue* ct = params.find( "copyTo" ) ) {
+						if( !ct->isNull() ) {
+							if( !ct->isString() || ct->asString().empty() )
+								return MakeError( idValue, kInvalidParams,
+									"Invalid params: 'copyTo' must be a non-empty path relative to the project root" );
+							copyTo = ct->asString();
+						}
+					}
+					RISE::Cst::CstHeadVersion base;
+					std::string bErr;
+					const int b = ParseBaseHeadVersionParam( params, base, bErr );
+					if( b < 0 ) return MakeError( idValue, kInvalidParams, bErr );
+					const AgentSession::AgentSaveSceneResult sr = s->SaveScene( ( b == 1 ) ? &base : nullptr, copyTo );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok",          JsonValue::MakeBool( sr.ok ) );
+					result.set( "status",      JsonValue::MakeString( sr.status ) );
+					result.set( "copy",        JsonValue::MakeBool( sr.copy ) );
+					if( !sr.path.empty() ) result.set( "path", JsonValue::MakeString( sr.path ) );
+					result.set( "headVersion", HeadVersionJson( sr.headVersion ) );
+					if( !sr.backupPath.empty() ) {
+						result.set( "backupPath",    JsonValue::MakeString( sr.backupPath ) );
+						result.set( "backupCreated", JsonValue::MakeBool( sr.backupCreated ) );
+					}
+					result.set( "retriable",   JsonValue::MakeBool( sr.retriable ) );
+					if( !sr.message.empty() ) result.set( "message", JsonValue::MakeString( sr.message ) );
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// new_scene {path, template?, discardUnsaved?, root? (window only)}
+				//   -> {ok,path,root,headVersion,message}
+				//   Doc 92 S10, headless only: create `path` (relative to the
+				//   project root, .RISEscene, must not exist) from the empty
+				//   starter and RE-TARGET this dispatcher onto it -- the session
+				//   is replaced by AgentSession::NewScene's (same authority,
+				//   pinned Refining, re-armed on the same root).  A refusal is
+				//   ok=false (the old session stays).
+				//--------------------------------------------------------------
+				if( m == "new_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError,
+						"no session loaded: new_scene needs a project root (launch `rise mcp --new <file>`)" );
+					const JsonValue* pv = params.find( "path" );
+					if( !pv || !pv->isString() || pv->asString().empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'path' (string, a new .RISEscene path relative to the project root) is required" );
+					std::string templ;
+					if( const JsonValue* tv = params.find( "template" ) ) {
+						if( !tv->isNull() ) {
+							if( !tv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'template' must be a string" );
+							templ = tv->asString();
+						}
+					}
+					// Doc 94 root approval: `root` (a broader folder to ask the user for) exists only in a window.
+					std::string rootArg;
+					if( const JsonValue* rv = params.find( "root" ) ) {
+						if( !rv->isNull() ) {
+							if( !rv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							rootArg = rv->asString();
+						}
+					}
+					bool discard = false;
+					if( const JsonValue* dv = params.find( "discardUnsaved" ) ) {
+						if( !dv->isNull() ) {
+							if( !dv->isBool() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'discardUnsaved' must be a boolean" );
+							discard = dv->asBool( false );
+						}
+					}
+					// Doc 94 Q2: in a RISE window (Full control) the file is created and opened IN THE WINDOW,
+					// and the window's unsaved work is never discarded for a harness.
+					if( s->HasWindowSceneHost() ) {
+						if( discard )
+							return MakeError( idValue, kInvalidParams,
+								"Invalid params: 'discardUnsaved' does not exist in a RISE window: the user's unsaved work is "
+								"never discarded for a harness (call save_scene first, or ask the user)" );
+						if( !templ.empty() && templ != "empty" )
+							return MakeError( idValue, kInvalidParams,
+								"Invalid params: unknown template `" + templ + "`; the only template is \"empty\"" );
+						return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+							AgentSession::WindowSceneRequest::Kind::New, pv->asString(), rootArg ) ) );
+					}
+					if( !rootArg.empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'root' exists only in a RISE window (doc 94); a headless session's root is fixed" );
+					AgentSession::AgentNewSceneResult nr;
+					std::unique_ptr<AgentSession> fresh = s->NewScene( pv->asString(), templ, discard, nr );
+					if( fresh ) {
+						s = nullptr;
+						mSession = std::move( fresh );   // the old session (and its Job) is released here
+					}
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok", JsonValue::MakeBool( nr.ok ) );
+					if( !nr.path.empty() ) result.set( "path", JsonValue::MakeString( nr.path ) );
+					if( !nr.root.empty() ) result.set( "root", JsonValue::MakeString( nr.root ) );
+					result.set( "headVersion", HeadVersionJson( nr.headVersion ) );
+					if( !nr.message.empty() ) result.set( "message", JsonValue::MakeString( nr.message ) );
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// open_scene {path, root?} / close_scene {}
+				//   -> {ok,status,path?,retriable,message}
+				//   Doc 94 Q2: the RISE window's scene, under Full control only
+				//   (AgentSession::RequestWindowScene; the endpoint asks the
+				//   window's thread and waits a bounded time).  open_scene opens
+				//   an existing .RISEscene under the project root as File > Open
+				//   does; close_scene is Clear Scene.  Both are refused while
+				//   the window has unsaved changes.  A refusal is ok=false.
+				//--------------------------------------------------------------
+				if( m == "open_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					const JsonValue* pv = params.find( "path" );
+					if( !pv || !pv->isString() || pv->asString().empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'path' (string, an existing .RISEscene path relative to the project root) is required" );
+					std::string rootArg;   // doc 94 root approval
+					if( const JsonValue* rv = params.find( "root" ) ) {
+						if( !rv->isNull() ) {
+							if( !rv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							rootArg = rv->asString();
+						}
+					}
+					return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+						AgentSession::WindowSceneRequest::Kind::Open, pv->asString(), rootArg ) ) );
+				}
+				if( m == "close_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+						AgentSession::WindowSceneRequest::Kind::Close, std::string() ) ) );
 				}
 
 				//--------------------------------------------------------------
@@ -5154,7 +6567,7 @@ namespace RISE
 					std::string camErr;
 					const int camPresent = ParseCameraOverrideParam( params, camOverride, camErr );
 					if( camPresent < 0 ) return MakeError( idValue, kInvalidParams, camErr );
-					if( camPresent == 1 ) rparams.camera = camOverride;
+					if( camPresent == 1 ) rparams.camera = ExternalEffectiveCamera( camOverride, mExternalSurface );
 
 					// Model-B F2 slice S2a ADDITIVE param: {"async":true} ->
 					// submit to the controller's dedicated agent-render worker
@@ -5457,6 +6870,7 @@ namespace RISE
 					// build inline -- factored out so render_wait's
 					// post-completion echo can return an IDENTICAL shape.
 					JsonValue renderResult = RenderResultJson( rr );
+					if( mExternalSurface && rr.ok ) AddRenderCameraFacts( renderResult, rparams, *s );   // doc 93 P6
 					// R1b (2026-08-09): the honest `agentRenderCap` fact --
 					// see BuildAgentRenderCapJson's doc.  Combines what THIS
 					// handler alone knows (the caller's raw pre-clamp width/
@@ -5638,6 +7052,30 @@ namespace RISE
 				// headless (it runs rise-sim), the live verbs answer
 				// {ok:false,supported:false} without an in-app viewport.
 				//--------------------------------------------------------------
+				//--------------------------------------------------------------
+				// Doc 94 Q1/Q3 (AgentAppState.h): app_state and read_log are
+				// read-safe; undo / redo step the window's SHARED history as
+				// the user's Cmd-Z does (Owner, a harness session, a window).
+				//--------------------------------------------------------------
+				if( IsAgentAppStateVerb( m ) ) {
+					if( !s && m == "read_log" ) {
+						// Doc 94 Q2: the log drawer is the process's, so an empty window still has one.
+						JsonValue logResult;
+						int logCode = 0;
+						std::string logError;
+						if( !HandleAgentReadLogWithoutScene( params, logResult, logCode, logError ) )
+							return MakeError( idValue, logCode, logError );
+						return MakeSuccess( idValue, logResult );
+					}
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					JsonValue appResult;
+					int appCode = 0;
+					std::string appError;
+					if( !HandleAgentAppStateVerb( m, params, *s, appResult, appCode, appError ) )
+						return MakeError( idValue, appCode, appError );
+					return MakeSuccess( idValue, appResult );
+				}
+
 				if( IsAgentSimulationVerb( m ) ) {
 					if( !s || !s->SimulationJob() ) return MakeError( idValue, kInternalError, "no session loaded" );
 					if( IsAgentSimulationControlVerb( m ) && s->Authority() != AgentAuthority::Owner )
@@ -5723,10 +7161,331 @@ namespace RISE
 					JsonValue simResult;
 					int simCode = 0;
 					std::string simError;
+					// Doc 92 S7/S9: an external class (always armed) bakes under its session
+					// label, inside <root>/caches/ only; the in-app session (never armed)
+					// stays unlabelled: its bakes are the user's.
+					AgentSimulationCaller caller;
+					caller.external = s->OutputPathContainmentArmed();
+					if( caller.external ) {
+						caller.requester   = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
+						caller.projectRoot = s->ProjectRoot();
+						caller.rootPin     = s->ProjectRootPin();
+					}
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
-					                                simResult, simCode, simError ) )
+					                                simResult, simCode, simError, mWaitCapMs, caller ) )
 						return MakeError( idValue, simCode, simError );
+					// Doc 93 P1/P5: a harness's bakes, cancels, live runs and seeks show in the window's activity
+					// list like its commits (no undo label: none of them is an undo step).
+					const bool live = m == "sim_live_start" || m == "sim_live_stop" || m == "sim_seek";
+					if( ( ( m == "sim_bake" || live ) && simResult.get( "ok" ).asBool( false ) ) ||
+					    ( m == "sim_cancel" && simResult.get( "cancelled" ).asBool( false ) ) )
+						if( s->SimulationController() && s->IsHarnessLabelled() ) {
+							std::string what;
+							if( live && m != "sim_seek" ) what = params.get( "simulation" ).asString();
+							else if( m == "sim_seek" ) {
+								char at[64];
+								std::snprintf( at, sizeof( at ), "to %.4g s", simResult.get( "time" ).asNumber() );
+								what = at;
+							}
+							else if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
+							else {
+								const JsonValue& jobs = simResult.get( "jobs" );
+								for( std::size_t i = 0; i < jobs.size(); ++i )
+									what += ( i ? ", " : "" ) + jobs.at( i ).get( "simulation" ).asString();
+							}
+							// Doc 94 Q6: the panel's Resume, Reset and Record say which they were.
+							if( m == "sim_bake" && simResult.get( "jobs" ).size() == 1 && simResult.get( "jobs" ).at( 0 ).get( "resume" ).asBool( false ) )
+								what += " (resume)";
+							if( m == "sim_live_start" && simResult.get( "recording" ).asBool( false ) ) what += " (recording)";
+							else if( m == "sim_live_start" && simResult.get( "reset" ).asBool( false ) ) what += " (reset)";
+							SceneEditController::AgentActivityEntry entry;
+							entry.label        = s->SessionLabel();
+							entry.verb         = m;
+							entry.summary      = SceneEditController::SanitizeAgentLabelText( what, 96 );
+							// headRevision stays 0: no commit, and reading the head could wait behind a render.
+							entry.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
+								std::chrono::system_clock::now().time_since_epoch() ).count();
+							s->SimulationController()->RecordAgentActivity( entry, /*playback=*/live );
+						}
 					return MakeSuccess( idValue, simResult );
+				}
+
+				//--------------------------------------------------------------
+				// Doc 92 S11: production render jobs (RenderJobManager.h).
+				//   render_job_start {width?, height?, samples?, format?, output?}
+				//     -> {ok, jobId, job} | {ok:false, message}
+				//   render_job_status {jobId?} -> {found, job} | {jobs:[...]}
+				//   render_job_wait {jobId, timeoutMs?} -> {completed, found, job}
+				//   render_job_cancel {jobId} -> {cancelled, found, job, message?}
+				//   start/cancel need Commit autonomy (the choke point above)
+				//   and the document OWNER (they start and stop processes that
+				//   write under the project root).  A finished job's status /
+				//   wait result carries its downscaled preview as png_base64
+				//   (an image block over MCP), never the full image.
+				//--------------------------------------------------------------
+				if( m == "render_job_start" || m == "render_job_status" || m == "render_job_wait" || m == "render_job_cancel" ) {
+					if( !s || !s->SimulationJob() ) return MakeError( idValue, kInternalError, "no session loaded" );
+					if( ( m == "render_job_start" || m == "render_job_cancel" ) && s->Authority() != AgentAuthority::Owner )
+						return MakeError( idValue, kInvalidParams,
+							"refused: " + m + " is available to the document owner's session only" );
+					RenderJobManager& jobs = RenderJobManager::Instance();
+					// S11 review P2-2: a session sees, waits on and cancels only the
+					// jobs it started -- except the in-app session (an unarmed
+					// Owner: no external class is ever unarmed), which sees all.
+					const std::string requester = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
+					const bool seesAll = s->Authority() == AgentAuthority::Owner && !s->OutputPathContainmentArmed();
+					auto mine = [&]( const RenderJobInfo& j ) { return seesAll || j.requester == requester; };
+					auto refuse = [&]( const std::string& message ) {
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "ok", JsonValue::MakeBool( false ) );
+						r.set( "message", JsonValue::MakeString( message ) );
+						return MakeSuccess( idValue, r );
+					};
+					auto jobJson = [&]( const RenderJobInfo& j, bool withPreview, JsonValue& into ) {
+						JsonValue o = JsonValue::MakeObject();
+						o.set( "jobId", JsonValue::MakeString( j.id ) );
+						o.set( "state", JsonValue::MakeString( RenderJobStateName( j.state ) ) );
+						o.set( "terminal", JsonValue::MakeBool( RenderJobTerminal( j.state ) ) );
+						o.set( "progress", JsonValue::MakeNumber( j.progress ) );
+						o.set( "etaSeconds", j.etaSeconds < 0 ? JsonValue::MakeNull() : JsonValue::MakeNumber( j.etaSeconds ) );
+						o.set( "elapsedSeconds", JsonValue::MakeNumber( j.elapsedSeconds ) );
+						o.set( "width", JsonValue::MakeNumber( j.width ) );
+						o.set( "height", JsonValue::MakeNumber( j.height ) );
+						o.set( "samples", JsonValue::MakeNumber( j.samples ) );
+						o.set( "samplesApplied", JsonValue::MakeBool( j.samplesApplied ) );
+						o.set( "pixelSamples", JsonValue::MakeNumber( static_cast<double>( j.pixelSamples ) ) );
+						o.set( "timeLimitSeconds", JsonValue::MakeNumber( j.timeLimitSeconds ) );
+						if( !j.clamped.empty() ) {
+							JsonValue cl = JsonValue::MakeArray();
+							for( const std::string& c : j.clamped ) cl.push_back( JsonValue::MakeString( c ) );
+							o.set( "clamped", cl );
+						}
+						o.set( "format", JsonValue::MakeString( j.format ) );
+						RISE::Cst::CstHeadVersion hv;
+						hv.uuid = j.snapshotUuid;
+						hv.revision = j.snapshotRevision;
+						o.set( "snapshotHeadVersion", HeadVersionJson( hv ) );
+						if( j.hasSceneTime ) o.set( "sceneTime", JsonValue::MakeNumber( j.sceneTime ) );   // doc 94 Q4
+						o.set( "requester", JsonValue::MakeString( j.requester ) );
+						o.set( "root", JsonValue::MakeString( j.projectRoot ) );
+						o.set( "output", JsonValue::MakeString( j.plannedOutput ) );
+						JsonValue outs = JsonValue::MakeArray();
+						for( const std::string& p : j.outputs ) outs.push_back( JsonValue::MakeString( p ) );
+						o.set( "outputs", outs );
+						if( !j.skipped.empty() ) {
+							JsonValue sk = JsonValue::MakeArray();
+							for( const std::string& p : j.skipped ) sk.push_back( JsonValue::MakeString( p ) );
+							o.set( "skipped", sk );
+						}
+						if( !j.error.empty() ) o.set( "error", JsonValue::MakeString( j.error ) );
+						if( !j.log.empty() ) o.set( "log", JsonValue::MakeString( j.log ) );
+						if( j.haveMean ) {
+							JsonValue mean = JsonValue::MakeArray();
+							for( int c = 0; c < 3; ++c ) mean.push_back( JsonValue::MakeNumber( j.meanLinear[c] ) );
+							o.set( "meanLinear", mean );
+						}
+						if( j.previewWidth ) {
+							o.set( "previewWidth", JsonValue::MakeNumber( j.previewWidth ) );
+							o.set( "previewHeight", JsonValue::MakeNumber( j.previewHeight ) );
+						}
+						if( j.animation ) {   // doc 94 Q6: total is 0 until the worker has counted an open range
+							JsonValue fr = JsonValue::MakeObject();
+							fr.set( "start", JsonValue::MakeNumber( j.frameStart ) );
+							fr.set( "end", j.frameEnd < 0 ? JsonValue::MakeNull() : JsonValue::MakeNumber( j.frameEnd ) );
+							fr.set( "step", JsonValue::MakeNumber( j.frameStep ) );
+							fr.set( "done", JsonValue::MakeNumber( j.framesDone ) );
+							fr.set( "total", JsonValue::MakeNumber( j.framesTotal ) );
+							o.set( "frames", fr );
+						}
+						if( j.region ) {
+							JsonValue rg = JsonValue::MakeObject();
+							rg.set( "x", JsonValue::MakeNumber( j.regionX ) );
+							rg.set( "y", JsonValue::MakeNumber( j.regionY ) );
+							rg.set( "w", JsonValue::MakeNumber( j.regionW ) );
+							rg.set( "h", JsonValue::MakeNumber( j.regionH ) );
+							o.set( "region", rg );
+						}
+						into.set( "job", o );
+						if( withPreview && j.state == RenderJobState::Finished && !j.previewPng.empty() )
+							into.set( "png_base64", JsonValue::MakeString(
+								Base64Encode( std::vector<unsigned char>( j.previewPng.begin(), j.previewPng.end() ) ) ) );
+					};
+					auto parseJobId = [&]( bool required, std::string& id, std::string& err ) -> int {
+						const JsonValue* v = params.find( "jobId" );
+						if( !v || v->isNull() ) {
+							if( required ) { err = "Invalid params: 'jobId' (string) is required"; return -1; }
+							return 0;
+						}
+						if( !v->isString() || v->asString().empty() ) { err = "Invalid params: 'jobId' must be a job id string"; return -1; }
+						id = v->asString();
+						return 1;
+					};
+
+					if( m == "render_job_start" ) {
+						unsigned int width = 0, height = 0, samples = 0;
+						std::string err;
+						for( const char* f : { "width", "height", "samples" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const unsigned int hi = std::string( f ) == "samples" ? kRenderJobMaxSamples : kRenderJobMaxEdge;
+							const unsigned int lo = std::string( f ) == "samples" ? 1u : kRenderJobMinEdge;
+							if( !v->isNumber() || !RISE::IsFiniteDouble( v->asNumber() ) || v->asNumber() != std::floor( v->asNumber() ) ||
+							    v->asNumber() < lo || v->asNumber() > hi )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an integer in [" +
+									std::to_string( lo ) + "," + std::to_string( hi ) + "]" );
+							const unsigned int x = static_cast<unsigned int>( v->asNumber() );
+							if( std::string( f ) == "width" ) width = x; else if( std::string( f ) == "height" ) height = x; else samples = x;
+						}
+						if( ( width == 0 ) != ( height == 0 ) )
+							return MakeError( idValue, kInvalidParams, "Invalid params: give both 'width' and 'height', or neither" );
+						RenderJobRequest req;
+						for( const char* f : { "pixelSampleBudget", "timeLimitSeconds" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const bool isBudget = std::string( f ) == "pixelSampleBudget";
+							const double hi = isBudget ? static_cast<double>( kRenderJobMaxPixelSamples ) : static_cast<double>( kRenderJobMaxSeconds );
+							if( !v->isNumber() || !RISE::IsFiniteDouble( v->asNumber() ) || v->asNumber() != std::floor( v->asNumber() ) ||
+							    v->asNumber() < 1 || v->asNumber() > hi )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an integer in [1," +
+									( isBudget ? std::to_string( kRenderJobMaxPixelSamples ) : std::to_string( kRenderJobMaxSeconds ) ) + "]" );
+							if( isBudget ) req.budget = static_cast<unsigned long long>( v->asNumber() );
+							else req.timeLimitSeconds = static_cast<unsigned int>( v->asNumber() );
+						}
+						for( const char* f : { "format", "output" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							if( !v->isString() ) return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be a string" );
+							( std::string( f ) == "format" ? req.format : req.output ) = v->asString();
+						}
+						// Doc 94 Q6: frames:{start?,end?,step?} (the window's Render Animation) and
+						// region:{x,y,w,h} in film pixels (its Render Region).  Integers; RenderJobManager
+						// checks the rest (one or the other, inside the film, the budget over every frame).
+						for( const char* f : { "frames", "region" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const bool isFrames = std::string( f ) == "frames";
+							if( !v->isObject() )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an object" );
+							for( const char* k : isFrames ? std::vector<const char*>{ "start", "end", "step" } :
+							                                std::vector<const char*>{ "x", "y", "w", "h" } ) {
+								const JsonValue* n = v->find( k );
+								if( !n || n->isNull() ) {
+									if( isFrames ) continue;
+									return MakeError( idValue, kInvalidParams, std::string( "Invalid params: 'region." ) + k + "' is required" );
+								}
+								const double hi = isFrames ? 1e6 : static_cast<double>( kRenderJobMaxEdge );
+								if( !n->isNumber() || !RISE::IsFiniteDouble( n->asNumber() ) || n->asNumber() != std::floor( n->asNumber() ) ||
+								    n->asNumber() < 0 || n->asNumber() > hi )
+									return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "." + k +
+										"' must be an integer in [0," + std::to_string( static_cast<long long>( hi ) ) + "]" );
+								const int x = static_cast<int>( n->asNumber() );
+								const std::string key = k;
+								if( isFrames ) ( key == "start" ? req.frameStart : key == "end" ? req.frameEnd : req.frameStep ) = x;
+								else ( key == "x" ? req.regionX : key == "y" ? req.regionY : key == "w" ? req.regionW : req.regionH ) =
+									static_cast<unsigned int>( x );
+							}
+							( isFrames ? req.animation : req.region ) = true;
+						}
+						req.width = width;
+						req.height = height;
+						req.samples = samples;
+						req.projectRoot = s->ProjectRoot();
+						req.projectRootPin = s->ProjectRootPin();
+						req.requester = requester;
+						if( req.projectRoot.empty() )
+							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );
+						// Jobs only play simulations back: refuse while any is incomplete.  One too large
+						// to check here is checked by the job's own process, which fails instead of
+						// rendering a cache that is not current (RunRenderJobWorker).
+						{
+							Simulation::BakeSceneSnapshot sims;
+							std::string simError;
+							if( !AgentSimulationSnapshot( *s->SimulationJob(), s->SimulationController(), sims, simError ) )
+								return refuse( "cannot read the scene's simulations: " + simError );
+							for( const Simulation::SceneSimulationStatus& st : sims.simulations ) {
+								if( st.state == Simulation::SceneSimulationState::Unchecked ) continue;
+								if( st.state != Simulation::SceneSimulationState::Complete || st.upstreamOutOfDate )
+									return refuse( "simulation `" + st.name + "` is " +
+										Simulation::SceneSimulationStateName( st.state ) +
+										( st.upstreamOutOfDate ? " (an upstream simulation is out of date)" : "" ) +
+										"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it" );
+							}
+						}
+						AgentSession::AgentDocumentSnapshot snap;
+						if( SceneEditController* controller = s->SimulationController() ) {
+							// Doc 94 Q4: a window's job renders at its playhead, as the window's own production
+							// render does -- read with the document, under the same lock, and clamped to the
+							// timeline that document describes.  Headless has none: the animation's start.
+							controller->ReadAgentSceneSnapshot( snap.hasDocument, snap.document, snap.headVersion, &req.sceneTime );
+							req.hasSceneTime = snap.hasDocument;
+						}
+						else snap = s->ReadDocumentSnapshot();
+						if( !snap.hasDocument ) return refuse( "the session retains no scene document" );
+						req.sceneText = snap.document;
+						req.snapshotUuid = snap.headVersion.uuid;
+						req.snapshotRevision = snap.headVersion.revision;
+						s->ReadSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
+						std::string id, error;
+						if( !jobs.Start( req, id, error ) ) return refuse( error );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "ok", JsonValue::MakeBool( true ) );
+						r.set( "jobId", JsonValue::MakeString( id ) );
+						RenderJobInfo j;
+						if( jobs.Job( id, j ) ) jobJson( j, false, r );
+						return MakeSuccess( idValue, r );
+					}
+					if( m == "render_job_status" ) {
+						std::string id, err;
+						const int present = parseJobId( false, id, err );
+						if( present < 0 ) return MakeError( idValue, kInvalidParams, err );
+						JsonValue r = JsonValue::MakeObject();
+						if( present ) {
+							RenderJobInfo j;
+							const bool found = jobs.Job( id, j ) && mine( j );
+							r.set( "found", JsonValue::MakeBool( found ) );
+							if( found ) jobJson( j, true, r );
+							return MakeSuccess( idValue, r );
+						}
+						JsonValue list = JsonValue::MakeArray();
+						for( const RenderJobInfo& j : jobs.Jobs() ) {
+							if( !mine( j ) ) continue;
+							JsonValue one = JsonValue::MakeObject();
+							jobJson( j, false, one );
+							list.push_back( one.get( "job" ) );
+						}
+						r.set( "jobs", list );
+						return MakeSuccess( idValue, r );
+					}
+					if( m == "render_job_wait" ) {
+						std::string id, err;
+						if( parseJobId( true, id, err ) < 0 ) return MakeError( idValue, kInvalidParams, err );
+						unsigned int timeoutMs = mWaitCapMs < 5000u ? mWaitCapMs : 5000u;
+						if( ParseClampedUInt( params, "timeoutMs", 0, mWaitCapMs, timeoutMs, err ) < 0 )
+							return MakeError( idValue, kInvalidParams, err );
+						RenderJobInfo j;
+						const bool visible = jobs.Job( id, j ) && mine( j );
+						const bool completed = visible && jobs.Wait( id, timeoutMs, j );
+						const bool found = visible && jobs.Job( id, j );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "completed", JsonValue::MakeBool( completed ) );
+						r.set( "found", JsonValue::MakeBool( found ) );
+						if( found ) jobJson( j, true, r );
+						return MakeSuccess( idValue, r );
+					}
+					// render_job_cancel
+					std::string id, err;
+					if( parseJobId( true, id, err ) < 0 ) return MakeError( idValue, kInvalidParams, err );
+					std::string error = "no render job " + id + " of this session";
+					RenderJobInfo j;
+					const bool visible = jobs.Job( id, j ) && mine( j );
+					const bool cancelled = visible && jobs.Cancel( id, error );
+					const bool found = visible && jobs.Job( id, j );
+					JsonValue r = JsonValue::MakeObject();
+					r.set( "cancelled", JsonValue::MakeBool( cancelled ) );
+					r.set( "found", JsonValue::MakeBool( found ) );
+					if( found ) jobJson( j, false, r );
+					if( !cancelled ) r.set( "message", JsonValue::MakeString( error ) );
+					return MakeSuccess( idValue, r );
 				}
 
 				//--------------------------------------------------------------
@@ -5767,7 +7526,7 @@ namespace RISE
 				// render_wait {renderJobId, timeoutMs?} ->
 				//   {completed,found,active,result?}
 				//   Model-B F2 slice S2a: block up to timeoutMs (default 5000,
-				//   clamped [0,60000]) for the render job to complete.
+				//   clamped [0,mWaitCapMs]: 60000 unless the transport lowered it, doc 92 S6) for the render job to complete.
 				//   `completed`=true iff it was observed to finish (or was
 				//   already finished) within the timeout; false on timeout or
 				//   an unrecognized id.
@@ -5806,9 +7565,9 @@ namespace RISE
 						return MakeError( idValue, kInvalidParams, "Invalid params: 'renderJobId' must be a finite, non-negative number" );
 					const std::uint64_t jobId = static_cast<std::uint64_t>( rv );
 
-					unsigned int timeoutMs = 5000;
+					unsigned int timeoutMs = mWaitCapMs < 5000u ? mWaitCapMs : 5000u;
 					std::string toErr;
-					const int toPresent = ParseClampedUInt( params, "timeoutMs", 0, 60000, timeoutMs, toErr );
+					const int toPresent = ParseClampedUInt( params, "timeoutMs", 0, mWaitCapMs, timeoutMs, toErr );
 					if( toPresent < 0 ) return MakeError( idValue, kInvalidParams, toErr );
 
 					const bool completed = s->RenderWait( jobId, timeoutMs );
@@ -6068,6 +7827,10 @@ namespace RISE
 						panesObj.set( "panes", arr );
 						result.set( "paneSet", panesObj );
 					}
+					// Doc 93 P6: the camera of the pane the frame came from, read in the same
+					// parked window as the frame (external sessions only).
+					if( mExternalSurface && havePaneSet )
+						result.set( "viewportCamera", ViewportCameraJson( panesInfo.camera ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -6126,7 +7889,7 @@ namespace RISE
 					std::string qCamErr;
 					const int qCamPresent = ParseCameraOverrideParam( params, qCamOverride, qCamErr );
 					if( qCamPresent < 0 ) return MakeError( idValue, kInvalidParams, qCamErr );
-					if( qCamPresent == 1 ) qparams.camera = qCamOverride;
+					if( qCamPresent == 1 ) qparams.camera = ExternalEffectiveCamera( qCamOverride, mExternalSurface );
 
 					const AgentSession::AgentQueryObjectResult qr = s->QueryObjectAt( qx, qy, qparams );
 					if( qr.outOfRange ) {
@@ -6272,8 +8035,9 @@ namespace RISE
 				//    split?:{ok,objectRmse,backgroundRmse,objectPixelFraction,note}}
 				//   The reconstruction feedback instrument: see AgentRpc.h's
 				//   file-header doc for the full contract.  `reference`
-				//   (REQUIRED, non-empty string) names a HOST-registered
-				//   image (AgentSession::SetReferenceImages) -- an unknown
+				//   (REQUIRED, non-empty string) names a registered image
+				//   (by the host, AgentSession::SetReferenceImages, or by an
+				//   external session's set_reference_image) -- an unknown
 				//   name is a clean -32602 naming every registered
 				//   reference (AgentSession::AgentCompareToReferenceResult::
 				//   badReference distinguishes this from every other
@@ -6307,6 +8071,12 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "compare_to_reference" ) {
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					// Doc 93 P3: the external classes list this verb always, so
+					// with nothing to compare against it says what to do first.
+					if( s->OutputPathContainmentArmed() && !s->HasReferenceImages() )
+						return MakeError( idValue, kInvalidParams,
+							"no reference image is registered in this session: save the picture as PNG or JPEG under the "
+							"project root, call set_reference_image{name, path}, then compare_to_reference{reference: name}" );
 
 					const JsonValue* refVal = params.find( "reference" );
 					if( !refVal || !refVal->isString() || refVal->asString().empty() ) {
@@ -6387,7 +8157,7 @@ namespace RISE
 					std::string crCamErr;
 					const int crCamPresent = ParseCameraOverrideParam( params, crCamOverride, crCamErr );
 					if( crCamPresent < 0 ) return MakeError( idValue, kInvalidParams, crCamErr );
-					if( crCamPresent == 1 ) cparams.camera = crCamOverride;
+					if( crCamPresent == 1 ) cparams.camera = ExternalEffectiveCamera( crCamOverride, mExternalSurface );
 
 					const AgentCompareToReferenceResult cr = s->CompareToReference( cparams );
 					if( !cr.ok ) {

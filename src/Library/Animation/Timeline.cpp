@@ -144,10 +144,18 @@ bool Timeline::InsertKeyframe(
 void Timeline::AppendKeyframe( Keyframe* kf )
 {
 	if( paramname == "position" || paramname == "orientation" ) transformOrder.push_back( kf );
+	// Keys usually arrive in time order (a simulated body has one per frame, in
+	// order): append to both lists.  Rebuilding them on every insertion makes a
+	// timeline of thousands of keys take seconds to minutes to build.
+	const bool inOrder = keyframes.empty() || kf->time >= keyframes.back()->time;
 	keyframes.push_back( kf );
-	std::sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
+	if( inOrder ) {
+		runtimekeyframes.push_back( KeyframeParameterDispatch( kf->param ) );
+	} else {
+		std::stable_sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
+		CreateRuntimeKeyframesList();
+	}
 	EvaluateRange();
-	CreateRuntimeKeyframesList();
 }
 
 void Timeline::CopyAuthoredKeys( std::size_t generated, Timeline& dst ) const

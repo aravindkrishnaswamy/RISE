@@ -1528,7 +1528,7 @@ static void RunMcpAdapterModeParityTest()
 	Check( session != nullptr, "mcp-parity session wraps" );
 	if( !session ) { pJob->release(); return; }
 
-	AgentMcpAdapter mcp( std::move( session ) );
+	AgentMcpAdapter mcp( std::move( session ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 	JsonValue req = JsonValue::MakeObject();
 	req.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
@@ -5023,7 +5023,7 @@ static void RunIsolateSchemaParityTest()
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "mcp isolate-parity scene loads" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
 		if( !session ) { pJob->release(); Check( false, "mcp isolate-parity session wraps" ); return; }
-		AgentMcpAdapter mcp( std::move( session ) );
+		AgentMcpAdapter mcp( std::move( session ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		JsonValue req = JsonValue::MakeObject();
 		req.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
@@ -6423,7 +6423,7 @@ static void RunZoomSchemaAndRpcTest()
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "V2 mcp scene loads" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
 		if( !session ) { pJob->release(); Check( false, "V2 mcp session wraps" ); return; }
-		AgentMcpAdapter mcp( std::move( session ) );
+		AgentMcpAdapter mcp( std::move( session ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 		JsonValue req = JsonValue::MakeObject();
 		req.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
 		req.set( "id", JsonValue::MakeNumber( 1 ) );

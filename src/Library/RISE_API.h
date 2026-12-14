@@ -5152,7 +5152,9 @@ bool RISE_API_CreateFinalGatherShaderOp(
 		SceneEditController* p, char* errorBuf, unsigned int errorBufLen );
 	//! Simulation M4: the declared simulations and their states.  Non-blocking:
 	//! false while the scene is busy (poll again).  `outState`: 0 missing,
-	//! 1 baking, 2 partial, 3 complete, 4 stale, 5 failed.  Every out pointer may
+	//! 1 baking, 2 partial, 3 complete, 4 stale, 5 failed, 6 unchecked (there is a cache, and the
+	//! simulation is too large for this process to tell whether it is current:
+	//! the error text says so; a bake request decides it in rise-sim).  Every out pointer may
 	//! be null; text is truncated to its buffer.
 	bool RISE_API_SceneEditController_GetSimulationCount( SceneEditController* p, unsigned int* outCount );
 	bool RISE_API_SceneEditController_GetSimulation(
@@ -6222,7 +6224,7 @@ bool RISE_API_CreateFinalGatherShaderOp(
 	//! by `source` (what LiveSimulationDetach / GetLiveSimulationStatus /
 	//! LiveSimulationReset / LiveSimulationRecord address; "" when none), and
 	//! the upstream simulations and scene inputs, comma-separated.
-	//! `outState` as GetSimulation (0 missing .. 5 failed).
+	//! `outState` as GetSimulation (0 missing .. 6 unchecked).
 	bool RISE_API_SceneEditController_GetSimulationDetails(
 		SceneEditController* p, unsigned int index,
 		char* nameBuf, unsigned int nameBufLen, char* keywordBuf, unsigned int keywordBufLen,
@@ -6281,6 +6283,14 @@ bool RISE_API_CreateFinalGatherShaderOp(
 	//! earn `predictive` ("" when it can, or the solver is not configured here);
 	//! `connectionsBuf`: a group's `connect` / `owned` lines and any
 	//! `port_source` lines as authored, joined by '\n' ("" when uncoupled).
+	//! Doc 93 P5: what a window must tell about simulation `index` beside its state.  `noticeBuf`: why its
+	//! live run stopped by itself (a harness's run reached its memory limit, an edit ended the run), "" when
+	//! it did not.  `outPending`: its key is not worked out yet, only for the moment -- ask again (the
+	//! error text of GetSimulationDetails says so).  False as for GetSimulation.
+	bool RISE_API_SceneEditController_GetSimulationNotice(
+		SceneEditController* p, unsigned int index,
+		char* noticeBuf, unsigned int noticeBufLen, bool* outPending );
+
 	bool RISE_API_SceneEditController_GetSimulationEvidence(
 		SceneEditController* p, unsigned int index,
 		char* scopeBuf, unsigned int scopeBufLen, unsigned int* outEvidenceCases,

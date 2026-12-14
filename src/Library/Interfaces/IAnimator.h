@@ -112,6 +112,10 @@ namespace RISE
 		//! Name of the active animation ("" if none declared).
 		virtual String GetActiveAnimationName() const = 0;
 
+		//! True iff the active animation was stated by the scene (animation_options / a declared animation) rather
+		//! than created implicitly by a keyframe, which gives it the default 0-1, 30-frame options.
+		virtual bool IsActiveAnimationDeclared() const = 0;
+
 		//! Playback options of the active animation; false if none declared.
 		virtual bool GetActiveAnimationOptions(
 			double& time_start,

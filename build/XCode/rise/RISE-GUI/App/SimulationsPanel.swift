@@ -188,6 +188,25 @@ private struct SimulationRowView: View {
                     .help("stale: " + row.staleReason)
             }
 
+            if !row.liveNotice.isEmpty {
+                Text(row.liveNotice)
+                    .font(Theme.mono(9.5))
+                    .foregroundColor(Theme.warn)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(row.liveNotice)
+            }
+
+            // Not evaluated here (too large), or waiting for an upstream: say why the state is all there is.
+            if (row.state == .unchecked || row.state == .missing) && !row.errorMessage.isEmpty {
+                Text(row.errorMessage)
+                    .font(Theme.mono(9.5))
+                    .foregroundColor(Theme.textMuted)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(row.errorMessage)
+            }
+
             if !row.estimateSummary.isEmpty && job?.isActive != true && row.isProducer {
                 Text("bake estimate " + row.estimateSummary)
                     .font(Theme.mono(9.5))
@@ -245,6 +264,7 @@ private struct SimulationRowView: View {
                 } else {
                     actionButton(row.state == .complete ? "Rebake" : "Bake",
                                  row.state == .complete ? "Bake again although the cache is current"
+                                 : row.state == .unchecked ? "Check the cache in a separate process, and bake if it is not current"
                                                         : "Bake this simulation (and any out-of-date upstream) into its cache") {
                         model.bake(row.name)
                     }

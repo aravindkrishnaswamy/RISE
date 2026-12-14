@@ -1653,6 +1653,7 @@ void SceneEditor::MarkEditEntityDirty( const SceneEdit& edit )
 	case SceneEdit::AgentReplaceGeometry:
 	case SceneEdit::AgentDuplicateNode:
 	case SceneEdit::AgentEditBatch:   // 2026-10-16: empty cstEntityKind -> the boolean CST-head channel
+	case SceneEdit::PanelChunkSwap:   // doc 94 Q3 leftovers: empty cstEntityKind -> the boolean CST-head channel
 		// doc-88 S20: AgentDuplicateNode rides the SAME arm as AgentReplaceGeometry, and for the same reason
 		// -- it too carries a real `cstEntityKind` (the copy's chunk keyword) and a real entity name (the
 		// copy's name), so MarkCstHeadDirty routes it to that entity's own channel.
@@ -1880,7 +1881,7 @@ bool SceneEditor::DrainDirtyNotificationState_(
 	return state->ownerAlive.load( std::memory_order_acquire );
 }
 
-void SceneEditor::CaptureSavedHeadVersion_()
+void SceneEditor::CaptureSavedHeadVersion_( const std::uint64_t* documentHash )
 {
 	// GetCstHeadVersion lives on IJobPriv (mJob is stored as IJob*); the
 	// downcast is safe in-tree (the controller always binds the concrete
@@ -1890,8 +1891,42 @@ void SceneEditor::CaptureSavedHeadVersion_()
 		mSavedHeadVersion = priv->GetCstHeadVersion();
 	else
 		mSavedHeadVersion = RISE::Cst::CstHeadVersion();
+	// The history save point (see ReconcileSavePoint): a load, a save and a Save As all arrive here.
+	mSavePointEmptyHistory = !mHistory.PeekUndoSeq( mSavePointSeq );
+	if( documentHash ) { mSavePointHash = *documentHash; mSavePointHashed = true; }
+	else mSavePointHashed = CurrentDocumentHash_( mSavePointHash );
 	RecomputeHeadDiffers_();   // round-5 P1: the cache must track the new baseline
 	RecomputeHasUnsavedChangesCached_();
+}
+
+bool SceneEditor::CurrentDocumentHash_( std::uint64_t& outHash ) const
+{
+	const IJobPriv* priv = dynamic_cast<const IJobPriv*>( mJob );
+	if( !priv || !priv->HasRetainedCstDocument() ) return false;
+	const RISE::Cst::Document* doc = priv->GetCstDocument();
+	if( !doc ) return false;
+	outHash = HashDocument( *doc );
+	return true;
+}
+
+std::uint64_t SceneEditor::HashDocument( const RISE::Cst::Document& doc )
+{
+	const std::string bytes = RISE::Cst::SerializeCst( doc );
+	std::uint64_t h = 1469598103934665603ull;
+	for( const char ch : bytes ) { h ^= static_cast<unsigned char>( ch ); h *= 1099511628211ull; }
+	return h;
+}
+
+bool SceneEditor::ReconcileSavePoint()
+{
+	if( !mSavePointHashed || !HasUnsavedChanges() ) return false;
+	unsigned long long seq = 0;
+	const bool empty = !mHistory.PeekUndoSeq( seq );
+	if( empty != mSavePointEmptyHistory || ( !empty && seq != mSavePointSeq ) ) return false;
+	std::uint64_t hash = 0;
+	if( !CurrentDocumentHash_( hash ) || hash != mSavePointHash ) return false;
+	ClearDirtyState( &hash );   // the Document is the saved one: clean, with the baseline re-pointed at this head
+	return true;
 }
 
 void SceneEditor::RecomputeHeadDiffers_()
@@ -2171,6 +2206,7 @@ static inline bool IsCstRoutedOp( SceneEdit::Op op )
 	    || op == SceneEdit::AgentReplaceGeometry   // R2: the composite geometry replace re-derives wholesale
 	    || op == SceneEdit::AgentDuplicateNode     // doc-88 S20: the positioned duplicate re-derives wholesale too
 	    || op == SceneEdit::AgentEditBatch         // 2026-10-16: the batch insert/patch re-derives wholesale too
+	    || op == SceneEdit::PanelChunkSwap         // doc 94 Q3 leftovers: by chunk keyword, never a pointer
 	    || SceneEdit::IsObjectOp( op )
 	    || SceneEdit::IsCameraOp( op );   // camera DRAG ops re-derive at the pose-commit boundary too
 }
@@ -2473,6 +2509,23 @@ int SceneEditor::RouteCstParamOwnerRestore_( const SceneEdit& edit, bool forward
 	return r >= 1 ? 1 : 0;
 }
 
+// Doc 94 Q3 leftovers: SetLightProperty's verbatim inverse -- RouteCstParamOwnerRestore_'s swap for a light chunk
+// (whose record carries the light's name and no cstEntityKind).  -1 = the swap does not apply (no texts, or the
+// chunk no longer holds the expected text); 0 = it would not derive; 1 = landed.
+int SceneEditor::RouteLightOwnerRestore_( const SceneEdit& edit, bool forward )
+{
+	if( edit.agentOwnerPreText.empty() || edit.agentOwnerPostText.empty() ) return -1;
+	IJobPriv* const jp = dynamic_cast<IJobPriv*>( mJob );
+	if( !jp ) return -1;
+	const int r = jp->ApplyCstParamEditOwnerRestore( edit.objectName.c_str(), "light", edit.propertyName.c_str(),
+		forward ? edit.agentOwnerPreText : edit.agentOwnerPostText,
+		forward ? edit.agentOwnerPostText : edit.agentOwnerPreText );
+	if( r < 0 ) return -1;
+	if( r >= 2 ) RebindToJob_();
+	if( r != 0 ) mCstLiveSceneChanged = true;
+	return r >= 1 ? 1 : 0;
+}
+
 namespace {
 // doc 88 S4b round 1 (P1 fix): whitespace-NORMALISE a param value the same way a Document WRITE does, not
 // just trim its ends.  Cst::WithParamValue (the sole writer behind ApplyCstParamEditChecked) re-tokenises
@@ -2585,6 +2638,186 @@ bool SceneEditor::OccurrenceEditStillAddressable_( const SceneEdit& edit, const 
 	return true;
 }
 
+// Doc 94 Q3 follow-up: the removal anchor (SceneEdit::agentRemoveAnchor).
+namespace
+{
+	struct ChunkSpan_
+	{
+		std::size_t start = 0, end = 0;
+		std::string role, namePath;
+		int         ordinal = 0;       //!< among the chunks of the same (keyword, name path) before it
+		int         identityCount = 0; //!< how many chunks share its (keyword, name path)
+		std::string hash;              //!< of its bytes (FNV-1a 64)
+	};
+
+	std::string BytesHash_( const std::string& s )
+	{
+		std::uint64_t h = 1469598103934665603ULL;
+		for( const unsigned char c : s ) { h ^= c; h *= 1099511628211ULL; }
+		char buf[24];
+		std::snprintf( buf, sizeof( buf ), "%016llx", static_cast<unsigned long long>( h ) );
+		return buf;
+	}
+
+	//! Every top-level chunk of `doc` with its byte span in SerializeCst( doc ), its identity ordinal and count,
+	//! and the hash of its bytes.  The text of a CST document is the concatenation of its top-level items', so
+	//! the spans need no search.
+	std::vector<ChunkSpan_> ChunkSpans_( const RISE::Cst::Document& doc )
+	{
+		std::vector<ChunkSpan_> out;
+		std::map<std::pair<std::string, std::string>, int> seen;
+		std::size_t at = 0;
+		const int n = RISE::Cst::DocItemCount( doc );
+		for( int i = 0; i < n; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+			if( !it ) continue;
+			const std::string bytes = RISE::Cst::SerializeNode( it );
+			if( it->kind == RISE::Cst::NodeKind::Chunk ) {
+				ChunkSpan_ c;
+				c.start = at;
+				c.end = at + bytes.size();
+				c.role = it->role;
+				c.namePath = RISE::Cst::ChunkNamePath( it );
+				c.ordinal = seen[ std::make_pair( c.role, c.namePath ) ]++;
+				c.hash = BytesHash_( bytes );
+				out.push_back( c );
+			}
+			at += bytes.size();
+		}
+		for( ChunkSpan_& c : out ) c.identityCount = seen[ std::make_pair( c.role, c.namePath ) ];
+		return out;
+	}
+
+	void PutAnchorField_( std::string& out, const std::string& v )
+	{
+		out += std::to_string( v.size() );
+		out += ':';
+		out += v;
+	}
+
+	bool GetAnchorField_( const std::string& in, std::size_t& pos, std::string& v )
+	{
+		const std::size_t colon = in.find( ':', pos );
+		if( colon == std::string::npos ) return false;
+		const std::string len = in.substr( pos, colon - pos );
+		if( len.empty() || len.find_first_not_of( "0123456789" ) != std::string::npos ) return false;
+		const std::size_t n = static_cast<std::size_t>( std::stoull( len ) );
+		if( colon + 1 + n > in.size() ) return false;
+		v = in.substr( colon + 1, n );
+		pos = colon + 1 + n;
+		return true;
+	}
+
+	//! One neighbour as the anchor recorded it.
+	struct AnchorSide_ { bool has = false; std::string role, path, hash; int ordinal = 0, count = 0; };
+
+	void PutSide_( std::string& out, const ChunkSpan_* c )
+	{
+		PutAnchorField_( out, c ? "1" : "0" );
+		PutAnchorField_( out, c ? c->role : std::string() );
+		PutAnchorField_( out, c ? c->namePath : std::string() );
+		PutAnchorField_( out, std::to_string( c ? c->ordinal : 0 ) );
+		PutAnchorField_( out, std::to_string( c ? c->identityCount : 0 ) );
+		PutAnchorField_( out, c ? c->hash : std::string() );
+	}
+
+	bool GetSide_( const std::string& in, std::size_t& pos, AnchorSide_& side )
+	{
+		std::string has, ord, count;
+		if( !GetAnchorField_( in, pos, has ) || !GetAnchorField_( in, pos, side.role ) || !GetAnchorField_( in, pos, side.path ) ||
+		    !GetAnchorField_( in, pos, ord ) || !GetAnchorField_( in, pos, count ) || !GetAnchorField_( in, pos, side.hash ) )
+			return false;
+		side.has = ( has == "1" );
+		side.ordinal = std::atoi( ord.c_str() );
+		side.count = std::atoi( count.c_str() );
+		return true;
+	}
+
+	//! The neighbour now: the one chunk of its identity that still has its exact bytes; else, only while as many
+	//! chunks share its identity as when the anchor was taken, the one at its ordinal.  Otherwise none: a chunk
+	//! of the same identity removed or added beside it makes "the n-th" mean another chunk (a second unnamed
+	//! rasterizer, removed out of band, made a painter's undo land after the remaining one).
+	const ChunkSpan_* FindSide_( const std::vector<ChunkSpan_>& spans, const AnchorSide_& side )
+	{
+		if( !side.has ) return nullptr;
+		const ChunkSpan_* byBytes = nullptr;
+		int bytesMatches = 0, count = 0;
+		const ChunkSpan_* byOrdinal = nullptr;
+		for( const ChunkSpan_& c : spans ) {
+			if( c.role != side.role || c.namePath != side.path ) continue;
+			++count;
+			if( c.hash == side.hash ) { byBytes = &c; ++bytesMatches; }
+			if( c.ordinal == side.ordinal ) byOrdinal = &c;
+		}
+		if( bytesMatches == 1 ) return byBytes;
+		return count == side.count ? byOrdinal : nullptr;
+	}
+}
+
+std::string SceneEditor::EncodeRemovalAnchor( const RISE::Cst::Document& post, std::size_t removedAt )
+{
+	const std::string text = RISE::Cst::SerializeCst( post );
+	if( removedAt > text.size() ) return std::string();
+	const std::vector<ChunkSpan_> spans = ChunkSpans_( post );
+	const ChunkSpan_* prev = nullptr;
+	const ChunkSpan_* next = nullptr;
+	for( const ChunkSpan_& c : spans ) {
+		if( c.end <= removedAt ) prev = &c;
+		else if( c.start >= removedAt && !next ) next = &c;
+		else if( c.start < removedAt && c.end > removedAt ) return std::string();   // inside a chunk: not a removal point
+	}
+	std::string out = "a2";
+	PutSide_( out, prev );
+	PutAnchorField_( out, text.substr( prev ? prev->end : 0, removedAt - ( prev ? prev->end : 0 ) ) );
+	PutSide_( out, next );
+	PutAnchorField_( out, text.substr( removedAt, ( next ? next->start : text.size() ) - removedAt ) );
+	return out;
+}
+
+long SceneEditor::ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
+                                        const std::string& anchor, std::string& why, bool* outExact,
+                                        std::size_t present )
+{
+	if( outExact ) *outExact = false;
+	std::size_t pos = 2;
+	AnchorSide_ prev, next;
+	std::string lead, trail;
+	if( anchor.compare( 0, 2, "a2" ) != 0 || !GetSide_( anchor, pos, prev ) || !GetAnchorField_( anchor, pos, lead ) ||
+	    !GetSide_( anchor, pos, next ) || !GetAnchorField_( anchor, pos, trail ) ) {
+		why = "the history record is unreadable";
+		return -1;
+	}
+	const std::vector<ChunkSpan_> spans = ChunkSpans_( doc );
+	const ChunkSpan_* p = FindSide_( spans, prev );
+	const ChunkSpan_* n = FindSide_( spans, next );
+	// `present`: the removed bytes are in the document at the point (a Redo); 0 for an Undo.  Exact: the text
+	// the removal left is on both sides, and right after the trail comes the chunk after (or the document's end
+	// when there was none) -- nothing has been put next to the point since.
+	const auto exactAround = [&]( std::size_t at ) {
+		if( outExact ) {
+			const std::size_t after = at + present + trail.size();
+			*outExact = at >= lead.size() && text.compare( at - lead.size(), lead.size(), lead ) == 0 &&
+			            after <= text.size() && text.compare( at + present, trail.size(), trail ) == 0 &&
+			            ( next.has ? ( n && n->start == after ) : after == text.size() );
+		}
+		return static_cast<long>( at );
+	};
+	// The chunk before (or the document's start when there was none), then the exact text the removal left.
+	const bool prevStands = prev.has ? ( p != nullptr ) : true;
+	const std::size_t afterPrev = p ? p->end : 0;
+	if( prevStands && text.compare( afterPrev, lead.size(), lead ) == 0 )
+		return exactAround( afterPrev + lead.size() );
+	// Else the chunk after (or the document's end), and the exact text the removal left before it.  On a Redo the
+	// removed bytes sit between the point and that text, so the point is that much earlier.
+	const bool nextStands = next.has ? ( n != nullptr ) : true;
+	const std::size_t beforeNext = n ? n->start : text.size();
+	if( nextStands && beforeNext >= trail.size() + present &&
+	    text.compare( beforeNext - trail.size(), trail.size(), trail ) == 0 )
+		return exactAround( beforeNext - trail.size() - present );
+	why = "neither the chunk before it nor the chunk after it stands where it did, with the same text in between";
+	return -1;
+}
+
 // Shared-undo U2: route an AgentInsertChunk/AgentRemoveChunk Undo or Redo through Job's chunk-CRUD
 // primitives.  Every one of Job::ApplyCstInsertChunk / ApplyCstRemoveChunk / ApplyCstRestoreChunkAt is
 // ALREADY full-derivability-gated (they route through the shared RederiveCstDocumentFull_ tail, which
@@ -2637,19 +2870,70 @@ bool SceneEditor::RouteAgentChunkCrud_( const SceneEdit& edit, bool forInsertOp,
 	}
 	else if( !forInsertOp && !forward )
 	{
-		// Undo of a remove: splice the captured bytes back at the captured EXACT index.
+		// Undo of a remove.  Doc 94 Q3 follow-up: the recorded INDEX goes stale whenever a whole-document
+		// re-parse regroups the trivia (a later index still splices, so the chunk landed past its neighbours:
+		// after a comment, or after the next light, silently).  The anchor names the point by the chunks
+		// around it and the exact text between them and it, so the bytes go back exactly there; when neither
+		// neighbour stands where the anchor says, the step refuses (the notice says why) rather than put the
+		// chunk anywhere else -- a rasterizer or camera keeps its last-wins place or does not come back.
 		char diagBuf[512]; diagBuf[0] = '\0';
-		r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), edit.agentChunkIndex,
-		                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
-		                                  diagBuf, sizeof( diagBuf ) );
+		if( !edit.agentRemoveAnchor.empty() ) {
+			const RISE::Cst::Document* cur = mJob->GetCstDocument();
+			if( !cur ) return false;
+			const std::string text = RISE::Cst::SerializeCst( *cur );
+			std::string why;
+			bool exact = false;
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why, &exact );
+			if( at < 0 ) {
+				GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the removed `%s` cannot be put back: %s",
+				                      edit.objectName.c_str(), why.c_str() );
+				return false;
+			}
+			std::string bytes( edit.propertyValue.c_str() );
+			if( !exact ) {
+				// Something outside the history changed the text on one side (its anchor still holds on the
+				// other).  The bytes go at the same point, but never glued to a neighbour: the same glue rule
+				// as ApplyCstRestoreChunkAt (a "\n" only where a non-space would touch the chunk).  In the exact
+				// case nothing is added: the document comes back byte for byte.
+				const std::size_t p = static_cast<std::size_t>( at );
+				if( p > 0 && text[p - 1] != '\n' && !bytes.empty() && bytes[0] != '\n' ) bytes.insert( bytes.begin(), '\n' );
+				if( p < text.size() && !std::isspace( static_cast<unsigned char>( text[p] ) ) &&
+				    !bytes.empty() && !std::isspace( static_cast<unsigned char>( bytes.back() ) ) ) bytes += '\n';
+			}
+			const std::string restored = text.substr( 0, static_cast<std::size_t>( at ) ) + bytes +
+			                             text.substr( static_cast<std::size_t>( at ) );
+			r = mJob->ApplyCstReplaceDocumentText( restored.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+			                                       diagBuf, sizeof( diagBuf ), "restore_chunk (undo)" );
+		}
+		else {
+			r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), edit.agentChunkIndex,
+			                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+			                                  diagBuf, sizeof( diagBuf ) );
+		}
 	}
 	else
 	{
-		// Redo of a remove: re-remove by (name, kind) -- deterministic for the same reason insert-Redo is:
-		// Undo restored the pre-remove Document byte-identically first.
+		// Redo of a remove.  Doc 94 Q3 follow-up: with an anchor, take out exactly the bytes the remove took,
+		// at the point the anchor names -- the by-name erase tidies separators by the CURRENT item grouping,
+		// which a re-parse changed, so it could take a different separator than the first time.  When the
+		// recorded bytes are not at that point, the by-name erase below.
 		char kwBuf[128]; kwBuf[0] = '\0';
 		char diagBuf[512]; diagBuf[0] = '\0';
-		r = mJob->ApplyCstRemoveChunk( edit.objectName.c_str(), kind, kwBuf, sizeof( kwBuf ), diagBuf, sizeof( diagBuf ) );
+		r = -1;
+		const RISE::Cst::Document* cur = edit.agentRemoveAnchor.empty() ? nullptr : mJob->GetCstDocument();
+		if( cur ) {
+			const std::string text = RISE::Cst::SerializeCst( *cur );
+			const std::string bytes( edit.propertyValue.c_str() );
+			std::string why;
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why, nullptr, bytes.size() );
+			if( at >= 0 && text.compare( static_cast<std::size_t>( at ), bytes.size(), bytes ) == 0 ) {
+				const std::string removed = text.substr( 0, static_cast<std::size_t>( at ) ) + text.substr( static_cast<std::size_t>( at ) + bytes.size() );
+				r = mJob->ApplyCstReplaceDocumentText( removed.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+				                                       diagBuf, sizeof( diagBuf ), "remove_chunk (redo)" );
+			}
+		}
+		if( r < 0 )
+			r = mJob->ApplyCstRemoveChunk( edit.objectName.c_str(), kind, kwBuf, sizeof( kwBuf ), diagBuf, sizeof( diagBuf ) );
 		if( r < 0 ) r = 0;
 	}
 	if( r >= 2 ) RebindToJob_();
@@ -3675,6 +3959,25 @@ bool SceneEditor::CaptureForApply( SceneEdit& edit )
 			return true;
 		}
 		edit.prevPropertyValue = ReadLightProperty( *light, edit.propertyName );
+		// Doc 94 Q3 follow-up: the parameter's own text in the chunk, for an exact Undo (see SceneEdit).
+		edit.lightCstPrevCaptured = false;
+		if( mJob && mJob->HasRetainedCstDocument() && IsCstRoutedOp( edit.op ) ) {
+			const RISE::Cst::Document* doc = mJob->GetCstDocument();
+			const RISE::Cst::NodeId id = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, edit.objectName.c_str(), nullptr, "light", false ) : 0;
+			const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *doc, id ) : RISE::Cst::NodeRef();
+			const std::string role( edit.propertyName.c_str() );
+			const int count = chunk ? RISE::Cst::ParamOccurrenceCount( chunk, role ) : -1;
+			if( count == 0 || count == 1 ) {
+				edit.lightCstPrevCaptured = true;
+				edit.lightCstPrevAbsent   = ( count == 0 );
+				edit.lightCstPrevText     = count == 1 ? RISE::Cst::ParamValueAtOccurrence( chunk, role, 0 ) : std::string();
+			}
+			// Doc 94 Q3 leftovers: and the light's whole chunk text, for the verbatim owner swap the harness patch
+			// path uses (RouteCstParamOwnerRestore_): the value above is token-joined, so `position   0  -3  0`
+			// came back single-spaced.  The text after the edit is taken in Apply once it has landed.
+			edit.agentOwnerPreText  = chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+			edit.agentOwnerPostText.clear();
+		}
 		// Light-colour CST composite (round 2): a `color` edit on a chunk that spells some OTHER colour
 		// space converts it to the linear convention as part of the SAME atomic edit -- so the history
 		// entry must also carry the chunk's ORIGINAL `color` and `colorspace` TEXT, or Undo could restore
@@ -3756,7 +4059,7 @@ void SceneEditor::PushAgentCstParamEdit(
 // before this call; there is nothing left to capture or mutate here.
 void SceneEditor::PushAgentChunkCrudEdit(
 	bool isInsert, const String& chunkName, const String& chunkKind, const String& chunkBytes,
-	int docIndex, bool wasRasterizer )
+	int docIndex, bool wasRasterizer, const std::string& removeAnchor )
 {
 	SceneEdit edit;
 	edit.op                      = isInsert ? SceneEdit::AgentInsertChunk : SceneEdit::AgentRemoveChunk;
@@ -3765,6 +4068,7 @@ void SceneEditor::PushAgentChunkCrudEdit(
 	edit.propertyValue            = chunkBytes;
 	edit.agentChunkIndex          = docIndex;
 	edit.agentChunkWasRasterizer  = wasRasterizer;
+	if( !isInsert ) edit.agentRemoveAnchor = removeAnchor;
 	// capturedTargetSerial stays 0 (default): both ops are CST-routed (IsCstRoutedOp, extended below) -- they
 	// apply/revert/redo BY NAME (or by captured position for a remove's Undo), never a stale pointer.
 	mHistory.Push( edit );
@@ -3787,6 +4091,126 @@ void SceneEditor::PushAgentRemoveChunksEdit(
 	// cstEntityKind deliberately left EMPTY and agentChunkIndex at its default -- see the op doc.
 	// capturedTargetSerial stays 0 (default): CST-routed, same as its singular sibling.
 	mHistory.Push( edit );
+}
+
+// Doc 94 Q3 leftovers: see the header doc.
+std::string SceneEditor::EncodePanelLive( const std::vector<std::string>& fields )
+{
+	std::string out;
+	for( const std::string& f : fields ) { out += std::to_string( f.size() ); out += ':'; out += f; }
+	return out;
+}
+
+bool SceneEditor::DecodePanelLive( const std::string& in, std::vector<std::string>& fields )
+{
+	fields.clear();
+	std::size_t pos = 0;
+	while( pos < in.size() ) {
+		const std::size_t colon = in.find( ':', pos );
+		if( colon == std::string::npos || colon == pos ) return false;
+		const std::string len = in.substr( pos, colon - pos );
+		if( len.find_first_not_of( "0123456789" ) != std::string::npos ) return false;
+		const std::size_t n = static_cast<std::size_t>( std::stoull( len ) );
+		if( colon + 1 + n > in.size() ) return false;
+		fields.push_back( in.substr( colon + 1, n ) );
+		pos = colon + 1 + n;
+	}
+	return true;
+}
+
+bool SceneEditor::PushPanelStep( unsigned long long seq, const std::string& label, bool hasSwap, const SceneEdit& swap )
+{
+	std::vector<SceneEdit> records = mHistory.TakeUndoSince( seq );
+	// A record that changed nothing (a param write of the value already there) is not a step.
+	std::vector<SceneEdit> kept;
+	for( const SceneEdit& r : records ) {
+		const bool noOp = r.op == SceneEdit::SetAgentCstParam && !r.agentOwnerPreText.empty() &&
+		                  r.agentOwnerPreText == r.agentOwnerPostText;
+		if( !noOp ) kept.push_back( r );
+	}
+	if( hasSwap ) kept.push_back( swap );
+	if( kept.empty() ) return false;
+	if( kept.size() == 1 ) {
+		kept[0].agentUndoLabel = label;
+		mHistory.Push( kept[0] );
+		return true;
+	}
+	SceneEdit begin;
+	begin.op = SceneEdit::CompositeBegin;
+	begin.objectName = String( label.c_str() );
+	mHistory.Push( begin );
+	for( const SceneEdit& r : kept ) mHistory.Push( r );
+	SceneEdit end;
+	end.op = SceneEdit::CompositeEnd;
+	mHistory.Push( end );
+	return true;
+}
+
+// Doc 94 Q3 leftovers: a PanelChunkSwap's Undo (forward false) or Redo.  The Document half first -- the chunk's
+// own text, only when it holds exactly what this direction starts from -- then the live state the panel's edit
+// set, as that edit did (Job::SetFilm, or the rasterizer's radiance_* params).  If the live replay fails, the
+// text goes back and the step refuses.  Nothing else in the Document is touched.
+bool SceneEditor::RoutePanelChunkSwap_( const SceneEdit& edit, bool forward )
+{
+	IJobPriv* const jp = dynamic_cast<IJobPriv*>( mJob );
+	if( !jp ) return false;
+	const std::string kind( edit.propertyName.c_str() );
+	const std::string& from = forward ? edit.agentOwnerPreText : edit.agentOwnerPostText;
+	const std::string& to   = forward ? edit.agentOwnerPostText : edit.agentOwnerPreText;
+	std::vector<std::string> live, liveBack;
+	if( !DecodePanelLive( std::string( ( forward ? edit.propertyValue : edit.prevPropertyValue ).c_str() ), live ) ||
+	    !DecodePanelLive( std::string( ( forward ? edit.prevPropertyValue : edit.propertyValue ).c_str() ), liveBack ) ) {
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the history record of the `%s` edit is unreadable", kind.c_str() );
+		return false;
+	}
+	const int swapped = jp->ApplyCstSingletonChunkSwap( kind.c_str(), from, to );
+	if( swapped == -2 ) {
+		GlobalLog()->PrintEx( eLog_Warning,
+			"SceneEditor:: the `%s` chunk this step added is no longer at the end of the scene, where it put it, so "
+			"nothing was overwritten -- text was added after it outside this step", kind.c_str() );
+		return false;
+	}
+	if( swapped < 0 ) {
+		GlobalLog()->PrintEx( eLog_Warning,
+			"SceneEditor:: the `%s` chunk no longer holds the text this step left, so nothing was overwritten -- "
+			"it was changed since (or removed) outside this step", kind.c_str() );
+		return false;
+	}
+	const auto replay = [&]( const std::vector<std::string>& v ) -> bool {
+		if( kind == "film" ) {
+			if( v.size() != 3 ) return false;
+			const unsigned int w = static_cast<unsigned int>( std::strtoul( v[0].c_str(), nullptr, 10 ) );
+			const unsigned int h = static_cast<unsigned int>( std::strtoul( v[1].c_str(), nullptr, 10 ) );
+			const double pAR = std::strtod( v[2].c_str(), nullptr );
+			return mJob->SetFilm( w, h, pAR );
+		}
+		static const char* const kParams[4] = { "radiance_scale", "radiance_orient", "radiance_background", "radiance_map" };
+		if( v.size() != 4 ) return false;
+		// A parameter set rebuilds the rasterizer and makes it the active one; the user may have switched to
+		// another since (the viewport on BDPT), which stays active.
+		const std::string active = mJob->GetActiveRasterizerName();
+		bool ok = true;
+		for( int k = 0; k < 4 && ok; ++k ) {
+			if( mJob->GetRasterizerParameter( kind.c_str(), kParams[k] ) == v[k] ) continue;
+			ok = mJob->SetRasterizerParameter( kind.c_str(), kParams[k], v[k].c_str() );
+			// Unbinding: a rebuild with no map does not un-install the one installed (RemoveEnvironment's rule) --
+			// unless the active rasterizer binds a map of its own.
+			if( ok && k == 3 && v[k].empty() &&
+			    ( active == kind || mJob->GetRasterizerParameter( active.c_str(), "radiance_map" ).empty() ) )
+				mJob->ClearGlobalRadianceMap();
+		}
+		if( !active.empty() && mJob->GetActiveRasterizerName() != active ) mJob->SetActiveRasterizer( active.c_str() );
+		return ok;
+	};
+	if( !replay( live ) ) {
+		replay( liveBack );
+		jp->ApplyCstSingletonChunkSwap( kind.c_str(), to, from );
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the live `%s` settings could not be set back, so nothing changed", kind.c_str() );
+		return false;
+	}
+	mCstLiveSceneChanged = true;
+	mLastScope = Dirty_Camera;
+	return true;
 }
 
 // R2 (2026-08-10, replace_geometry_scaffold): see the header doc.  Same shape as PushAgentRemoveChunksEdit --
@@ -3884,6 +4308,14 @@ bool SceneEditor::Apply( const SceneEdit& editIn )
 	// remove+re-add that put a different instance under the same name.
 	edit.capturedTargetSerial = ResolveTargetSerial( edit );
 	if( !ApplyForwardMutation( edit, /*isReplay*/false ) )  return false;   // the ONE creation call site
+	// Doc 94 Q3 leftovers: a light edit's chunk text as the edit left it (the other half of the owner swap).
+	if( edit.op == SceneEdit::SetLightProperty && !edit.agentOwnerPreText.empty() && mJob ) {
+		const RISE::Cst::Document* doc = mJob->GetCstDocument();
+		const RISE::Cst::NodeId id = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, edit.objectName.c_str(), nullptr, "light", false ) : 0;
+		const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *doc, id ) : RISE::Cst::NodeRef();
+		edit.agentOwnerPostText = chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+		if( edit.agentOwnerPostText.empty() ) edit.agentOwnerPreText.clear();
+	}
 
 	// S5 fix (sibling of Undo()/Redo()'s P3-e): route property-shaped edits
 	// into the per-category dirty channel only AFTER the forward mutation has
@@ -3910,7 +4342,7 @@ bool SceneEditor::Apply( const SceneEdit& editIn )
 	return true;
 }
 
-bool SceneEditor::Undo()
+bool SceneEditor::UndoStep_()
 {
 	DirtyChangeNotifier _notifier( this );
 	SceneEdit edit;
@@ -4031,6 +4463,41 @@ void SceneEditor::NoteHistoryRefusal_( const SceneEdit& edit, bool forward, cons
 			               "dependency, then " ) + verb + " again."
 			: std::string( "This step can no longer be " ) + ( forward ? "redone" : "undone" ) +
 			  " automatically -- make the change by hand if you still want it." );
+	GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: %s", mHistoryNotice.c_str() );
+}
+
+// 2026-12-11 (doc 94 Q3 fix round): EVERY refused history step tells the user why -- a refusal used to be
+// silent unless it came from an agent batch, so a stuck step read as a dead Cmd-Z while the Edit menu kept
+// offering it.  The reason is what the refused step logged (a byte check, a derive diagnostic, a drift
+// guard), collected while it ran.  The batch path's own, more specific notice is kept when it set one.
+bool SceneEditor::Undo()
+{
+	const bool hadStep = mHistory.UndoDepth() > 0;
+	ScopedLogCapture capture;
+	const std::size_t mark = ScopedLogCapture::Mark();
+	const bool ok = UndoStep_();
+	if( !ok && hadStep && mHistoryNotice.empty() ) NoteRefusedStep_( /*forward*/ false, ScopedLogCapture::ReasonSince( mark ) );
+	return ok;
+}
+
+bool SceneEditor::Redo()
+{
+	const bool hadStep = mHistory.RedoDepth() > 0;
+	ScopedLogCapture capture;
+	const std::size_t mark = ScopedLogCapture::Mark();
+	const bool ok = RedoStep_();
+	if( !ok && hadStep && mHistoryNotice.empty() ) NoteRefusedStep_( /*forward*/ true, ScopedLogCapture::ReasonSince( mark ) );
+	return ok;
+}
+
+void SceneEditor::NoteRefusedStep_( bool forward, const std::string& why )
+{
+	// The refused step is back on top of its stack (the refusal restored it), so its label is the menu's.
+	const std::string label( forward ? mHistory.LabelForRedo() : mHistory.LabelForUndo() );
+	const std::string verb = forward ? "Redo" : "Undo";
+	mHistoryNotice = verb + " of \"" + label + "\" was refused and nothing changed: " +
+		( why.empty() ? std::string( "the scene no longer matches what this step recorded" ) : why ) +
+		".  The step stays in the history; make the change by hand if you still want it.";
 	GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: %s", mHistoryNotice.c_str() );
 }
 
@@ -4387,7 +4854,23 @@ bool SceneEditor::ApplyRevertMutation( const SceneEdit& edit )
 				mLastScope = Dirty_Camera;
 				return true;
 			}
-			if( !RouteCstParamEdit_( edit.objectName.c_str(), "light", edit.propertyName.c_str(), edit.prevPropertyValue.c_str() ) ) return false;
+			// Doc 94 Q3 leftovers: the light's chunk text back byte for byte, when it still holds what the edit
+			// left (Job::ApplyCstParamEditOwnerRestore); else the routes below.
+			{
+				const int swapped = RouteLightOwnerRestore_( edit, /*forward*/ false );
+				if( swapped >= 0 ) {
+					if( swapped == 0 ) return false;
+					mLastScope = Dirty_Camera;
+					return true;
+				}
+			}
+			// Doc 94 Q3 follow-up: the chunk's own text when it was captured (exact), else the live value.
+			if( edit.lightCstPrevCaptured && edit.lightCstPrevAbsent ) {
+				if( !RouteCstParamRemove_( edit.objectName.c_str(), "light", edit.propertyName.c_str(), 0 ) ) return false;
+			}
+			else if( !RouteCstParamEdit_( edit.objectName.c_str(), "light", edit.propertyName.c_str(),
+			                              edit.lightCstPrevCaptured ? edit.lightCstPrevText.c_str() : edit.prevPropertyValue.c_str() ) )
+				return false;
 			mLastScope = Dirty_Camera;
 			return true;
 		}
@@ -4493,6 +4976,8 @@ bool SceneEditor::ApplyRevertMutation( const SceneEdit& edit )
 		mLastScope = Dirty_Camera;
 		return true;
 	}
+
+	if( edit.op == SceneEdit::PanelChunkSwap ) return RoutePanelChunkSwap_( edit, /*forward*/ false );   // doc 94 Q3 leftovers
 
 	if( edit.op == SceneEdit::AgentReplaceGeometry || edit.op == SceneEdit::AgentDuplicateNode
 	 || edit.op == SceneEdit::AgentEditBatch )
@@ -4837,6 +5322,15 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 		// P5 Slice 3 expansion: CST-route the light edit (incl. shootphotons -- the re-derive applies it from
 		// the chunk param) so the Document stays complete; a later material D2 then can't revert this edit.
 		if( mJob && mJob->HasRetainedCstDocument() && IsCstRoutedOp( edit.op ) ) {
+			// Doc 94 Q3 leftovers: a Redo swaps the chunk's text back to what the edit left, byte for byte.
+			if( isReplay ) {
+				const int swapped = RouteLightOwnerRestore_( edit, /*forward*/ true );
+				if( swapped >= 0 ) {
+					if( swapped == 0 ) return false;
+					mLastScope = Dirty_Camera;
+					return true;
+				}
+			}
 			// Light-colour CST composite (round 2): a `color` edit on a chunk spelling a NON-linear colour
 			// space writes `colorspace Rec709RGB_Linear` AND the new digits as ONE atomic Document edit,
 			// else the re-derive decodes the panel's already-linear digits again.  All-or-nothing: a refusal
@@ -5003,6 +5497,8 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 		return true;
 	}
 
+	if( edit.op == SceneEdit::PanelChunkSwap ) return RoutePanelChunkSwap_( edit, /*forward*/ true );   // doc 94 Q3 leftovers
+
 	if( edit.op == SceneEdit::AgentReplaceGeometry || edit.op == SceneEdit::AgentDuplicateNode
 	 || edit.op == SceneEdit::AgentEditBatch )
 	{
@@ -5055,7 +5551,7 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 	return true;
 }
 
-bool SceneEditor::Redo()
+bool SceneEditor::RedoStep_()
 {
 	DirtyChangeNotifier _notifier( this );
 	SceneEdit edit;
@@ -5130,6 +5626,16 @@ bool SceneEditor::Redo()
 	MarkEditEntityDirty( edit );   // P3-e: only after the replay actually landed
 	return true;
 }
+
+bool SceneEditor::SetSceneTimeWithoutHistory( const Scalar t )
+{
+	if( !mScene ) return false;
+	SceneEdit edit;
+	edit.op = SceneEdit::SetSceneTime;
+	edit.s  = t;
+	return ApplyForwardMutation( edit, /*isReplay*/false );
+}
+
 void SceneEditor::BeginComposite( const char* label )
 {
 	SceneEdit e;

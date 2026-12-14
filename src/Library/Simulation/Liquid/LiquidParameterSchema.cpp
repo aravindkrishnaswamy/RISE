@@ -299,10 +299,45 @@ bool Translate(const SchemaFieldValues& values, SchemaTranslation& out, std::str
 	return true;
 }
 
+// Configure, evidence left out, does not depend on the grid (under a millisecond at 512 cells a side);
+// Start and the first output take 41 ns and 600 bytes a cell (measured to 33.5 million cells).  A frame's
+// surface is 36 bytes a vertex and 12 a triangle: 230 to 950 bytes for each of cells^(2/3), as calm or
+// broken up.  Marker particles fill the cells near the surface: 5 to 34 times cells^(2/3), never much more
+// than all; 110 bytes each in the solver and 40 in a published frame.  A published field takes 20.4 bytes a
+// cell.  These are means with a margin, not bounds: a harness's live run also has a hard limit.
+SetupEstimate EstimateSetup(const V& parameters, std::uint64_t inputBytes)
+{
+	const V* size = parameters.Find("domain_size");
+	double extent[3] = {1, 0.5, 0.5};
+	if (size && size->GetType() == V::Array && size->GetArray().size() == 3)
+		for (int a = 0; a < 3; ++a) if (size->GetArray()[static_cast<std::size_t>(a)].GetType() == V::Float64)
+			extent[a] = size->GetArray()[static_cast<std::size_t>(a)].GetFloat();
+	const double h = std::max(extent[0], std::max(extent[1], extent[2]))/EstimateParameter(parameters, "resolution", 64);
+	double cells = 1;
+	for (double x : extent) cells *= h > 0 ? std::max(1.0, std::round(x/h)) : 1;
+	const double frames = EstimateParameter(parameters, "frames", 121), inputs = static_cast<double>(inputBytes);
+	SetupEstimate e;
+	e.configureSeconds = 1e-3 + 5e-8*inputs;
+	e.configureBytes = static_cast<std::uint64_t>(30.0*1048576 + 40*inputs);
+	e.seconds = e.configureSeconds + 4.1e-8*cells;
+	const auto on = [&](const char* key, bool fallback) {
+		const V* v = parameters.Find(key);
+		return v && v->GetType() == V::Boolean ? v->GetBoolean() : fallback;
+	};
+	const double area = std::pow(cells, 2.0/3);
+	const double particles = on("particles", true) ? EstimateParameter(parameters, "particles_per_cell", 16)*std::min(1.2*cells, 20*area) : 0;
+	const double frame = 900*area + 640 + (on("publish_particles", false) ? 40*particles + 640 : 0) + (on("publish_fields", false) ? 21*cells + 640 : 0);
+	e.bytes = e.configureBytes + static_cast<std::uint64_t>(600*cells + 110*particles + frame*frames);
+	e.interactive = cells <= static_cast<double>(LiquidInteractiveCells);
+	e.size = std::to_string(static_cast<std::uint64_t>(cells)) + " cells, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
+	return e;
+}
+
 ParameterSchema Build()
 {
 	ParameterSchema s;
 	s.solverId = LiquidSolverId;
+	s.solverVersion = LiquidSolverVersion();
 	s.summary = "A free-surface liquid simulated by the liquid.mac solver (staggered grid, level-set interface advected "
 		"by WENO5, two-stage WENO5 momentum, ghost-fluid free surface and cut-cell static solids in one pressure solve, "
 		"optionally viscous (implicit, strain-rate form) and with surface tension (ghost-fluid Laplace jump), m7c; rigid bodies including closed meshes and thin sheets as moving boundaries, m7d), baked by `rise-sim bake <scene>`.  Publishes `surface` (mesh.v2, a new topology "
@@ -414,6 +449,7 @@ ParameterSchema Build()
 		{"particles", "points.v1", "Marker particles: positions, velocities, radii, sign attribute, when publish_particles"},
 		{"bodies", "transform.v1", "The rigid bodies' poses and velocities, when there are bodies"}};
 	s.translate = Translate;
+	s.estimateSetup = EstimateSetup;
 	return s;
 }
 } // namespace

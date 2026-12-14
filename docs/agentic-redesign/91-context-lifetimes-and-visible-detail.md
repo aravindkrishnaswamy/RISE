@@ -1,5 +1,7 @@
 # 91 — Context lifetimes and visible detail
 
+> **Frozen (2026-12-10, [doc 92](92-external-harness-surface.md) S13):** this describes the in-app agent harness, which is frozen: it keeps working and receives crash, security and regression fixes only. New capability lands on the MCP surface (verb + `skills/tools/` guidance). The text below is unchanged history.
+
 Status: L1–L3 (context) SHIPPED 2026-10-17 (branch `context-lifetimes`; see
 §2 "As shipped"); V1–V2 (visible detail) SHIPPED (branch `visible-detail`; see
 §3.1 "As built")

@@ -37,22 +37,6 @@ typedef NS_ENUM(NSInteger, RISEViewportTool) {
     RISEViewportToolRollCamera       = 8
 };
 
-/// Secure-MCP slice 5c: the result of -startAgentHostedServerWithLabel:.
-/// `ok` false means the server did not start (bind failure, or a server
-/// was already running -- see that method's doc for the idempotent-
-/// refusal contract); `port`/`bearerToken` are meaningful only when `ok`
-/// is true.
-@interface RISEAgentHostedServerInfo : NSObject
-@property (nonatomic, readonly) BOOL ok;
-@property (nonatomic, readonly) NSUInteger port;
-/// The per-launch bearer token an external MCP client must present via
-/// `Authorization: Bearer <token>`.  NEVER LOG THIS — the Swift caller
-/// must only ever put it in a copyable text field, never in an
-/// NSLog/print/os_log call.
-@property (nonatomic, readonly, copy) NSString *bearerToken;
-@property (nonatomic, readonly, copy) NSString *message;
-@end
-
 /// Snapshot of the scene's IBL environment (a scene-level singleton: an
 /// hdr/exr painter bound via `radiance_*` on the active rasterizer, NOT
 /// an ILight).  See SceneEditController::EnvironmentInfo and
@@ -330,7 +314,7 @@ typedef NS_ENUM(NSInteger, RISERewireClosure) {
 @property (nonatomic, readonly, copy) NSString *backend;        ///< "" when not stated
 @property (nonatomic, readonly, copy) NSString *fidelity;       ///< the cache's label, "" without a cache
 @property (nonatomic, readonly, copy) NSString *consumerGeometry; ///< first simulated_mesh_geometry bound by `source`
-/// 0 missing, 1 baking, 2 partial, 3 complete, 4 stale, 5 failed.
+/// 0 missing, 1 baking, 2 partial, 3 complete, 4 stale, 5 failed, 6 unchecked.
 @property (nonatomic, readonly) NSInteger state;
 @property (nonatomic, readonly) BOOL upstreamOutOfDate;
 @property (nonatomic, readonly) BOOL interactive;
@@ -356,6 +340,10 @@ typedef NS_ENUM(NSInteger, RISERewireClosure) {
 @property (nonatomic, readonly, copy) NSString *evidenceScope;
 @property (nonatomic, readonly) NSUInteger evidenceCases;
 @property (nonatomic, readonly, copy) NSString *fidelityLimit;
+/// Why its live run stopped by itself (its memory limit, an edit); "" when it did not.
+@property (nonatomic, readonly, copy) NSString *liveNotice;
+/// Its key is not worked out yet, only for the moment: read again.
+@property (nonatomic, readonly) BOOL pending;
 @property (nonatomic, readonly, copy) NSString *connections;
 @end
 
@@ -960,6 +948,30 @@ typedef NS_ENUM(NSInteger, RISEViewportPaneContentSource) {
 /// step stays in the history).  Empty string when there is none; cleared
 /// on read, so call it once after each undo/redo.
 - (NSString *)consumeHistoryNotice;
+
+/// Doc 94 Q1: push what only the window knows (its production render as the
+/// top bar shows it, recent files, the alert and panel messages on screen, and
+/// whether the scene editor holds unapplied text) for a Full-control harness's
+/// `app_state`.  Keys: renderState, renderError, renderTitle (NSString);
+/// renderProgress, renderElapsedSeconds, renderEtaSeconds (NSNumber double,
+/// -1 = none); renderPaused, renderRegion, editorTextDirty (NSNumber BOOL);
+/// recentFiles (NSArray<NSString>); historyNotice, simulationsMessage
+/// (NSString); simulationIssues (NSArray of dictionaries with name, state,
+/// error, liveNotice).  The controller also records the selection and the
+/// navigation tool.  MAIN THREAD; never waits for the scene.
+- (void)publishHarnessWindowState:(NSDictionary<NSString *, id> *)state
+    NS_SWIFT_NAME(publishHarnessWindowState(_:));
+
+/// Doc 94 Q1 fix round: the scene editor gained or lost unapplied text.  Pushed
+/// the moment it changes, so a harness's `app_state` never reports the scene
+/// saved while the editor holds text.  MAIN THREAD; never waits.
+- (void)setHarnessEditorTextDirty:(BOOL)dirty
+    NS_SWIFT_NAME(setHarnessEditorTextDirty(_:));
+
+/// Doc 94 Q5: bumped whenever a harness changed the view, or the view a harness
+/// lent was given back.  The window re-reads what it shows of the view when it
+/// moves.  Any thread; never waits.
+- (uint64_t)harnessViewSerial;
 
 /// Human-readable label of the next undo/redo step ("Translate",
 /// "Agent Edit", ...) for the Edit-menu items.  Empty string when the
@@ -2113,89 +2125,27 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 - (void)agentNoteFinalAnswer
     NS_SWIFT_NAME(agentNoteFinalAnswer());
 
-#pragma mark - Secure-MCP slice 5c: GUI-hosted external MCP endpoint
+#pragma mark - Doc 92 S8: the app-level harness endpoint
 
-/// Start a LOOPBACK-ONLY MCP HTTP server (the same
-/// RISE::Agent::AgentLoopbackHttpServer the headless `rise --agent-http`
-/// CLI transport hosts) bound to THIS bridge's LIVE Job + live
-/// SceneEditController, so a real external MCP client (Claude Code, or
-/// any other MCP host) can connect and PROPOSE edits into the scene
-/// that's actually open in this window -- the counterpart to the
-/// in-process administrative dispatcher (`_agentDispatcher`)
-/// `agentHandleLine` already drives.
-///
-/// AUTHORITY / AUTONOMY: constructs a NEW, SEPARATE AgentSession over
-/// the SAME Job this bridge wraps (WrapJob), AttachController's it to
-/// this bridge's live `_controller` (so a staged proposal lands on the
-/// SAME queue the administrative dispatcher's ListProposals/
-/// ResolveProposal verbs read), sets its authority to External
-/// (mutating verbs STAGE,
-/// never commit), labels it via SetSessionLabel (see `sessionLabel`
-/// below), and wraps it in an AgentMcpAdapter constructed with
-/// AgentAutonomy::Propose (the wire-layer posture that pairs with
-/// External authority -- see AgentRpc.h's file header). This is a
-/// SEPARATE AgentRpcDispatcher instance from the administrative one
-/// -agentHandleLine drives (`_agentDispatcher`, which is Owner-authority
-/// + Commit-autonomy, constructed at init time over its OWN
-/// AgentSession) -- see the .mm's
-/// "two-dispatcher-one-controller" doc comment for the full threading
-/// argument for why two independent dispatcher instances sharing one
-/// controller is safe.
-///
-/// THREADING: the server's serial accept-handle loop runs on a
-/// dedicated background thread this method spawns (std::thread,
-/// detached-by-ownership -- joined by -stopAgentHostedServer or
-/// -shutdown, never detached-and-abandoned). Every request that
-/// thread handles calls HandleLine on the EXTERNAL dispatcher, which
-/// (for a mutating verb) calls SceneEditController::StageProposal --
-/// guarded by the controller's OWN mMutex, the SAME lock the render
-/// thread and every OTHER controller entry point (SetProperty,
-/// ApplyAgentParamEdit, the administrative dispatcher's own calls)
-/// already serialize on. list_proposals / resolve_proposal called from
-/// the GUI's administrative dispatcher (via -agentHandleLine, always the main
-/// thread) and a concurrent external stage are therefore safe by the
-/// SAME pre-existing mutex discipline 5a/5b already proved -- nothing
-/// new is introduced here beyond a second caller thread.
-///
-/// IDEMPOTENT: calling this while a server is already running returns
-/// `ok=false` with an explanatory message and does NOT start a second
-/// server (a fresh call after -stopAgentHostedServer starts a new one
-/// with a FRESH per-launch token, per AgentLoopbackHttpServer's own
-/// per-construction-token contract).
-///
-/// `sessionLabel` is stamped onto the External AgentSession via
-/// SetSessionLabel BEFORE Bind() -- so every proposal any external
-/// client stages through this server carries it (see
-/// SceneEditController::AgentProposal::sessionLabel's doc). Pass ""
-/// for the generic default; the Swift caller passes a fixed
-/// "external-mcp" label today (see StartAgentHostedServer's Swift-side
-/// caller for why a per-connection id isn't threaded further: the
-/// server is single-adapter-instance, not per-connection-session).
-///
-/// Returns immediately (Bind() is synchronous and fast; Serve() runs
-/// on the spawned thread) -- never blocks for a client connection.
-- (RISEAgentHostedServerInfo *)startAgentHostedServerWithLabel:(NSString *)sessionLabel
-    NS_SWIFT_NAME(startAgentHostedServer(sessionLabel:));
+/// Borrowed C++ pointers the app-level harness endpoint
+/// (RISEHarnessEndpointBridge) pushes as its scene snapshot: the live Job
+/// (`IJobPriv*`) and SceneEditController.  NULL once -shutdown has run.
+/// Never retain or free them.  The per-scene hosted MCP server that used to
+/// live here (Secure-MCP 5c) is now app-scope: see RISEHarnessEndpointBridge.h.
+@property (nonatomic, readonly, nullable) void *harnessJobHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
+@property (nonatomic, readonly, nullable) void *harnessControllerHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
 
-/// Stop the hosted server started by -startAgentHostedServerWithLabel:
-/// (a no-op, not an error, if none is running). Signals the server's
-/// Stop() (unblocks the accept-loop thread's accept() call) and JOINS
-/// that thread before returning -- so by the time this method returns,
-/// no external-dispatcher HandleLine call can still be in flight and
-/// it is safe to proceed to tear down the controller/Job (see -shutdown,
-/// which calls this FIRST, before the agent dispatcher / controller
-/// teardown, for exactly that reason).
-- (void)stopAgentHostedServer;
-
-/// True iff a hosted server is currently running (bound + serving).
-@property (nonatomic, readonly) BOOL isAgentHostedServerRunning;
-
-/// The bound port / bearer token of the CURRENTLY RUNNING hosted
-/// server (0 / "" when not running) -- lets the Swift settings panel
-/// re-display these after e.g. a view re-render without re-starting
-/// the server.
-@property (nonatomic, readonly) NSUInteger agentHostedServerPort;
-@property (nonatomic, readonly, copy) NSString *agentHostedServerToken;
+/// Doc 92 S9: the harness activity feed (SceneEditController::
+/// ListAgentActivity) after `sinceSeq`, oldest first -- one entry per
+/// harness edit that committed in Full control, and per bake, live run or
+/// run of seeks it started.  Keys: `seq`, `group` (the row an entry updates:
+/// repeated seeks keep it while `seq` moves on), `headRevision`, `timeMs`
+/// (NSNumber); `label` (the session label,
+/// `harness:<name>#k`), `verb`, `summary`, `undoLabel` (NSString).
+/// Safe to poll on the main thread during a render: the feed has its own
+/// leaf lock and never waits on the controller mutex.  Empty after -shutdown.
+- (NSArray<NSDictionary<NSString *, id> *> *)harnessActivitySince:(uint64_t)sinceSeq
+    NS_SWIFT_NAME(harnessActivity(since:));
 
 #pragma mark - Simulation M5 (playback clock, baked ranges, simulations, live runs)
 //
@@ -2214,6 +2164,16 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 - (BOOL)playbackPause;
 - (BOOL)playbackSeek:(double)time;
 - (nullable RISEPlaybackStatus *)playbackStatus;
+/// A harness under Full control has a live run attached (doc 93 P5), or plays
+/// the timeline (doc 94 Q4: `timeline`).  Any
+/// playback or live call above makes it the user's.  Never blocks.
+@property (nonatomic, readonly) BOOL harnessDrivesPlayback;
+/// The transport's periodic question (SceneEditController::PollPlayhead, where
+/// the rules are): `shown` is the scene time the playhead shows.  YES: show
+/// `*time` instead.  `*harnessPlays`: a harness's live run or timeline playback is playing.  May
+/// bring the scene time back inside an edited timeline; pushes no undo step.
+- (BOOL)pollPlayheadShown:(double)shown time:(double *)time harnessPlays:(BOOL *)harnessPlays
+    NS_SWIFT_NAME(pollPlayhead(shown:time:harnessPlays:));
 
 /// Baked ranges for the timeline; nil while contended.
 - (nullable NSArray<RISETimeVaryingAssetInfo *> *)timeVaryingAssets;

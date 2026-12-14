@@ -1,5 +1,7 @@
 # Staged Build Protocol — Decompose, Focus, Compose (Arc 78 Design, 2026-08-11)
 
+> **Frozen (2026-12-10, [doc 92](92-external-harness-surface.md) S13):** this describes the in-app agent harness, which is frozen: it keeps working and receives crash, security and regression fixes only. New capability lands on the MCP surface (verb + `skills/tools/` guidance). The text below is unchanged history.
+
 > **Status: SHIPPED (2026-08-11; extended by [docs 79](79-clean-room-construction.md), [80](80-composition-arc.md), [83](83-staged-construction-plan.md), [87](87-recursive-scene-graph.md), [91](91-context-lifetimes-and-visible-detail.md)).**
 > Approved in intent by the user 2026-08-11: *"force the
 > model to break down each element in the scene it needs to build into

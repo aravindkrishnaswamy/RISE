@@ -24,6 +24,7 @@
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/AgentDiagnostic.h"
 #include "../src/Library/Agent/AgentRpc.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"   // doc 92 S4: the class-aware guard rides the adapter
 #include "../src/Library/Agent/SchemaGen.h"
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Cst/Cst.h"
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -2850,6 +2852,392 @@ static void RunEnvReflectionScanTest()
 	}
 }
 
+
+//----------------------------------------------------------------------
+// Doc 92 S4: read_document paging -- outline / chunks / kinds / offset /
+// byteOffset, and the size guard external MCP classes put on every result.
+//
+// WHAT MUST HOLD:
+//   (a) Unchanged by default: the old call ({}), through a dispatcher with
+//       NO guard (what the in-app chat gets), returns the whole text
+//       byte-for-byte, whatever its size.
+//   (b) THE DOCUMENT IS RECONSTRUCTIBLE BY PAGING ALONE.  Through a guarded
+//       adapter, following next:{offset,byteOffset} from {offset:0} and
+//       concatenating every `text` gives the document byte-for-byte --
+//       header, comments, every chunk (4,200 of them), a 125 KB chunk that
+//       can only arrive in slices, and the trailing non-chunk text -- with
+//       every response under the wire cap.  The same holds for the 1.3 MB
+//       sombrero scene.
+//   (c) The outline pages (contiguous indices, all the chunks), kinds pages
+//       reconstruct exactly the pieces of that kind, chunks selects by name,
+//       and a bare read of an oversized document is outline page 1 with
+//       truncated:true -- never the text, never an error.
+//   (d) The budget is the FINAL serialized result (measured on the wire,
+//       i.e. the whole adapter response line), including the wrapper and the
+//       MCP envelope's re-escaping.
+//   (e) InProcess keeps the old whole-document answer; params validate.
+//----------------------------------------------------------------------
+static JsonValue PagingCall( const std::string& line, const std::function<std::string(const std::string&)>& h )
+{
+	JsonValue env; std::string perr;
+	Check( JsonParse( h( line ), env, perr ), "paging response parses as JSON" );
+	return env;
+}
+
+struct PagedRead { std::size_t wire = 0; JsonValue result; };
+
+static PagedRead AdapterReadDoc( AgentMcpAdapter& a, const std::string& args )
+{
+	JsonValue env; std::string perr;
+	const std::string raw = a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_document\",\"arguments\":" + args + "}}" );
+	JsonParse( raw, env, perr );
+	PagedRead r;
+	r.wire = raw.size();
+	JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), r.result, perr );
+	return r;
+}
+
+// Follow next{offset,byteOffset} from `firstArgs` (a JSON object body WITHOUT braces, e.g.
+// "\"kinds\":[\"film\"]" or "" ), concatenating every returned text.  Returns false when a page
+// is malformed.
+static std::size_t g_finalSlices = 0;   // entries that completed a sliced piece (partial:false with a byteOffset)
+
+static bool PageThrough( AgentMcpAdapter& a, const std::string& selector, std::string& outText,
+                         std::size_t& outPages, std::size_t& outMaxWire, std::size_t& outPartials )
+{
+	outText.clear(); outPages = 0; outMaxWire = 0; outPartials = 0;
+	std::size_t offset = 0, byteOffset = 0;
+	std::string ifv;   // the carried ifHeadVersion, as JSON
+	for( int guardLoop = 0; guardLoop < 5000; ++guardLoop ) {
+		const std::string args = "{" + selector + ( selector.empty() ? "" : "," ) + "\"offset\":" + std::to_string( offset ) +
+		                         ",\"byteOffset\":" + std::to_string( byteOffset ) +
+		                         ( ifv.empty() ? "" : ",\"ifHeadVersion\":" + ifv ) + "}";
+		const PagedRead pr = AdapterReadDoc( a, args );
+		++outPages;
+		if( pr.wire > outMaxWire ) outMaxWire = pr.wire;
+		const JsonValue& cs = pr.result.get( "chunks" );
+		if( !cs.isArray() ) return false;
+		for( std::size_t i = 0; i < cs.size(); ++i ) {
+			outText += cs.at( i ).get( "text" ).asString();
+			if( cs.at( i ).get( "partial" ).asBool( false ) ) ++outPartials;
+			if( cs.at( i ).has( "byteOffset" ) && cs.at( i ).has( "partial" ) && !cs.at( i ).get( "partial" ).asBool( true ) ) ++g_finalSlices;
+		}
+		const JsonValue* nx = pr.result.find( "next" );
+		if( !nx ) return true;
+		const std::size_t no = static_cast<std::size_t>( nx->get( "offset" ).asNumber() );
+		const std::size_t nb = static_cast<std::size_t>( nx->get( "byteOffset" ).asNumber() );
+		if( no == offset && nb == byteOffset ) return false;   // no progress
+		offset = no; byteOffset = nb;
+		ifv = JsonSerialize( nx->get( "ifHeadVersion" ) );
+	}
+	return false;
+}
+
+static void RunReadDocumentPagingTest()
+{
+	std::printf( "[read_document] paging: outline / chunks / kinds / offset / byteOffset + the external size guard\n" );
+	const std::size_t kTriples = 1400;                 // 4,200 chunks
+	const std::size_t kWireCap = 40 * 1024;            // ~13k tokens: well under Claude Code's ~25k-token cap
+
+	// Header comment, a film, 4,200 chunks, a 125 KB chunk (comment padding inside the braces), a trailing comment.
+	std::string scene = "RISE ASCII SCENE 7\n# a h\xc3\xa9" "ader comment that belongs to no chunk\n\nfilm\n{\n\twidth\t\t8\n\theight\t\t8\n}\n";
+	for( std::size_t i = 0; i < kTriples; ++i ) {
+		char nm[64]; std::snprintf( nm, sizeof( nm ), "part_%04d", static_cast<int>( i ) );
+		scene += std::string( "uniformcolor_painter\n{\n\tname\t\t" ) + nm + "_pnt\n\tcolor\t\t0.5 0.5 0.5\n}\n";
+		scene += std::string( "lambertian_material\n{\n\tname\t\t" ) + nm + "_mat\n\treflectance\t" + nm + "_pnt\n}\n";
+		scene += std::string( "sphere_geometry\n{\n\tname\t\t" ) + nm + "_geo\n\tradius\t\t0.5\n}\n";
+	}
+	scene += "# --- a big one ---\nuniformcolor_painter\n{\n\tname\t\tbig_one\n\tcolor\t\t0.1 0.2 0.3\n";
+	for( int i = 0; i < 1800; ++i ) {
+		char ln[96]; std::snprintf( ln, sizeof( ln ), "\t# padding line %04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", i );
+		scene += ln;
+	}
+	scene += "}\n# trailing comment\n";
+	const std::string path = WriteTemp( "rise_agent_s4_paging.RISEscene", scene );
+	std::unique_ptr<AgentSession> loaded = AgentSession::LoadFromFile( path );
+	Check( loaded != nullptr, "the synthetic scene loads" );
+	if( !loaded ) return;
+	const std::string headText = loaded->ReadDocument();
+	Check( headText.size() > 300 * 1024, "the synthetic scene is large (" + std::to_string( headText.size() ) + " B)" );
+
+	// The split itself: pieces partition the text.
+	{
+		std::size_t nonChunk = 0;
+		const std::vector<AgentDocChunk> pieces = AgentSession::SplitDocumentChunks( headText, &nonChunk );
+		std::string re;
+		for( const AgentDocChunk& c : pieces ) re += c.text;
+		Check( re == headText, "SplitDocumentChunks: the pieces concatenate to the document byte-for-byte" );
+		Check( pieces.size() == 3 * kTriples + 3 && pieces.back().keyword.empty() && pieces.front().text.rfind( "RISE ASCII SCENE 7", 0 ) == 0,
+		       "SplitDocumentChunks: film + 4200 + big + a tail piece; the header leads the first piece" );
+	}
+
+	// (a) a dispatcher with NO guard: the whole text, as before.
+	{
+		AgentRpcDispatcher unguarded( std::move( loaded ) );
+		auto callU = [&unguarded]( const std::string& params ) {
+			return PagingCall( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_document\",\"params\":" + params + "}",
+				[&unguarded]( const std::string& l ) { return unguarded.HandleLine( l ); } );
+		};
+		const JsonValue r = callU( "{}" ).get( "result" );
+		Check( r.get( "document" ).asString() == headText && !r.has( "truncated" ),
+		       "(a) an unguarded bare read returns the whole document, no truncated flag" );
+		// Unguarded paging is one page (no budget) and still reconstructs.
+		const JsonValue all = callU( "{\"offset\":0}" ).get( "result" );
+		std::string re;
+		for( std::size_t i = 0; i < all.get( "chunks" ).size(); ++i ) re += all.get( "chunks" ).at( i ).get( "text" ).asString();
+		Check( re == headText && !all.has( "next" ), "(a) unguarded {offset:0} is one page holding the whole document" );
+		// (e) validation.
+		Check( callU( "{\"chunks\":\"x\"}" ).has( "error" ), "(e) chunks must be an array" );
+		Check( callU( "{\"kinds\":[1]}" ).has( "error" ), "(e) kinds must hold strings" );
+		Check( callU( "{\"outline\":\"yes\"}" ).has( "error" ), "(e) outline must be a boolean" );
+		Check( callU( "{\"offset\":-1}" ).has( "error" ) && callU( "{\"offset\":1.5}" ).has( "error" ) && callU( "{\"offset\":\"1\"}" ).has( "error" ), "(e) offset must be a non-negative integer" );
+		Check( callU( "{\"limit\":0}" ).has( "error" ), "(e) limit must be at least 1" );
+		Check( callU( "{\"offset\":999999}" ).has( "error" ), "(e) an offset past the end is refused" );
+		Check( callU( "{\"offset\":0,\"byteOffset\":99999999}" ).has( "error" ), "(e) a byteOffset past the piece is refused" );
+		Check( callU( "{\"outline\":true,\"byteOffset\":1}" ).has( "error" ), "(e) outline + byteOffset is refused" );
+		{
+			const std::size_t eacute = headText.find( "\xc3\xa9" );
+			Check( eacute != std::string::npos, "the header comment carries a two-byte character" );
+			const JsonValue bad = callU( "{\"offset\":0,\"byteOffset\":" + std::to_string( eacute + 1 ) + "}" );
+			Check( bad.has( "error" ) && bad.get( "error" ).get( "code" ).asNumber() == -32602 &&
+			       bad.get( "error" ).get( "message" ).asString().find( "UTF-8" ) != std::string::npos,
+			       "(e) a byteOffset inside a UTF-8 sequence is -32602" );
+			const JsonValue ok = callU( "{\"offset\":0,\"byteOffset\":" + std::to_string( eacute ) + "}" );
+			Check( !ok.has( "error" ), "(e) a byteOffset on a character boundary is accepted" );
+		}
+		const JsonValue lim = callU( "{\"offset\":2,\"limit\":3}" ).get( "result" );
+		Check( lim.get( "chunks" ).size() == 3 && lim.get( "chunks" ).at( 0 ).get( "index" ).asNumber() == 2.0 &&
+		       lim.get( "next" ).get( "offset" ).asNumber() == 5.0, "(e) limit bounds the page and next points at the following piece" );
+	}
+
+	auto adapterFor = [&path]( McpSessionClass cls, AgentAutonomy aut = AgentAutonomy::Read ) {
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( path );
+		return std::unique_ptr<AgentMcpAdapter>( new AgentMcpAdapter( std::move( sess ), aut, cls ) );
+	};
+
+	{
+		std::unique_ptr<AgentMcpAdapter> a = adapterFor( McpSessionClass::Headless );
+
+		// (c) a bare read of an oversized document is outline page 1.
+		const PagedRead bare = AdapterReadDoc( *a, "{}" );
+		Check( bare.result.get( "truncated" ).asBool( false ) && bare.result.get( "document" ).asString().empty() &&
+		       bare.result.get( "outline" ).isArray() && bare.result.has( "next" ) && bare.result.get( "kindSummary" ).isArray(),
+		       "(c) a bare read of an oversized document answers outline page 1 + kindSummary + next, truncated:true, no text" );
+		Check( bare.result.get( "note" ).asString().find( "offset" ) != std::string::npos, "(c) the note says how to page" );
+		Check( bare.wire < kWireCap, "(d) the bare-read response is under the wire cap (" + std::to_string( bare.wire ) + " B)" );
+
+		// (b) the money test: reconstruct the whole document by paging alone.
+		std::string re; std::size_t pages = 0, maxWire = 0, partials = 0;
+		Check( PageThrough( *a, "", re, pages, maxWire, partials ), "(b) paging with next reaches the end" );
+		Check( re == headText, "(b) RECONSTRUCTION: paging {offset} reproduces the document byte-for-byte (header, comments, 4200 chunks, the 125 KB chunk, the tail)" );
+		Check( partials >= 2, "(b) the 125 KB chunk arrives in slices (partial:true x" + std::to_string( partials ) + ")" );
+		Check( maxWire < kWireCap, "(d) every page's wire bytes are under the cap (max " + std::to_string( maxWire ) + " B over " + std::to_string( pages ) + " pages)" );
+		std::printf( "    reconstruct: %zu pages, max wire %zu B, %zu slices\n", pages, maxWire, partials );
+
+		// (c) outline pages: contiguous indices, every piece.
+		{
+			std::size_t offset = 0, seen = 0, outlineMax = 0; bool contiguous = true, ok = true;
+			for( int g = 0; g < 2000 && ok; ++g ) {
+				const PagedRead pr = AdapterReadDoc( *a, "{\"outline\":true,\"offset\":" + std::to_string( offset ) + "}" );
+				if( pr.wire > outlineMax ) outlineMax = pr.wire;
+				const JsonValue& o = pr.result.get( "outline" );
+				if( !o.isArray() ) { ok = false; break; }
+				for( std::size_t i = 0; i < o.size(); ++i, ++seen )
+					if( static_cast<std::size_t>( o.at( i ).get( "index" ).asNumber() ) != seen ) contiguous = false;
+				const JsonValue* nx = pr.result.find( "next" );
+				if( !nx ) break;
+				offset = static_cast<std::size_t>( nx->get( "offset" ).asNumber() );
+			}
+			Check( ok && contiguous && seen == 3 * kTriples + 3, "(c) outline paging lists every piece exactly once, in order (" + std::to_string( seen ) + ")" );
+			Check( outlineMax < kWireCap, "(d) outline pages are under the cap (max " + std::to_string( outlineMax ) + " B)" );
+		}
+
+		// (c) kinds pages reconstruct exactly that kind's pieces.
+		{
+			std::size_t nonChunk = 0;
+			std::string expect;
+			for( const AgentDocChunk& c : AgentSession::SplitDocumentChunks( headText, &nonChunk ) )
+				if( c.keyword == "uniformcolor_painter" ) expect += c.text;
+			std::string got; std::size_t pg = 0, mw = 0, pt = 0;
+			Check( PageThrough( *a, "\"kinds\":[\"uniformcolor_painter\"]", got, pg, mw, pt ) && got == expect && pg > 1,
+			       "(c) kinds paging returns exactly every uniformcolor_painter piece (" + std::to_string( pg ) + " pages)" );
+			Check( mw < kWireCap, "(d) the largest kinds page is under the cap (" + std::to_string( mw ) + " B)" );
+			std::printf( "    largest kinds page wire: %zu B\n", mw );
+		}
+
+		// (c) chunks by name; the oversized chunk by byte ranges; the singleton hint.
+		{
+			std::string got; std::size_t pg = 0, mw = 0, pt = 0;
+			Check( PageThrough( *a, "\"chunks\":[\"big_one\"]", got, pg, mw, pt ) && pt >= 2 && got.find( "padding line 1799" ) != std::string::npos &&
+			       got.find( "name\t\tbig_one" ) != std::string::npos, "(c) chunks:[the 125 KB chunk] pages it by byte range" );
+			Check( g_finalSlices >= 1, "(c) the slice that ends a sliced piece says partial:false (" + std::to_string( g_finalSlices ) + ")" );
+			const PagedRead r = AdapterReadDoc( *a, "{\"chunks\":[\"film\",\"part_0007_pnt\"]}" );
+			Check( r.result.get( "chunks" ).size() == 1 && r.result.get( "unmatched" ).size() == 1 &&
+			       r.result.get( "note" ).asString().find( "kinds:[\"film\"]" ) != std::string::npos,
+			       "(c) an unmatched singleton keyword says to use kinds:[\"film\"]" );
+			const PagedRead f = AdapterReadDoc( *a, "{\"kinds\":[\"film\"]}" );
+			Check( f.result.get( "chunks" ).size() == 1 && f.result.get( "chunks" ).at( 0 ).get( "text" ).asString().find( "width" ) != std::string::npos,
+			       "(c) kinds:[\"film\"] reaches the unnamed singleton" );
+		}
+
+		// the scene resource: the first text page, then nextUri until the end.
+		{
+			std::string re2; std::size_t maxW = 0; std::string uri = "rise://scene/document"; int hops = 0;
+			while( !uri.empty() && hops++ < 5000 ) {
+				JsonValue env; std::string perr;
+				const std::string raw = a->HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"" + uri + "\"}}" );
+				JsonParse( raw, env, perr );
+				if( raw.size() > maxW ) maxW = raw.size();
+				JsonValue page; JsonParse( env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString(), page, perr );
+				for( std::size_t i = 0; i < page.get( "chunks" ).size(); ++i ) re2 += page.get( "chunks" ).at( i ).get( "text" ).asString();
+				uri = page.get( "nextUri" ).asString();
+			}
+			Check( re2 == headText, "(b) rise://scene/document reconstructs the whole document through nextUri" );
+			Check( maxW < kWireCap, "(d) every scene-resource response is under the cap (max " + std::to_string( maxW ) + " B)" );
+			std::printf( "    resources/read scene page wire: %zu B\n", maxW );
+		}
+	}
+	{
+		std::unique_ptr<AgentMcpAdapter> a = adapterFor( McpSessionClass::InProcess );
+		const PagedRead g = AdapterReadDoc( *a, "{}" );
+		Check( !g.result.has( "truncated" ) && g.result.get( "document" ).asString() == headText,
+		       "(e) an InProcess bare read is unchanged: the whole document" );
+	}
+
+	// (b)/(c) the 1.3 MB sombrero scene (11k chunks): reconstruct by paging, through a Headless adapter.
+	{
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( "scenes/FeatureBased/Parser/sombrero.RISEscene" );
+		Check( sess != nullptr, "sombrero loads" );
+		if( sess ) {
+			const std::string head = sess->ReadDocument();
+			AgentMcpAdapter a( std::move( sess ), AgentAutonomy::Read, McpSessionClass::Headless );
+			const PagedRead g = AdapterReadDoc( a, "{}" );
+			Check( g.result.get( "truncated" ).asBool( false ) && g.wire < kWireCap, "sombrero: a bare read is outline page 1, under the cap (" + std::to_string( g.wire ) + " B)" );
+			std::string re; std::size_t pages = 0, maxWire = 0, partials = 0;
+			Check( PageThrough( a, "", re, pages, maxWire, partials ) && re == head,
+			       "sombrero: paging reconstructs all " + std::to_string( head.size() ) + " bytes exactly" );
+			Check( maxWire < kWireCap, "sombrero: every page is under the cap (max " + std::to_string( maxWire ) + " B)" );
+			const PagedRead k = AdapterReadDoc( a, "{\"kinds\":[\"standard_object\"]}" );
+			Check( k.wire < kWireCap && k.result.has( "next" ), "sombrero: a kinds page is under the cap and has a cursor (" + std::to_string( k.wire ) + " B)" );
+			std::printf( "    sombrero: %zu pages, max wire %zu B; largest kinds page %zu B\n", pages, maxWire, k.wire );
+		}
+	}
+}
+
+
+//----------------------------------------------------------------------
+// Doc 92 S4 review round 3: (1) cursors carry the head version and conflict
+// instead of splicing two versions; (2) the budget is the DOUBLY-escaped wire
+// size, so backslash-, quote- and blank-line-dense scenes stay under the cap
+// as full adapter response lines (tools/call and resources/read alike).
+//----------------------------------------------------------------------
+static std::string DenseScene( const std::string& payloadLine, std::size_t lines )
+{
+	std::string s = "RISE ASCII SCENE 7\nfilm\n{\n\twidth\t\t8\n\theight\t\t8\n}\n";
+	s += "uniformcolor_painter\n{\n\tname\t\tfirst_one\n\tcolor\t\t1 1 1\n}\n";
+	for( std::size_t i = 0; i < lines; ++i ) s += payloadLine;
+	s += "uniformcolor_painter\n{\n\tname\t\tsecond_one\n\tcolor\t\t0.5 0.5 0.5\n}\n";
+	return s;
+}
+
+static void RunReadDocumentVersionAndWireTest()
+{
+	std::printf( "[read_document] versioned cursors + the doubly-escaped wire budget\n" );
+	const std::size_t kWireCap = 40 * 1024;
+
+	// ---- (1) page, edit, page again with the carried version: a conflict, nothing spliced ----
+	{
+		std::string scene = "RISE ASCII SCENE 7\n";
+		for( int i = 0; i < 700; ++i ) {
+			char nm[40]; std::snprintf( nm, sizeof( nm ), "p_%04d", i );
+			scene += std::string( "uniformcolor_painter\n{\n\tname\t\t" ) + nm + "\n\tcolor\t\t0.5 0.5 0.5\n}\n";
+		}
+		const std::string path = WriteTemp( "rise_agent_s4_version.RISEscene", scene );
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( path );
+		Check( sess != nullptr, "version scene loads" );
+		if( !sess ) return;
+		AgentMcpAdapter a( std::move( sess ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		const PagedRead p1 = AdapterReadDoc( a, "{\"offset\":0}" );
+		const JsonValue* nx = p1.result.find( "next" );
+		Check( nx != nullptr && nx->get( "ifHeadVersion" ).get( "revision" ).asNumber() >= 1.0, "page 1 carries next.ifHeadVersion" );
+		if( !nx ) return;
+		const std::string next = "{\"offset\":" + std::to_string( static_cast<std::size_t>( nx->get( "offset" ).asNumber() ) ) +
+		                         ",\"byteOffset\":0,\"ifHeadVersion\":" + JsonSerialize( nx->get( "ifHeadVersion" ) ) + "}";
+		const std::string nextNoVersion = "{\"offset\":" + std::to_string( static_cast<std::size_t>( nx->get( "offset" ).asNumber() ) ) + "}";
+		// unchanged head: the continuation is a normal page
+		Check( AdapterReadDoc( a, next ).result.get( "chunks" ).isArray(), "an unchanged head continues normally with ifHeadVersion" );
+		// an edit lands between the pages
+		JsonValue env; std::string perr;
+		JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"uniformcolor_painter\\n{\\n\\tname\\t\\tzz_new\\n\\tcolor\\t\\t1 1 1\\n}\\n\"}}}" ), env, perr );
+		Check( !env.get( "result" ).get( "isError" ).asBool( true ), "the insert between pages lands" );
+		const PagedRead p2 = AdapterReadDoc( a, next );
+		Check( p2.result.get( "status" ).asString() == "conflict" && p2.result.get( "conflict" ).asBool( false ) && !p2.result.has( "chunks" ) &&
+		       p2.result.get( "message" ).asString().find( "restart from offset 0" ) != std::string::npos &&
+		       p2.result.get( "message" ).asString().find( "rev" ) != std::string::npos,
+		       "after an edit, the carried version answers a conflict with no spliced page: " + p2.result.get( "message" ).asString() );
+		Check( p2.result.get( "headVersion" ).get( "revision" ).asNumber() > nx->get( "ifHeadVersion" ).get( "revision" ).asNumber(), "the conflict reports the current head" );
+		// without the version the same page is served (the version is what protects a caller)
+		Check( AdapterReadDoc( a, nextNoVersion ).result.get( "chunks" ).isArray(), "a continuation WITHOUT ifHeadVersion is unchecked (back-compatible)" );
+		// restart from offset 0 works and carries the new version
+		const PagedRead p3 = AdapterReadDoc( a, "{\"offset\":0}" );
+		Check( p3.result.get( "next" ).get( "ifHeadVersion" ).get( "revision" ).asNumber() == p2.result.get( "headVersion" ).get( "revision" ).asNumber(), "restarting carries the new head version" );
+		// the resource cursor carries it too
+		{
+			JsonValue e2;
+			JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/read\",\"params\":{\"uri\":\"rise://scene/document\"}}" ), e2, perr );
+			JsonValue page; JsonParse( e2.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString(), page, perr );
+			const std::string uri = page.get( "nextUri" ).asString();
+			Check( uri.find( "&uuid=" ) != std::string::npos && uri.find( "&rev=" ) != std::string::npos, "nextUri carries uuid and rev" );
+			JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"uniformcolor_painter\\n{\\n\\tname\\t\\tzz_new2\\n\\tcolor\\t\\t1 1 1\\n}\\n\"}}}" ), env, perr );
+			if( !uri.empty() ) {
+				JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"" + uri + "\"}}" ), e2, perr );
+				JsonValue c; JsonParse( e2.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString(), c, perr );
+				Check( c.get( "status" ).asString() == "conflict" && !c.has( "chunks" ), "the resource continuation answers a conflict after an edit" );
+			}
+		}
+	}
+
+	// ---- (2) dense scenes: every full adapter response line under the cap ----
+	struct Dense { const char* label; std::string scene; };
+	const std::string bs100( 100, '\\' ), q100( 100, '"' );
+	std::vector<Dense> dense;
+	dense.push_back( { "backslash-dense", DenseScene( "# " + bs100 + "\n", 1500 ) } );
+	dense.push_back( { "quote-dense",     DenseScene( "# " + q100 + "\n", 1500 ) } );
+	dense.push_back( { "mixed escapes",   DenseScene( "# \\\"\t\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\t\\\\\"\n", 1500 ) } );
+	dense.push_back( { "blank-line-dense", DenseScene( "\n", 60000 ) } );
+	std::size_t worst = 0;
+	for( const Dense& d : dense ) {
+		const std::string path = WriteTemp( "rise_agent_s4_dense.RISEscene", d.scene );
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( path );
+		Check( sess != nullptr, std::string( d.label ) + " scene loads" );
+		if( !sess ) continue;
+		const std::string head = sess->ReadDocument();
+		AgentMcpAdapter a( std::move( sess ), AgentAutonomy::Read, McpSessionClass::Headless );
+		std::string re; std::size_t pages = 0, maxWire = 0, partials = 0;
+		Check( PageThrough( a, "", re, pages, maxWire, partials ) && re == head, std::string( d.label ) + ": paging reconstructs the document" );
+		Check( maxWire <= kWireCap, std::string( d.label ) + ": every tools/call page is <= " + std::to_string( kWireCap ) + " B (max " + std::to_string( maxWire ) + ")" );
+		const PagedRead bare = AdapterReadDoc( a, "{}" );
+		Check( bare.wire <= kWireCap, std::string( d.label ) + ": the bare read is <= the cap (" + std::to_string( bare.wire ) + ")" );
+		// resources/read through nextUri
+		std::string re2; std::string uri = "rise://scene/document"; std::size_t maxRes = 0; int hops = 0;
+		while( !uri.empty() && hops++ < 5000 ) {
+			JsonValue env; std::string perr;
+			const std::string raw = a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/read\",\"params\":{\"uri\":\"" + uri + "\"}}" );
+			JsonParse( raw, env, perr );
+			if( raw.size() > maxRes ) maxRes = raw.size();
+			JsonValue page; JsonParse( env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString(), page, perr );
+			for( std::size_t i = 0; i < page.get( "chunks" ).size(); ++i ) re2 += page.get( "chunks" ).at( i ).get( "text" ).asString();
+			uri = page.get( "nextUri" ).asString();
+		}
+		Check( re2 == head, std::string( d.label ) + ": resources/read reconstructs the document" );
+		Check( maxRes <= kWireCap, std::string( d.label ) + ": every resources/read page is <= the cap (max " + std::to_string( maxRes ) + ")" );
+		const std::size_t w = std::max( maxWire, maxRes );
+		if( w > worst ) worst = w;
+		std::printf( "    %-16s %zu pages, max tools/call %zu B, max resources/read %zu B\n", d.label, pages, maxWire, maxRes );
+	}
+	std::printf( "    worst-case wire bytes over the dense scenes: %zu B (cap %zu)\n", worst, kWireCap );
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -3533,6 +3921,8 @@ int main()
 	}
 
 	RunReadSchemaBatchTest();
+	RunReadDocumentPagingTest();
+	RunReadDocumentVersionAndWireTest();
 	RunDesignNoteScanTest();
 	RunDesignRepeatedCopiesScanTest();
 	RunValidateDesignDiagnosticsScanTest();

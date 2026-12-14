@@ -1,5 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 //
+//  FROZEN (owner decision 2026-12-10, docs/agentic-redesign/92-external-harness-surface.md S13):
+//    the in-app agent harness keeps compiling, keeps its tests green and stays
+//    available to GUI users, but is no longer grown: crash, security and
+//    regression fixes only -- no provider quirks, context-lifetime rules, new
+//    phases/gates or provider-calling verbs.  New capability lands as an MCP
+//    verb + skills/tools/ guidance + observation tools (AgentMcpAdapter).
+//    AbiAndCodeInvariantsTest (14) pins the in-app tool table (kToolDefs).
+//
 //  AgentChatCodecs.cpp - provider wire-format codecs for the sans-IO
 //    LLM chat loop (see AgentChatCodecs.h).
 //
@@ -2393,7 +2401,11 @@ namespace RISE
 				      // than assumed: this predicate keys on the VERB plus a
 				      // non-empty png_base64, and AgentRpc.cpp's render handler
 				      // writes the composite into exactly that field.
-				      && call.name != "imagine_scene" )
+				      && call.name != "imagine_scene"
+				      // Doc 92 S11: a finished render job's status / wait
+				      // result carries its downscaled PREVIEW (<=512 px) under
+				      // the same field name -- never the full-resolution file.
+				      && call.name != "render_job_status" && call.name != "render_job_wait" )
 				    || !result.isObject() ) return false;
 				const JsonValue* b64 = result.find( "png_base64" );
 				if( !b64 || !b64->isString() || b64->asString().empty() ) return false;
@@ -5962,6 +5974,13 @@ namespace RISE
 				if( kToolDefs[i].schemaJson ) out += kToolDefs[i].schemaJson;
 				out += '\n';
 			}
+			return out;
+		}
+
+		std::vector<std::string> ChatToolNames()
+		{
+			std::vector<std::string> out;
+			for( std::size_t i = 0; i < kToolDefCount; ++i ) out.push_back( kToolDefs[i].name );
 			return out;
 		}
 	}

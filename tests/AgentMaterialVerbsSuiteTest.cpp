@@ -981,7 +981,7 @@ static void TestWireSurface()
 		Check( pJob != nullptr, "I: fixture derives" );
 		if( pJob ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
@@ -2360,6 +2360,31 @@ static void TestNote()
 		       "no-op. The note and the verb share the geometry clause, not just the colour one" );
 	}
 
+	// (3b) PURE EMITTERS never count.  Two real candidates plus a
+	//      lambertian_luminaire_material (tail-light / neon tube) would be
+	//      three, but a glow is not a surface to weather: the lint must stay
+	//      silent, and must NOT name the luminaire when a third real
+	//      material does tip it over the gate.
+	{
+		std::string body = Preamble();
+		body += SdfBlob( "blob" );
+		body += Ggx( "m1", "pnt_bronze", "0.3" );
+		body += Ggx( "m2", "pnt_bronze", "0.2" );
+		body += "lambertian_luminaire_material\n{\n\tname mat_glow\n\texitance pnt_bronze\n\tscale 5.0\n}\n\n";
+		body += Obj( "o1", "blob", "m1", -1 );
+		body += Obj( "o2", "blob", "m2", 0 );
+		body += Obj( "o3", "blob", "mat_glow", 1 );
+		Check( hasCode( Agent::AgentSession::ValidateText( body ), kCode ) == nullptr,
+		       "G3b MONEY: two worn-able materials + one luminaire does NOT fire -- an emitter-only "
+		       "material is not an add_wear candidate" );
+		body += Ggx( "m3", "pnt_bronze", "0.4" );
+		body += Obj( "o4", "blob", "m3", 2 );
+		const Agent::AgentDiagnostic* d = hasCode( Agent::AgentSession::ValidateText( body ), kCode );
+		Check( d != nullptr, "G3b: a third REAL material fires the lint" );
+		if( d ) Check( d->message.find( "mat_glow" ) == std::string::npos,
+		               "G3b MONEY: the lint never names the luminaire" );
+	}
+
 	// (4) SELF-DISARM: after the verb runs, the document drops below the
 	//     gate and the note goes quiet -- the fired-forever failure
 	//     materials-realism item 1 found in the OLD binary disarms.
@@ -2407,7 +2432,7 @@ static void TestWireSurface()
 	// -32601 to every call.
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -4590,7 +4615,7 @@ static void TestWireSurface()
 
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -6004,7 +6029,7 @@ static void TestWireSurface()
 			// IsKnownToolName) and a verb can land in one but not the other
 			// -- advertised, and answering -32601 to every call.
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
@@ -6645,7 +6670,7 @@ static void TestWeftColorArgument()
 		Check( pJob != nullptr, "M-e: fixture derives" );
 		if( pJob ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
 			           "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}" ),
@@ -8021,7 +8046,7 @@ static void TestWireSurface()
 	// grepping vary_material finds a test rather than only a loop.
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -8162,7 +8187,7 @@ static void TestWireSurface()
 		Check( pJob4 != nullptr, "H-all MCP: fixture derives" );
 		if( pJob4 ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob4 );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(

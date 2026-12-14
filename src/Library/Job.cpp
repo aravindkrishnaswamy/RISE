@@ -46,6 +46,10 @@
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>   // P5 Slice 4: capture the loaded file's mtime/size for the CST-save external-mod guard
+#if !defined(_WIN32)
+#include <fcntl.h>      // doc 94 Q2 re-review P1: ReadSceneFileOnce_ (one open, fstat, read)
+#include <unistd.h>
+#endif
 #include "RISE_API.h"
 #include "Rendering/Film.h"		// kDefaultFilm* / kMaxFilm* constants
 #include "Utilities/FiniteMath.h"
@@ -2073,6 +2077,7 @@ void Job::InitializeContainers()
 
 void Job::DestroyContainers()
 {
+	safe_release( pProceduralRadianceMap );   // doc 94 Q3 leftovers: the scene's sky goes with it
 	// Every registered rasterizer (and with it every callback output)
 	// is released below; drop the callback-output registry first.
 	DropCallbackOutputRegistry_();
@@ -2125,6 +2130,7 @@ void Job::DestroyContainers()
 	fireAuthoredInputs.clear();
 		fireSequenceControllers.clear();
 		fireSequenceManifests.clear();
+		transformSourceRanges.clear();
 		MediumMap::iterator it;
 		for( it = mediaMap.begin(); it != mediaMap.end(); ++it ) {
 			safe_release( it->second );
@@ -2553,8 +2559,11 @@ bool Job::SetCameraNearClip( const char* name, const double nearClip )
 	return true;
 }
 
+std::atomic<Job::LiveReadProbe::Hook> Job::LiveReadProbe::sHook( nullptr );
+
 std::string Job::GetActiveCameraName() const
 {
+	LiveReadProbe::Note( this, "GetActiveCameraName" );
 	if( !pScene ) return std::string();
 	// IScene::GetActiveCameraName returns a `String` (= std::vector<char>
 	// derivative) by value; convert to std::string for IJob's portable
@@ -4715,7 +4724,10 @@ bool Job::ClearGlobalRadianceMap()
 	// RemoveEnvironment: a rasterizer rebuild with radiance_map "none" does NOT
 	// clear the previously-installed map (rasterizer setup only ever INSTALLS one),
 	// so without this the stale IRadianceMap keeps rendering until a reload.
-	pScene->SetGlobalRadianceMap( nullptr );   // null CLEARS (Scene::SetGlobalRadianceMap)
+	// Doc 94 Q3 leftovers: un-install only what the environment panel owns.  A procedural sky
+	// (hosek_wilkie_skylight) installed its own map, which a fresh load of the unbound document installs
+	// again -- so it becomes the scene's map once more, rather than none.
+	pScene->SetGlobalRadianceMap( pProceduralRadianceMap );   // null CLEARS (Scene::SetGlobalRadianceMap)
 	BumpSceneLightGen( pScene );               // environment removed -> env sampler stale
 	return true;
 }
@@ -4738,6 +4750,10 @@ bool Job::AddHosekWilkieSkylight(
 		return false;
 	}
 	SetGlobalRadianceMap( pRm );
+	// Doc 94 Q3 leftovers: remembered, so removing the panel's environment gives the sky its map back.
+	pRm->addref();
+	safe_release( pProceduralRadianceMap );
+	pProceduralRadianceMap = pRm;
 
 	if( createSun ) {
 		// RISE convention: direction is FROM surface TO light.
@@ -11285,13 +11301,15 @@ std::vector<ITimeVaryingAssetProvider*> Job::ActiveTimeVaryingAssets()
 
 bool Job::HasTimeVaryingAssets()
 {
+	LiveReadProbe::Note( this, "HasTimeVaryingAssets" );
 	return pScene && (pScene->HasTimeVaryingMedia() || !ActiveTimeVaryingAssets().empty());
 }
 
 // Simulation M3c: the timeline's view of the time-varying assets.
 bool Job::DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-	const bool availability )
+	const bool availability ) const
 {
+	LiveReadProbe::Note( this, "DescribeTimeVaryingAssets" );
 	ranges.clear();
 	if( !pScene || !pGeomManager ) return false;
 	// Simulated meshes some object renders, by geometry name.
@@ -11512,6 +11530,20 @@ bool Job::SetSimulationSceneDirectory( const char* directory )
 	return true;
 }
 
+void Job::GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+{
+	LiveReadProbe::Note( this, "GetSimulationSceneIdentity" );
+	sceneFile = simulationSceneFile;
+	sceneDirectory = simulationSceneDirectory;
+}
+
+void Job::PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory )
+{
+	simulationSceneFile = sceneFile ? sceneFile : "";
+	simulationSceneDirectory = sceneDirectory ? sceneDirectory : "";
+	simulationSceneIdentityPinned = true;
+}
+
 bool Job::ResolveSimulationCache( const std::string& name, const std::string& authored,
 	std::filesystem::path& dir, std::string& error ) const
 {
@@ -11598,6 +11630,7 @@ bool Job::RemoveSimulation( const char* name )
 
 void Job::EnumerateSimulationNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateSimulationNames" );
 	for( const std::string& n : simulationOrder ) {
 		const char* p = n.c_str();
 		if( !cb( p ) ) return;
@@ -11606,6 +11639,7 @@ void Job::EnumerateSimulationNames( IEnumCallback<const char*>& cb ) const
 
 std::vector<Simulation::SceneSimulationSpec> Job::SimulationSpecs() const
 {
+	LiveReadProbe::Note( this, "SimulationSpecs" );
 	std::vector<Simulation::SceneSimulationSpec> specs;
 	for( const std::string& n : simulationOrder ) {
 		const auto it = simulationsMap.find( n );
@@ -11647,6 +11681,7 @@ std::function<void()> Job::CaptureGeometryBindingRestore( const std::vector<std:
 
 bool Job::SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const
 {
+	LiveReadProbe::Note( this, "SimulationOfGeometry" );
 	if( !geometry ) return false;
 	const auto it = simulatedGeometries.find( geometry );
 	if( it == simulatedGeometries.end() || it->second.binding.simulation.empty() ) return false;
@@ -11665,11 +11700,12 @@ bool Job::PlanSimulations( std::vector<Simulation::SceneSimulationPlan>& plans,
 	Simulation::SceneObjectInputProvider provider( *pScene,
 		[this]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return SimulatedGeometryBindingOf( g, b ); } );
 	provider.SetSimulationDriven( TransformSourceAuthoredPoses_() );   // M6
-	return simulationGraph->Plan( specs, provider, plans, error );
+	return simulationGraph->Plan( specs, provider, plans, error, simulationEffort );
 }
 
 bool Job::DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses, std::string& error )
 {
+	LiveReadProbe::Note( this, "DescribeSimulations" );
 	statuses.clear();
 	const std::vector<Simulation::SceneSimulationSpec> specs = SimulationSpecs();
 	if( specs.empty() ) return true;
@@ -11677,7 +11713,7 @@ bool Job::DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& s
 	Simulation::SceneObjectInputProvider provider( *pScene,
 		[this]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return SimulatedGeometryBindingOf( g, b ); } );
 	provider.SetSimulationDriven( TransformSourceAuthoredPoses_() );   // M6
-	if( !simulationGraph->Describe( specs, provider, statuses, error ) ) return false;
+	if( !simulationGraph->Describe( specs, provider, statuses, error, simulationEffort ) ) return false;
 	// M5: which consumer geometries show each simulation (the GUI's live
 	// controls address a live run by its geometry).
 	for( Simulation::SceneSimulationStatus& status : statuses )
@@ -11862,6 +11898,7 @@ bool Job::PrepareTransformSourceEdit( const Cst::Document& doc, int index, const
 			animator->ReplaceTransformKeys( target, *keys );
 			transformSourceObjects.erase( name );
 			transformSourceStates.erase( name );
+			transformSourceRanges.erase( name );
 		};
 		return true;
 	}
@@ -11899,13 +11936,20 @@ bool Job::PrepareTransformSourceEdit( const Cst::Document& doc, int index, const
 	const auto state = staging.transformSourceStates.find( name );
 	if( state == staging.transformSourceStates.end() ) return false;
 	animator->CopyAuthoredTransform( target, generated, *staging.keys );
-	commit = [this,name,target,animator,keys=staging.keys,binding=std::move(state->second)]() mutable {
+	// The staged derive recorded the cache's span on `staging`; carry it (or its absence: no cache yet) over with
+	// the keys, so GetAnimationOptions' fallback sees the same span a full derive would have left.
+	const auto stagedRange = staging.transformSourceRanges.find( name );
+	const bool hasRange = stagedRange != staging.transformSourceRanges.end();
+	const Simulation::TimelineRange range = hasRange ? stagedRange->second : Simulation::TimelineRange();
+	commit = [this,name,target,animator,keys=staging.keys,binding=std::move(state->second),hasRange,range]() mutable {
 		// Reuse the exact keys derived from the validated cache generation.
 		// No second read, even when a live producer publishes during the edit.
 		if( transformSourceStates.count( name ) || !keys->IsEmpty() )
 			animator->ReplaceTransformKeys( target, *keys );
 		transformSourceObjects.insert( name );
 		transformSourceStates[name] = std::move( binding );
+		if( hasRange ) transformSourceRanges[name] = range;
+		else transformSourceRanges.erase( name );
 	};
 	return true;
 }
@@ -11948,6 +11992,7 @@ bool Job::SetObjectTransformSource( const char* object, const char* source )
 		}
 		transformSourceObjects.erase( object );
 		transformSourceStates.erase( object );
+		transformSourceRanges.erase( object );
 		return true;
 	}
 	const std::string text( source );
@@ -12072,6 +12117,7 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 	const Simulation::IReadOnlyCacheSnapshot* held, std::string& error )
 {
 	error.clear();
+	transformSourceRanges.erase( object );   // re-derived below; a cleared or shorter cache leaves no stale span
 	state.derivedPoses = 0;
 	const auto failWith = [&]( const std::string& message ) { error = message; return false; };
 	const std::string& simulation = state.simulation;
@@ -12134,6 +12180,16 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 	bool first = true;
 	unsigned keys = 0;
 	const double end = frames.back().first;
+	{
+		Simulation::TimelineRange range;
+		range.name = object;
+		range.start = frames.front().first;
+		range.end = end;
+		range.availableEnd = end;
+		range.interval = interval;
+		range.framesAvailable = range.framesTotal = frames.size();
+		transformSourceRanges[ object ] = range;
+	}
 	for( const auto& fr : frames ) {
 		for( const double d : { -0.25*interval, 0.0, 0.25*interval } ) {
 			const double t = fr.first + d;
@@ -12725,6 +12781,7 @@ bool Job::SetObjectInteriorMedium(
 
 const IMedium* Job::GetMedium( const char* name ) const
 {
+	LiveReadProbe::Note( this, "GetMedium" );
 	if( !name ) return 0;
 	MediumMap::const_iterator it = mediaMap.find( String( name ) );
 	return it == mediaMap.end() ? 0 : it->second;
@@ -12763,6 +12820,7 @@ bool Job::ForTest_SetBlockFireDerivedRebuild(
 
 void Job::EnumerateMediumNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateMediumNames" );
 	for( MediumMap::const_iterator it = mediaMap.begin(); it != mediaMap.end(); ++it ) {
 		const char* n = it->first.c_str();
 		if( !cb( n ) ) return;
@@ -12771,6 +12829,7 @@ void Job::EnumerateMediumNames( IEnumCallback<const char*>& cb ) const
 
 void Job::EnumerateHairGuideNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateHairGuideNames" );
 	for( std::map<String, HairGuideStore>::const_iterator it = hairGuidesMap.begin(); it != hairGuidesMap.end(); ++it ) {
 		const char* n = it->first.c_str();
 		if( !cb( n ) ) return;
@@ -12779,18 +12838,21 @@ void Job::EnumerateHairGuideNames( IEnumCallback<const char*>& cb ) const
 
 const IGeometry* Job::GetGeometry( const char* name ) const
 {
+	LiveReadProbe::Note( this, "GetGeometry" );
 	if( !name || !pGeomManager ) return 0;
 	return pGeomManager->GetItem( name );
 }
 
 void Job::EnumerateGeometryNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateGeometryNames" );
 	if( !pGeomManager ) return;
 	pGeomManager->EnumerateItemNames( cb );
 }
 
 bool Job::IsMaterialComposed( const char* name ) const
 {
+	LiveReadProbe::Note( this, "IsMaterialComposed" );
 	if( !name ) return false;
 	return composedMaterialNames.find( String( name ) ) != composedMaterialNames.end();
 }
@@ -18353,6 +18415,7 @@ bool Job::RemoveObject(
 	if( ok && name ) {
 		transformSourceObjects.erase( name );
 		transformSourceStates.erase( name );
+		transformSourceRanges.erase( name );
 	}
 	if( ok && ( wasEmissive || hadInteriorMedium || hadChildren ) ) BumpSceneLightGen( pScene );
 	// Invalidate UNCONDITIONALLY on a successful removal, not just when the
@@ -18413,6 +18476,7 @@ void Job::NoteObjectOverride()
 
 unsigned int Job::GetObjectOverrideCount() const
 {
+	LiveReadProbe::Note( this, "GetObjectOverrideCount" );
 	return m_objectOverrideCount;
 }
 
@@ -18499,6 +18563,89 @@ bool Job::ClearAll(
 // Double-parse note: the native-v7 classify here re-parses, and LoadAsciiSceneViaCst re-parses again on the
 // native branch.  That's a single extra ParseToCst on a one-time load -- acceptable; keeping the classify in
 // Job (where Cst is already included + the Document is retained) is cleaner than duplicating it per front-end.
+namespace
+{
+	std::atomic<void (*)( const char* )> sAfterSceneReadHook( nullptr );
+}
+
+void Job::ForTest_SetAfterSceneReadHook( void (*hook)( const char* path ) )
+{
+	sAfterSceneReadHook.store( hook );
+}
+
+namespace
+{
+	//! Doc 94 Q2 re-review P1: read a scene file ONCE and say which file was read.  POSIX: one open (O_NONBLOCK,
+	//! so a FIFO can never hold the load), fstat of THAT descriptor (only a regular file is read: a FIFO, device,
+	//! socket or directory is refused), the bytes through it, and its identity from that same descriptor after
+	//! the read.  So the load identity names the bytes the scene was derived from, whatever the path names
+	//! before or after.  Windows (unmaintained): by path, as before.
+	//!   The identity is taken BEFORE the read and checked again after it: a file written while it was read
+	//! (another size or modification time) is refused, so the save guard's baseline describes exactly the bytes
+	//! read.  A pipe (`rise <(...)`, /dev/stdin) is refused like any non-regular file, for every load, the CLI's
+	//! included: the reader cannot tell a harness's load from another, and a pipe has no identity to check.
+	bool ReadSceneFileOnce_( const char* filename, std::string& text, RISE::FileIdentity& ident, std::string& error )
+	{
+		text.clear();
+		ident = RISE::FileIdentity();
+#if !defined(_WIN32)
+		int fd = ::open( filename, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC );
+		if( fd < 0 && ( errno == EWOULDBLOCK || errno == EAGAIN ) ) {
+			// Linux: O_NONBLOCK refuses an open that a lease holder would make wait.  A FIFO never answers this
+			// (its non-blocking open succeeds and is refused below), so waiting for the lease is safe.
+			fd = ::open( filename, O_RDONLY | O_NOCTTY | O_CLOEXEC );
+		}
+		if( fd < 0 ) {
+			const int e = errno;
+			error = std::string( "cannot open scene file '" ) + filename + "': " + std::strerror( e );
+			return false;
+		}
+		struct ::stat st = {};
+		if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) ) {
+			::close( fd );
+			error = std::string( "'" ) + filename + "' is not a regular file (a FIFO, pipe, device, socket or directory is "
+			        "never read as a scene)";
+			return false;
+		}
+		const RISE::FileIdentity before = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
+		const int flags = ::fcntl( fd, F_GETFL );
+		if( flags >= 0 ) ( void )::fcntl( fd, F_SETFL, flags & ~O_NONBLOCK );
+		char buf[65536];
+		for( ;; ) {
+			const ssize_t n = ::read( fd, buf, sizeof( buf ) );
+			if( n < 0 && errno == EINTR ) continue;
+			if( n < 0 ) {
+				const int e = errno;
+				::close( fd );
+				error = std::string( "cannot read scene file '" ) + filename + "': " + std::strerror( e );
+				text.clear();
+				return false;
+			}
+			if( n == 0 ) break;
+			text.append( buf, static_cast<std::size_t>( n ) );
+		}
+		if( void (*hook)( const char* ) = sAfterSceneReadHook.load() ) hook( filename );
+		const RISE::FileIdentity after = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
+		::close( fd );
+		if( !RISE::SameFileIdentity( before, after ) || static_cast<long long>( text.size() ) != after.sizeBytes ) {
+			error = std::string( "'" ) + filename + "' changed while it was read; load it again";
+			text.clear();
+			return false;
+		}
+		ident = before;
+		return true;
+#else
+		std::ifstream in( filename, std::ios::binary );
+		if( !in ) { error = std::string( "cannot open scene file '" ) + filename + "'"; return false; }
+		std::stringstream ss;
+		ss << in.rdbuf();
+		text = ss.str();
+		if( void (*hook)( const char* ) = sAfterSceneReadHook.load() ) hook( filename );
+		return true;   // identity: RefreshCstLoadFileIdentity by path (ident not captured)
+#endif
+	}
+}
+
 bool Job::LoadAsciiSceneAuto(
 	const char* filename							///< [in] Name of the file containing the scene
 	)
@@ -18510,24 +18657,27 @@ bool Job::LoadAsciiSceneAuto(
 	// Classify the file: only a NATIVE-v7 document is accepted by the CST-only loader.  Read the bytes, parse to
 	// a CST, and ask IsNativeV7Document.  An unreadable/empty file is NOT native-v7 and falls into the hard-fail
 	// branch below with the same actionable diagnostic.
+	// Doc 94 Q2 re-review P1: the file is read ONCE (ReadSceneFileOnce_), and the bytes classified here are the
+	// bytes loaded, with the identity of the file they came from -- never a second read by path.
 	bool bNativeV7 = false;
+	std::string text;
+	RISE::FileIdentity readIdentity;
 	{
-		std::ifstream in( filename, std::ios::binary );
-		if( in ) {
-			std::stringstream ss;
-			ss << in.rdbuf();
-			const std::string text = ss.str();
-			if( !text.empty() ) {
-				RISE::Cst::Document classifyDoc = RISE::Cst::ParseToCst( text );
-				bNativeV7 = RISE::Cst::IsNativeV7Document( classifyDoc );
-			}
+		std::string readError;
+		if( !ReadSceneFileOnce_( filename, text, readIdentity, readError ) ) {
+			GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneAuto:: %s", readError.c_str() );
+			return false;
+		}
+		if( !text.empty() ) {
+			RISE::Cst::Document classifyDoc = RISE::Cst::ParseToCst( text );
+			bNativeV7 = RISE::Cst::IsNativeV7Document( classifyDoc );
 		}
 	}
 
 	// eLog_Event (not Info) so the resolved load path is visible on the console + in the log.
 	if( bNativeV7 ) {
 		GlobalLog()->PrintEx( eLog_Event, "Job::LoadAsciiSceneAuto:: '%s' is native v7-form -- loading via the canonical CST path (retains the CST Document for edit/save/variant)", filename );
-		return LoadAsciiSceneViaCst( filename );   // a derive error here is a REAL failure -- NO legacy fallback
+		return LoadAsciiSceneViaCstFromText_( filename, text, readIdentity );   // a derive error here is a REAL failure -- NO legacy fallback
 	}
 
 	// Hard fail: the legacy streaming loader has been retired (Slice 6c) -- there is NO fallback.  Name the file
@@ -18559,7 +18709,25 @@ void Job::RefreshCstLoadFileIdentity( const char* path )
 	// detection a silent no-op.
 	const RISE::FileIdentity ident = RISE::CaptureFileIdentity( path );
 	if( !ident.captured ) return;
+	ApplyCstLoadFileIdentity_( ident, path );
+}
+
+void Job::ApplyCstLoadFileIdentity_( const RISE::FileIdentity& ident, const char* path )
+{
+	const bool moved = !mCstLoadFileIdentity.captured || mCstLoadFileIdentity.filePath != ident.filePath;
 	mCstLoadFileIdentity = ident;                                   // survives ClearAll; the CST-save guard reads it via GetCstLoadFileIdentity
+	// Doc 92 S9 (S7 security check P3): a Save-As (or any other identity move) re-anchors the simulation
+	// cache base exactly as a reopen of the new file would (LoadAsciiSceneViaCst), so a relative `cache` -- and
+	// the bake manager's stop files and monitoring -- resolve beside the file the scene now IS, not beside the
+	// file it was loaded from (for an untitled GUI scene, the app bundle's starter).
+	if( moved ) {
+		std::error_code ec;
+		const std::filesystem::path sceneFile = std::filesystem::absolute( path, ec );
+		if( !ec ) {
+			SetSimulationSceneDirectory( sceneFile.parent_path().string().c_str() );
+			simulationSceneFile = sceneFile.lexically_normal().string();
+		}
+	}
 }
 
 // Facet 5 (live co-edit) slice 1a: mint a fresh, process-global, never-zero CST head uuid.  Mirrors the
@@ -18589,18 +18757,28 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 		return false;
 	}
 
-	// Read the scene file as-given (same as the legacy loader's top-level open; inner media resolves via the
-	// ambient GlobalMediaPathLocator during DeriveToJob).  Input must be NATIVE v7-form -- the v6 corpus is
-	// converted OFFLINE (migrator, plan Slice 2); the runtime does NOT Migrate.
-	std::ifstream in( filename, std::ios::binary );
-	if( !in ) {
-		GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: cannot open scene file '%s'", filename );
+	// Read the scene file as-given, ONCE (inner media resolves via the ambient GlobalMediaPathLocator during
+	// DeriveToJob).  Input must be NATIVE v7-form -- the v6 corpus is converted OFFLINE (migrator, plan Slice 2);
+	// the runtime does NOT Migrate.
+	std::string text;
+	RISE::FileIdentity readIdentity;
+	{
+		std::string readError;
+		if( !ReadSceneFileOnce_( filename, text, readIdentity, readError ) ) {
+			GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: %s", readError.c_str() );
+			return false;
+		}
+	}
+	return LoadAsciiSceneViaCstFromText_( filename, text, readIdentity );
+}
+
+bool Job::LoadAsciiSceneViaCstFromText_( const char* filename, const std::string& text, const RISE::FileIdentity& readIdentity )
+{
+	if( text.empty() ) {
 		return false;
 	}
-	std::stringstream ss;
-	ss << in.rdbuf();
-	const std::string text = ss.str();
-	if( text.empty() ) {
+	if( pCstDocument ) {
+		GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: this Job already loaded a scene; re-load is not supported (use a fresh Job)" );
 		return false;
 	}
 
@@ -18621,7 +18799,8 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 	{
 		std::error_code ec;
 		const std::filesystem::path sceneFile = std::filesystem::absolute( filename, ec );
-		if( !ec ) {
+		// Doc 92 S11: a pinned identity (the render-job worker's snapshot) is kept.
+		if( !ec && !simulationSceneIdentityPinned ) {
 			SetSimulationSceneDirectory( sceneFile.parent_path().string().c_str() );
 			simulationSceneFile = sceneFile.lexically_normal().string();   // identity of the default cache directory
 		}
@@ -18648,7 +18827,11 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 	// path can REFUSE an in-place save that would clobber EXTERNAL edits made to the file after load.  The save
 	// REFRESHES this after a successful write (RefreshCstLoadFileIdentity again), so a second save isn't falsely
 	// refused and a Save-As re-anchors to the new path.
-	RefreshCstLoadFileIdentity( filename );
+	// Doc 94 Q2 re-review P1: it is the identity of the file the bytes were READ from (fstat of the descriptor,
+	// ReadSceneFileOnce_), never a second stat by path after the derive, which a folder swapped and put back in
+	// between could point at another file.
+	if( readIdentity.captured ) ApplyCstLoadFileIdentity_( readIdentity, filename );
+	else RefreshCstLoadFileIdentity( filename );
 
 	PushJobFrameStoreToRasterizers();   // L6b parity with LoadAsciiScene
 	return true;
@@ -19050,6 +19233,7 @@ RISE::Cst::NodeId Job::ResolveCstParamEditOwner_( const RISE::Cst::Document& doc
 
 bool Job::CstParamEditOwnerChunkText( const char* entityName, const char* entityKind, const char* role, std::string& out ) const
 {
+	LiveReadProbe::Note( this, "CstParamEditOwnerChunkText" );
 	out.clear();
 	if( !pCstDocument || !role ) return false;
 	const RISE::Cst::NodeId ownerId = ResolveCstParamEditOwner_( *pCstDocument, entityName, entityKind, std::string( role ) );
@@ -19139,6 +19323,8 @@ int Job::ApplyCstParamRemoveChecked( const char* entityName, const char* entityK
 int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId id, const char* entityName, const char* role, bool requireFullDerivability )
 {
 	RISE::Cst::Document d1 = std::move( d1in );
+	// Doc 92 S7 round 2: the commit veto, BEFORE DeriveToJobIncremental can touch the live Job.
+	if( CstCommitVetoed_( d1, role ) ) return 0;
 	std::vector<RISE::Cst::NodeId> closure = RISE::Cst::DocEditClosure( d1, id );
 	if( closure.empty() ) return 0;   // id resolved but produced no closure (should not happen)
 
@@ -19193,6 +19379,74 @@ int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId
 // inserted chunk IS a rasterizer, so the document-derived activation (last rasterizer chunk in document
 // order = the appended insert) stands and the live active integrator matches what a save+reload would
 // activate.  Restoring the pre-insert rasterizer there would silently diverge live from reload.
+// Doc 92 S7 round 2: the per-thread commit veto (see IJobPriv.h ICstCommitVeto).
+namespace
+{
+	// Doc 92 S9: the innermost installed scope; each scope links to the one it nests in (they COMBINE).
+	thread_local const RISE::ScopedCstCommitVeto* tCstCommitVetoTop = nullptr;
+	thread_local std::string                 tCstCommitVetoMessage;
+	thread_local unsigned long               tCstCommitVetoRefusals = 0;
+}
+
+std::string RISE::CanonicalSceneIdentityDirectory( const std::string& sceneFilePath )
+{
+	if( sceneFilePath.empty() ) return std::string();
+	std::error_code ec;
+	const std::filesystem::path abs = std::filesystem::absolute( std::filesystem::path( sceneFilePath ).parent_path(), ec );
+	if( ec ) return std::filesystem::path( sceneFilePath ).parent_path().lexically_normal().string();
+	const std::filesystem::path c = std::filesystem::weakly_canonical( abs, ec );
+	std::string out = ( ec ? abs.lexically_normal() : c ).string();
+	while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+	return out;
+}
+
+const RISE::ICstCommitVeto* RISE::CurrentCstCommitVeto()
+{
+	for( const ScopedCstCommitVeto* s = tCstCommitVetoTop; s; s = s->Outer() )
+		if( s->Veto() ) return s->Veto();
+	return nullptr;
+}
+RISE::ScopedCstCommitVeto::ScopedCstCommitVeto( const ICstCommitVeto* veto ) : mVeto( veto ), mOuter( tCstCommitVetoTop ) { tCstCommitVetoTop = this; }
+RISE::ScopedCstCommitVeto::~ScopedCstCommitVeto() { tCstCommitVetoTop = mOuter; }
+std::string RISE::TakeLastCstCommitVetoMessage() { std::string m; m.swap( tCstCommitVetoMessage ); return m; }
+unsigned long RISE::CstCommitVetoRefusalCount() { return tCstCommitVetoRefusals; }
+
+bool Job::CstCommitVetoed_( const RISE::Cst::Document& candidate, const char* ctx ) const
+{
+	if( !tCstCommitVetoTop || !pCstDocument ) return false;
+	// Every installed veto is asked (doc 92 S9: scopes combine; a null scope adds nothing).
+	bool haveIdentityDir = false;
+	std::string identityDir;
+	for( const RISE::ScopedCstCommitVeto* s = tCstCommitVetoTop; s; s = s->Outer() )
+	{
+		const RISE::ICstCommitVeto* veto = s->Veto();
+		if( !veto ) continue;
+		std::string why;
+		std::string pinned;
+		if( veto->PinnedIdentityDirectory( pinned ) )
+		{
+			// Doc 92 S9 (S7 security check P2): the veto judged relative paths against the directory the
+			// document had when it was armed; a Save-As / reopen since then moved it.
+			if( !haveIdentityDir ) {
+				identityDir = RISE::CanonicalSceneIdentityDirectory( mCstLoadFileIdentity.captured ? mCstLoadFileIdentity.filePath : std::string() );
+				haveIdentityDir = true;
+			}
+			if( pinned != identityDir )
+				why = "the scene was saved or reopened in another directory (" +
+				      ( identityDir.empty() ? std::string( "none" ) : identityDir ) + ", was " +
+				      ( pinned.empty() ? std::string( "none" ) : pinned ) +
+				      ") since this edit's output-path context was armed -- re-read the document and redo the edit";
+		}
+		if( why.empty() ) why = veto->VetoCstCommit( *pCstDocument, candidate );
+		if( why.empty() ) continue;
+		tCstCommitVetoMessage = why;
+		++tCstCommitVetoRefusals;
+		GlobalLog()->PrintEx( eLog_Warning, "Job:: %s refused by the commit veto: %s", ctx ? ctx : "(edit)", why.c_str() );
+		return true;
+	}
+	return false;
+}
+
 int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* diagContext, std::string* outFirstDryRunDiag, bool restoreActiveRasterizer )
 {
 	return RederiveCstDocumentFull_( std::move( editedDoc ), diagContext, outFirstDryRunDiag, restoreActiveRasterizer, /*skipDryRun*/ false );
@@ -19204,6 +19458,8 @@ int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* 
 int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* diagContext, std::string* outFirstDryRunDiag, bool restoreActiveRasterizer, bool skipDryRun )
 {
 	RISE::Cst::Document d1 = std::move( editedDoc );
+	// Doc 92 S7 round 2: the calling thread's commit veto judges the EXACT document about to be retained.
+	if( CstCommitVetoed_( d1, diagContext ) ) return 0;   // head + live scene untouched
 	char vbuf[256]; vbuf[0] = '\0';
 	const bool hasVar = GetActiveSceneVariant( vbuf, sizeof( vbuf ) );
 	const char* activeVariant = ( hasVar && vbuf[0] ) ? vbuf : "none";
@@ -19447,6 +19703,7 @@ int Job::ApplyCstObjectMatrixEdit( const char* objectName, const char* matrix16 
 // object, or a SCALE on a components-only csg) -- so the live object never diverges from an un-committable CST.
 int Job::CstObjectTransformKind( const char* name ) const
 {
+	LiveReadProbe::Note( this, "CstObjectTransformKind" );
 	if( !pCstDocument || !name ) return 0;
 	// standard_object FIRST (the suffix also narrows past a same-named override_object).
 	RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, name, nullptr, "standard_object", false );
@@ -20260,6 +20517,7 @@ bool Job::DryRunCstDocument_( const RISE::Cst::Document& doc, std::string* outFi
 
 bool Job::CopyCstDocument( RISE::Cst::Document& out ) const
 {
+	LiveReadProbe::Note( this, "CopyCstDocument" );
 	if( !pCstDocument ) return false;
 	out = *pCstDocument;
 	return true;
@@ -20272,6 +20530,7 @@ bool Job::CopyCstDocument( RISE::Cst::Document& out ) const
 // container, so this gate must too.
 bool Job::CstTargetIsContainerObject( const RISE::Cst::Document& doc, const char* entityName, const char* entityKind ) const
 {
+	LiveReadProbe::Note( this, "CstTargetIsContainerObject" );
 	const std::string ekind( entityKind ? entityKind : "" );
 	const char* bareName = entityName ? entityName : "";
 	const bool uniqueFallback = ( ekind == "camera" )
@@ -20536,12 +20795,87 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 	}
 	if( !anyWrote ) return 0;   // every element refused at validation: head + live scene untouched
 
+	// Doc 93 P4: COMPANIONS (CstBatchEdit::companion) land only with an element that needs them.  `orphaned`
+	// = landed companions no landed element needs; `writeLanded` writes the landed elements, in landing order,
+	// into a fresh copy of the head.  A batch without companions runs none of this.
+	bool hasCompanions = false;
+	std::size_t mains = 0, mainAt = 0;
+	for( std::size_t i = 0; i < n; ++i ) { if( edits[i].companion ) hasCompanions = true; else { ++mains; mainAt = i; } }
+	const auto orphaned = [&]() {
+		std::vector<std::size_t> drop;
+		for( std::size_t i = 0; i < n; ++i ) {
+			if( !landed[i] || !edits[i].companion ) continue;
+			bool needed = false;
+			for( std::size_t k = 0; k < n && !needed; ++k )
+				if( landed[k] && !edits[k].companion )
+					needed = std::find( edits[k].needs.begin(), edits[k].needs.end(), edits[i].provides ) != edits[k].needs.end();
+			if( !needed ) drop.push_back( i );
+		}
+		return drop;
+	};
+	const auto writeLanded = [&]( RISE::Cst::Document& doc ) {
+		std::vector<std::size_t> order;
+		for( std::size_t i = 0; i < n; ++i ) if( landed[i] ) order.push_back( i );
+		std::stable_sort( order.begin(), order.end(),
+			[&]( std::size_t a, std::size_t b ) { return outcomes[a].landOrder < outcomes[b].landOrder; } );
+		doc = *pCstDocument;
+		for( std::size_t k = 0; k < order.size(); ++k ) {
+			CstBatchOutcome& oc = outcomes[order[k]];
+			const bool atEnd = edits[order[k]].isInsert && oc.undo.appendedAtEnd;
+			const int rc = ApplyCstBatchElement_( doc, edits[order[k]], oc, atEnd, /*logRefusals*/ false );
+			oc.code = ( rc == 1 ) ? 2 : rc;
+			if( rc != 1 ) landed[order[k]] = 0;
+			else oc.landOrder = static_cast<int>( k );
+		}
+	};
+	const auto refuse = [&]( std::size_t i, const std::string& why ) {
+		landed[i] = 0;
+		outcomes[i].code = 0;
+		outcomes[i].insertedAt = -1;
+		outcomes[i].diag = why;
+	};
+	if( hasCompanions ) {
+		const std::vector<std::size_t> drop = orphaned();
+		if( !drop.empty() ) {
+			for( std::size_t k = 0; k < drop.size(); ++k ) refuse( drop[k], "nothing that needs it landed" );
+			writeLanded( whole );
+			anyWrote = std::find( landed.begin(), landed.end(), 1 ) != landed.end();
+			if( !anyWrote ) return 0;
+		}
+	}
+
 	char ctx[96];
 	std::snprintf( ctx, sizeof( ctx ), "edit batch (%u elements)", static_cast<unsigned int>( n ) );
 	std::string firstDiag;
 	const std::chrono::steady_clock::time_point wholeT0 = std::chrono::steady_clock::now();
+	const unsigned long vetoesBefore = RISE::CstCommitVetoRefusalCount();
 	int code = RederiveCstDocumentFull_( std::move( whole ), ctx, &firstDiag,
 	                                     /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ false );
+	if( code == 0 && RISE::CstCommitVetoRefusalCount() != vetoesBefore ) {
+		// Doc 92 S7 round 2: the commit veto refused the batch -- refuse EVERY element, commit nothing.  (The
+		// isolation path below is not entered: its final commit would be vetoed again anyway.)
+		for( std::size_t i = 0; i < n; ++i ) { outcomes[i].code = 0; outcomes[i].insertedAt = -1; outcomes[i].diag = "refused by the commit veto"; }
+		return 0;
+	}
+	if( code == 0 && hasCompanions && mains == 1 && landed[mainAt] ) {
+		// One element and its companions, which cannot fail by themselves: nothing to isolate.  The element gets the
+		// single insert verb's append-at-end retry, then it is refused and takes them with it.
+		bool ok = false;
+		if( edits[mainAt].isInsert && !outcomes[mainAt].undo.appendedAtEnd ) {
+			outcomes[mainAt].undo.appendedAtEnd = true;
+			writeLanded( whole );
+			std::string endDiag;
+			code = RederiveCstDocumentFull_( std::move( whole ), ctx, &endDiag, /*restoreActiveRasterizer*/ !anyRasterizer,
+			                                 /*skipDryRun*/ false );
+			ok = ( code != 0 );
+			if( !ok && !endDiag.empty() ) firstDiag = endDiag;
+		}
+		if( !ok ) {
+			for( std::size_t i = 0; i < n; ++i ) refuse( i, i == mainAt ? firstDiag : std::string( "nothing that needs it landed" ) );
+			outcomes[mainAt].wouldNotDerive = true;
+			return 0;
+		}
+	}
 	// When it fails this was ONLY the (cold, whole-batch) dry-run -- the realistic unit cost of an isolation step.
 	const double wholeDryRunSeconds =
 		std::chrono::duration<double>( std::chrono::steady_clock::now() - wholeT0 ).count();
@@ -20635,11 +20969,31 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 			if( !landed[i] && st.deriveRefused[i] )
 				GlobalLog()->PrintEx( eLog_Warning, "Job::ApplyCstEditBatch:: element %u would not derive in context; refused: %s",
 				                      static_cast<unsigned int>( i ), outcomes[i].diag.c_str() );
+		bool pruned = false;
+		if( hasCompanions ) {
+			const std::vector<std::size_t> drop = orphaned();
+			if( !drop.empty() ) {
+				for( std::size_t k = 0; k < drop.size(); ++k ) refuse( drop[k], "nothing that needs it landed" );
+				writeLanded( st.accepted );
+				pruned = true;
+				anyLanded = std::find( landed.begin(), landed.end(), 1 ) != landed.end();
+			}
+		}
 		if( !anyLanded ) return 0;
 		// `accepted` is EXACTLY the document the last successful isolation dry-run validated (a refused run never
 		// modifies it), so the validate-before-destroy pass is already done.
+		const unsigned long vetoesBeforeFinal = RISE::CstCommitVetoRefusalCount();
 		code = RederiveCstDocumentFull_( std::move( st.accepted ), ctx, nullptr,
-		                                 /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ true );
+		                                 /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ !pruned );   // pruned = a new document
+		if( code == 0 && pruned && RISE::CstCommitVetoRefusalCount() == vetoesBeforeFinal ) {
+			// An accepted element relied on a dropped companion without declaring it.  The verdicts above were
+			// reached with that companion in, so they are not this document's: let each element be judged alone.
+			GlobalLog()->PrintEx( eLog_Event,
+				"Job::ApplyCstEditBatch:: the document without its unneeded companions would not derive -- NOTHING "
+				"committed; the caller falls back to per-element commits" );
+			for( std::size_t i = 0; i < n; ++i ) { outcomes[i].code = 0; outcomes[i].insertedAt = -1; }
+			return kCstEditBatchNeedsSequential;
+		}
 	}
 
 	for( std::size_t i = 0; i < n; ++i ) {
@@ -21141,7 +21495,11 @@ int Job::ApplyCstRemoveItemsAt( int atIndex, int count, char* outDiag, unsigned 
 		return 0;
 	}
 	const int nHead = RISE::Cst::DocItemCount( *pCstDocument );
-	if( atIndex < 0 || atIndex + count > nHead ) {
+	// 2026-12-11 (doc 94 Q3 fix round): the inverse of a single-chunk insert (count 3, expected bytes) no
+	// longer refuses when the recorded index went stale -- see the relocation below.  Every other caller
+	// keeps the positional contract.
+	const bool locatable = expectedChunkBytes && expectedChunkBytes[0] && count == 3;
+	if( !locatable && ( atIndex < 0 || atIndex + count > nHead ) ) {
 		S2CopyOut( outDiag, diagMax, "atIndex/count out of range for the current Document" );
 		GlobalLog()->PrintEx( eLog_Warning, "Job::ApplyCstRemoveItemsAt:: atIndex=%d count=%d out of range (document has %d items); remove rejected", atIndex, count, nHead );
 		return 0;
@@ -21178,15 +21536,57 @@ int Job::ApplyCstRemoveItemsAt( int atIndex, int count, char* outDiag, unsigned 
 		}
 		const std::string expectedBytes = expChunk ? RISE::Cst::SerializeNode( expChunk ) : std::string( expectedChunkBytes );
 
-		const RISE::Cst::NodeRef chunkAtPos =
-			RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, atIndex + 1 ) );
+		const bool inRange = atIndex >= 0 && atIndex + count <= nHead;
+		const RISE::Cst::NodeRef chunkAtPos = inRange
+			? RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, atIndex + 1 ) )
+			: RISE::Cst::NodeRef();
 		const std::string actualBytes = chunkAtPos ? RISE::Cst::SerializeNode( chunkAtPos ) : std::string();
 		if( actualBytes != expectedBytes ) {
-			S2CopyOut( outDiag, diagMax, "document changed since the edit was recorded; undo skipped" );
-			GlobalLog()->PrintEx( eLog_Warning,
-				"Job::ApplyCstRemoveItemsAt:: the chunk at atIndex+1=%d no longer matches the captured bytes "
-				"(document changed since the edit was recorded); remove rejected", atIndex + 1 );
-			return 0;
+			// 2026-12-11 (doc 94 Q3 fix round): the recorded index is stale.  A whole-document text replace
+			// (Duplicate Node, revert_to_revision, a scaffold swap, and their undo / redo) re-parses the
+			// document and merges the separators this insert added, so every later index moves.  Find the
+			// chunk the way the batch inverse does (SceneEditor's UndoInsert_): by its EXACT bytes, the
+			// byte-identical twin nearest the recorded index (twins are interchangeable), and remove it with
+			// exactly the "\n" its insert put on either side.  No chunk with those bytes -- it was edited or
+			// removed since -- still refuses, leaving the document as it is.
+			int best = -1, bestDist = 0;
+			for( int i = 0; i < nHead; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Chunk || RISE::Cst::SerializeNode( it ) != expectedBytes ) continue;
+				const int dist = i > atIndex + 1 ? i - ( atIndex + 1 ) : ( atIndex + 1 ) - i;
+				if( best < 0 || dist < bestDist ) { best = i; bestDist = dist; }
+			}
+			if( best < 0 ) {
+				S2CopyOut( outDiag, diagMax, "the inserted chunk was edited or removed since it was inserted" );
+				GlobalLog()->PrintEx( eLog_Warning,
+					"Job::ApplyCstRemoveItemsAt:: no chunk holds the captured bytes any more (it was edited or removed "
+					"since the insert); remove rejected" );
+				return 0;
+			}
+			RISE::Cst::Document d1 = RISE::Cst::DocRemoveItem( *pCstDocument, best );
+			const auto triviaText = [&]( int i, std::string& text ) {
+				if( i < 0 || i >= RISE::Cst::DocItemCount( d1 ) ) return false;
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Trivia ) return false;
+				text = RISE::Cst::SerializeNode( it );
+				return !text.empty();
+			};
+			const auto replaceTrivia = [&]( int i, const std::string& text ) {
+				d1 = RISE::Cst::DocRemoveItem( d1, i );
+				if( text.empty() ) return;
+				const RISE::Cst::Document t = RISE::Cst::ParseToCst( text );
+				const RISE::Cst::NodeRef item = RISE::Cst::DocResolveNodeId( t, RISE::Cst::DocNodeIdAt( t, 0 ) );
+				if( item ) d1 = RISE::Cst::DocInsertItem( d1, i, item );
+			};
+			std::string t;
+			if( triviaText( best, t ) && t[0] == '\n' ) replaceTrivia( best, t.substr( 1 ) );                       // trailing separator
+			if( triviaText( best - 1, t ) && t[t.size() - 1] == '\n' ) replaceTrivia( best - 1, t.substr( 0, t.size() - 1 ) );   // leading
+			char ctx[128];
+			std::snprintf( ctx, sizeof( ctx ), "remove_items_at %d count %d (relocated to %d)", atIndex, count, best );
+			std::string firstDiag;
+			const int code = RederiveCstDocumentFull_( std::move( d1 ), ctx, &firstDiag );
+			if( code == 0 ) S2CopyOut( outDiag, diagMax, firstDiag );
+			return code;
 		}
 	}
 
@@ -21306,6 +21706,91 @@ int Job::ApplyCstFilmEdit( const char* width, const char* height, const char* pi
 	if( pixelAR ) d1 = RISE::Cst::DocSetOrAddParamValue( d1, filmId, "pixelAR", 0, pixelAR );
 	pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit ONCE (Document-only; no re-derive)
 	BumpCstHeadRevision();   // Facet 5 slice 1a: the retained Document content changed (film dims patched) -> bump revision
+	return 1;
+}
+
+// Doc 94 Q3 leftovers: see the IJobPriv doc.
+std::string Job::CstSingletonChunkText( const char* kind ) const
+{
+	LiveReadProbe::Note( this, "CstSingletonChunkText" );
+	if( !pCstDocument || !kind || !kind[0] ) return std::string();
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *pCstDocument, id ) : RISE::Cst::NodeRef();
+	return chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+}
+
+int Job::ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText, const std::string& newText )
+{
+	if( !pCstDocument || !kind || !kind[0] ) return -1;
+	if( expectText == newText ) return 1;
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	// The separators ApplyCstFilmEdit's insert puts around a chunk it appends.
+	const auto parseOne = []( const std::string& text, bool wantChunk ) {
+		RISE::Cst::Document d = RISE::Cst::ParseToCst( text );
+		const int n = RISE::Cst::DocItemCount( d );
+		for( int i = 0; i < n; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) );
+			if( it && ( !wantChunk || it->kind == RISE::Cst::NodeKind::Chunk ) ) return it;
+		}
+		return RISE::Cst::NodeRef();
+	};
+	RISE::Cst::Document d1 = *pCstDocument;
+	if( expectText.empty() ) {
+		// Absent now: append, exactly as ApplyCstFilmEdit's insert does.
+		if( id != 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = parseOne( newText, true );
+		const RISE::Cst::NodeRef lead = parseOne( "\n", false );
+		const RISE::Cst::NodeRef trail = parseOne( "\n", false );
+		if( !chunk || !lead || !trail || RISE::Cst::SerializeNode( chunk ) != newText || chunk->role != kind ) return -1;
+		const int at = RISE::Cst::DocItemCount( d1 );
+		d1 = RISE::Cst::DocInsertItem( d1, at,     lead );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 1, chunk );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 2, trail );
+	} else {
+		if( id == 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = RISE::Cst::DocResolveNodeId( d1, id );
+		if( !chunk || RISE::Cst::SerializeNode( chunk ) != expectText ) return -1;
+		const int idx = RISE::Cst::DocIndexOfNodeId( d1, id, nullptr );
+		if( idx < 0 ) return -1;
+		if( newText.empty() ) {
+			// Remove the tail that insert made, "\n" + chunk + "\n", matched by its BYTES: a re-parse since (a
+			// Delete's undo, any whole-document swap) can group the trivia around it into other items, e.g. the
+			// leading "\n" folded into a comment block before it.  The chunk must start right after that "\n".
+			const std::string text = RISE::Cst::SerializeCst( d1 );
+			const std::string tail = "\n" + expectText + "\n";
+			if( text.size() < tail.size() || text.compare( text.size() - tail.size(), tail.size(), tail ) != 0 ) return -2;
+			const std::size_t cut = text.size() - tail.size();
+			const int n = RISE::Cst::DocItemCount( d1 );
+			std::size_t at = 0, firstStart = 0, chunkStart = std::string::npos;
+			int first = -1;
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, i ) );
+				const std::size_t len = it ? RISE::Cst::SerializeNode( it ).size() : 0;
+				if( first < 0 && at + len > cut ) { first = i; firstStart = at; }
+				if( i == idx ) chunkStart = at;
+				at += len;
+			}
+			if( first < 0 || chunkStart != cut + 1 ) return -2;
+			// The items from the one holding that "\n" to the end give way to the parse of what precedes it there.
+			for( int i = n - 1; i >= first; --i ) d1 = RISE::Cst::DocRemoveItem( d1, i );
+			const std::string rest = text.substr( firstStart, cut - firstStart );
+			if( !rest.empty() ) {
+				RISE::Cst::Document restDoc = RISE::Cst::ParseToCst( rest );
+				const int m = RISE::Cst::DocItemCount( restDoc );
+				for( int i = 0; i < m; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( restDoc, RISE::Cst::DocNodeIdAt( restDoc, i ) );
+					if( it ) d1 = RISE::Cst::DocInsertItem( d1, first + i, it );
+				}
+			}
+			if( RISE::Cst::SerializeCst( d1 ) != text.substr( 0, cut ) ) return -2;   // should not happen: lossless
+		} else {
+			bool replaced = false;
+			d1 = RISE::Cst::DocReplaceChunkIfText( d1, id, expectText, newText, &replaced );
+			if( !replaced ) return -1;
+		}
+	}
+	pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit (Document-only; no re-derive)
+	BumpCstHeadRevision();
 	return 1;
 }
 
@@ -21570,19 +22055,44 @@ bool Job::GetAnimationOptions(
 	bool& invert_fields
 	) const
 {
+	LiveReadProbe::Note( this, "GetAnimationOptions" );
 	// Prefer the ACTIVE named animation's options (so the GUI timeline range
 	// and renderanimation-using-options follow the selected animation); fall
 	// back to the legacy global preset when nothing is declared.
-	if( pScene && pScene->GetAnimator() &&
-		pScene->GetAnimator()->GetActiveAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields ) ) {
-		return true;
-	}
+	// A keyframe creates an implicit `(default)` animation (0-1, 30 frames): that is not a declaration, and must not
+	// hide the simulation span below.  Only a stated animation (animation_options / a declared one) is final.
+	const bool animatorHasOptions = pScene && pScene->GetAnimator() &&
+		pScene->GetAnimator()->GetActiveAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields );
+	if( animatorHasOptions && pScene->GetAnimator()->IsActiveAnimationDeclared() ) return true;
+	if( !animatorHasOptions ) {
 
 	time_start    = animOptions.time_start;
 	time_end      = animOptions.time_end;
 	num_frames    = animOptions.num_frames;
 	do_fields     = animOptions.do_fields;
 	invert_fields = animOptions.invert_fields;
+	}
+
+	// Simulation M3c: a scene that declares no animation but has simulation assets runs over the span of their
+	// frames (time maps only; no I/O).  This is THE timeline: the window's playhead, its Render Animation, a
+	// harness render job's frames and the `rise --render-job` worker all read it here, so frame i is the same
+	// moment everywhere -- start + i * (end - start) / (frames - 1).
+	std::vector<Simulation::TimelineRange> ranges;
+	DescribeTimeVaryingAssets( ranges, false );
+	// A rigid body's playback is keyframes (SetObjectTransformSource), whose span is its cache's.
+	for( const auto& kv : transformSourceRanges ) ranges.push_back( kv.second );
+	if( ranges.empty() ) return true;
+	double start = ranges[0].start, end = ranges[0].end, interval = 0;
+	for( const Simulation::TimelineRange& r : ranges ) {
+		start = std::min( start, r.start );
+		end = std::max( end, r.end );
+		if( r.interval > 0 && ( interval == 0 || r.interval < interval ) ) interval = r.interval;
+	}
+	if( !std::isfinite( start ) || !std::isfinite( end ) || !( end > start ) || !( interval > 0 ) ) return true;
+	time_start = start;
+	time_end = end;
+	const double frames = std::floor( ( end - start ) / interval + 0.5 ) + 1.0;
+	num_frames = frames > 1.0 && frames < 1e7 ? static_cast<unsigned int>( frames ) : 2u;
 	return true;
 }
 
@@ -21612,11 +22122,13 @@ bool Job::SetActiveAnimationByIndex( const unsigned int index )
 
 unsigned int Job::GetAnimationCount() const
 {
+	LiveReadProbe::Note( this, "GetAnimationCount" );
 	return pScene->GetAnimator()->GetAnimationCount();
 }
 
 bool Job::GetAnimationName( const unsigned int index, char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetAnimationName" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -21636,11 +22148,13 @@ bool Job::GetAnimationName( const unsigned int index, char* buf, const unsigned 
 
 unsigned int Job::GetActiveAnimationIndex() const
 {
+	LiveReadProbe::Note( this, "GetActiveAnimationIndex" );
 	return pScene->GetAnimator()->GetActiveAnimationIndex();
 }
 
 bool Job::GetActiveAnimationName( char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetActiveAnimationName" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -21676,6 +22190,7 @@ bool Job::SetActiveSceneVariant( const char* name )
 
 bool Job::GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetActiveSceneVariant" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -21691,6 +22206,7 @@ bool Job::GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const
 // P5: the idx-th declared scene_variant name (sorted-map order) -- feeds the GUI accordion's variant list.
 bool Job::GetSceneVariantName( unsigned int idx, char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetSceneVariantName" );
 	if( !buf || bufLen == 0 || idx >= sceneVariantCameras.size() ) {
 		return false;
 	}
@@ -21981,6 +22497,7 @@ bool Job::RegisterAndActivateRasterizer( const std::string& name, IRasterizer* p
 
 const Job::RasterizerParams* Job::GetRasterizerParams( const std::string& name ) const
 {
+	LiveReadProbe::Note( this, "GetRasterizerParams" );
 	RasterizerRegistry::const_iterator it = rasterizerRegistry.find( name );
 	if( it == rasterizerRegistry.end() ) return 0;
 	return &it->second.params;
@@ -22401,6 +22918,7 @@ bool Job::SetRasterizerParameter( const char* rasterizerName, const char* paramN
 
 std::string Job::GetRasterizerParameter( const char* rasterizerName, const char* paramName ) const
 {
+	LiveReadProbe::Note( this, "GetRasterizerParameter" );
 	if( !rasterizerName || !paramName ) return std::string();
 	const std::string name( rasterizerName );
 	RasterizerRegistry::const_iterator it = rasterizerRegistry.find( name );

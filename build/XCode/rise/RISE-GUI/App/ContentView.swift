@@ -108,6 +108,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar()
+            HarnessRootRequestBanner(chat: viewModel.chat)   // doc 94 root approval: the user answers here
             mainArea
         }
         .navigationTitle(windowTitle)
@@ -395,6 +396,12 @@ struct ContentView: View {
                         guard interacting, viewportLayout == .single else { return }
                         regionArmed = true
                     }
+                    .onChange(of: viewModel.harnessViewEpoch) { _, _ in
+                        // Doc 94 Q5: a harness changed the view or the selection
+                        // (or the view it borrowed was given back): the inspector,
+                        // outliner and named views re-read theirs.
+                        propertyRefresh &+= 1
+                    }
                 } else {
                     // N-up (§7): TwoH / OnePlusTwo / Quad.
                     MultiPaneViewportView(
@@ -417,6 +424,9 @@ struct ContentView: View {
                         // bridge selection changes while the Inspector/Outliner
                         // stay stale in TwoH / OnePlusTwo / Quad layouts.
                         propertyRefresh &+= 1
+                    }
+                    .onChange(of: viewModel.harnessViewEpoch) { _, _ in
+                        propertyRefresh &+= 1   // doc 94 Q5: as the single viewport above
                     }
                 }
             } else if viewModel.renderState == .loading {

@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "AgentMcpAdapter.h"
 
+#include "AgentAppState.h"   // doc 94 Q1: AgentLogRing
 #include "AgentChatCodecs.h"
 #include "AgentRpc.h"
 #include "AgentSession.h"
@@ -15,6 +16,10 @@
 #include "../RISE_API.h"
 
 #include <cstdio>
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -34,12 +39,17 @@ namespace RISE
 			const int kInvalidParams  = -32602;
 			const int kInternalError  = -32603;
 
-			// The MCP protocol revision this adapter implements.  2025-03-26
-			// is the last revision before batch JSON-RPC requests were
-			// dropped from the spec -- and this adapter does not support
-			// batching either, so it is the natural, honest baseline (see
-			// the file header's doc for the full rationale).
-			const char* const kProtocolVersion = "2025-03-26";
+			// MCP protocol revisions this adapter speaks ({2025-06-18,
+			// 2025-03-26, 2024-11-05}).  The client's requested version is
+			// echoed when it is one of these; anything else is answered with
+			// kLatestProtocolVersion.  Batching is rejected under all of them.
+			// 2025-11-25 is deliberately not echoed: it needs a written
+			// checklist pass against that revision's server MUSTs first.
+			const char* const kLatestProtocolVersion = "2025-06-18";
+			bool IsSupportedProtocolVersion( const std::string& v )
+			{
+				return v == kLatestProtocolVersion || v == "2025-03-26" || v == "2024-11-05";
+			}
 
 			//! Build a JSON-RPC success envelope {jsonrpc,id,result}.
 			std::string MakeSuccess( const JsonValue& id, const JsonValue& result )
@@ -206,6 +216,44 @@ namespace RISE
 				tool.set( "name", JsonValue::MakeString( name ) );
 				tool.set( "description", JsonValue::MakeString( description ) );
 				tool.set( "inputSchema", inputSchema );
+				// MCP tool annotations (hints for the client's permission UX).
+				// readOnlyHint is the dispatcher's own read-safe predicate (one
+				// source of truth); destructiveHint marks verbs that remove
+				// content or rewrite history, and the doc 92 S10 lifecycle verbs
+				// (save_scene overwrites the scene file; new_scene can discard the
+				// open scene's unsaved edits).
+				// Read-safe by the dispatcher's predicate, EXCEPT verbs that
+				// change per-session state (build plan / element phase, the
+				// imagined target, the render anchor, job cancellation): a
+				// client must not auto-approve those as pure reads.
+				const bool changesSessionState =
+					( name == "set_render_anchor" || name == "file_build_plan" ||
+					  name == "finish_element"    || name == "reopen_element" ||
+					  name == "imagine_scene"     || name == "render_cancel" ||
+					  name == "set_reference_image" );
+				const bool readSafe = ( AgentRpcVerbIsReadSafe( name ) && !changesSessionState );
+				// destructiveHint: removes OR overwrites content/files -- the
+				// rewrite verbs that edit existing chunks in place count too.
+				static const char* const kDestructive[] = {
+					"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
+					"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
+					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
+					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
+					"resolve_proposal", "new_scene",
+					"close_scene",   // doc 94 Q2 review P3: it ends what the window shows
+					"graph",         // doc 94 Q7: delete and rewire edit what the canvas shows
+					"undo", "redo"   // doc 94 Q3: they rewrite the shared history (a step's content goes or comes back)
+				};
+				bool destructive = false;
+				for( const char* d : kDestructive ) if( name == d ) destructive = true;
+				JsonValue ann = JsonValue::MakeObject();
+				ann.set( "readOnlyHint", JsonValue::MakeBool( readSafe ) );
+				ann.set( "destructiveHint", JsonValue::MakeBool( destructive ) );
+				// Doc 92 S1/S10: idempotent only for reads -- NOT save_scene (a
+				// repeated copyTo is refused: the file exists) nor new_scene.
+				ann.set( "idempotentHint", JsonValue::MakeBool( readSafe ) );
+				ann.set( "openWorldHint", JsonValue::MakeBool( false ) );
+				tool.set( "annotations", ann );
 				return tool;
 			}
 
@@ -492,6 +540,280 @@ namespace RISE
 				"Propose-autonomy allowlist and is refused here exactly as under Read (relaunch with "
 				"--agent-autonomy=commit to use it)] ";
 
+			//! Doc 92 S3: the COMPACT external-class text.  The long prose lives in
+			//! skills/tools/<verb>.md (read_skill{name:"tool:<verb>"}); tools/list
+			//! for Headless / GuiReview / GuiFull serves these instead.  InProcess
+			//! (tests, in-app) keeps the long descriptions byte-for-byte.
+			//! Description cap 400 chars INCLUDING the "More:" pointer; property cap
+			//! 120 (render's `mode` is the one named exception -- DescribeViewModes
+			//! generates it and AgentViewModeRenderTest pins every mode name).
+			struct CompactToolDoc { const char* tool; const char* text; };
+			const CompactToolDoc kCompactToolDocs[] = {
+				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head. Over 36 KB: outline page 1 (truncated:true); page text via offset+next (text includes leading comments), or kinds/chunks." },
+				{ "read_schema", "Read chunk JSON Schemas. 'keywords' (array, max 24) fetches several in one call, positionally aligned; 'keyword' fetches one; 'category' lists kinds cheaply; no arguments returns the whole grammar (large). Stateless; the schema is exactly what the parser accepts." },
+				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill ('section' = one ## heading slug; a skill over 36 KB returns its section index). Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
+				{ "validate", "Validate a scene with no side effects; returns diagnostics {severity,code,message,offset,length}. No arguments checks the CURRENT scene (the normal post-edit check; do not re-send it). 'text' checks a candidate statelessly. Empty diagnostics is not a load guarantee (the header is not checked). A staged edit is not yet in the head." },
+				{ "propose_patch", "Set one parameter on one named entity. status: applied, rejected, diagnosed (document changed but re-derive complained: treat as failure), conflict (stale baseHeadVersion: re-read) or staged (queued for approval). Unnamed singletons (camera, film): empty target, pass `kind`. Repeatable params need `occurrence`." },
+				{ "propose_patches", "Apply many parameter edits in one call, in order, best-effort: a rejected element does not stop the rest. Each results[i] has propose_patch's shape. baseHeadVersion is checked against the first element only; a stale one conflicts the whole batch. A diagnosed element IS in the document: do not resubmit it." },
+				{ "insert_chunk", "Add one complete `keyword { ... }` chunk (dry-run guarded; failure changes nothing). Result gating as propose_patch, plus name/kind; `issues` explains rejections. Forward references are fine if the target comes next. Rasterizers are allowlisted: pathtracing_{pel,spectral}, vcm_{pel,spectral}, hyperspectral_radiometric; bdpt/mlt/auto are refused." },
+				{ "insert_chunks", "Add several chunks in one call, in array order: a referenced chunk must come BEFORE its referrer. Best-effort: a rejected element does not stop the rest. Returns {applied,total,results[]} in insert_chunk's shape; check every element's status. Same rasterizer allowlist as insert_chunk." },
+				{ "insert_material_scaffold", "Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required. The same name reproduces identical chunks. A bad param or a name collision refuses the whole call." },
+				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
+				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session backs it up to <scene>.harness-bak[.N]). copyTo: a NEW .RISEscene path relative to the project root; never overwrites; the open scene keeps its path and dirty state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused." },
+				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch to it; a RISE window opens it. Refused while the scene has unsaved changes. Re-read before editing; ok:false is a refusal." },
+				// Doc 94 Q2: the window's scene (GuiFull).
+				{ "open_scene", "Open an existing .RISEscene (`path`, relative to the project root) in the RISE window. Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy. Waits for the load; answers its headVersion." },
+				{ "close_scene", "Clear the RISE window's scene (open_scene/new_scene still work after). Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy." },
+				// Doc 93 P2: the five clean-room verbs, completion handed off (skills/tools/<verb>.md).
+				{ "build_element", "Build ONE element at the origin in a fresh context. Describe it and get {ticket,prompt}; answer the prompt in a subagent and call again with {ticket,completion}. RISE checks the chunks and inserts them under one root object. Nothing changes before your answer; rejected chunks offer one optional repair step." },
+				// Doc 93 P4: the staged build, offered (skills/tools/<verb>.md).
+				{ "file_build_plan", "OPTIONAL: declare the scene's elements and RISE keeps them apart. The first becomes active: chunks you create are recorded against it and parented to its root object, and build_element builds it. Returns the outlines as one image. Nothing is refused because of a plan. Filing again replaces it; elements:[] ends it." },
+				{ "finish_element", "Close the plan's active element and open the next. Returns what was recorded against it and one image of it alone, close up (left: its shape, right: its materials under studio light). Nothing in the document changes. ok:false: no plan, or every element is finished." },
+				{ "reopen_element", "Make a planned element the active one again, at any time: chunks you create next are recorded against it, and build_element may build it. Nothing in the document changes." },
+				{ "place_element", "Move a planned element into the scene: writes position, orientation and scale to its root object, which carries all its objects. ABSOLUTE (the same call twice changes nothing), one undo step. Branch on `status`. Without a plan, propose_patch the rootObject build_element returned." },
+				{ "light_scene", "Light the whole scene in two hand-offs: `sources` (list what emits light), then `build` (write the chunks). Each gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Reports each light's contribution; rejected chunks offer one optional repair step." },
+				{ "populate_scene", "Place more copies of geometry the scene already has. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Only standard_object chunks using existing geometry and material (or `source` clones) land. One optional repair step." },
+				{ "environment_scene", "Author the surround: the dome behind the objects, and the medium. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Takes painter, function and medium chunks; the last painter is bound as the dome. One optional repair step." },
+				{ "frame_scene", "Re-frame the camera from the full object inventory. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Takes exactly one camera chunk; object coverage is measured before and after." },
+				{ "revert_to_revision", "Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted). Use revision numbers reported by renders and edit results. Refuses the current head, a future revision, or one no longer retained (the refusal names the oldest). Branch on `applied`." },
+				{ "insert_geometry_scaffold", "Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals). family, name, size required; aspect required except blended_chain and quadruped." },
+				{ "replace_geometry_scaffold", "Replace an existing object's form: expands a geometry family (as insert_geometry_scaffold; no volume_bank) and rebinds `target`, a standard_object (not a geometry chunk). Placement and material are preserved. Atomic: one undo step; any refusal changes nothing. Old geometry goes unless still referenced; orphans are reported." },
+				{ "collapse_to_instances", "Rewrite hand-placed copies of one geometry (a row or grid of identical objects) as an instancing chunk with the same positions; the render is unchanged. No arguments collapses the largest run; `target` names any one copy. count_u is one LESS than the copy count. Refuses, changing nothing, unless the rewrite is provably exact." },
+				{ "vary_material", "Make a material's constant roughness vary across the surface: adds an fbm scalar_painter banded around the current value and rebinds the slot. No arguments takes the most prominent qualifying material; `material` names one; all:true fixes every flagged material (max 24 per call; `remaining` says more). Refuses when no constant microsurface is readable." },
+				{ "fix_blend_scale", "Clamp over-wide sdf_geometry smin blend radii (k) that dissolve small parts into their neighbours. No arguments fixes every offending joint; `target` scopes to one sdf_geometry. Refuses (nothing to fix) when no joint offends. A part too small for its neighbour needs enlarging; k alone will not fix it. Branch on `applied`." },
+				{ "add_wear", "Wear a material along its own form (edges rubbed, crevices grimed) with curvature masks, not world-axis bands: adds an expression_painter on the colour slot, plus a roughness chunk if constant. No arguments takes the most prominent flat-colour material. contact_radius > 0 also grimes contact seams. Branch on `applied` for a pre-commit refusal." },
+				{ "add_wetness", "Make a material wet or damp: darkened reflectance plus a pooling-keyed gloss coat. A Lambertian base is wrapped in a new coated_material and bound objects rebound; the original chunk is untouched. A metal gets the coat only. Pooling assumes +Y up (a Z-up scene needs the gravity lines hand-edited). No arguments takes the most prominent non-metal." },
+				{ "make_fabric", "Convert a material into cloth: a fabric_material (sheen over a weave-following substrate) is minted around the colour you already have. `fabric` picks the preset (cotton, linen, wool, denim, silk, satin, velvet); omitted, it is inferred from the object name, else cotton. No arguments takes the most prominent convertible material." },
+				{ "add_fuzz", "Grow a hair_geometry fuzz shell over a fabric's silhouette: adds <obj>_fuzz, _fuzz_material and _fuzz_object per bound object; never edits the target. `amount` is light, medium or heavy. No arguments takes the most prominent fabric_material or weave_material; name a plain diffuse material to fuzz it too." },
+				{ "remove_chunk", "Remove one chunk by name (+ optional kind). Result gating as propose_patch. Refused while still referenced: issues reason 'still_referenced' names the referrers (edit or remove them first). Ambiguous names are rejected with a hint." },
+				{ "remove_chunks", "Remove several chunks atomically in one call (one undo step): if ANY target fails, nothing is removed. Chunks referenced only within the batch go together, in any order; 'still_referenced' names referrers outside it. Bare names only (use remove_chunk with kind for ambiguous ones). Duplicates are deduped." },
+				{ "render", "Render the head synchronously: {width,height,meanR/G/B (linear means),integrator,effectiveSamples,renderMode} plus `legend` and `inventory` (per-object frame coverage) blocks. Capped at 256 px / 16 spp; larger values are clamped. No image unless imageMaxEdge is set (about 192). quality:\"draft\" is a fixed-light preview: judge composition only." },
+				{ "sim_list", "List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}. state: missing|baking|partial|complete|stale|failed|unchecked (too large to check here; sim_bake does). keyStatus: current|stale|missing|unknown. Read-only; adopts bakes still running from an earlier session." },
+				{ "sim_status", "Bake job state: with jobId {found,job}, without {jobs:[...]}. job.state: queued, waiting-gpu, running, stopping, stopped, finished, failed, cancelled; also progress, etaSeconds (null when unknown), resumable (a partial cache continues on the next sim_bake). Read-only." },
+				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
+				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
+				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). Only bakes this session started. Returns {cancelled,found,job}." },
+				{ "sim_live_start", "Run an interactive simulation live in the user's viewport and play it once; no undo step, no cache unless record. Refused while the user plays, scrubs or has a live run; one live run at a time. Ends with your session or a revoke. Returns {ok,time,playing,message?}; supported:false headless." },
+				{ "sim_live_stop", "Stop the live run you started; the baked cache shows again. Refused once the user took it over (play, pause, stop, scrub). supported:false headless." },
+				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
+				{ "sim_param_get", "Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders). set:false means the default applies. ok:false for a group or cache chunk. Read-only." },
+				{ "sim_param_set", "Set one simulation parameter, validated against the solver schema and applied as one undoable propose_patch edit. Marks the cache stale and starts NO bake. A schema refusal returns {applied:false,validated:false,message}. Needs commit autonomy." },
+				{ "sim_seek", "Move the playhead the user sees to a scene time, clamped to the timeline and your live run's latest frame. Refused while the user plays, scrubs or has a live run. No undo step. supported:false headless." },
+				// Doc 94 Q1/Q3 (skills/tools/<verb>.md).
+				{ "app_state", "What the user sees in the window, in one read: scene (path, unsavedChanges, headVersion), selection, the Edit menu's undo/redo, timeline and who plays it, viewport (mode, x-ray, tool, panes, named views), the window's render progress, recent files, notices. `unavailable` names parts not read. Headless: the scene only. Read-only." },
+				{ "read_log", "The log drawer's lines (events, warnings, errors), oldest first: {lines:[{seq,level,text,timeMs}],next,more}. Without since: the drawer's last lines. Pass next back as since to tail it. Read-only." },
+				{ "undo", "Undo the newest step of the window's SHARED history, as the user's Cmd-Z: yours or theirs; it keeps its label and redo brings it back. {ok,undone,undo,redo,headVersion}. ok:false (reason: nothing_to_undo, user_gesture, playing, render_owns_scene...; see retriable) changes nothing." },
+				{ "redo", "Redo the step an undo (yours or the user's Cmd-Z) took back, as Shift-Cmd-Z. {ok,redone,undo,redo,headVersion}. ok:false (reason, retriable) changes nothing. A new edit clears the redo." },
+				// Doc 94 Q5 (skills/tools/<verb>.md).
+				{ "view", "Set what a viewport pane shows, as the user's controls do: free_fly (at a pose), scene_camera, named_restore, home, set_home, axis, mode (render mode, x-ray), named_capture/update/delete/promote. Only promote edits the document (an undo step). Returns viewportCamera and app_state's viewport. ok:false changes nothing. Your session's end gives the view back." },
+				{ "select", "Select an entity, as an outliner pick: what the inspector shows; a camera pick makes it the active camera. {} clears. {ok,selection}. ok:false (reason, retriable) changes nothing." },
+				// Doc 94 Q7 (skills/tools/graph.md).
+				{ "graph", "Edit the Material / Object Graph as its canvas does: same legality, cycle and ownership checks, one labelled undo step. check|connect {target,slot,source}: is / make target.slot = source; duplicate {target}; delete {target,cascade?}. ok:false (reason: illegal, cycle, shared, still_referenced...) changes nothing; see its message." },
+				// Doc 94 Q4 (skills/tools/timeline.md).
+				{ "timeline", "The window's transport for any animation: play, pause, seek, stop (back to the user's playhead). Returns the timeline after it {start,end,frames,time,playing,owner,restoreTime?}. Never touches playback the user started (user_playing: ask them). No undo step; ends with your session." },
+				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
+				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
+				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
+				{ "scene_inventory", "Where is everything: one line per object with frame coverage and position, or, if it covered no pixels, where it lies (behind the camera, off-frame, occluded, crossing the plane). No arguments; uses the ACTIVE camera at one ray per pixel. Beauty renders already return this as `inventory`, so you rarely need it." },
+				{ "set_reference_image", "Register, or replace, a named reference picture for compare_to_reference from a PNG or JPEG under the project root. Kept for this session only, at most 8, long edge reduced to 256 px. remove:true drops one. No document change, no undo step. ok:false is a refusal (see reason, message) and changes nothing." },
+				{ "imagine_scene", "Hold a picture YOU made as this session's scene target: describe the finished scene, make one image of it with your own image tool, save it under the project root, pass imagePath. Every later full-frame production render that returns an image shows the target above it. No score, nothing is gated. No image tool? Skip it." },
+				{ "compare_to_reference", "RMSE of the current render against a set_reference_image reference: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}. Lower is better; channelDelta>0 means your render is brighter on that channel. Default is a draft render (composition only); pass `samples` for the real reading. `split` adds object-vs-background RMSE." },
+				{ "list_proposals", "List every proposal staged on the live scene's queue, pending and resolved: {proposals:[{id,kind,target,param,value,status}]}. status: pending|applied|rejected|conflict. Read-only. Needs a live GUI controller (headless returns an empty list)." },
+			};
+
+			struct CompactPropDoc { const char* key; const char* text; };
+			//! Keys are "<tool>.<property path>" ("patches[].target" for nested);
+			//! "*.<path>" is the cross-tool fallback.
+			const CompactPropDoc kCompactPropDocs[] = {
+				{ "*.baseHeadVersion", "OPTIONAL {uuid,revision} precondition; a stale one returns status=conflict (re-read, retry)." },
+				{ "read_log.since", "OPTIONAL: the `next` of an earlier read_log; returns the lines after it." },
+				{ "read_log.limit", "OPTIONAL lines, 1-200 (default 50)." },
+				{ "view.camera", "free_fly: the pose, in render{camera}'s form (a viewportCamera.cameraArgument fits); parts left out keep the view." },
+				{ "timeline.action", "play, pause, seek or stop (stop: your playback ends and the playhead goes back where the user had it)." },
+				{ "timeline.time", "seek only: scene time in seconds, clamped to the timeline (and your live run's latest frame)." },
+				{ "timeline.fps", "play only, OPTIONAL: frames per scene second, at most 1000. Omitted: the Play button's rate." },
+				{ "timeline.loop", "play only, OPTIONAL (default false): wrap at the end. Not with your live run." },
+				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
+				{ "*.notes", "OPTIONAL free text for the prompt (max 8 KB; the first 2000 bytes are used)." },
+				{ "*.ticket", "From the previous response; each works once. Alone: re-read its prompt." },
+				{ "*.completion", "Your answer to the ticket's prompt, verbatim (max 256 KB)." },
+				{ "*.promptOffset", "OPTIONAL with `ticket`: next page of a long prompt (next.promptOffset)." },
+				{ "build_element.element", "Element name, also its chunk-name prefix. Required to start." },
+				{ "build_element.height", "Target height in world units, > 0. Required to start." },
+				{ "build_element.pieces", "OPTIONAL parts it breaks into, in your words (max 32)." },
+				{ "build_element.construction", "OPTIONAL, max 2: primitive, csg, sweep, lathe, chain, displaced, mesh. Each adds its grammar." },
+				{ "file_build_plan.elements", "Elements in build order (max 64). [] ends the plan." },
+				{ "file_build_plan.elements[].element", "Name; also makes its chunk-name prefix. Max 128 bytes." },
+				{ "file_build_plan.elements[].pieces", "Parts it breaks into, in your words (1 to 32)." },
+				{ "file_build_plan.elements[].construction", "1 or 2 build methods; each adds its grammar to the prompt." },
+				{ "file_build_plan.elements[].outline", "Closed silhouette, 3+ \"x y\" points, y up: \"0 0; 1 0; 1 2; 0 2\". Rough is fine." },
+				{ "file_build_plan.elements[].view", "OPTIONAL side the outline shows (default front)." },
+				{ "file_build_plan.elements[].note", "OPTIONAL note; stored with the plan." },
+				{ "reopen_element.element", "Its name, as filed." },
+				{ "place_element.element", "Its name, as filed." },
+				{ "place_element.position", "World \"x y z\" for its base centre." },
+				{ "place_element.orientation", "OPTIONAL Euler degrees \"x y z\" (default 0 0 0)." },
+				{ "place_element.scale", "OPTIONAL: one factor or \"sx sy sz\", each > 0 (default 1)." },
+				{ "render.target", "OPTIONAL planned element to compare `isolate`'s silhouette with (needs a filed plan and isolate)." },
+				{ "read_schema.keywords", "Chunk keywords (max 24) fetched in ONE call; 'schema' is positionally aligned, bad keywords give {keyword,error}." },
+				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
+				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
+				{ "read_skill.section", "OPTIONAL ## heading slug: fetch just that section (see the section index of a large skill)." },
+				{ "read_document.outline", "OPTIONAL: list pieces as {index,keyword,name,bytes} instead of text. Takes kinds/chunks/offset too." },
+				{ "read_document.chunks", "OPTIONAL chunk names (or keyword/name): their text, with any leading comments (strip before insert_chunk)." },
+				{ "read_document.ifHeadVersion", "OPTIONAL {uuid,revision} from next.ifHeadVersion: conflict if the document was edited since page 1." },
+				{ "read_document.kinds", "OPTIONAL chunk keywords (e.g. film): every chunk of those kinds, with any leading comments." },
+				{ "read_document.offset", "OPTIONAL first piece to return, counted within the selection (not the outline's index); pass back next.offset." },
+				{ "read_document.limit", "OPTIONAL maximum pieces per page (default: as many as fit)." },
+				{ "read_document.byteOffset", "OPTIONAL byte position in the piece at offset (continue a sliced piece): next.byteOffset." },
+				{ "validate.text", "OPTIONAL candidate scene text to validate INSTEAD of the current scene. Omit to check the current one." },
+				{ "propose_patch.target", "Entity NAME to edit. Empty for an unnamed singleton (camera, film, rasterizer): pass `kind`. Not a chunk keyword." },
+				{ "propose_patch.occurrence", "OPTIONAL 0-based index of the line to edit when `param` repeats (joint, part), in document order." },
+				{ "insert_chunk.chunkText", "Exactly ONE `keyword { ... }` chunk, braces on their own lines. No headers, directives or multiple chunks." },
+				{ "insert_chunks.chunks", "Array of complete chunks, one per element, same grammar as chunkText. Referenced chunks go BEFORE their referrers." },
+				{ "insert_material_scaffold.name", "Fresh unique prefix (letters, digits, _ -); generated chunks are named tmpl_<name>_<role>." },
+				{ "revert_to_revision.revision", "REQUIRED head revision to restore (an anchorRevision or an earlier headVersion.revision). Not the current head." },
+				{ "insert_geometry_scaffold.name", "Fresh unique prefix (letters, digits, _ -); chunks are named tmpl_<name>_<role>." },
+				{ "insert_geometry_scaffold.detail", "0..1: displacement, profile complexity, blend tightness or density per family. Omit for quadruped." },
+				{ "insert_geometry_scaffold.aspect", "Elongation > 0 (1 is proportionate). Required except blended_chain and quadruped." },
+				{ "insert_geometry_scaffold.points", "blended_chain ONLY, required: 2-6 'x y z' triplets joined by ';' -- the spine path." },
+				{ "insert_geometry_scaffold.build", "quadruped ONLY, optional: lean, average (default) or stocky." },
+				{ "replace_geometry_scaffold.family", "displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain, quadruped (alias creature)." },
+				{ "replace_geometry_scaffold.name", "Fresh unique prefix (letters, digits, _ -); chunks are named tmpl_<name>_<role>." },
+				{ "replace_geometry_scaffold.detail", "0..1: displacement, profile complexity, blend tightness or density per family. Omit for quadruped." },
+				{ "replace_geometry_scaffold.aspect", "Elongation > 0 (1 is proportionate). Required except blended_chain and quadruped." },
+				{ "replace_geometry_scaffold.points", "blended_chain ONLY, required: 2-6 'x y z' triplets joined by ';' -- the spine path." },
+				{ "replace_geometry_scaffold.build", "quadruped ONLY, optional: lean, average (default) or stocky." },
+				{ "collapse_to_instances.target", "OPTIONAL: name of any ONE object in the run of copies. Omit to take the largest run." },
+				{ "collapse_to_instances.name", "OPTIONAL name for the instancing chunk (default <source>_array)." },
+				{ "vary_material.material", "OPTIONAL material name. Omit for the most prominent one with a bare-number microsurface. Exclusive with `all`." },
+				{ "vary_material.all", "OPTIONAL, default false: fix every flagged material (max 24 per call; see `remaining`). Exclusive with `material`." },
+				{ "fix_blend_scale.target", "OPTIONAL sdf_geometry chunk name to scope the fix. Omit to fix every offending joint." },
+				{ "add_wear.material", "OPTIONAL material name. Omit for the most prominent flat-colour material on curved geometry." },
+				{ "add_wear.contact_radius", "OPTIONAL world length, default 0 (off). >0 also grimes seams within that distance of other objects; pick per scene." },
+				{ "add_wear.contact_grime", "OPTIONAL 0..1, default 0.5: contact-seam strength; only read when contact_radius > 0." },
+				{ "add_wetness.material", "OPTIONAL material name. Omit for the most prominent non-metallic flat-colour one; a named metal gets coat/gloss only." },
+				{ "make_fabric.material", "OPTIONAL material name. Omit for the most prominent convertible material bound to an object." },
+				{ "make_fabric.fabric", "OPTIONAL preset: cotton, linen, wool, denim, silk, satin or velvet. Omit to infer from the object name (else cotton)." },
+				{ "make_fabric.weft_color", "OPTIONAL, weave presets only (denim, silk, satin): \"match\" for one uniform dye, or an existing painter name." },
+				{ "add_fuzz.material", "OPTIONAL fabric_material/weave_material name. Omit for the most prominent; a plain diffuse material works if named." },
+				{ "add_fuzz.amount", "OPTIONAL: light (half density), medium (default) or heavy (double). Scales with object bounding box." },
+				{ "remove_chunk.kind", "OPTIONAL chunk KIND keyword to disambiguate a cross-category name clash." },
+				{ "remove_chunks.targets", "Bare NAMES of the chunks to remove (1 or more); order does not matter." },
+				{ "render.samples", "OPTIONAL samples per pixel, clamped to [1,16]. Honoured by pixel-based rasterizers only; see result samplesOverridden." },
+				{ "render.width", "OPTIONAL film width in px, clamped to [16,256]; pair with `height` (one alone is ignored)." },
+				{ "render.height", "OPTIONAL film height in px, clamped to [16,256]; pair with `width`." },
+				{ "render.pinned", "OPTIONAL, default false. Keeps this render from being superseded; only meaningful with a live GUI controller." },
+				{ "render.quality", "OPTIONAL \"draft\" (fixed studio rig, no scene lights/shadows/GI: composition only) or \"production\" (default)." },
+				{ "render.xray", "OPTIONAL, default false. With normals/depth/facets/wireframe, see through glass (straight line, no refraction)." },
+				{ "render.view", "OPTIONAL scene camera name (or saved view) to render from this call only. Pinhole cameras only; overrides `camera`." },
+				{ "render.zoom", "OPTIONAL standard_object name: close-up from the scene camera's position. Exclusive with isolate, view, camera." },
+				{ "render.isolate", "OPTIONAL standard_object name: render it ALONE, auto-framed. Other objects are hidden for this render only." },
+				{ "render.light", "OPTIONAL light name: render with ONLY that light active. Ignored for draft, objectmap and false-colour modes." },
+				{ "render.perception", "OPTIONAL, default true: capture albedo/normal/depth for read_image representation:\"perception\"." },
+				{ "render.imageMaxEdge", "OPTIONAL long edge in px, clamped to [16,1024]: return the PNG inline. Refused with mode:\"objectmap\"." },
+				{ "sim_bake.simulation", "Name of the simulation to bake; or give `all`." },
+				{ "sim_bake.all", "OPTIONAL: bake every simulation with a solver." },
+				{ "sim_bake.staleOnly", "OPTIONAL, with all: only the out-of-date ones." },
+				{ "sim_bake.force", "OPTIONAL: rebake even when complete (not upstreams)." },
+				{ "sim_cancel.kill", "OPTIONAL, default false: end the worker at once with NO checkpoint. Use only if a normal stop fails." },
+				// Doc 92 S11: render jobs (long form in skills/tools/render_job_*.md).
+				{ "render_job_start", "Render a SNAPSHOT of the head out of process at full size/spp (no preview caps). Returns {ok,jobId} at once; then render_job_wait. Writes <root>/rendered/<scene>-<jobId>.png (or `output`). Refused over budget or while a simulation is unbaked." },
+				{ "render_job_status", "A render job: {found,job} (finished: plus a preview image) or {jobs}. state: queued, running, cancelling, finished, failed, cancelled." },
+				{ "render_job_wait", "Wait up to timeoutMs (session cap) for a render job: {completed,found,job}; finished adds job.outputs and a <=512 px preview image." },
+				{ "render_job_cancel", "Cancel a queued or running render job; nothing is delivered." },
+				{ "render_job_start.width", "OPTIONAL px, [16,8192]; pair with height. Omit both for the scene's film." },
+				{ "render_job_start.height", "OPTIONAL px, [16,8192]; pair with width." },
+				{ "render_job_start.samples", "OPTIONAL spp, [1,16384]. Omit for the scene's." },
+				{ "render_job_start.format", "OPTIONAL png (default), exr, hdr, tif." },
+				{ "render_job_start.output", "OPTIONAL new file under rendered/, e.g. final.exr. Never overwrites." },
+				{ "render_job_start.pixelSampleBudget", "OPTIONAL w*h*spp cap; default 2^30, max 2^34." },
+				{ "render_job_start.timeLimitSeconds", "OPTIONAL; default 7200, max 86400." },
+				{ "render_job_status.jobId", "OPTIONAL; omit to list jobs." },
+				{ "render_job_wait.jobId", "From render_job_start." },
+				{ "render_job_wait.timeoutMs", "OPTIONAL ms (default 5000), clamped to the session cap." },
+				{ "render_job_cancel.jobId", "The job to cancel." },
+				{ "sim_wait.timeoutMs", "OPTIONAL wait in ms (default 5000), clamped to the session cap (5 s HTTP, 25 s stdio); poll again for longer." },
+				{ "sim_param_set.value", "New value in scene syntax (a number or boolean is accepted); checked against the schema first." },
+				{ "read_image.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native; omit for objectmap." },
+				{ "read_image.representation", "OPTIONAL \"beauty\" (default) or \"perception\" (2x2 atlas; needs a production beauty render with perception on)." },
+				{ "read_viewport.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native." },
+				{ "query_object_at.x", "REQUIRED integer pixel X within the effective dims (the width/height override, else the scene's)." },
+				{ "query_object_at.width", "OPTIONAL film width override, clamped to [16,512]; pair with `height`." },
+				{ "imagine_scene.description", "REQUIRED. Your own words for what the finished scene should look like." },
+				{ "compare_to_reference.reference", "REQUIRED name given to set_reference_image; an unknown name lists the registered ones." },
+				{ "compare_to_reference.visual", "OPTIONAL, default true: also return a [render | reference | diff] composite image." },
+				{ "compare_to_reference.samples", "OPTIONAL samples, clamped to [1,16]. Omit for a draft render (composition only); set for a production reading." },
+				{ "compare_to_reference.split", "OPTIONAL, default false: add objectRmse/backgroundRmse from an extra objectmap render (-1 means not measured)." },
+				{ "compare_to_reference.splitObjects", "OPTIONAL object names scoping `split`'s OBJECT bucket to the hero object(s); other pixels count as background." },
+			};
+
+			//! String properties only the EXTERNAL classes advertise: the in-app
+			//! form of the same verb does not take them (its schema and text are
+			//! frozen, doc 92 S13).  All optional.
+			//! `kind`: "" a string, "b" a boolean, or "{a,b,...}" an object of those integer members.
+			struct ExternalPropDoc { const char* tool; const char* prop; const char* text; const char* kind; };
+			const ExternalPropDoc kExternalOnlyProps[] = {
+				// Doc 93 P3: the in-app path asks the provider for the picture.
+				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one.", "" },
+				// Doc 94 Q6: the window's Render Animation, Render Region, Resume, Reset and Record.
+				{ "render_job_start", "frames", "OPTIONAL: animation frames start..end (default: the last) every step, a file each (<name>NNNN.<ext>). Not with region.", "{start,end,step}" },
+				{ "render_job_start", "region", "OPTIONAL film pixels {x,y,w,h} of one frame, the rest left empty, as Render Region.", "{x,y,w,h}" },
+				{ "sim_bake", "resume", "OPTIONAL, with simulation: only continue its partial cache of the current key (never rebake); else refused.", "b" },
+				{ "sim_live_start", "reset", "OPTIONAL: restart your own run of it from its first frame.", "b" },
+				{ "sim_live_start", "record", "OPTIONAL: also write its frames to its cache (inside <root>/caches/), replacing it; restarts your run if attached.", "b" },
+			};
+
+			JsonValue ExternalOnlyProp( const ExternalPropDoc& x )
+			{
+				const std::string kind = x.kind;
+				if( kind == "b" ) return BoolProp( x.text );
+				if( kind.empty() || kind[0] != '{' ) return StringProp( x.text );
+				JsonValue members = JsonValue::MakeObject();
+				std::string name;
+				for( char c : kind.substr( 1 ) ) {
+					if( c != ',' && c != '}' ) { name += c; continue; }
+					JsonValue n = JsonValue::MakeObject();
+					n.set( "type", JsonValue::MakeString( "integer" ) );
+					members.set( name, n );
+					name.clear();
+				}
+				return ObjectProp( x.text, members, std::vector<std::string>() );
+			}
+
+			//! Doc 93 P4: the staged build -- offered to the classes that commit, and
+			//! listed under Headless/Read as the other mutators are (the in-app agent
+			//! under Read may file a plan too; only place_element changes the scene).  No
+			//! Propose posture has it: a plan there would lead to verbs it refuses.
+			bool HasStagedBuild( McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
+			}
+
+			//! Doc 94 root approval (2026-12-12): open_scene / new_scene's `root`, in a window only.
+			const char* const kWindowRootArgNote =
+				"OPTIONAL absolute folder holding an absolute `path`. Outside the root the user must allow it first (awaiting_approval).";
+
+			//! Properties the external classes do not advertise because they only
+			//! make sense behind a hidden tool.
+			bool IsHiddenExternalProp( McpSessionClass cls, AgentAutonomy autonomy, const std::string& tool, const std::string& path )
+			{
+				if( tool == "render" && path == "target" ) return !HasStagedBuild( cls, autonomy );
+				// `pinned` is meaningful only against a live GUI controller; headless has none.
+				if( tool == "render" && path == "pinned" && cls == McpSessionClass::Headless ) return true;
+				// Doc 94 Q2 (owner ruling 2): a window never discards the user's unsaved work for a harness.
+				// (`template` too: "empty" is the only one, and the window's budget is tight.)
+				if( tool == "new_scene" && ( path == "discardUnsaved" || path == "template" ) && cls == McpSessionClass::GuiFull ) return true;
+				// Doc 94 root approval: only a window asks its user for a folder; headless roots are fixed.
+				if( tool == "new_scene" && path == "root" && cls != McpSessionClass::GuiFull ) return true;
+				// Doc 94 Q6: a live run's Reset and Record need the window (headless answers supported:false).
+				if( tool == "sim_live_start" && ( path == "reset" || path == "record" ) && cls == McpSessionClass::Headless ) return true;
+				return false;
+			}
+
+			bool IsKnownToolName( const std::string& name );
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, AgentAutonomy autonomy, const AgentSession* session );
+
 			//! Build the `tools/list` result: the 41 existing AgentRpc verbs,
 			//! each carrying an inputSchema faithful to AgentRpc.cpp's ACTUAL
 			//! parsing, and a description mined from AgentRpc.h's verb-doc
@@ -516,7 +838,7 @@ namespace RISE
 			//! an external caller.  Read/Propose/Commit are mutually
 			//! exclusive, so exactly one of {kAutonomyReadNote,
 			//! kAutonomyProposeNote, no note} applies per tool per posture.
-			JsonValue BuildToolsList( AgentAutonomy autonomy )
+			JsonValue BuildToolsListFull( AgentAutonomy autonomy )
 			{
 				JsonValue tools = JsonValue::MakeArray();
 				const bool readOnly = ( autonomy == AgentAutonomy::Read );
@@ -530,6 +852,19 @@ namespace RISE
 					( autonomy == AgentAutonomy::Read || autonomy == AgentAutonomy::Propose );
 
 				// read_document
+				JsonValue rdProps = JsonValue::MakeObject();
+				rdProps.set( "outline", BoolProp( "OPTIONAL, default false: list the pieces as {index,keyword,name,bytes} instead of returning text. Takes kinds/chunks/offset/limit too." ) );
+				rdProps.set( "chunks", StringArrayProp( "OPTIONAL chunk NAMES (or \"keyword/name\"): return those chunks' text, each preceded by its leading comments/blank lines (strip before insert_chunk). Unmatched names come back in 'unmatched'." ) );
+				rdProps.set( "offset", NumberProp( "OPTIONAL position of the first piece to return WITHIN THE SELECTION (an outline entry's `index` is its position in the whole document); pass back next.offset." ) );
+				{
+					JsonValue iv = JsonValue::MakeObject();
+					iv.set( "uuid", NumberProp( "" ) );
+					iv.set( "revision", NumberProp( "" ) );
+					rdProps.set( "ifHeadVersion", ObjectProp( "OPTIONAL {uuid,revision} from next.ifHeadVersion: a continuation fails with status=conflict if the document was edited since page 1.", iv, std::vector<std::string>() ) );
+				}
+				rdProps.set( "limit", NumberProp( "OPTIONAL maximum number of pieces in this page (default: as many as fit)." ) );
+				rdProps.set( "byteOffset", NumberProp( "OPTIONAL byte position inside the piece at `offset`, to continue a sliced piece; pass back next.byteOffset." ) );
+				rdProps.set( "kinds", StringArrayProp( "OPTIONAL chunk keywords (e.g. \"standard_object\", \"film\"): return every chunk of those kinds. With 'chunks', only named ones of those kinds." ) );
 				tools.push_back( MakeTool( "read_document",
 					"Read the current scene head as canonical .RISEscene text, plus its "
 					"optimistic-concurrency headVersion {uuid,revision}. Works with NO scene "
@@ -537,8 +872,16 @@ namespace RISE
 					"scratch calls this first. Pass the returned headVersion back as "
 					"baseHeadVersion on any of the 6 mutating tools "
 					"(propose_patch/propose_patches/insert_chunk/insert_chunks/remove_chunk/remove_chunks) "
-					"to guard against editing a stale head.",
-					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+					"to guard against editing a stale head. A large scene does not have to come back "
+					"whole: the document is a list of pieces (a chunk plus the comments/blank lines before it; the header "
+					"rides on the first). A piece's text INCLUDES that leading text: strip it before insert_chunk. "
+					"'outline' lists them as {index,keyword,name,bytes}; 'chunks' (names), 'kinds' (chunk keywords) "
+					"and 'offset' return text, in pages that end with next:{offset,byteOffset,ifHeadVersion} until the "
+					"whole document has been read (a piece bigger than a page comes in slices). Pass next back, "
+					"ifHeadVersion included: if the document was edited meanwhile you get status:\"conflict\" instead "
+					"of a page spliced from two versions. On external MCP sessions a bare read whose MCP response "
+					"would exceed 36 KB returns outline page 1 with truncated:true.",
+					ObjectProp( "", rdProps, std::vector<std::string>() ) ) );
 
 				// read_schema
 				{
@@ -561,6 +904,7 @@ namespace RISE
 				{
 					JsonValue props = JsonValue::MakeObject();
 					props.set( "name", StringProp( "OPTIONAL bare skill name (no '/', '\\\\', or \"..\"). Omit for the INDEX of all available skills ({name,title,hook} each); a name fetches that skill's full markdown." ) );
+					props.set( "section", StringProp( "OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. \"three-point-lighting\"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 36 KB returns its section index instead (truncated:true)." ) );
 					tools.push_back( MakeTool( "read_skill",
 						"Progressive-disclosure scene-authoring skills. STATELESS, like read_schema "
 						"-- works with no scene loaded. Omit 'name' to list the index; pass a listed "
@@ -1542,6 +1886,19 @@ namespace RISE
 					tools.push_back( MakeTool( "imagine_scene", desc, ObjectProp( "", props, required ) ) );
 				}
 
+				// set_reference_image (doc 93 P3) -- READ-SAFE session state (no
+				// autonomy note).  External Headless/GuiFull only (IsRoutableTool),
+				// so its text lives in the compact tables above.
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "name", StringProp( "REQUIRED handle: 1-64 of letters, digits, . _ -, starting with a letter or digit." ) );
+					props.set( "path", StringProp( "PNG or JPEG file, relative to the project root (no `..`, no symlinks). Required unless remove." ) );
+					props.set( "remove", BoolProp( "OPTIONAL: true drops the reference `name` instead (omit path)." ) );
+					std::vector<std::string> required;
+					required.push_back( "name" );
+					tools.push_back( MakeTool( "set_reference_image", "", ObjectProp( "", props, required ) ) );
+				}
+
 				// set_render_anchor (doc 90 slice R1, 2026-08-22) -- READ-SAFE
 				// (on IsReadSafeVerb, so it dispatches under Read and Propose
 				// exactly as under Commit; no autonomy note).
@@ -1674,8 +2031,8 @@ namespace RISE
 						"sdf_geometry), \"sdf_column\" (a base/shaft/capital roundcone chain into a turned-column "
 						"silhouette, via sdf_geometry), \"blended_chain\" (a smin-blended chain of spheres swept "
 						"along a path YOU author with `points` -- a continuous, tapered limb/branch/tendril), "
-						"\"volume_bank\" (an elongated atmospheric volume -- container + near-invisible "
-						"dielectric shell + a swirling painter-driven heterogeneous medium, fully wired), "
+						"\"volume_bank\" (an elongated atmospheric volume -- container + invisible "
+						"null boundary + a swirling painter-driven heterogeneous medium, fully wired), "
 						"\"quadruped\" (alias \"creature\": a generic four-legged animal SKELETON via "
 						"skeleton_geometry -- spine, neck, head, muzzle, two proportioned ears, a tapering tail, "
 						"and four upper/lower/paw legs, ~18-24 joints, ready to rename/reposition/re-radius. THE "
@@ -1686,7 +2043,7 @@ namespace RISE
 						"when the generic topology is the wrong starting shape). The FIRST SIX families emit "
 						"GEOMETRY ONLY -- YOU wire the standard_object (and any material) yourself, referencing "
 						"the returned `geometry.name`. volume_bank is the SOLE exception -- it ALSO emits a "
-						"dielectric material, a medium, and a standard_object (a bare volume graph does nothing "
+						"null-boundary material, a medium, and a standard_object (a bare volume graph does nothing "
 						"until an object binds it, and the medium's density-field bbox must match that object's "
 						"placement -- the returned `message` on success carries the one wiring caveat this "
 						"implies if you reposition it). Families cover common forms; anything else is "
@@ -2531,10 +2888,13 @@ namespace RISE
 						"liveSupported,simulations:[{name,keyword,solver,state,upstreamOutOfDate,keyStatus,"
 						"expectedKey,cacheKey,fidelity,cacheDir,interactive,backend,framesAvailable,"
 						"framesTotal,startTime,interval,endTime,upstream,inputs,error?,job?}]}. `state` is "
-						"missing / baking / partial / complete / stale / failed. `keyStatus` compares the key "
+						"missing / baking / partial / complete / stale / failed / unchecked (there is a cache, and "
+						"the simulation is too large for this process to tell whether it is current; `error` says "
+						"so). `keyStatus` compares the key "
 						"the scene asks for with the cache's: current, stale, missing (no cache) or unknown "
 						"(not computable yet: an upstream simulation is not baked, or the solver's key is "
-						"known only after a bake). `job` is the newest bake job of that simulation, same "
+						"known only after a bake; or too large to work out here). sim_bake settles an unknown "
+						"key in its own process: a current cache is kept as it is. `job` is the newest bake job of that simulation, same "
 						"shape as sim_status's. READ-ONLY; also adopts bakes still running from an earlier "
 						"session so they appear as jobs.",
 						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
@@ -2597,6 +2957,50 @@ namespace RISE
 						"stopping -> stopped: sim_wait for it). Needs commit autonomy.",
 						ObjectProp( "", props, std::vector<std::string>() ) ) );
 				}
+				// Doc 92 S11: production render jobs (RenderJobManager.h).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "width",   NumberProp( "OPTIONAL film width in px, [16,8192]; pair with `height`. Omit both for the scene's film." ) );
+					props.set( "height",  NumberProp( "OPTIONAL film height in px, [16,8192]; pair with `width`." ) );
+					props.set( "samples", NumberProp( "OPTIONAL samples per pixel, [1,16384]. Omit for the scene's own." ) );
+					props.set( "format",  StringProp( "OPTIONAL png (default), exr, hdr or tif. EXR/HDR are written linear." ) );
+					props.set( "output",  StringProp( "OPTIONAL file under <root>/rendered/, e.g. \"final.exr\". Must not exist; never overwritten." ) );
+					props.set( "pixelSampleBudget", NumberProp( "OPTIONAL cap on width*height*effective spp; default 2^30 (1,073,741,824), max 2^34. Over it is refused." ) );
+					props.set( "timeLimitSeconds", NumberProp( "OPTIONAL wall-clock limit; default 7200, max 86400. On expiry the job ends timed_out." ) );
+					tools.push_back( MakeTool( "render_job_start",
+						simControlNote( "render_job_start" ) + "Start a full-quality render of a SNAPSHOT of the current head in a "
+						"separate process (beyond render's 256 px / 16 spp preview caps). Returns {ok,jobId,job} at once; "
+						"poll render_job_wait. The file lands under <root>/rendered/ (default <scene>-<jobId>.png). "
+						"Refused while a simulation is not baked, or for an untitled scene.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "OPTIONAL jobId. Omit to list every render job." ) );
+					tools.push_back( MakeTool( "render_job_status",
+						"A render job's state: {found,job} (finished: plus a downscaled preview image), or {jobs:[...]}. "
+						"job.state: queued, running, cancelling, finished, failed, cancelled; job.outputs are root-relative.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "A jobId from render_job_start." ) );
+					props.set( "timeoutMs", NumberProp( "OPTIONAL wait in ms (default 5000), clamped to the session cap (5 s HTTP, 25 s stdio)." ) );
+					std::vector<std::string> required; required.push_back( "jobId" );
+					tools.push_back( MakeTool( "render_job_wait",
+						"Block up to timeoutMs for a render job to end. Returns {completed,found,job}; when finished, "
+						"job.outputs and a <=512 px preview image (never the full image). Call again until completed.",
+						ObjectProp( "", props, required ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "The render job to cancel." ) );
+					std::vector<std::string> required; required.push_back( "jobId" );
+					tools.push_back( MakeTool( "render_job_cancel",
+						simControlNote( "render_job_cancel" ) + "Cancel a render job: a queued one at once, a running one "
+						"stops its worker (state cancelling -> cancelled). Nothing is delivered. Returns {cancelled,found,job}.",
+						ObjectProp( "", props, required ) ) );
+				}
 				{
 					JsonValue props = JsonValue::MakeObject();
 					props.set( "simulation", StringProp( "The simulation to run live in the viewport." ) );
@@ -2652,7 +3056,7 @@ namespace RISE
 					props.set( "param", StringProp( "A parameter or chunk field of its solver (see sim_param_get)." ) );
 					props.set( "value", StringProp( "The new value in scene syntax (a number or boolean is accepted too: TRUE / FALSE). Checked against the schema's type, range and enum before anything changes." ) );
 					props.set( "occurrence", NumberProp( "OPTIONAL, 0-based. Which line of a REPEATABLE field (pin, collider_object, follow_object, ...) to edit; it must exist." ) );
-					props.set( "baseHeadVersion", ObjectProp( "OPTIONAL. The head version you last read (propose_patch's precondition).", JsonValue::MakeObject(), std::vector<std::string>() ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );   // {uuid,revision}: Gemini rejects an OBJECT with no properties
 					std::vector<std::string> required; required.push_back( "simulation" ); required.push_back( "param" ); required.push_back( "value" );
 					tools.push_back( MakeTool( "sim_param_set",
 						simControlNote( "sim_param_set" ) + "Set one simulation parameter. The value is validated against the solver's "
@@ -2672,6 +3076,111 @@ namespace RISE
 						simControlNote( "sim_seek" ) + "Move the viewport's playhead to a scene time (clamped to the latest live frame "
 						"when a live simulation runs). Returns {ok,supported,time,message?}: time is the "
 						"time shown. supported:false when headless.",
+						ObjectProp( "", props, required ) ) );
+				}
+
+				// Doc 94 Q1/Q3: what the window shows, and the shared history.  External
+				// classes only (IsRoutableTool); the compact text is what they see.
+				tools.push_back( MakeTool( "app_state",
+					"What the user sees in the window: the scene (path, unsaved changes, head), the selection, the "
+					"Edit menu's undo and redo, the timeline and who plays it, the viewport, the window's render, "
+					"recent files and the notices on screen.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "since", NumberProp( "OPTIONAL: the `next` of an earlier read_log." ) );
+					props.set( "limit", NumberProp( "OPTIONAL lines, 1-200 (default 50)." ) );
+					tools.push_back( MakeTool( "read_log", "The log drawer's lines, with a cursor to tail them.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				tools.push_back( MakeTool( "undo", "Undo the newest step of the window's shared history, as the user's Cmd-Z.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				tools.push_back( MakeTool( "redo", "Redo the step an undo took back, as the user's Shift-Cmd-Z.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				// Doc 94 Q5: the window's view and selection (GuiFull only; see IsRoutableTool).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue action = StringProp( "REQUIRED. What to do; each action takes only the arguments named for it." );
+					JsonValue actions = JsonValue::MakeArray();
+					for( const char* a : { "free_fly", "scene_camera", "named_restore", "home", "set_home", "axis", "mode",
+					                       "named_capture", "named_update", "named_delete", "named_promote" } )
+						actions.push_back( JsonValue::MakeString( a ) );
+					action.set( "enum", actions );
+					props.set( "action", action );
+					props.set( "pane", NumberProp( "Pane, 0-3 (default: primary; named_capture/update: 0). Not for named_delete/promote." ) );
+					JsonValue cam = JsonValue::MakeObject();
+					cam.set( "location", StringProp( "\"x y z\"" ) );
+					cam.set( "lookat",   StringProp( "\"x y z\"" ) );
+					cam.set( "up",       StringProp( "\"x y z\"" ) );
+					cam.set( "fov",      NumberProp( "Degrees, pinhole only." ) );
+					props.set( "camera", ObjectProp( "free_fly: the pose (render{camera}'s form; a viewportCamera.cameraArgument fits). Omitted parts keep the pane's view.",
+						cam, std::vector<std::string>() ) );
+					props.set( "name", StringProp( "named_*: the view. scene_camera: a scene camera for a pane other than 0." ) );
+					JsonValue axis = StringProp( "axis: look down this world axis." );
+					JsonValue axes = JsonValue::MakeArray();
+					for( const char* a : { "+x", "-x", "+y", "-y", "+z", "-z" } ) axes.push_back( JsonValue::MakeString( a ) );
+					axis.set( "enum", axes );
+					props.set( "axis", axis );
+					props.set( "mode", StringProp( "mode: preview, normals, depth, facets, wireframe." ) );
+					props.set( "xray", BoolProp( "mode: x-ray on or off (every pane)." ) );
+					props.set( "cameraName", StringProp( "named_promote: the new camera's name (default: the view's)." ) );
+					std::vector<std::string> required;
+					required.push_back( "action" );
+					tools.push_back( MakeTool( "view", "Set what the window's viewport shows, as the user's own view controls do.",
+						ObjectProp( "", props, required ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue category = StringProp( "With name." );
+					JsonValue cats = JsonValue::MakeArray();
+					for( const char* c : { "camera", "object", "light", "material", "medium", "painter", "geometry", "simulation" } )
+						cats.push_back( JsonValue::MakeString( c ) );
+					category.set( "enum", cats );
+					props.set( "category", category );
+					props.set( "name", StringProp( "The entity, as app_state and the outliner name it." ) );
+					tools.push_back( MakeTool( "select", "Select an entity in the window, as an outliner pick does.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				// Doc 94 Q7: the node-graph canvas's rewire, duplicate and delete.  GuiFull only (IsRoutableTool).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue action = StringProp( "check, connect, duplicate or delete." );
+					JsonValue actions = JsonValue::MakeArray();
+					for( const char* a : { "check", "connect", "duplicate", "delete" } ) actions.push_back( JsonValue::MakeString( a ) );
+					action.set( "enum", actions );
+					props.set( "action", action );
+					props.set( "target", StringProp( "The node: its name." ) );
+					props.set( "slot", StringProp( "check, connect: the target's parameter to rewire." ) );
+					props.set( "source", StringProp( "check, connect: the node it should point at." ) );
+					JsonValue cats = JsonValue::MakeArray();
+					for( const char* c : { "painter", "function", "material", "geometry", "modifier", "object", "medium", "light" } )
+						cats.push_back( JsonValue::MakeString( c ) );
+					JsonValue category = StringProp( "OPTIONAL: the target's kind, when its name is also another kind's." );
+					category.set( "enum", cats );
+					props.set( "category", category );
+					JsonValue sourceCategory = StringProp( "check, connect, OPTIONAL: the source's kind." );
+					sourceCategory.set( "enum", cats );
+					props.set( "sourceCategory", sourceCategory );
+					props.set( "occurrence", NumberProp( "check, connect, OPTIONAL: which line of a repeatable slot (default 0)." ) );
+					props.set( "cascade", BoolProp( "delete, OPTIONAL: also the nodes only it uses." ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );
+					std::vector<std::string> required; required.push_back( "action" ); required.push_back( "target" );
+					tools.push_back( MakeTool( "graph", "Rewire, duplicate or delete a Material / Object Graph node, as its canvas does.",
+						ObjectProp( "", props, required ) ) );
+				}
+				// Doc 94 Q4: the window's transport.  GuiFull only (IsRoutableTool).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue action = StringProp( "play, pause, seek or stop." );
+					JsonValue vals = JsonValue::MakeArray();
+					for( const char* v : { "play", "pause", "seek", "stop" } ) vals.push_back( JsonValue::MakeString( v ) );
+					action.set( "enum", vals );
+					props.set( "action", action );
+					props.set( "time", NumberProp( "seek only: scene time in seconds." ) );
+					props.set( "fps", NumberProp( "play only, OPTIONAL: frames per scene second." ) );
+					props.set( "loop", BoolProp( "play only, OPTIONAL: wrap at the end." ) );
+					std::vector<std::string> required; required.push_back( "action" );
+					tools.push_back( MakeTool( "timeline", "Play, pause, seek or stop the window's timeline, as the user's transport does.",
 						ObjectProp( "", props, required ) ) );
 				}
 
@@ -2890,6 +3399,54 @@ namespace RISE
 						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
 				}
 
+				// save_scene / new_scene (doc 92 S10; hidden for InProcess and GuiReview, see IsRoutableTool)
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "copyTo", StringProp( "OPTIONAL new .RISEscene path RELATIVE to the project root (no `..`, no symlinks); must not exist." ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );
+					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
+						"Write the scene to disk. With no arguments the open scene is saved in place (the open scene's "
+						"own file is the only file this verb overwrites; the first in-place save of a session first copies "
+						"the previous file to a new <scene>.harness-bak[.N], and refuses if it cannot). With copyTo, the document is written as a NEW file at "
+						"that path relative to the project root, created exclusively (an existing file is never "
+						"overwritten) without changing the open scene's path or unsaved state. The document must carry "
+						"only output locations this session vetted. Returns {ok,status,path,copy,headVersion,"
+						"backupPath?,backupCreated?,retriable,message}; status is saved, unchanged or conflict." );
+					tools.push_back( MakeTool( "save_scene", desc, ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "path", StringProp( "REQUIRED new .RISEscene path RELATIVE to the project root; must not exist." ) );
+					props.set( "template", StringProp( "OPTIONAL starter template; the only one is \"empty\" (the default)." ) );
+					props.set( "discardUnsaved", BoolProp( "OPTIONAL, default false: switch even though the open scene has unsaved changes." ) );
+					props.set( "root", StringProp( kWindowRootArgNote ) );   // doc 94 root approval (GuiFull only)
+					std::vector<std::string> required;
+					required.push_back( "path" );
+					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
+						"Create a new scene file from the empty starter (shader, rasterizer, film, camera; nothing "
+						"else) at `path`, relative to the project root and not yet existing, and switch this session "
+						"to it. The project root does not change. Refused while the open scene has unsaved changes "
+						"unless discardUnsaved is true. Returns {ok,path,root,headVersion,message}." );
+					tools.push_back( MakeTool( "new_scene", desc, ObjectProp( "", props, required ) ) );
+				}
+				// open_scene / close_scene (doc 94 Q2; GuiFull only, see IsRoutableTool)
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "path", StringProp( "REQUIRED existing .RISEscene, relative to the project root (or absolute: see root)." ) );
+					props.set( "root", StringProp( kWindowRootArgNote ) );   // doc 94 root approval
+					std::vector<std::string> required;
+					required.push_back( "path" );
+					tools.push_back( MakeTool( "open_scene",
+						"Open an existing scene file in the RISE window, as File > Open does. Refused while the window "
+						"has unsaved changes. An absolute path outside the project root first asks the user to allow its "
+						"folder (status awaiting_approval: call again after they answer). Returns {ok,status,path,retriable,message}.",
+						ObjectProp( "", props, required ) ) );
+					tools.push_back( MakeTool( "close_scene",
+						"Clear the RISE window's scene, as Clear Scene does. Refused while the window has unsaved "
+						"changes. Returns {ok,status,retriable,message}.",
+						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				}
+
 				// resolve_proposal (Secure-MCP slice 5b)
 				{
 					JsonValue props = JsonValue::MakeObject();
@@ -2916,6 +3473,294 @@ namespace RISE
 				}
 
 				return tools;
+			}
+
+			const char* FindCompactToolDoc( const std::string& tool )
+			{
+				for( const CompactToolDoc& d : kCompactToolDocs ) if( tool == d.tool ) return d.text;
+				return nullptr;
+			}
+
+			const char* FindCompactPropDoc( const std::string& tool, const std::string& path )
+			{
+				const std::string specific = tool + "." + path;
+				for( const CompactPropDoc& d : kCompactPropDocs ) if( specific == d.key ) return d.text;
+				const std::string wild = "*." + path;
+				for( const CompactPropDoc& d : kCompactPropDocs ) if( wild == d.key ) return d.text;
+				return nullptr;
+			}
+
+			//! Rebuild a schema node with compact property descriptions and
+			//! without externally-hidden properties.  `path` is "" at the root.
+			JsonValue CompactSchema( const JsonValue& node, McpSessionClass cls, AgentAutonomy autonomy, const std::string& tool, const std::string& path )
+			{
+				JsonValue out = JsonValue::MakeObject();
+				for( const auto& m : node.members() ) {
+					if( m.first == "properties" && m.second.isObject() ) {
+						JsonValue props = JsonValue::MakeObject();
+						for( const auto& p : m.second.members() ) {
+							const std::string cp = path.empty() ? p.first : path + "." + p.first;
+							if( IsHiddenExternalProp( cls, autonomy, tool, cp ) ) continue;
+							props.set( p.first, CompactSchema( p.second, cls, autonomy, tool, cp ) );
+						}
+						if( path.empty() )
+							for( const ExternalPropDoc& x : kExternalOnlyProps )
+								if( tool == x.tool && !IsHiddenExternalProp( cls, autonomy, tool, x.prop ) )
+									props.set( x.prop, ExternalOnlyProp( x ) );
+						out.set( "properties", props );
+					} else if( m.first == "items" && m.second.isObject() ) {
+						out.set( "items", CompactSchema( m.second, cls, autonomy, tool, path + "[]" ) );
+					} else if( m.first == "description" && m.second.isString() && !path.empty() ) {
+						const char* c = FindCompactPropDoc( tool, path );
+						out.set( "description", c ? JsonValue::MakeString( c ) : m.second );
+					} else {
+						out.set( m.first, m.second );
+					}
+				}
+				return out;
+			}
+
+			//! Doc 93 P2: the five clean-room verbs an external class serves by
+			//! handing the completion to the caller.
+			bool IsCompletionHandoffTool( const std::string& name )
+			{
+				return name == "build_element" || name == "light_scene" || name == "populate_scene" ||
+				       name == "environment_scene" || name == "frame_scene";
+			}
+
+			//! The hand-off parameters, which exist only in the external classes (the
+			//! InProcess schema is the in-app one).  A call that carries a ticket does
+			//! not repeat the description, so nothing is `required`.
+			JsonValue WithHandoffParams( const JsonValue& schema, const std::string& name )
+			{
+				JsonValue props = schema.get( "properties" );
+				const auto add = [&]( const char* key, JsonValue p ) {
+					p.set( "description", JsonValue::MakeString( FindCompactPropDoc( name, key ) ) );
+					props.set( key, p );
+				};
+				if( name == "build_element" ) {
+					add( "pieces",       StringArrayProp( "" ) );
+					add( "construction", StringArrayProp( "" ) );
+				}
+				add( "ticket",       StringProp( "" ) );
+				add( "completion",   StringProp( "" ) );
+				add( "promptOffset", NumberProp( "" ) );
+				return ObjectProp( "", props, std::vector<std::string>() );
+			}
+
+			//! Doc 93 P4: what the external form of two staged-build verbs takes beyond
+			//! the in-app one: an empty `elements` (ends the plan), and place_element's
+			//! baseHeadVersion.
+			JsonValue WithStagedBuildParams( const JsonValue& schema, const std::string& name )
+			{
+				JsonValue props = schema.get( "properties" );
+				if( name == "file_build_plan" ) {
+					JsonValue elements = JsonValue::MakeObject();
+					for( const auto& m : props.get( "elements" ).members() )
+						if( m.first != "minItems" ) elements.set( m.first, m.second );
+					props.set( "elements", elements );
+				} else {
+					// {uuid,revision}, as every edit verb declares it: Gemini rejects an OBJECT with no properties.
+					JsonValue base = BaseHeadVersionSchema();
+					base.set( "description", JsonValue::MakeString( FindCompactPropDoc( name, "baseHeadVersion" ) ) );
+					props.set( "baseHeadVersion", base );
+				}
+				JsonValue out = JsonValue::MakeObject();
+				for( const auto& m : schema.members() ) out.set( m.first, m.first == "properties" ? props : m.second );
+				return out;
+			}
+
+			//! The external-class form of one tool: compact description (the
+			//! autonomy refusal note, if any, is kept as the prefix), compact
+			//! schema, annotations untouched.
+			JsonValue CompactTool( const JsonValue& tool, McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				const std::string name = tool.get( "name" ).asString();
+				const char* compact = FindCompactToolDoc( name );
+				JsonValue out = JsonValue::MakeObject();
+				// Doc 92 S11 (budget): the posture refusal notes shrink to a short
+				// tag in the compact classes.  The refusal a call returns still
+				// names the posture and how to relaunch (AgentRpc.cpp), and the
+				// long InProcess text is unchanged.
+				auto shortPrefix = []( const std::string& p ) -> std::string {
+					if( p.rfind( "[REFUSED under --agent-autonomy=read", 0 ) == 0 ) return "[REFUSED: read-only session] ";
+					if( p.rfind( "[UNAVAILABLE at --agent-autonomy=propose", 0 ) == 0 ) return "[REFUSED at propose autonomy] ";
+					return p;
+				};
+				for( const auto& m : tool.members() ) {
+					if( m.first == "description" && !compact ) {
+						const std::string& orig = m.second.asString();
+						const std::size_t e = ( !orig.empty() && orig[0] == '[' ) ? orig.find( "] " ) : std::string::npos;
+						out.set( "description", JsonValue::MakeString( e == std::string::npos ? orig :
+							shortPrefix( orig.substr( 0, e + 2 ) ) + orig.substr( e + 2 ) ) );
+					} else if( m.first == "description" && compact ) {
+						const std::string& orig = m.second.asString();
+						std::string prefix;
+						if( !orig.empty() && orig[0] == '[' ) {
+							const std::size_t e = orig.find( "] " );
+							if( e != std::string::npos ) prefix = shortPrefix( orig.substr( 0, e + 2 ) );
+						}
+						std::string d = prefix + compact;
+						if( name != "read_skill" )
+							d += " More: read_skill{name:\"tool:" + name + "\"}";
+						out.set( "description", JsonValue::MakeString( d ) );
+					} else if( m.first == "inputSchema" ) {
+						const JsonValue schema = CompactSchema( m.second, cls, autonomy, name, std::string() );
+						out.set( "inputSchema", IsCompletionHandoffTool( name ) ? WithHandoffParams( schema, name )
+							: name == "file_build_plan" || name == "place_element" ? WithStagedBuildParams( schema, name ) : schema );
+					} else {
+						out.set( m.first, m.second );
+					}
+				}
+				return out;
+			}
+
+			//! tools/list for `cls`: InProcess is the long, unfiltered list
+			//! (long text, 54 tools; its annotations follow the S3 review: destructiveHint widened); every other class gets
+			//! only the routable tools, with compact text.
+			JsonValue BuildToolsList( AgentAutonomy autonomy, McpSessionClass cls, const AgentSession* session )
+			{
+				const JsonValue full = BuildToolsListFull( autonomy );
+				if( cls == McpSessionClass::InProcess ) {
+					// Long text, unfiltered -- except the doc 92 S10 lifecycle verbs, which an
+					// InProcess (never armed) session cannot route (advertised <=> routable).
+					JsonValue in = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < full.size(); ++i )
+						if( IsRoutableTool( full.at( i ).get( "name" ).asString(), cls, autonomy, session ) ) in.push_back( full.at( i ) );
+					return in;
+				}
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < full.size(); ++i ) {
+					const JsonValue& t = full.at( i );
+					if( !IsRoutableTool( t.get( "name" ).asString(), cls, autonomy, session ) ) continue;
+					out.push_back( CompactTool( t, cls, autonomy ) );
+				}
+				return out;
+			}
+
+			//------------------------------------------------------------------
+			// Doc 93 P6: strict arguments for external sessions.
+			//
+			// A live test called validate{"document": ...} (the real name is
+			// `text`); the dispatcher ignored the unknown argument and validated
+			// the OPEN scene instead, a confident answer to a question nobody
+			// asked.  An external class now refuses an unknown argument with
+			// -32602 before anything runs.  The valid names are read from the
+			// very schema tools/list serves for the same class and autonomy
+			// (CompactTool), so the two cannot drift apart.
+			//------------------------------------------------------------------
+
+			std::size_t EditDistance( const std::string& a, const std::string& b )
+			{
+				std::vector<std::size_t> prev( b.size() + 1 ), cur( b.size() + 1 );
+				for( std::size_t j = 0; j <= b.size(); ++j ) prev[j] = j;
+				for( std::size_t i = 1; i <= a.size(); ++i ) {
+					cur[0] = i;
+					for( std::size_t j = 1; j <= b.size(); ++j ) {
+						const std::size_t sub = prev[j - 1] + ( a[i - 1] == b[j - 1] ? 0 : 1 );
+						cur[j] = std::min( std::min( prev[j] + 1, cur[j - 1] + 1 ), sub );
+					}
+					prev.swap( cur );
+				}
+				return prev[b.size()];
+			}
+
+			//! The inputSchema tools/list serves for `tool` in this class and
+			//! autonomy (null JSON when the tool is not listed).  Built once per
+			//! (class, autonomy, tool); the build is the same code tools/list runs.
+			JsonValue ListedInputSchema( const std::string& tool, McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				static std::mutex mu;
+				static std::map<std::string, JsonValue> cache;
+				static std::map<int, JsonValue> fullByAutonomy;
+				const std::string key = std::to_string( static_cast<int>( cls ) ) + "/" +
+				                        std::to_string( static_cast<int>( autonomy ) ) + "/" + tool;
+				std::lock_guard<std::mutex> lock( mu );
+				const auto hit = cache.find( key );
+				if( hit != cache.end() ) return hit->second;
+				auto fit = fullByAutonomy.find( static_cast<int>( autonomy ) );
+				if( fit == fullByAutonomy.end() )
+					fit = fullByAutonomy.insert( std::make_pair( static_cast<int>( autonomy ), BuildToolsListFull( autonomy ) ) ).first;
+				JsonValue schema;   // null
+				const JsonValue& full = fit->second;
+				for( std::size_t i = 0; i < full.size(); ++i )
+					if( full.at( i ).get( "name" ).asString() == tool ) {
+						schema = CompactTool( full.at( i ), cls, autonomy ).get( "inputSchema" );
+						break;
+					}
+				cache[key] = schema;
+				return schema;
+			}
+
+			//! Walk `value` against `schema`; on the first object with a key the
+			//! schema does not declare, fill the refusal text.  Nested objects are
+			//! checked where the schema spells their members (an object schema with
+			//! no `properties`, e.g. baseHeadVersion, is opaque and passes).
+			//! Arguments a verb reads although its schema does not list them, because reading them is how it
+			//! gives the real reason: replace_geometry_scaffold has no volume_bank, and `tone` is that
+			//! family's argument, so a call that sends it is told volume_bank cannot replace a form, not
+			//! that `tone` is unknown.  (The source audit in AgentMcpAdapterTest lists the same pair.)
+			bool IsReadForItsRefusal( const std::string& tool, const std::string& key )
+			{
+				return tool == "replace_geometry_scaffold" && key == "tone";
+			}
+
+			bool FindUnknownArgument( const std::string& tool, const JsonValue& value, const JsonValue& schema, const std::string& path,
+			                          bool topLevel, std::string& outWhat, std::string& outClosest,
+			                          std::string& outValid )
+			{
+				if( value.isArray() ) {
+					const JsonValue* items = schema.find( "items" );
+					if( !items || !items->isObject() ) return false;
+					for( std::size_t i = 0; i < value.size(); ++i )
+						if( FindUnknownArgument( tool, value.at( i ), *items, path + "[" + std::to_string( i ) + "]",
+						                         false, outWhat, outClosest, outValid ) ) return true;
+					return false;
+				}
+				if( !value.isObject() ) return false;
+				const JsonValue* props = schema.find( "properties" );
+				const bool declared = props && props->isObject() && !props->members().empty();
+				if( !declared && !topLevel ) return false;   // opaque nested object
+				std::vector<std::string> names;
+				if( declared ) for( const auto& p : props->members() ) names.push_back( p.first );
+				for( const auto& m : value.members() ) {
+					if( topLevel && m.first == "_meta" ) continue;   // MCP's own envelope key, never an argument of ours
+					if( topLevel && IsReadForItsRefusal( tool, m.first ) ) continue;
+					bool known = false;
+					for( const std::string& n : names ) if( n == m.first ) { known = true; break; }
+					if( !known ) {
+						outWhat = path.empty() ? m.first : path + "." + m.first;
+						outClosest.clear();
+						std::size_t best = ~static_cast<std::size_t>( 0 );
+						for( const std::string& n : names ) {
+							const std::size_t d = EditDistance( m.first, n );
+							if( d < best ) { best = d; outClosest = n; }
+						}
+						outValid.clear();
+						for( const std::string& n : names ) outValid += ( outValid.empty() ? "" : ", " ) + n;
+						return true;
+					}
+					const JsonValue* child = props ? props->find( m.first ) : nullptr;
+					if( child && FindUnknownArgument( tool, m.second, *child,
+					                                  path.empty() ? m.first : path + "." + m.first,
+					                                  false, outWhat, outClosest, outValid ) ) return true;
+				}
+				return false;
+			}
+
+			//! Empty when `arguments` are all declared; otherwise the -32602 text.
+			std::string UnknownArgumentMessage( const std::string& tool, const JsonValue& arguments,
+			                                    McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				const JsonValue schema = ListedInputSchema( tool, cls, autonomy );
+				if( !schema.isObject() ) return std::string();
+				std::string what, closest, valid;
+				if( !FindUnknownArgument( tool, arguments, schema, std::string(), true, what, closest, valid ) ) return std::string();
+				std::string msg = "Invalid params: unknown argument '" + what + "' for " + tool + ". ";
+				if( valid.empty() ) msg += tool + " takes no arguments here.";
+				else msg += "Closest valid name: '" + closest + "'. Valid names: " + valid + ".";
+				msg += " Nothing was run.";
+				return msg;
 			}
 
 			//! Build the internal AgentRpc JSON-RPC request line for a
@@ -2961,6 +3806,236 @@ namespace RISE
 				return b;
 			}
 
+			//----------------------------------------------------------------
+			// Doc 92 S5: resources and prompts.
+			//----------------------------------------------------------------
+
+			const std::size_t kMaxPromptDescriptionBytes = 2000;
+
+			//! A parsed rise:// resource URI.  `kind` is "skills", "tools" or
+			//! "scene"; `name` the skill / verb (empty for scene); `section` the
+			//! #fragment.  No percent-decoding is done, so an encoded traversal
+			//! is just an unsafe name that AgentSession::ReadSkill refuses.
+			struct RiseUri
+			{
+				std::string kind, name, section;
+				bool        hasQuery = false;   //!< scene only: ?offset=N&byteOffset=M
+				std::size_t offset = 0, byteOffset = 0;
+				bool        hasIf = false;      //!< ?uuid=U&rev=R: the ifHeadVersion of a continuation
+				std::size_t ifUuid = 0, ifRev = 0;
+			};
+
+			bool ParseRiseUri( const std::string& uri, RiseUri& out, std::string& err )
+			{
+				static const std::string kScheme = "rise://";
+				if( uri.compare( 0, kScheme.size(), kScheme ) != 0 ) {
+					err = "unknown resource '" + uri + "': URIs are rise://skills/<name>[#section], rise://tools/<verb>, rise://scene/document";
+					return false;
+				}
+				std::string rest = uri.substr( kScheme.size() );
+				const std::size_t qmark = rest.find( '?' );
+				if( qmark != std::string::npos ) {
+					// rise://scene/document?offset=N&byteOffset=M -- the only URI with a query.
+					const std::string q = rest.substr( qmark + 1 );
+					rest.erase( qmark );
+					out.hasQuery = true;
+					std::size_t pos = 0;
+					while( pos <= q.size() && !q.empty() ) {
+						std::size_t amp = q.find( '&', pos );
+						if( amp == std::string::npos ) amp = q.size();
+						const std::string kv = q.substr( pos, amp - pos );
+						const std::size_t eq = kv.find( '=' );
+						const std::string key = kv.substr( 0, eq == std::string::npos ? kv.size() : eq );
+						const std::string val = eq == std::string::npos ? std::string() : kv.substr( eq + 1 );
+						bool digits = !val.empty() && val.size() <= 15;
+						for( char c : val ) if( c < '0' || c > '9' ) digits = false;
+						if( !digits || ( key != "offset" && key != "byteOffset" && key != "uuid" && key != "rev" ) ) {
+							err = "unknown resource '" + uri + "': the query is ?offset=N&byteOffset=M[&uuid=U&rev=R] (non-negative integers)";
+							return false;
+						}
+						const std::size_t num = static_cast<std::size_t>( std::stoull( val ) );
+						if( key == "offset" ) out.offset = num;
+						else if( key == "byteOffset" ) out.byteOffset = num;
+						else if( key == "uuid" ) { out.ifUuid = num; out.hasIf = true; }
+						else { out.ifRev = num; out.hasIf = true; }
+						pos = amp + 1;
+						if( amp == q.size() ) break;
+					}
+				}
+				const std::size_t hash = rest.find( '#' );
+				if( hash != std::string::npos ) {
+					out.section = rest.substr( hash + 1 );
+					rest.erase( hash );
+				}
+				const std::size_t slash = rest.find( '/' );
+				if( slash == std::string::npos ) {
+					err = "unknown resource '" + uri + "'";
+					return false;
+				}
+				out.kind = rest.substr( 0, slash );
+				out.name = rest.substr( slash + 1 );
+				if( out.hasQuery && out.kind != "scene" ) { err = "unknown resource '" + uri + "'"; return false; }
+				if( out.kind == "scene" ) {
+					if( out.name != "document" || hash != std::string::npos ) { err = "unknown resource '" + uri + "'"; return false; }
+					return true;
+				}
+				if( out.kind == "tools" ) {
+					if( out.name.empty() || hash != std::string::npos ) { err = "unknown resource '" + uri + "'"; return false; }
+					return true;
+				}
+				if( out.kind == "skills" ) {
+					// Tool guides are rise://tools/<verb> only; no rise://skills/tool:<verb> alias.
+					if( out.name.compare( 0, 5, "tool:" ) == 0 ) { err = "unknown resource '" + uri + "': tool guides are rise://tools/<verb>"; return false; }
+					if( out.name.empty() ) { err = "unknown resource '" + uri + "': a skill resource needs a name"; return false; }
+					if( hash != std::string::npos && out.section.empty() ) { err = "unknown resource '" + uri + "': empty #section"; return false; }
+					return true;
+				}
+				err = "unknown resource '" + uri + "'";
+				return false;
+			}
+
+			JsonValue MakeResourceEntry( const std::string& uri, const std::string& name, const std::string& title,
+			                             const std::string& description, const char* mime )
+			{
+				JsonValue e = JsonValue::MakeObject();
+				e.set( "uri", JsonValue::MakeString( uri ) );
+				e.set( "name", JsonValue::MakeString( name ) );
+				if( !title.empty() ) e.set( "title", JsonValue::MakeString( title ) );
+				e.set( "description", JsonValue::MakeString( description ) );
+				e.set( "mimeType", JsonValue::MakeString( mime ) );
+				return e;
+			}
+
+			JsonValue MakePromptArg( const char* name, const char* description, bool required )
+			{
+				JsonValue a = JsonValue::MakeObject();
+				a.set( "name", JsonValue::MakeString( name ) );
+				a.set( "description", JsonValue::MakeString( description ) );
+				a.set( "required", JsonValue::MakeBool( required ) );
+				return a;
+			}
+
+			JsonValue BuildPromptsList()
+			{
+				JsonValue arr = JsonValue::MakeArray();
+				{
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+					p.set( "title", JsonValue::MakeString( "Build a RISE scene" ) );
+					p.set( "description", JsonValue::MakeString(
+						"The clean-room recipe for building a scene from a description: elements authored alone in a local frame, then composed." ) );
+					JsonValue args = JsonValue::MakeArray();
+					args.push_back( MakePromptArg( "description", "What to build, e.g. \"a lighthouse at dusk\".", true ) );
+					p.set( "arguments", args );
+					arr.push_back( p );
+				}
+				{
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_review_render" ) );
+					p.set( "title", JsonValue::MakeString( "Review the current render" ) );
+					p.set( "description", JsonValue::MakeString(
+						"Render the current scene and critique it: composition, lighting, materials, and what to change next." ) );
+					p.set( "arguments", JsonValue::MakeArray() );
+					arr.push_back( p );
+				}
+				return arr;
+			}
+
+			//! What this session can do with an edit: Commit applies it, Stage queues a
+			//! proposal the user approves in the window (GuiReview / InProcess at
+			//! Propose), ReadOnly refuses (Read autonomy, or Headless at Propose,
+			//! which has no review queue).
+			enum class EditPosture { Commit, Stage, ReadOnly };
+
+			EditPosture PostureFor( McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				if( autonomy == AgentAutonomy::Commit ) return EditPosture::Commit;
+				if( autonomy == AgentAutonomy::Propose && cls != McpSessionClass::Headless ) return EditPosture::Stage;
+				return EditPosture::ReadOnly;
+			}
+
+			std::string BuildScenePromptText( const std::string& description, EditPosture posture, McpSessionClass cls, bool readOnlyFlag )
+			{
+				// Doc 93 P4: a session that commits is offered the plan and the five
+				// clean-room passes; the other two postures have neither.
+				// Doc 93 P6: the external working guide leads every reading list.
+				const std::string guide = cls == McpSessionClass::InProcess ? std::string()
+					: "read_skill{name:\"working-with-rise\"} first (how to work here), then ";
+				if( posture == EditPosture::Commit ) {
+					std::string c =
+						"Build this RISE scene: " + description + "\n\n"
+						"Recommended route. Nothing enforces it: ordinary edits work at any point.\n"
+						"1. Read first: " + guide + "read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+						"modeling-workflow-and-geometry, lighting-recipes), then read_document.\n"
+						"2. Plan: split the scene into a handful of ELEMENTS (a hero object, its props) and declare them with "
+						"file_build_plan. RISE then records each chunk against the active element and gives every element one root object.\n"
+						"3. Build the active element: build_element returns a focused prompt to answer in a subagent. Or author it yourself with "
+						"insert_chunks (referenced chunks BEFORE their referrers), AS IF IT STOOD ALONE, in a local frame: base-centre at the origin, "
+						"+Y up, facing +Z; every chunk name starts with `<element>_`; its own painters and materials; no cameras, lights or ground. "
+						"Check every result's status, fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
+						"4. finish_element shows the element alone, close up, and opens the next one; reopen_element goes back. "
+						"place_element puts an element into the scene; propose_patch on an object's `position` moves one object.\n"
+						"5. Then the whole scene: insert the ground and any backdrop yourself, then run light_scene, populate_scene, "
+						"environment_scene and frame_scene, each answered the same way. "
+						"scene_inventory shows where everything landed.\n"
+						"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
+						"revert_to_revision backs out a bad edit.\n";
+					if( cls == McpSessionClass::GuiFull )
+						c += "This is the user's open RISE window: every edit appears live and is one step on their undo stack, "
+						     "labelled with your client name. Prefer one insert_chunks per element over many single inserts, "
+						     "so each element is one undo step.\n";
+					return c;
+				}
+				std::string t =
+					"Build this RISE scene: " + description + "\n\n"
+					"Method (clean-room construction):\n"
+					"1. Read first: " + guide + "read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+					"modeling-workflow-and-geometry, lighting-recipes). read_document, then read_schema for the chunk kinds you will use.\n"
+					"2. Split the scene into a handful of ELEMENTS (a hero object, its props). "
+					"Author each element AS IF IT STOOD ALONE, in a local frame: origin at its base-centre (lowest point at y = 0, "
+					"centred on x = 0, z = 0), +Y up, facing +Z, about the height you decide for it. Lift and placement come later, not in construction.\n"
+					"3. Prefix EVERY chunk name of an element with `<element>_` (painters, materials, geometry, object). "
+					"An element is self-contained: its own painters and materials, ending in at least one standard_object. "
+					"Do NOT put cameras, lights, film, rasterizers, a ground plane or any world placement inside an element.\n";
+				switch( posture ) {
+					case EditPosture::Commit: break;   // returned above
+					case EditPosture::Stage:
+						t +=
+							"4. This session is in REVIEW: edits are STAGED as proposals the user approves in the RISE window; nothing lands until then. "
+							"Stage each element with insert_chunks (referenced chunks BEFORE their referrers), then ask the user to approve, "
+							"re-read the document, and validate. Fix rejected chunks and resubmit them whole once.\n"
+							"5. Compose the same way, in later proposals: place each element by setting its standard_object `position` (and `orientation`, `scale`) "
+							"with propose_patch (target the object's name, param `position`, value \"x y z\"), then add ground, lights and the camera.\n"
+							"6. After approval, look: render{imageMaxEdge:256}, and propose the fix for the biggest problem first.\n";
+						break;
+					case EditPosture::ReadOnly:
+						t +=
+							"4. NOTE: this session cannot edit the document (read-only posture: edits are refused, and there is no review queue). "
+							"Do not call insert_chunks or propose_patch. Instead write the element plan and the chunk text you WOULD insert, "
+							"validate{text} each candidate chunk set, and tell the user " +
+							std::string( ( cls == McpSessionClass::GuiReview || cls == McpSessionClass::GuiFull )
+								? "to allow edits in the RISE app's Harness access setting"
+								: readOnlyFlag ? "to relaunch without --read-only"
+								: "to relaunch with --agent-autonomy=commit" ) + " to apply it.\n"
+							"5. Compose on paper: for each element give its standard_object `position` (x, 0, z), then the ground, key and fill area lights, and the camera.\n"
+							"6. render shows the CURRENT scene only; use it to check the starting point.\n";
+						break;
+				}
+				return t;
+			}
+
+			std::string ReviewRenderPromptText()
+			{
+				return
+					"Review the current RISE scene visually.\n"
+					"1. render{imageMaxEdge:256} from the scene camera, and look at the image. scene_inventory reports where every object sits "
+					"in the frame (coverage, off-frame, occluded).\n"
+					"2. Judge, in order: composition and framing; lighting (key direction, shadow softness, exposure: blown or crushed regions); "
+					"materials (do surfaces read as what they are?); scale and placement (floating or intersecting objects).\n"
+					"3. Report a short ranked list of the problems you see, each with the specific edit that would fix it (which chunk, which parameter). "
+					"Do not edit unless asked: this is a review.\n";
+			}
+
 			//! The tool names this adapter recognizes (AgentMcpAdapterTest pins the count) --
 			//! shared between tools/list and tools/call's unknown-name check.
 			bool IsKnownToolName( const std::string& name )
@@ -3001,6 +4076,7 @@ namespace RISE
 					// Simulation M5 (2026-11-23): read-safe sim_list/sim_status/sim_wait;
 					// sim_bake/sim_cancel/sim_live_start/sim_live_stop/sim_seek need commit.
 					"sim_list", "sim_status", "sim_wait", "sim_bake", "sim_cancel",
+					"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",   // doc 92 S11
 					"sim_live_start", "sim_live_stop", "sim_seek",
 					// GUI status pass (2026-11-26): read-safe sim_cache/sim_param_get;
 					// sim_param_set is the validated, undoable parameter edit (commit).
@@ -3012,17 +4088,241 @@ namespace RISE
 					"environment_scene", // Arc 83 slice 5 (2026-08-13): MUTATING, the clean-room environment pass
 					"frame_scene",       // Arc 83 slice 6 (2026-08-13): MUTATING, the clean-room framing pass
 					"compare_to_reference",
-					"list_proposals", "resolve_proposal"
+					"set_reference_image",   // doc 93 P3: read-safe session state (Headless/GuiFull only; see IsRoutableTool)
+					"list_proposals", "resolve_proposal",
+					"save_scene", "new_scene",  // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
+					"open_scene", "close_scene", // doc 94 Q2: the window's scene (GuiFull only; see IsRoutableTool)
+					"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3 (external classes only; see IsRoutableTool)
+					"view", "select",                          // doc 94 Q5 (GuiFull only; see IsRoutableTool)
+					"graph",                                   // doc 94 Q7 (GuiFull only; see IsRoutableTool)
+					"timeline"   // doc 94 Q4 (GuiFull only; see IsRoutableTool)
 				};
 				for( const char* n : kNames ) if( name == n ) return true;
 				return false;
 			}
+
+			//! Doc 92 S3: "advertised <=> routable".  The ONE predicate behind
+			//! both tools/list and the tools/call name check, per session class.
+			//! InProcess (tests, in-app) is every known tool.  External classes
+			//! hide what cannot work or must not be reachable there.
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, AgentAutonomy autonomy, const AgentSession* session )
+			{
+				if( !IsKnownToolName( name ) ) return false;
+				// Doc 92 S10: the lifecycle verbs write files through the project-root
+				// jail, so only an ARMED external class can use them.  InProcess
+				// (tests, in-app: never armed) and every Propose posture (the
+				// dispatcher refuses them) do not see them.  GuiReview is covered by
+				// both rules.
+				//   Doc 94 Q2 (owner ruling 1): under Full control new_scene creates the
+				// file and opens it IN THE WINDOW, and open_scene / close_scene open and
+				// clear the window's scene.  Those two have no headless meaning: a
+				// headless session is bound to the one file it was launched on, and
+				// new_scene is its only re-target (a session on another file is another
+				// `rise mcp --scene`).
+				if( name == "open_scene" || name == "close_scene" )
+					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
+				if( name == "save_scene" || name == "new_scene" ) {
+					if( cls == McpSessionClass::InProcess || cls == McpSessionClass::GuiReview ) return false;
+					if( autonomy == AgentAutonomy::Propose ) return false;
+					return true;
+				}
+				// Doc 93 P3: the verbs whose pictures come from files under the
+				// project root, plus the comparison they feed.  Headless and
+				// GuiFull, statically (the list does not change when a reference is
+				// registered; with none, compare_to_reference says what to call).
+				//   InProcess is never armed, so it has no root to read from:
+				// set_reference_image is absent there and the other two keep their
+				// in-app meaning (provider picture, host references).
+				//   GuiReview: the in-app agent under Propose may imagine and
+				// compare, but with pictures that never come from a path it names;
+				// nothing on the Propose surface reads a file it names, and the user
+				// who granted Review was asked about edits, not files.  So the two
+				// path verbs stay hidden there, and compare_to_reference still
+				// follows a host-registered reference, as before.
+				// Doc 94 Q1/Q3: what the window shows, and its shared history.  External
+				// commit classes only: the in-app agent has its own window (kToolDefs is
+				// frozen), and a Review grant was asked about edits, not the window's state
+				// or log.  app_state and read_log also answer headless (the scene part; the
+				// process's log); undo and redo need the window's history.
+				if( name == "app_state" || name == "read_log" )
+					return cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull;
+				if( name == "undo" || name == "redo" )
+					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
+				// Doc 94 Q5: the window's view and selection.  Main-thread window state: a headless session has
+				// none, the in-app agent has the window itself, and a Review grant was asked about edits.
+				// Doc 94 Q4: the window's transport.  Hidden headless (no playhead) and wherever undo is.
+				// Doc 94 Q7: graph edits go through the window's controller and the canvas's gates; headless has neither.
+				if( name == "view" || name == "select" || name == "timeline" || name == "graph" )
+					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
+				if( name == "set_reference_image" || name == "imagine_scene" || name == "compare_to_reference" ) {
+					if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull ) return true;
+					if( cls == McpSessionClass::InProcess ) return name != "set_reference_image";
+					return name == "compare_to_reference" && session && session->HasReferenceImages();
+				}
+				if( cls == McpSessionClass::InProcess ) return true;
+				static const char* const kHiddenExternal[] = {
+					// approving proposals is the human's call (S3 -> S9)
+					"resolve_proposal",
+					// the async preview family: stdio/HTTP renders are synchronous
+					"render_status", "render_wait", "render_cancel"
+				};
+				for( const char* h : kHiddenExternal ) if( name == h ) return false;
+				// Doc 93 P2: the clean-room verbs hand their completion to the harness,
+				// so they need no provider.  They commit, so no Propose posture has them
+				// (GuiReview included: composite passes have no staged form).
+				if( IsCompletionHandoffTool( name ) ) return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
+				// Doc 93 P4: the staged build is offered, never compelled (HasStagedBuild).
+				if( name == "file_build_plan" || name == "finish_element" || name == "reopen_element" || name == "place_element" )
+					return HasStagedBuild( cls, autonomy );
+				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
+				// The simulation control verbs are shown to both commit classes (GuiReview gets none: they are
+				// neither read-safe nor propose-safe, below).  Doc 92 S7: a bake is confined to <root>/caches/,
+				// carries the session's label, is stopped by Revoke, and an external sim_cancel reaches only that
+				// session's own bakes.  Doc 93 P5: a live run belongs to the session that started it, ends with it
+				// (Revoke included), is listed in the activity feed, and never replaces, stops or moves playback
+				// the user started (SceneEditController, "Playback an external harness drives").  Headless the
+				// three live verbs answer supported:false.
+				// Doc 92 §3.2 / S11: render jobs write under the project root, so
+				// the review class (which may only stage) never sees them; the
+				// commit classes do (they are jailed, S7).
+				if( name.compare( 0, 11, "render_job_" ) == 0 ) return cls != McpSessionClass::GuiReview;
+				// Headless + Propose: External authority but no controller, so the six
+				// propose-safe edit verbs refuse every call (no queue to stage into), and
+				// their staging note points at the hidden list_proposals/resolve_proposal.
+				if( cls == McpSessionClass::Headless && autonomy == AgentAutonomy::Propose &&
+				    AgentRpcVerbIsProposeSafe( name ) ) return false;
+				// Under Propose the dispatcher refuses everything outside these two
+				// sets, so the review class advertises exactly them.
+				if( cls == McpSessionClass::GuiReview )
+					return AgentRpcVerbIsReadSafe( name ) || AgentRpcVerbIsProposeSafe( name );
+				return true;
+			}
 		}
 
-		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy )
-			: mDispatcher( new AgentRpcDispatcher( std::move( session ), autonomy ) )
-			, mAutonomy( autonomy )
+		namespace
 		{
+			//! Doc 92 S7: every non-InProcess class gets output-path
+			//! containment, armed HERE -- before the session is handed to the
+			//! dispatcher, so it is in force for the first request and no wire
+			//! call can reach an unarmed session.  The root is the loaded
+			//! scene's directory (§3.4).  InProcess (tests, in-app) is left
+			//! exactly as it was.
+			std::unique_ptr<AgentSession> ArmOutputPathsForClass_( std::unique_ptr<AgentSession> session,
+			                                                      McpSessionClass sessionClass )
+			{
+				if( session && sessionClass != McpSessionClass::InProcess ) {
+					session->SetExternalHarness();   // doc 93 P4: parked reads, and the staged build is an offer
+					session->ArmOutputPathContainment();
+				}
+				return session;
+			}
+		}
+
+		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy,
+		                                  McpSessionClass sessionClass )
+			: mDispatcher( new AgentRpcDispatcher( ArmOutputPathsForClass_( std::move( session ), sessionClass ), autonomy ) )
+			, mAutonomy( autonomy )
+			, mSessionClass( sessionClass )
+		{
+			// Doc 92 S6: stdio (Headless) keeps a 25 s wait cap, the GUI-hosted
+			// classes (served over the serial HTTP loop) 5 s, InProcess the
+			// historic 60 s.  The HTTP transport additionally lowers any adapter
+			// it fronts to its own cap.
+			// Doc 92 S4: every external class guards the two unbounded reads
+			// (a whole document or skill whose MCP response would exceed 36 KB).  InProcess
+			// (tests, in-app chat) keeps both unguarded.
+			if( sessionClass != McpSessionClass::InProcess )
+			{
+				mDispatcher->SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes,
+				                              AgentRpcDispatcher::kExternalSkillGuardBytes );
+				// Doc 93 P2: an external session never has the host's text completer,
+				// so the clean-room verbs hand their completions to the harness.
+				mDispatcher->SetCompletionHandoff( true );
+				// Doc 93 P6: the external working guide (read_skill, first), the camera facts.
+				mDispatcher->SetExternalSurface( true );
+				// Doc 94 Q1: read_log reads the log ring; headless installs it with its first session.
+				AgentLogRing::Install();
+			}
+			switch( sessionClass ) {
+				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
+				case McpSessionClass::GuiReview:
+				case McpSessionClass::GuiFull:   mDispatcher->SetWaitCapMs( 5000 );  break;
+				default: break;
+			}
+		}
+
+		bool AgentMcpAdapter::SupportsProtocolVersion( const std::string& v )
+		{
+			return IsSupportedProtocolVersion( v );
+		}
+
+		namespace
+		{
+			//! Doc 93 P6: the one line of `initialize` instructions that points at the
+			//! external working guide (skills/agent/working-with-rise.md).
+			const char* const kWorkingGuideLine =
+				"FIRST read_skill{name:\"working-with-rise\"} (co-editing, edit verbs, what to verify, "
+				"build cadence).\n";
+		}
+
+		std::string AgentMcpAdapter::InstructionsFor( McpSessionClass cls )
+		{
+			std::string t =
+				"RISE is a physically based renderer; this server edits a .RISEscene document "
+				"through typed verbs and renders previews.\n"
+				"Edit loop: read_document (note headVersion) -> insert_chunks or propose_patch with "
+				"baseHeadVersion (stale = conflict; re-read, retry) -> render{imageMaxEdge:256}. "
+				"read_schema lists chunk kinds. Skills (read_skill) are not preloaded; read the relevant one first.\n";
+			if( cls != McpSessionClass::InProcess )   // doc 93 P6: the external working guide
+				t.insert( t.find( '\n' ) + 1, kWorkingGuideLine );
+			switch( cls ) {
+				case McpSessionClass::GuiReview:
+					t += "Posture: REVIEW. Edits are staged as proposals that the user approves in the "
+					     "RISE window; they are not applied until then. Re-read the document after approval.\n";
+					break;
+				case McpSessionClass::GuiFull:
+					t += "Posture: FULL CONTROL. Edits commit immediately and appear live in the user's "
+					     "window. Each committed edit is one undo step in the window, labelled with "
+					     "your client name, so the user can undo it. revert_to_revision backs out. save_scene "
+					     "saves the window's scene; its copyTo writes a copy and leaves the window as it is. "
+					     "The user can revoke access at any time.\n";
+					break;
+				case McpSessionClass::Headless:
+					t += "Posture: headless, in-memory document; save_scene writes it (copyTo: a new file "
+					     "under the project root), new_scene starts another. Autonomy read refuses edits; "
+					     "propose refuses them headless (no review queue); commit applies them (`rise mcp "
+					     "--scene` commits unless --read-only; --agent-stdio --mcp defaults to read). "
+					     "revert_to_revision backs out.\n";
+					break;
+				case McpSessionClass::InProcess:
+					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
+					break;
+			}
+			if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull )   // doc 93 P2
+				t += "With commit access, build_element, light_scene, populate_scene, environment_scene and "
+				     "frame_scene each return a prompt to answer in a subagent; prefer them for whole elements "
+				     "and scene-wide passes. file_build_plan (optional) tracks several elements.\n";
+			t += "Limits: render previews are capped at 256 px and 16 spp. Responses carry images as "
+			     "image blocks (not text).";
+			return t;
+		}
+
+		std::string AgentMcpAdapter::WaitingProxyInstructions()
+		{
+			// The InProcess text is posture-neutral; swap its posture line for
+			// one that says who decides (the window, once it is reachable).
+			std::string t = InstructionsFor( McpSessionClass::InProcess );
+			// Doc 93 P6: the window will be an external session, but its guide cannot be read until one is attached.
+			t.insert( t.find( '\n' ) + 1, "Once a RISE window is attached, read_skill{name:\"working-with-rise\"} first.\n" );
+			const std::string neutral = "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
+			const std::size_t at = t.find( neutral );
+			if( at != std::string::npos ) {
+				t.replace( at, neutral.size(),
+					"Posture: not yet known. No RISE window is reachable; once one is (Settings -> Harness "
+					"access), its posture decides whether edits are staged for approval or applied. "
+					"Call read_document first.\n" );
+			}
+			return t;
 		}
 
 		AgentMcpAdapter::~AgentMcpAdapter()
@@ -3030,6 +4330,23 @@ namespace RISE
 		}
 
 		std::string AgentMcpAdapter::HandleLine( const std::string& mcpRequestLine )
+		{
+			// Doc 93 P2: a response is JSON, so it must be valid UTF-8, but scene text,
+			// chunk names and file names are raw bytes and reach it from every verb.
+			// Bytes >= 0x80 occur only inside its strings, so replacing the invalid ones
+			// cannot change its structure.  The in-app surface is left as it was.
+			const auto serve = [&]() {
+				const std::string line = HandleLineImpl( mcpRequestLine );
+				return mSessionClass == McpSessionClass::InProcess ? line : ReplaceInvalidUtf8( line );
+			};
+			if( !mTrajectory ) return serve();
+			const int64_t startMs = mTrajectory->NowMs();
+			const std::string response = serve();
+			mTrajectory->Observe( mcpRequestLine, response, startMs );   // never throws
+			return response;
+		}
+
+		std::string AgentMcpAdapter::HandleLineImpl( const std::string& mcpRequestLine )
 		{
 			// The id defaults to null: a request that fails to parse (or
 			// whose envelope is invalid before we can read an id) responds
@@ -3044,12 +4361,16 @@ namespace RISE
 					return MakeError( idValue, kParseError, "Parse error: " + parseErr );
 				}
 
-				// (2) MCP 2025-03-26 dropped JSON-RPC batching: a top-level
-				// ARRAY envelope is rejected cleanly rather than silently
-				// processing (or crashing on) only the first element.
+				// (2) A top-level ARRAY (JSON-RPC batch) is rejected under EVERY
+				// protocol version.  2025-03-26 added batching and 2025-06-18
+				// removed it, but accepting batches would also let a body slip
+				// past the HTTP transport's mutating-call rate limit
+				// (IsMutatingMcpToolCall inspects object bodies only), and no
+				// target harness sends them.  Rejected cleanly rather than
+				// silently processing only the first element.
 				if( req.isArray() ) {
 					return MakeError( idValue, kInvalidRequest,
-						"Invalid Request: batch (array) requests are not supported (MCP 2025-03-26 dropped JSON-RPC batching)" );
+						"Invalid Request: batch (array) requests are not supported" );
 				}
 
 				// (3) Envelope must be an object -> else -32600.
@@ -3116,19 +4437,35 @@ namespace RISE
 				// of MCP capabilities).
 				//----------------------------------------------------------
 				if( m == "initialize" ) {
-					std::string echoedVersion = kProtocolVersion;
+					std::string echoedVersion = kLatestProtocolVersion;
 					if( const JsonValue* pv = params.find( "protocolVersion" ) ) {
-						if( pv->isString() && pv->asString() == kProtocolVersion ) {
+						// Echo a recognized client version; an unrecognized
+						// one is answered with our latest so the client can
+						// decide whether to proceed.
+						if( pv->isString() && IsSupportedProtocolVersion( pv->asString() ) ) {
 							echoedVersion = pv->asString();
 						}
-						// An unrecognized client protocolVersion: honestly
-						// report OUR baseline (not the client's unrecognized
-						// one) so the client can decide whether to proceed --
-						// matches the file header's documented contract.
+					}
+
+					// RISE_MCP_TRACE=1: ground truth for what each harness
+					// actually sends.  stderr only; never headers or tokens.
+					if( const char* trace = std::getenv( "RISE_MCP_TRACE" ) ) {
+						if( trace[0] == '1' && trace[1] == '\0' ) {
+							std::string cinfo = "null", caps = "null", reqv = "null";
+							if( const JsonValue* ci = params.find( "clientInfo" ) ) cinfo = JsonSerialize( *ci );
+							if( const JsonValue* cp = params.find( "capabilities" ) ) caps = JsonSerialize( *cp );
+							if( const JsonValue* pv = params.find( "protocolVersion" ) ) reqv = JsonSerialize( *pv );
+							std::fprintf( stderr,
+								"[rise mcp trace] initialize protocolVersion=%s answered=%s clientInfo=%s capabilities=%s\n",
+								reqv.c_str(), echoedVersion.c_str(), cinfo.c_str(), caps.c_str() );
+						}
 					}
 
 					JsonValue capabilities = JsonValue::MakeObject();
 					capabilities.set( "tools", JsonValue::MakeObject() );   // {} = tools capability present, no sub-options
+					// Doc 92 S5: resources and prompts, with no subscribe / listChanged (the lists are static).
+					capabilities.set( "resources", JsonValue::MakeObject() );
+					capabilities.set( "prompts", JsonValue::MakeObject() );
 
 					int major = 0, minor = 0, revision = 0, build = 0;
 					bool isDebug = false;
@@ -3144,6 +4481,7 @@ namespace RISE
 					result.set( "protocolVersion", JsonValue::MakeString( echoedVersion ) );
 					result.set( "capabilities", capabilities );
 					result.set( "serverInfo", serverInfo );
+					result.set( "instructions", JsonValue::MakeString( InstructionsFor( mSessionClass ) ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -3157,11 +4495,206 @@ namespace RISE
 				}
 
 				//----------------------------------------------------------
+				// Doc 92 S5: resources.  Skills (rise://skills/<name>[#section]),
+				// tool guides (rise://tools/<verb>) and the scene document
+				// (rise://scene/document).  read_skill stays the guaranteed path
+				// for a harness without resources support; every read here goes
+				// THROUGH the dispatcher's read_skill / read_document, so the
+				// path-safety checks (AgentSession::ReadSkill) and the S4 size
+				// guards are the one implementation, not a copy.
+				//----------------------------------------------------------
+				if( m == "resources/list" ) {
+					JsonValue arr = JsonValue::MakeArray();
+					const AgentSkillResult idx = AgentSession::ReadSkill( std::string(), std::string(), mSessionClass != McpSessionClass::InProcess );
+					for( const AgentSkillEntry& e : idx.index )
+						arr.push_back( MakeResourceEntry( "rise://skills/" + e.name, e.name, e.title, e.hook, "text/markdown" ) );
+					for( const std::string& v : AgentSession::ListToolGuides() ) {
+						// Only guides for tools this session class can route (the tools/list predicate).
+						if( !IsRoutableTool( v, mSessionClass, mAutonomy, mDispatcher->Session() ) ) continue;
+						arr.push_back( MakeResourceEntry( "rise://tools/" + v, "tool:" + v, std::string(),
+							"Full guide for the " + v + " tool.", "text/markdown" ) );
+					}
+					arr.push_back( MakeResourceEntry( "rise://scene/document", "scene", "Current scene document",
+						"The scene as canonical .RISEscene text; one too large for a single result comes as JSON pages (nextUri).", "text/plain" ) );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "resources", arr );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "resources/templates/list" ) {
+					JsonValue t = JsonValue::MakeObject();
+					t.set( "uriTemplate", JsonValue::MakeString( "rise://skills/{name}" ) );
+					t.set( "name", JsonValue::MakeString( "skill" ) );
+					t.set( "description", JsonValue::MakeString( "A skill by name; append #<section> (a ## heading slug) for one part." ) );
+					t.set( "mimeType", JsonValue::MakeString( "text/markdown" ) );
+					JsonValue arr = JsonValue::MakeArray();
+					arr.push_back( t );
+					JsonValue t2 = JsonValue::MakeObject();
+					t2.set( "uriTemplate", JsonValue::MakeString( "rise://scene/document{?offset,byteOffset}" ) );
+					t2.set( "name", JsonValue::MakeString( "scene-page" ) );
+					t2.set( "description", JsonValue::MakeString( "A page of a large scene document: pass back the next piece offset and byteOffset." ) );
+					t2.set( "mimeType", JsonValue::MakeString( "application/json" ) );
+					arr.push_back( t2 );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "resourceTemplates", arr );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "resources/read" ) {
+					const JsonValue* uriVal = params.find( "uri" );
+					if( !uriVal || !uriVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'uri' (string) is required" );
+					const std::string uri = uriVal->asString();
+					RiseUri ru;
+					std::string uerr;
+					if( !ParseRiseUri( uri, ru, uerr ) )
+						return MakeError( idValue, kInvalidParams, "Invalid params: " + uerr );
+
+					JsonValue args = JsonValue::MakeObject();
+					std::string verb;
+					if( ru.kind == "scene" ) {
+						verb = "read_document";
+						if( ru.hasQuery ) {
+							args.set( "offset", JsonValue::MakeNumber( static_cast<double>( ru.offset ) ) );
+							if( ru.byteOffset != 0 ) args.set( "byteOffset", JsonValue::MakeNumber( static_cast<double>( ru.byteOffset ) ) );
+							if( ru.hasIf ) {
+								JsonValue iv = JsonValue::MakeObject();
+								iv.set( "uuid", JsonValue::MakeNumber( static_cast<double>( ru.ifUuid ) ) );
+								iv.set( "revision", JsonValue::MakeNumber( static_cast<double>( ru.ifRev ) ) );
+								args.set( "ifHeadVersion", iv );
+							}
+						}
+					} else {
+						verb = "read_skill";
+						args.set( "name", JsonValue::MakeString( ru.kind == "tools" ? "tool:" + ru.name : ru.name ) );
+						if( !ru.section.empty() ) args.set( "section", JsonValue::MakeString( ru.section ) );
+					}
+					JsonValue innerEnv;
+					std::string innerErr;
+					if( !JsonParse( mDispatcher->HandleLine( BuildInternalRequest( verb, args ) ), innerEnv, innerErr ) )
+						return MakeError( idValue, kInternalError, "internal error: wrapped dispatcher response failed to parse: " + innerErr );
+					if( innerEnv.has( "error" ) ) {
+						const JsonValue& ie = innerEnv.get( "error" );
+						const std::string msg = ie.get( "message" ).isString() ? ie.get( "message" ).asString() : JsonSerialize( ie );
+						return MakeError( idValue, kInvalidParams, msg );
+					}
+					// Name safety and existence were enforced by the read above; now hide
+					// guides of tools this class does not route (the tools/list predicate).
+					if( ru.kind == "tools" && !IsRoutableTool( ru.name, mSessionClass, mAutonomy, mDispatcher->Session() ) )
+						return MakeError( idValue, kInvalidParams, "Invalid params: unknown resource '" + uri + "'" );
+					JsonValue r = innerEnv.get( "result" );
+					if( ru.kind == "scene" && !ru.hasQuery && r.get( "truncated" ).asBool( false ) ) {
+						// Too large to send whole: the resource is the first TEXT page, not the outline.
+						args.set( "offset", JsonValue::MakeNumber( 0 ) );
+						JsonValue pageEnv;
+						if( JsonParse( mDispatcher->HandleLine( BuildInternalRequest( verb, args ) ), pageEnv, innerErr ) && !pageEnv.has( "error" ) )
+							r = pageEnv.get( "result" );
+					}
+					std::string text, mime = "text/markdown";
+					if( ru.kind == "scene" && ( ru.hasQuery || r.has( "chunks" ) || r.get( "conflict" ).asBool( false ) ) ) {
+						// A page of a large scene: JSON, with the URI of the next page.
+						if( const JsonValue* nx = r.find( "next" ) ) {
+							r.set( "nextUri", JsonValue::MakeString( "rise://scene/document?offset=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "offset" ).asNumber() ) ) + "&byteOffset=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "byteOffset" ).asNumber() ) ) + "&uuid=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "ifHeadVersion" ).get( "uuid" ).asNumber() ) ) + "&rev=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "ifHeadVersion" ).get( "revision" ).asNumber() ) ) ) );
+						}
+						text = JsonSerialize( r );
+						mime = "application/json";
+					} else if( r.get( "truncated" ).asBool( false ) ) {
+						// Over the S4 guard: the outline / section index (with its
+						// paging note) as JSON, never the oversized text.
+						text = JsonSerialize( r );
+						mime = "application/json";
+					} else if( ru.kind == "scene" ) {
+						text = r.get( "hasDocument" ).asBool( false ) ? r.get( "document" ).asString()
+						                                              : std::string( "(no scene is loaded)" );
+						mime = "text/plain";
+					} else {
+						text = r.get( "markdown" ).asString();
+					}
+					JsonValue content = JsonValue::MakeObject();
+					content.set( "uri", JsonValue::MakeString( uri ) );
+					content.set( "mimeType", JsonValue::MakeString( mime ) );
+					content.set( "text", JsonValue::MakeString( text ) );
+					JsonValue contents = JsonValue::MakeArray();
+					contents.push_back( content );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "contents", contents );
+					return MakeSuccess( idValue, result );
+				}
+
+				//----------------------------------------------------------
+				// Doc 92 S5: prompts.  rise_build_scene{description} and
+				// rise_review_render{}: static guidance text the user invokes
+				// from the harness (e.g. Claude Code's /mcp__rise__<name>).
+				//----------------------------------------------------------
+				if( m == "prompts/list" ) {
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "prompts", BuildPromptsList() );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "prompts/get" ) {
+					const JsonValue* nameVal = params.find( "name" );
+					if( !nameVal || !nameVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'name' (string) is required" );
+					const std::string pname = nameVal->asString();
+					JsonValue pargs = JsonValue::MakeObject();
+					if( const JsonValue* a = params.find( "arguments" ) ) {
+						if( a->isObject() ) pargs = *a;
+						else if( !a->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'arguments' must be an object" );
+					}
+					std::string text, desc;
+					if( pname == "rise_build_scene" ) {
+						for( const auto& kv : pargs.members() )
+							if( kv.first != "description" )
+								return MakeError( idValue, kInvalidParams, "Invalid params: unknown argument '" + kv.first + "' for rise_build_scene" );
+						const JsonValue* dv = pargs.find( "description" );
+						if( !dv || !dv->isString() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: rise_build_scene requires a 'description' string argument" );
+						std::string d = dv->asString();
+						while( !d.empty() && ( d.back() == ' ' || d.back() == '\n' || d.back() == '\t' || d.back() == '\r' ) ) d.pop_back();
+						std::size_t lead = 0;
+						while( lead < d.size() && ( d[lead] == ' ' || d[lead] == '\n' || d[lead] == '\t' || d[lead] == '\r' ) ) ++lead;
+						d.erase( 0, lead );
+						if( d.empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' must not be empty" );
+						if( d.size() > kMaxPromptDescriptionBytes )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' is over " +
+								std::to_string( kMaxPromptDescriptionBytes ) + " bytes" );
+						text = BuildScenePromptText( d, PostureFor( mSessionClass, mAutonomy ), mSessionClass, mDispatcher->ReadOnlyFlagWording() );
+						desc = "Clean-room recipe for building: " + d;
+					} else if( pname == "rise_review_render" ) {
+						if( !pargs.members().empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: rise_review_render takes no arguments (got '" + pargs.members()[0].first + "')" );
+						text = ReviewRenderPromptText();
+						desc = "Render and critique the current scene.";
+					} else {
+						return MakeError( idValue, kInvalidParams, "Invalid params: unknown prompt '" + pname + "'" );
+					}
+					JsonValue content = JsonValue::MakeObject();
+					content.set( "type", JsonValue::MakeString( "text" ) );
+					content.set( "text", JsonValue::MakeString( text ) );
+					JsonValue msg = JsonValue::MakeObject();
+					msg.set( "role", JsonValue::MakeString( "user" ) );
+					msg.set( "content", content );
+					JsonValue msgs = JsonValue::MakeArray();
+					msgs.push_back( msg );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "description", JsonValue::MakeString( desc ) );
+					result.set( "messages", msgs );
+					return MakeSuccess( idValue, result );
+				}
+
+				//----------------------------------------------------------
 				// tools/list -> all registered agent verbs as MCP tools.
 				//----------------------------------------------------------
 				if( m == "tools/list" ) {
 					JsonValue result = JsonValue::MakeObject();
-					result.set( "tools", BuildToolsList( mAutonomy ) );
+					result.set( "tools", BuildToolsList( mAutonomy, mSessionClass, mDispatcher->Session() ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -3180,8 +4713,19 @@ namespace RISE
 					// asked for a tool that does not exist) -- NOT a tool-
 					// execution error, so this is a JSON-RPC error response,
 					// not an isError:true CallToolResult.
-					if( !IsKnownToolName( toolName ) ) {
+					if( !IsRoutableTool( toolName, mSessionClass, mAutonomy, mDispatcher->Session() ) ) {
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
+					}
+
+					// Doc 94 Q2: what a Full-control window with no scene still answers.
+					const bool sceneless = !mDispatcher->Session() && static_cast<bool>( mScenelessWindow ) &&
+						( toolName == "open_scene" || toolName == "new_scene" || toolName == "read_skill" ||
+						  toolName == "read_log" || ( toolName == "app_state" && static_cast<bool>( mScenelessAppState ) ) );
+					// Doc 92 S8: no scene behind this adapter, and the host says why.
+					if( !mNoSessionMessage.empty() && !mDispatcher->Session() && !sceneless ) {
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( mNoSessionMessage ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/true ) );
 					}
 
 					JsonValue arguments = JsonValue::MakeObject();
@@ -3189,6 +4733,44 @@ namespace RISE
 						if( a->isObject() ) arguments = *a;
 						else if( !a->isNull() )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'arguments' must be an object" );
+					}
+
+					// Doc 93 P6: an external session may not pass an argument the
+					// tool's listed schema does not declare (it used to be ignored,
+					// so a misspelt name ran the verb on other input).
+					if( mSessionClass != McpSessionClass::InProcess ) {
+						const std::string unknown = UnknownArgumentMessage( toolName, arguments, mSessionClass, mAutonomy );
+						if( !unknown.empty() ) return MakeError( idValue, kInvalidParams, unknown );
+					}
+
+					// Doc 94 Q2: open_scene / new_scene in a window with no scene open (read_skill needs no
+					// scene and goes through the dispatcher as usual).
+					if( sceneless && toolName == "app_state" ) {
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( JsonSerialize( mScenelessAppState() ) ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
+					}
+					if( sceneless && ( toolName == "open_scene" || toolName == "new_scene" ) ) {
+						const JsonValue* pv = arguments.find( "path" );
+						if( !pv || !pv->isString() || pv->asString().empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' (string, a .RISEscene path "
+							                                           "relative to the project root) is required" );
+						std::string rootArg;   // doc 94 root approval
+						if( const JsonValue* rv = arguments.find( "root" ) ) {
+							if( !rv->isNull() && !rv->isString() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							if( rv->isString() ) rootArg = rv->asString();
+						}
+						const ScenelessSceneAnswer a = mScenelessWindow( toolName == "open_scene" ? 0 : 1, pv->asString(), rootArg, mHostLabel );
+						JsonValue o = JsonValue::MakeObject();
+						o.set( "ok", JsonValue::MakeBool( a.ok ) );
+						if( !a.status.empty() ) o.set( "status", JsonValue::MakeString( a.status ) );
+						if( !a.path.empty() )   o.set( "path", JsonValue::MakeString( a.path ) );
+						o.set( "retriable", JsonValue::MakeBool( a.retriable ) );
+						o.set( "message", JsonValue::MakeString( a.message ) );
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( JsonSerialize( o ) ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
 					}
 
 					// Dispatch through the WRAPPED AgentRpcDispatcher --
@@ -3271,10 +4853,18 @@ namespace RISE
 						// here (unlike the old hand-rolled condition).
 						content.push_back( ImageBlock(
 							innerResult.get( "png_base64" ).asString(), "image/png" ) );
-						// Metadata as text (byteLength/width/height), and the
-						// base64 too (for a client that wants the raw field
-						// rather than to decode the image block).
-						content.push_back( TextBlock( JsonSerialize( innerResult ) ) );
+						// Metadata as text (byteLength/width/height).  The base64
+						// is NOT repeated here: the image block carries it, and a
+						// second copy cost tens of thousands of tokens per call.
+						// Rebuild WITHOUT any png_base64 member: a render result can
+						// carry the key more than once (last wins on lookup), and a
+						// plain set() would leave the earlier copy in the text.
+						JsonValue textResult = JsonValue::MakeObject();
+						for( const auto& kv : innerResult.members() ) {
+							if( kv.first != "png_base64" ) textResult.set( kv.first, kv.second );
+						}
+						textResult.set( "png_base64", JsonValue::MakeString( "<omitted: see image block>" ) );
+						content.push_back( TextBlock( JsonSerialize( textResult ) ) );
 						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
 					}
 

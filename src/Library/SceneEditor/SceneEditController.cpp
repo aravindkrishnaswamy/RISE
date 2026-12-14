@@ -36,6 +36,9 @@
 #include "SceneEditController.h"
 #include "../Geometry/SimulatedMeshGeometry.h"   // SceneBindsSimulatedMesh (simulation M3b)
 #include "LiveSimulation.h"                       // simulation M3c: playback clock, live simulations
+#include "../Simulation/SimulationParameterSchema.h"  // doc 93 P5: what a live run's setup costs
+#include "../Simulation/SimulationWorker.h"           // ParseSolverParameters
+#include "../Simulation/SimulationHost.h"             // StoreLimit
 #include "../Job.h"                                // simulation M4: scene simulations (SimulationSpecs, bindings)
 #include "../Simulation/SceneInputs.h"
 #include "../Simulation/SimulationTimeline.h"
@@ -412,6 +415,11 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 , mTxnOpen( false )
 , mTxnBaseline()
 {
+	// Doc 92 S9 review: the identity copy CstLoadIdentityPath serves (construction is single-threaded).
+	{
+		const RISE::FileIdentity& id = mJob.GetCstLoadFileIdentity();
+		mIdentityPath = id.captured ? id.filePath : std::string();
+	}
 	if( mInteractiveRasterizer )
 	{
 		mInteractiveRasterizer->addref();
@@ -446,8 +454,8 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 	// Simulation M3c: the playback clock (its thread starts on first Play).
 	// Each displayed frame goes through the ordinary scrub path.
 	Implementation::PlaybackClock::Hooks hooks;
-	hooks.begin = [this]() { return OnTimeScrubBegin(); };
-	hooks.apply = [this]( double t ) { return OnTimeScrub( t ); };
+	hooks.begin = [this]() { return TimeScrubBegin_( mClockWithoutHistory.load() ); };
+	hooks.apply = [this]( double t ) { return TimeScrubTo_( t, mClockWithoutHistory.load() ); };
 	hooks.end = [this]() { OnTimeScrubEnd(); };
 	hooks.completedPasses = [this]() { return mCompletedPasses.load( std::memory_order_acquire ); };
 	hooks.liveLimit = [this]( double& limit, bool& finished ) {
@@ -1274,11 +1282,7 @@ void SceneEditController::StopInteractive()
 				mEditor.EndComposite();
 				mGestureOpenedComposite = false;
 			}
-			if( mScrubOpenedComposite )
-			{
-				mEditor.EndComposite();
-				mScrubOpenedComposite = false;
-			}
+			if( mScrubOpenedComposite ) CloseScrubLocked_();
 			mPointerDown.store( false, std::memory_order_release );
 			mPointerGestureStale.store( false, std::memory_order_release );   // round-8: gesture over
 			mScrubInProgress.store( false, std::memory_order_release );
@@ -3170,6 +3174,19 @@ void SceneEditController::OnPointerUp( const Point2& px )
 
 bool SceneEditController::OnTimeScrubBegin()
 {
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	return TimeScrubBegin_( false );
+}
+
+void SceneEditController::CloseScrubLocked_()
+{
+	if( !mScrubWithoutHistory ) mEditor.EndComposite();
+	mScrubWithoutHistory = false;
+	mScrubOpenedComposite = false;
+}
+
+bool SceneEditController::TimeScrubBegin_( const bool withoutHistory )
+{
 	// Simulation M3c: a scrub that is not the playback clock's own (the user
 	// grabbing the timeline, or a shell's own play loop) stops playback
 	// first, closing its composite.  Before any lock: Pause waits for the
@@ -3184,12 +3201,10 @@ bool SceneEditController::OnTimeScrubBegin()
 		return false;
 	{
 		std::unique_lock<std::mutex> lk( mMutex );
-		if( mScrubOpenedComposite ) {
-			mEditor.EndComposite();
-			mScrubOpenedComposite = false;
-		}
+		if( mScrubOpenedComposite ) CloseScrubLocked_();
 		PreemptVariantForInteractionLocked_( mCurrentPane, lk );
-		mEditor.BeginComposite( "Scrub" );
+		if( !withoutHistory ) mEditor.BeginComposite( "Scrub" );
+		mScrubWithoutHistory = withoutHistory;
 		mScrubOpenedComposite = true;
 		mTimelineScrubWatchdogRecovered = false;
 		mLastEditTimeMs.store( NowMs(), std::memory_order_release );
@@ -3202,7 +3217,68 @@ bool SceneEditController::OnTimeScrubBegin()
 
 bool SceneEditController::OnTimeScrub( Scalar t )
 {
+	return TimeScrubTo_( t, false );
+}
+
+bool SceneEditController::ApplySceneTimeLocked_( const double t, const bool withoutHistory )
+{
+	if( withoutHistory ) return mEditor.SetSceneTimeWithoutHistory( t );
+	SceneEdit edit;
+	edit.op = SceneEdit::SetSceneTime;
+	edit.s  = t;
+	return mEditor.Apply( edit );
+}
+
+namespace
+{
+	//! The longest one scrub step pauses for a live HarnessEditTurn (YieldToWaitingHarnessEdit_): long
+	//! enough for a woken lock waiter to run and for a short edit to finish; short enough that a long
+	//! harness call slows a drag only slightly.  An edit that outlasts it holds the admission lock the step
+	//! then waits on anyway.
+	constexpr int kHarnessEditTurnMs = 25;
+	//! This thread's HarnessEditTurn depth (only the outermost counts; a thread inside one never pauses).
+	thread_local int tHarnessEditTurnDepth = 0;
+}
+
+SceneEditController::HarnessEditTurn::HarnessEditTurn( SceneEditController& controller ) :
+  mController( controller ), mOutermost( tHarnessEditTurnDepth == 0 )
+{
+	if( mOutermost ) {
+		std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+		mController.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+	}
+	++tHarnessEditTurnDepth;	// only once the turn is held: a throwing lock leaves the depth as it was
+}
+
+SceneEditController::HarnessEditTurn::~HarnessEditTurn()
+{
+	--tHarnessEditTurnDepth;
+	if( !mOutermost ) return;
+	{
+		std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+		mController.mHarnessEditsWaiting.fetch_sub( 1, std::memory_order_acq_rel );
+		++mController.mHarnessEditsDone;
+	}
+	mController.mHarnessTurnCV.notify_all();
+}
+
+void SceneEditController::YieldToWaitingHarnessEdit_()
+{
+	if( mHarnessEditsWaiting.load( std::memory_order_acquire ) == 0 ) return;	// the common case: no lock
+	if( tHarnessEditTurnDepth > 0 ) return;	// a harness call that moves the playhead itself
+	std::unique_lock<std::mutex> lk( mHarnessTurnMutex );
+	const std::uint64_t done = mHarnessEditsDone;
+	mHarnessTurnCV.wait_for( lk, std::chrono::milliseconds( kHarnessEditTurnMs ), [&]{
+		return mHarnessEditsWaiting.load( std::memory_order_acquire ) == 0 || mHarnessEditsDone != done; } );
+}
+
+bool SceneEditController::TimeScrubTo_( double t, const bool withoutHistory )
+{
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
+	// Doc 94 Q7: a harness call that may edit goes first (HarnessEditTurn; bounded, before any lock of this step).
+	// Not for a step a render will refuse below: this unlocked read only spares it the pause; the check under
+	// the admission lock stays the one that decides.
+	if( !mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) YieldToWaitingHarnessEdit_();
 	// Simulation M3c: with a live simulation attached, time cannot pass its
 	// latest published frame (clamped; LastSceneTime reports the result).
 	// Held to the end, so a live restart cannot rebind between the clamp and
@@ -3267,7 +3343,8 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 	bool reopenedScrub = false;
 	if( !mScrubOpenedComposite && mTimelineScrubWatchdogRecovered ) {
 		PreemptVariantForInteractionLocked_( mCurrentPane, lk );
-		mEditor.BeginComposite( "Scrub" );
+		if( !withoutHistory ) mEditor.BeginComposite( "Scrub" );
+		mScrubWithoutHistory = withoutHistory;
 		mScrubOpenedComposite = true;
 		mTimelineScrubWatchdogRecovered = false;
 		mVariantInteractionAdmissionPending = false;
@@ -3293,10 +3370,7 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 		if( !liveJob->RefreshTransformSources( liveTransformsChanged, transformError ) )
 			GlobalLog()->PrintEx( eLog_Error, "SceneEditController::OnTimeScrub: live transform source: %s", transformError.c_str() );
 	}
-	SceneEdit edit;
-	edit.op = SceneEdit::SetSceneTime;
-	edit.s  = t;
-	const bool ok = mEditor.Apply( edit );
+	const bool ok = ApplySceneTimeLocked_( t, withoutHistory );
 	if( ok && liveTransformsChanged && mJob.GetScene() ) mJob.GetScene()->SetSceneTimeForPreview( mEditor.LastSceneTime() );
 	if( ok ) {
 		// Simulation M3c: install each simulated mesh's frame for this time
@@ -3308,10 +3382,7 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 			GlobalLog()->PrintEx( eLog_Error, "SceneEditController::OnTimeScrub: simulated mesh frame refused: %s",
 				installError.c_str() );
 	}
-	if( !ok && reopenedScrub ) {
-		mEditor.EndComposite();
-		mScrubOpenedComposite = false;
-	}
+	if( !ok && reopenedScrub ) CloseScrubLocked_();
 
 	// Inline the KickRender effect under the held lock — store
 	// editPending, then notify after dropping the lock.  Keeping
@@ -3350,10 +3421,7 @@ bool SceneEditController::OnTimeScrubEnd()
 	// must not under-flow the composite depth.
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
-		if( mScrubOpenedComposite ) {
-			mEditor.EndComposite();
-			mScrubOpenedComposite = false;
-		}
+		if( mScrubOpenedComposite ) CloseScrubLocked_();
 		mTimelineScrubWatchdogRecovered = false;
 	}
 	SetPreviewScaleIfUnpinned_( kPreviewScaleMin );
@@ -3478,7 +3546,7 @@ void SceneEditController::DropStaleSelection_()
 	}
 }
 
-bool SceneEditController::UndoInner_()
+bool SceneEditController::UndoInner_( HarnessHistoryResult* step, const std::function<bool()>* accessEnded )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	// Latent-guard (re-review): refuse user Undo while a transaction is open --
@@ -3507,6 +3575,9 @@ bool SceneEditController::UndoInner_()
 		mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
 	}
 	mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
+	// Doc 94 Q3: a harness's step is refused here, under the lock, the last moment before it.
+	if( step && !HarnessHistoryGateLocked_( /*redo=*/false, *step, accessEnded ) ) return false;
+	if( step ) step->stepLabel = mEditor.History().LabelForUndo();
 
 	const unsigned int beforeUndoDepth = mEditor.History().UndoDepth();
 	mEditor.ClearHistoryNotice();   // a notice only ever describes the immediately preceding Undo/Redo
@@ -3525,11 +3596,31 @@ bool SceneEditController::UndoInner_()
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
 	// P1: re-validate the selection UNCONDITIONALLY -- a stale selection (selected
 	// entity gone, e.g. removed externally) must clear on ANY undo attempt, incl. an
 	// atomic no-op composite undo (didWork == false -> the gated refresh is skipped).
-	DropStaleSelection_();
+	// Doc 94 Q3: a harness's undo runs on the endpoint's thread, and the selection is
+	// the window's main thread's to write: that thread's next poll does both steps
+	// (PublishHostWindowState).
+	if( step ) mSelectionRevalidatePending.store( true, std::memory_order_release );
+	else DropStaleSelection_();
+	if( step ) {
+		step->ok = ok;
+		step->changed = didWork;
+		step->message = mEditor.ConsumeHistoryNotice();
+		HarnessHistoryReportLocked_( *step );
+	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially restored) Object binding.  Forward
 		// path updates these in SetProperty after the Apply succeeds;
@@ -3539,7 +3630,7 @@ bool SceneEditController::UndoInner_()
 		// edit binding's NAME while the object now has the pre-edit
 		// binding's content.  Cheap to re-look-up unconditionally —
 		// it's two reverse-lookups against the registered manager.
-		ResyncObjectBoundSections_();
+		if( !step ) ResyncObjectBoundSections_();
 		InvalidateAllSceneCameraNamedPanesLocked_();
 		mEditPending.store( true, std::memory_order_release );
 		// Bump epoch — Undo of AddCamera removes an entity, which
@@ -3552,7 +3643,7 @@ bool SceneEditController::UndoInner_()
 	return ok;
 }
 
-bool SceneEditController::RedoInner_()
+bool SceneEditController::RedoInner_( HarnessHistoryResult* step, const std::function<bool()>* accessEnded )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	if( mTxnOpen.load( std::memory_order_acquire ) ) {
@@ -3569,6 +3660,8 @@ bool SceneEditController::RedoInner_()
 		mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
 	}
 	mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
+	if( step && !HarnessHistoryGateLocked_( /*redo=*/true, *step, accessEnded ) ) return false;   // doc 94 Q3
+	if( step ) step->stepLabel = mEditor.History().LabelForRedo();
 
 	const unsigned int beforeRedoDepth = mEditor.History().RedoDepth();
 	mEditor.ClearHistoryNotice();
@@ -3585,12 +3678,30 @@ bool SceneEditController::RedoInner_()
 		commitsOk = mEditor.CommitPendingCstCameraPose() && commitsOk;
 	if( !commitsOk )
 		mInteractionPersistenceFailed.store( true, std::memory_order_release );
-	DropStaleSelection_();   // P1: see Undo -- re-validate selection on any redo attempt
+	// Back at the saved state (undo/redo past the save point and back, or onto it): clean, as a save would leave it.
+	if( commitsOk ) mEditor.ReconcileSavePoint();
+	// P1: see Undo -- re-validate selection on any redo attempt (a harness's: at the window's next poll).
+	if( step ) mSelectionRevalidatePending.store( true, std::memory_order_release );
+	else DropStaleSelection_();
+	if( step ) {
+		step->ok = ok;
+		step->changed = didWork;
+		step->message = mEditor.ConsumeHistoryNotice();
+		HarnessHistoryReportLocked_( *step );
+	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially re-applied) Object binding — same
 		// rationale as Undo's resync.
-		ResyncObjectBoundSections_();
+		if( !step ) ResyncObjectBoundSections_();
 		InvalidateAllSceneCameraNamedPanesLocked_();
 		mEditPending.store( true, std::memory_order_release );
 		mSceneEpoch.fetch_add( 1, std::memory_order_acq_rel );
@@ -3886,6 +3997,7 @@ bool SceneEditController::RollbackTransaction()
 	mScrubInProgress.store( false, std::memory_order_release );
 	mGestureOpenedComposite = false;   // P1: a mid-gesture rollback also clears the open-composite flag
 	mScrubOpenedComposite   = false;   // P1: ...and the scrub-composite flag
+	mScrubWithoutHistory    = false;
 	mTimelineScrubWatchdogRecovered = false;
 	mVariantInteractionAdmissionPending = false;
 	mVariantInteractionAdmissionPane = 0;
@@ -6987,6 +7099,14 @@ bool SceneEditController::SetSelectionInner_( Category cat, const String& entity
 				static_cast<unsigned int>( presetIdx ) );
 		}
 
+		// Doc 94 Q3 leftovers: a film preset is one labelled history step (PanelStep_, recorded after `lk`).
+		std::unique_ptr<PanelStep_> filmStep;
+		if( cat == Category::Film && filmPreset ) {
+			filmStep.reset( new PanelStep_( *this, PanelStep_::Film,
+				std::string( "Film Preset " ) + filmPreset->label, /*own*/ false ) );
+			if( filmStep->Refused() ) return false;
+		}
+
 		std::unique_lock<std::mutex> lk( mMutex );
 		if( mRendering.load( std::memory_order_acquire ) )
 		{
@@ -7158,30 +7278,9 @@ bool SceneEditController::GetAnimationOptions( double& timeStart, double& timeEn
 bool SceneEditController::TimelineRangeLocked_( double& timeStart, double& timeEnd,
                                                 unsigned int& numFrames ) const
 {
+	// The Job's own answer: the declared animation, else the span of the simulation assets (Job::GetAnimationOptions).
 	bool doFields = false, invertFields = false;
-	if( !mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields ) ) return false;
-	// Simulation M3c: a scene that declares no animation but has simulation
-	// assets gets the span of their frames (time maps only; no I/O).
-	const IScene* scene = mJob.GetScene();
-	double s = 0, e = 0;
-	unsigned int n = 0;
-	if( !scene || !scene->GetAnimator() ||
-		scene->GetAnimator()->GetActiveAnimationOptions( s, e, n, doFields, invertFields ) ) return true;
-	std::vector<Simulation::TimelineRange> ranges;
-	mJob.DescribeTimeVaryingAssets( ranges, false );
-	if( ranges.empty() ) return true;
-	double start = ranges[0].start, end = ranges[0].end, interval = 0;
-	for( const Simulation::TimelineRange& r : ranges ) {
-		start = std::min( start, r.start );
-		end = std::max( end, r.end );
-		if( r.interval > 0 && ( interval == 0 || r.interval < interval ) ) interval = r.interval;
-	}
-	if( !std::isfinite( start ) || !std::isfinite( end ) || !( end > start ) || !( interval > 0 ) ) return true;
-	timeStart = start;
-	timeEnd = end;
-	const double frames = std::floor( ( end - start ) / interval + 0.5 ) + 1.0;
-	numFrames = frames > 1.0 && frames < 1e7 ? static_cast<unsigned int>( frames ) : 2u;
-	return true;
+	return mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields );
 }
 
 bool SceneEditController::GetHasAnimation( bool& hasAnimation ) const
@@ -7192,7 +7291,13 @@ bool SceneEditController::GetHasAnimation( bool& hasAnimation ) const
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;
 	std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
 	if( !lk.owns_lock() ) return false;
-	hasAnimation = mJob.AreThereAnyKeyframedObjects();
+	hasAnimation = HasAnimationLocked_();
+	return true;
+}
+
+bool SceneEditController::HasAnimationLocked_() const
+{
+	bool hasAnimation = mJob.AreThereAnyKeyframedObjects();
 	// Simulation M3c: simulation assets are time-varying content too.
 	if( !hasAnimation ) {
 		const IScene* scene = mJob.GetScene();
@@ -7208,7 +7313,7 @@ bool SceneEditController::GetHasAnimation( bool& hasAnimation ) const
 		mJob.EnumerateSimulationNames( declared );
 		hasAnimation = declared.any;
 	}
-	return true;
+	return hasAnimation;
 }
 
 bool SceneEditController::GetPainterPreview( const String& painterName, int defIndex,
@@ -8215,9 +8320,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEditI
 				ownerPostText.clear();
 			mEditor.PushAgentCstParamEdit( entityName, entityKind, param, value, prevValue, prevWasAbsent,
 			                               occ, occAddressed, ownerPreText, ownerPostText );
+			NoteAttributedAgentCommitLocked_( std::string( entityName.c_str() ) + "." + param.c_str(), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( entityName.c_str() ) + "." + param.c_str(), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent commit on `%s`.`%s` applied (code %d) but the prior-value capture "
 				"failed -- NO undo history record was pushed for this edit (should not happen: the apply just "
@@ -8247,12 +8354,261 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEditI
 	return r;
 }
 
+// Doc 92 S9: the attribution of the agent edit the CALLING thread is committing (null = none).  Set by every
+// public ApplyAgent* (AgentAttributionScope_) and read at the commit point, on the same thread -- the
+// controller commits an agent's edit on the calling thread -- so a GUI edit committed on the main thread
+// through the same inner helpers is never mistaken for a harness edit.
+namespace
+{
+	thread_local const SceneEditController::AgentEditAttribution* tAgentEditAttribution = nullptr;
+
+	//! `harness:claude-code#2` -> `claude-code`.
+	std::string AttributionDisplayName_( const std::string& who )
+	{
+		std::string n = who;
+		if( n.compare( 0, 8, "harness:" ) == 0 ) n = n.substr( 8 );
+		const std::size_t hash = n.rfind( '#' );
+		if( hash != std::string::npos && hash > 0 ) n = n.substr( 0, hash );
+		return n.empty() ? who : n;
+	}
+}
+
+//! Around one edit, with the admission lock held (no other edit comes between): did it take one of the
+//! user's live runs over a harness's limits?
+struct SceneEditController::HarnessEditMeasure_
+{
+	SceneEditController& controller;
+	const std::string who;
+	struct Run { std::string simulation; bool known = false; Simulation::SetupEstimate before; };
+	std::vector<Run> runs;
+
+	HarnessEditMeasure_( SceneEditController& c, const std::vector<std::string>& simulations, const AgentEditAttribution& attribution ) :
+	  controller( c ), who( attribution.who.c_str() )
+	{
+		for( const std::string& simulation : simulations ) {
+			Run run;
+			run.simulation = simulation;
+			run.known = controller.EstimateSimulation_( simulation, run.before );
+			runs.push_back( run );
+		}
+	}
+	~HarnessEditMeasure_()
+	{
+		try {
+			for( const Run& run : runs ) {
+				Simulation::SetupEstimate now;
+				if( !run.known || !controller.EstimateSimulation_( run.simulation, now ) ) continue;
+				const bool seconds = now.seconds > kHarnessSetupSeconds, bytes = now.bytes > kHarnessRunBytes;
+				std::lock_guard<std::mutex> lk( controller.mResyncMutex );
+				if( now.interactive && !seconds && !bytes ) { controller.mHarnessOver.erase( run.simulation ); continue; }
+				if( !( seconds && now.seconds > run.before.seconds ) && !( bytes && now.bytes > run.before.bytes ) &&
+					!( !now.interactive && run.before.interactive ) ) continue;
+				char over[96];
+				if( bytes ) std::snprintf( over, sizeof( over ), ": %.1f GiB (limit %.0f GiB)", static_cast<double>( now.bytes ) / 1073741824.0,
+					static_cast<double>( kHarnessRunBytes ) / 1073741824.0 );
+				else if( seconds ) std::snprintf( over, sizeof( over ), ": %.1f s to set up (limit %.0f s)", now.seconds, kHarnessSetupSeconds );
+				else std::snprintf( over, sizeof( over ), ": not interactive" );
+				controller.mHarnessOver[run.simulation] = { who, now.size + over };
+			}
+		}
+		catch( const std::exception& ) {}	// no verdict: the run restarts, as the user's do
+	}
+	HarnessEditMeasure_( const HarnessEditMeasure_& ) = delete;
+	HarnessEditMeasure_& operator=( const HarnessEditMeasure_& ) = delete;
+};
+
+SceneEditController::AgentAttributionScope_::AgentAttributionScope_( const AgentEditAttribution& a )
+: mPrev( tAgentEditAttribution )
+{
+	tAgentEditAttribution = a.Empty() ? nullptr : &a;
+}
+
+SceneEditController::AgentAttributionScope_::~AgentAttributionScope_()
+{
+	tAgentEditAttribution = mPrev;
+}
+
+// Doc 94 Q3 fix round: the label of the USER's own action whose commit the calling thread is making (null =
+// none).  The window's Duplicate, Delete, Add, property and graph edits commit through the same agent
+// primitives as an agent does, and their records used to read "Agent Insert Chunk" / "Agent Edit" in the Edit
+// menu and in a harness's app_state.  Thread-local, like the attribution above: a harness's commit on the
+// endpoint's thread never picks up the window's label.
+namespace
+{
+	thread_local const std::string* tUserActionLabel = nullptr;
+}
+
+SceneEditController::UserActionLabelScope_::UserActionLabelScope_( const std::string& label )
+: mPrev( tUserActionLabel ), mLabel( SanitizeAgentLabelText( label, 96 ) )
+{
+	tUserActionLabel = &mLabel;
+}
+
+SceneEditController::UserActionLabelScope_::~UserActionLabelScope_()
+{
+	tUserActionLabel = mPrev;
+}
+
+void SceneEditController::NoteAttributedAgentCommitLocked_( const std::string& summaryIn, bool pushed )
+{
+	const AgentEditAttribution* a = tAgentEditAttribution;
+	if( !a || a->Empty() ) {
+		if( pushed && tUserActionLabel && !tUserActionLabel->empty() ) mEditor.LabelTopAgentEdit( *tUserActionLabel );
+		return;
+	}
+	// Doc 92 S9 review (P3): every piece is harness-influenced -- sanitize, and cut on code points.
+	const std::string summary = SanitizeAgentLabelText( summaryIn, 96 );
+	std::string verb = SanitizeAgentLabelText( a->verb.size() > 1 ? std::string( a->verb.c_str() ) : std::string(), 48 );
+	if( verb.empty() ) verb = "edit";
+	std::string undo = SanitizeAgentLabelText( AttributionDisplayName_( a->who.c_str() ), 48 ) + ": " + verb;
+	if( !summary.empty() ) undo += " " + summary;
+	if( pushed ) mEditor.LabelTopAgentEdit( undo );
+	AgentActivityEntry e;
+	e.label        = a->who.c_str();
+	e.verb         = verb;
+	e.summary      = summary;
+	e.undoLabel    = pushed ? undo : std::string();
+	e.headRevision = mJob.GetCstHeadVersion().revision;
+	e.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch() ).count();
+	RecordAgentActivity( e );
+}
+
+std::string SceneEditController::CstLoadIdentityPath() const
+{
+	std::lock_guard<std::mutex> lk( mIdentityPathMutex );
+	return mIdentityPath;
+}
+
+std::string SceneEditController::SanitizeAgentLabelText( const std::string& text, std::size_t maxBytes )
+{
+	// Decode, keeping each accepted code point's bytes as one unit.
+	std::vector<std::string> units;
+	std::size_t total = 0;
+	const unsigned char* s = reinterpret_cast<const unsigned char*>( text.data() );
+	const std::size_t n = text.size();
+	std::size_t i = 0;
+	while( i < n ) {
+		const unsigned char c = s[i];
+		std::size_t len = 0;
+		unsigned int cp = 0;
+		if( c < 0x80 )                { len = 1; cp = c; }
+		else if( ( c & 0xE0 ) == 0xC0 ) { len = 2; cp = c & 0x1F; }
+		else if( ( c & 0xF0 ) == 0xE0 ) { len = 3; cp = c & 0x0F; }
+		else if( ( c & 0xF8 ) == 0xF0 ) { len = 4; cp = c & 0x07; }
+		else { ++i; continue; }   // stray continuation or invalid lead byte
+		if( i + len > n ) break;   // truncated sequence at the end
+		bool ok = true;
+		for( std::size_t k = 1; k < len; ++k ) {
+			if( ( s[i + k] & 0xC0 ) != 0x80 ) { ok = false; break; }
+			cp = ( cp << 6 ) | ( s[i + k] & 0x3F );
+		}
+		if( !ok ) { ++i; continue; }
+		// Overlong forms, surrogates and out-of-range values are invalid UTF-8.
+		const bool overlong = ( len == 2 && cp < 0x80 ) || ( len == 3 && cp < 0x800 ) || ( len == 4 && cp < 0x10000 );
+		if( overlong || ( cp >= 0xD800 && cp <= 0xDFFF ) || cp > 0x10FFFF ) { i += len; continue; }
+		const bool control = cp < 0x20 || cp == 0x7F || ( cp >= 0x80 && cp <= 0x9F );
+		const bool format = cp == 0x061C || ( cp >= 0x200B && cp <= 0x200F ) || ( cp >= 0x202A && cp <= 0x202E ) ||
+		                    ( cp >= 0x2060 && cp <= 0x2069 ) || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF;
+		if( !control && !format ) {
+			units.push_back( text.substr( i, len ) );
+			total += len;
+		}
+		i += len;
+	}
+	std::string out;
+	if( total <= maxBytes ) {
+		for( const std::string& u : units ) out += u;
+		return out;
+	}
+	const std::size_t budget = maxBytes > 3 ? maxBytes - 3 : 0;
+	for( const std::string& u : units ) {
+		if( out.size() + u.size() > budget ) break;
+		out += u;
+	}
+	if( maxBytes >= 3 ) out += "...";
+	return out;
+}
+
+void SceneEditController::NoteLiveStop_( const std::string& simulation, const std::string& who, const std::string& message,
+	const std::string& summary, const bool outlivesRun )
+{
+	{
+		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+		mLiveNotices[simulation] = { message, outlivesRun };
+		if( !who.empty() ) mHarnessNotices[who] = message;
+	}
+	if( who.empty() ) return;
+	AgentActivityEntry entry;
+	entry.label = who;
+	entry.verb = "sim_live_stop";
+	entry.summary = SanitizeAgentLabelText( simulation + ": " + summary, 96 );
+	entry.timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch() ).count();
+	RecordAgentActivity( entry, /*playback=*/true );
+}
+
+std::string SceneEditController::LiveNotice( const std::string& simulation ) const
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
+	const auto it = mLiveNotices.find( simulation );
+	return it == mLiveNotices.end() ? std::string() : it->second.text;
+}
+
+std::string SceneEditController::TakeHarnessNotice( const std::string& who, const bool keep )
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
+	const auto it = mHarnessNotices.find( who );
+	if( it == mHarnessNotices.end() ) return std::string();
+	const std::string notice = it->second;
+	if( !keep ) mHarnessNotices.erase( it );
+	return notice;
+}
+
+void SceneEditController::RecordAgentActivity( AgentActivityEntry entry, const bool playback )
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
+	entry.seq = entry.group = mAgentActivityNextSeq++;
+	entry.count = 1;
+	entry.playback = playback;
+	if( entry.subject.empty() ) entry.subject = entry.summary;	// doc 94 Q4: timeline names its action
+	if( playback ) {
+		// Among the label's own latest entries, whatever other sessions recorded since: two clients
+		// seeking in turn are two entries, and start / stop / start / stop is two, not a flood.
+		for( auto it = mAgentActivity.rbegin(); it != mAgentActivity.rend(); ++it ) {
+			if( it->label != entry.label ) continue;
+			if( !it->playback ) break;
+			// Doc 94 Q5: a run of view (or select) calls is one row too, whatever each one changed.
+			const bool anySubject = entry.verb == "sim_seek" || entry.verb == "view" || entry.verb == "select";
+			if( it->verb != entry.verb || ( !anySubject && it->subject != entry.subject ) ) continue;
+			entry.group = it->group;
+			entry.count = it->count + 1;
+			entry.summary += " (" + std::to_string( entry.count ) + " calls)";
+			mAgentActivity.erase( std::next( it ).base() );
+			break;
+		}
+	}
+	if( mAgentActivity.size() >= kAgentActivityCapacity ) mAgentActivity.pop_front();
+	mAgentActivity.push_back( entry );
+}
+
+std::vector<SceneEditController::AgentActivityEntry> SceneEditController::ListAgentActivity( std::uint64_t sinceSeq ) const
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf; never mMutex
+	std::vector<AgentActivityEntry> out;
+	for( const AgentActivityEntry& e : mAgentActivity ) if( e.seq > sinceSeq ) out.push_back( e );
+	return out;
+}
+
 // Model-B F5 slice S2: the two chunk-CRUD verbs.  Thin wrappers -- the whole
 // reviewed commit pattern lives in ApplyAgentChunkCrud_ below.
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChunk(
 	const String& chunkText,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8299,17 +8655,22 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentChunkCrud_( /*isInsert*/ true, chunkText, String(), baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChunk(
 	const String& target,
 	const String& kind,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8330,9 +8691,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentChunkCrud_( /*isInsert*/ false, target, kind, baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -8580,9 +8943,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			                                   String( priorDocText.c_str() ),
 			                                   String( redoLines.c_str() ),
 			                                   anyWasRasterizer );
+			NoteAttributedAgentCommitLocked_( displayList, true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( displayList, false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent batch chunk remove of `%s` applied (code %d) but the prior-document "
 				"capture was empty -- NO undo history record was pushed for this batch (should not happen: the "
@@ -8603,8 +8968,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChunks(
 	const std::vector<String>& targets,
 	const std::vector<String>& kinds,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8625,17 +8993,22 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentRemoveChunksCrud_( targets, kinds, baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
 // Batched agent edits (2026-10-16): see the header doc.  The admission gate is the single verbs' own,
 // verbatim (latched-vs-transient split C4, current-head report C3) -- applied to EVERY element of the batch.
 std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAgentEditBatch(
-	const std::vector<CstBatchEdit>& edits )
+	const std::vector<CstBatchEdit>& edits,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	std::vector<AgentCommitResult> out;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8658,9 +9031,11 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 			out.assign( edits.size(), r );
 			return out;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		out = ApplyAgentEditBatchCrud_( edits );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return out;
 }
 
@@ -8884,6 +9259,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 					r.message = String( m.c_str() );
 				} else {
 					r.wouldNotDerive = true;
+					if( oc.wouldNotDerive ) r.deriveReason = String( diag );
 					r.message = String( "edit rejected (entity/param not found or the edit would not derive) -- head unchanged" );
 				}
 				break;
@@ -8892,6 +9268,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 		if( ( oc.code == 2 || oc.code == 3 ) )
 		{
 			if( e.isInsert && oc.isRasterizer ) anyRasterizerLanded = true;
+			if( e.companion ) continue;   // doc 93 P4: named by the element it came with
 			if( !label.empty() ) label += ", ";
 			label += e.isInsert ? ( oc.name.empty() ? oc.keyword : oc.name )
 			                    : ( e.entityName + "." + e.role );
@@ -8939,6 +9316,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 		std::vector<CstBatchUndoOp> ops;
 		for( std::size_t k = 0; k < ordered.size(); ++k ) ops.push_back( ordered[k].second );
 		mEditor.PushAgentEditBatchEdit( String( label.c_str() ), ops, anyRasterizerLanded );
+		NoteAttributedAgentCommitLocked_( label, true );
 
 		// The entity set and/or graph edges changed -- bump the epoch live GUI outliners cache against.
 		mSceneEpoch.fetch_add( 1, std::memory_order_acq_rel );
@@ -9118,9 +9496,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 				mEditor.PushAgentReplaceGeometryEdit( objectName,
 				                                      String( priorDocText.c_str() ),
 				                                      candidateDocText );
+			NoteAttributedAgentCommitLocked_( std::string( objectName.c_str() ), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( objectName.c_str() ), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent %s on `%s` applied (code %d) but the prior-document "
 				"capture was empty -- NO undo history record was pushed (should not happen: the capture ran under "
@@ -9144,8 +9524,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 	const String& candidateDocText,
 	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
 	const char* verbLabel,
-	const char* entityKind )
+	const char* entityKind,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -9166,10 +9549,12 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentReplaceGeometryCrud_( objectName, candidateDocText, baseVersionOrNull, verbLabel,
 		                                    entityKind );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -9190,9 +9575,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 // duration-long mMutex hold.
 //////////////////////////////////////////////////////////////////////
 std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
-                                                   RISE::Cst::CstHeadVersion* outStagedVersion )
+                                                   RISE::Cst::CstHeadVersion* outStagedVersion,
+                                                   StageRefusal* outRefusal )
 {
-	if( mInDestructorTeardown.load( std::memory_order_acquire ) ) return 0;
+	if( outRefusal ) *outRefusal = StageRefusal::None;
+	if( mInDestructorTeardown.load( std::memory_order_acquire ) ) { if( outRefusal ) *outRefusal = StageRefusal::Closed; return 0; }
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	// Staging is inert with respect to the live Scene, so it deliberately works
 	// while an ordinary render owns mMutex.  Lifecycle preparation is different:
@@ -9200,9 +9587,13 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 	// a retired listener target can execute arbitrary code while that claim is
 	// Preparing.  Refuse before borrowing mJob or touching the proposal queue.
 	if( mDestructionState.load( std::memory_order_acquire ) != DestructionOpen )
+	{
+		if( outRefusal ) *outRefusal = StageRefusal::Closed;
 		return 0;
+	}
 	RISE::Cst::CstHeadVersion stagedHead;
-	if( !proposal.hasExplicitBaseVersion )
+	// Doc 92 S7 round 3 (P2-a): the head is read for an EXPLICIT base too -- under the same admission hold,
+	// so no commit can land between this read and the enqueue -- and an explicit base must BE that head.
 	{
 		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		{
@@ -9216,6 +9607,12 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 			std::lock_guard<std::mutex> sceneLk( mMutex );
 			stagedHead = mJob.GetCstHeadVersion();
 		}
+	}
+	if( proposal.hasExplicitBaseVersion && proposal.baseVersion != stagedHead )
+	{
+		if( outRefusal ) *outRefusal = StageRefusal::BaseNotCurrent;
+		if( outStagedVersion ) *outStagedVersion = stagedHead;
+		return 0;
 	}
 
 	std::lock_guard<std::mutex> proposalLk( mProposalMutex );
@@ -9233,6 +9630,7 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 	}
 	if( pendingCount >= kMaxPendingProposals )
 	{
+		if( outRefusal ) *outRefusal = StageRefusal::QueueFull;
 		return 0;   // refused -- 0 is never a real id (see the doc above)
 	}
 
@@ -9486,6 +9884,26 @@ bool SceneEditController::ResolveProposal( std::uint64_t id, bool approve, Agent
 
 	if( !gateRefused )
 	{
+		// Doc 92 S7 round 3 (P2-a): the approval of an ARMED session's proposal is judged by the staging
+		// session's immutable output-path context, installed as THIS thread's commit veto around the replay
+		// (the Job consults it at the exact document it is about to retain).  Null (unarmed) adds no veto;
+		// doc 92 S9: scopes COMBINE, so it never suspends one the calling thread already has installed.
+		// The armed veto also pins the scene's identity directory: a proposal staged before a Save-As to
+		// another directory is refused here (its relative `cache` would now bake beside the new file).
+		RISE::ScopedCstCommitVeto approvalVeto( snapshot.commitVeto.get() );
+		if( snapshot.commitVeto ) ( void )RISE::TakeLastCstCommitVetoMessage();
+		const unsigned long vetoesBefore = RISE::CstCommitVetoRefusalCount();
+		struct VetoFold_ {
+			AgentCommitResult& cr; const bool armed; const unsigned long before;
+			void Fold() {
+				if( !armed || RISE::CstCommitVetoRefusalCount() == before ) return;
+				const std::string why = RISE::TakeLastCstCommitVetoMessage();
+				cr.applied   = false;
+				cr.retriable = false;
+				cr.status    = String( "rejected" );
+				cr.message   = String( ( std::string( "resolve refused (output-path containment): " ) + why ).c_str() );
+			}
+		} vetoFold{ cr, snapshot.commitVeto != nullptr, vetoesBefore };
 		switch( snapshot.kind )
 		{
 			case AgentProposalKind::ParamEdit:
@@ -9510,6 +9928,7 @@ bool SceneEditController::ResolveProposal( std::uint64_t id, bool approve, Agent
 				break;
 			}
 		}
+		vetoFold.Fold();
 	}
 
 	{
@@ -10913,10 +11332,12 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 	bool   capturedWasRasterizer = false;
 	bool   haveChunkCapture = false;
 	int    preRemoveItemCount = 0;
+	RISE::Cst::Document preRemoveDoc;   // doc 94 Q3 follow-up: where the removal happened, for its anchor
 	if( !isInsert )
 	{
 		haveChunkCapture = CaptureAgentChunkForRemoveUndo_( a, b, capturedBytes, capturedIndex, capturedWasRasterizer );
 		preRemoveItemCount = RISE::Cst::DocItemCount( *mJob.GetCstDocument() );
+		if( haveChunkCapture ) preRemoveDoc = *mJob.GetCstDocument();
 	}
 
 	// The Job primitive (parsing/resolution + duplicate/reference validation +
@@ -10959,6 +11380,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 	// re-serialize the (now-current, post-remove) Document is NOT an option here (the items are gone) -- but
 	// `capturedBytes` already holds BOTH items' text concatenated in order, so re-parsing it and re-emitting
 	// only the first `droppedCount` items' bytes yields exactly the substring that was actually removed.
+	std::string removeAnchor;   // doc 94 Q3 follow-up
 	if( !isInsert && haveChunkCapture && ( code == 2 || code == 3 ) )
 	{
 		const int postRemoveItemCount = RISE::Cst::DocItemCount( *mJob.GetCstDocument() );
@@ -10973,6 +11395,24 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 		// droppedCount == 2 (or, defensively, anything else): keep the full two-item capture as-is -- either
 		// it is exactly right (2) or the diff was unexpected (should not happen; erring toward the
 		// conservative superset is safer than under-capturing and losing bytes on Undo).
+
+		// Doc 94 Q3 follow-up: the anchor.  The removed bytes started at the captured item's byte offset; the
+		// anchor is taken only when the document after equals the one before with exactly those bytes cut
+		// out there (else the record keeps the positional route).
+		std::size_t offset = 0;
+		for( int i = 0; i < capturedIndex; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( preRemoveDoc, RISE::Cst::DocNodeIdAt( preRemoveDoc, i ) );
+			if( it ) offset += RISE::Cst::SerializeNode( it ).size();
+		}
+		const std::string pre  = RISE::Cst::SerializeCst( preRemoveDoc );
+		const std::string post = RISE::Cst::SerializeCst( *mJob.GetCstDocument() );
+		const std::string removed( capturedBytes.c_str() );
+		if( offset + removed.size() <= pre.size() && pre.compare( offset, removed.size(), removed ) == 0 &&
+		    post == pre.substr( 0, offset ) + pre.substr( offset + removed.size() ) )
+			removeAnchor = SceneEditor::EncodeRemovalAnchor( *mJob.GetCstDocument(), offset );
+		else
+			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController:: the remove of `%s` left a document that is not the "
+			                      "one before with the captured bytes cut out; its undo falls back to the recorded index", a.c_str() );
 	}
 
 	// A chunk CRUD that landed is ALWAYS a D2 full re-derive (codes 2/3): the
@@ -11109,9 +11549,13 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 			{
 				mEditor.PushAgentChunkCrudEdit( /*isInsert*/ true, r.chunkName, r.chunkKeyword, a,
 				                                /*docIndex*/ insertedAt, /*wasRasterizer*/ false );
+				NoteAttributedAgentCommitLocked_( std::string( r.chunkKeyword.c_str() ) +
+					( r.chunkName.size() > 1 ? std::string( " " ) + r.chunkName.c_str() : std::string() ), true );
 			}
 			else
 			{
+				NoteAttributedAgentCommitLocked_( std::string( r.chunkKeyword.c_str() ) +
+					( r.chunkName.size() > 1 ? std::string( " " ) + r.chunkName.c_str() : std::string() ), false );
 				GlobalLog()->PrintEx( eLog_Warning,
 					"SceneEditController: agent chunk insert of `%s` applied (code %d) but ApplyCstInsertChunk "
 					"did not report its committed splice index -- NO undo history record was pushed for this "
@@ -11122,10 +11566,12 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 		else if( haveChunkCapture )
 		{
 			mEditor.PushAgentChunkCrudEdit( /*isInsert*/ false, r.chunkName, r.chunkKeyword, capturedBytes,
-			                                capturedIndex, capturedWasRasterizer );
+			                                capturedIndex, capturedWasRasterizer, removeAnchor );
+			NoteAttributedAgentCommitLocked_( std::string( a.c_str() ), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( a.c_str() ), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent chunk remove on `%s` applied (code %d) but the prior-bytes capture "
 				"failed -- NO undo history record was pushed for this remove (should not happen: the apply just "
@@ -11197,6 +11643,12 @@ void SceneEditController::KickRender()
 // while IO runs, and the version comparison keeps that newer head dirty.
 SaveResult SceneEditController::RequestSave( const std::string& filePath )
 {
+	return RequestSave( filePath, nullptr );
+}
+
+SaveResult SceneEditController::RequestSave( const std::string& filePath,
+                                             const RISE::Cst::CstHeadVersion* expected )
+{
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) {  // render-owns-scene guard
 		SaveResult roR; roR.status = SaveResult::Status::Refused;
 		roR.filePath = filePath; roR.errorMessage = "save refused: a render is in progress";
@@ -11239,6 +11691,42 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath )
 			interruptedPass = true;
 		}
 		mCV.wait( lk, [&]{ return !mRendering.load(); } );
+		// Doc 92 S10 fix round (P3-1): the expected-head form is in-place only -- refuse unless
+		// `filePath` is (canonically) the loaded file, checked under the mutex the identity is
+		// published under.
+		if( expected ) {
+			const auto canonical = []( const std::string& p ) -> std::string {
+				if( p.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path a = std::filesystem::absolute( p, ec );
+				if( ec ) return p;
+				const std::filesystem::path c = std::filesystem::weakly_canonical( a, ec );
+				return ( ec ? a.lexically_normal() : c ).string();
+			};
+			const std::string loaded = mJob.GetCstLoadFileIdentity().filePath;
+			if( loaded.empty() || canonical( loaded ) != canonical( filePath ) ) {
+				if( interruptedPass ) mEditPending.store( true, std::memory_order_release );
+				mCV.notify_one();
+				SaveResult moved;
+				moved.status = SaveResult::Status::Refused;
+				moved.filePath = filePath;
+				moved.errorMessage = "save refused: the window's scene file is now '" + loaded +
+					"', not '" + filePath + "' (saved elsewhere since this save was requested); re-read and retry";
+				return moved;
+			}
+		}
+		// Doc 92 S10: a stale expected head refuses here, under the parked mutex, before mSaving is
+		// claimed -- so the head checked is exactly the head that would have been serialized.
+		if( expected && !( *expected == mJob.GetCstHeadVersion() ) ) {
+			if( interruptedPass ) mEditPending.store( true, std::memory_order_release );
+			mCV.notify_one();
+			SaveResult stale;
+			stale.status = SaveResult::Status::Refused;
+			stale.conflict = true;
+			stale.filePath = filePath;
+			stale.errorMessage = "save refused: the document changed since the expected head version";
+			return stale;
+		}
 		mSaving.store( true, std::memory_order_release );
 		// Round-5 review P0: remember WHICH head the engine is about to
 		// serialize.  Step 3 baselines "clean" ONLY if the head is still this
@@ -11285,6 +11773,12 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath )
 			filePath.c_str() );
 	}
 
+	// The save point's content identity, hashed here OFF the lock from the snapshot the engine wrote -- the
+	// bytes the file now holds -- so the step-3 critical section never serializes the Document.
+	std::uint64_t savedHash = 0;
+	const bool haveSavedHash = Succeeded( result.status ) && documentSnapshot;
+	if( haveSavedHash ) savedHash = SceneEditor::HashDocument( *documentSnapshot );
+
 	// ---- Step 3: publish results + release render loop --------------
 	// notify_one runs INSIDE the lock_guard scope (P2.3 review fix):
 	// without that, the render thread could enter cv.wait between our
@@ -11301,11 +11795,17 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath )
 			// old snapshot and the next save of the newer head must not mistake
 			// our own write for an external modification.
 			mJob.RefreshCstLoadFileIdentity( filePath.c_str() );
+			{
+				// Doc 92 S9 review: keep CstLoadIdentityPath's leaf copy in step (still under mMutex).
+				const RISE::FileIdentity& id = mJob.GetCstLoadFileIdentity();
+				std::lock_guard<std::mutex> ilk( mIdentityPathMutex );
+				mIdentityPath = id.captured ? id.filePath : std::string();
+			}
 			// Baseline-clean ONLY when the live head is still the serialized
 			// one. A moved head means the file is a valid OLD snapshot, so the
 			// newer scene stays dirty and its tracker state remains untouched.
 			if( mJob.GetCstHeadVersion() == headAtSerialize ) {
-				mEditor.ClearDirtyState();
+				mEditor.ClearDirtyState( haveSavedHash ? &savedHash : nullptr );
 			} else {
 				GlobalLog()->PrintEx( eLog_Info,
 					"SceneEditController::RequestSave: the Document head moved during the save -- "
@@ -11377,7 +11877,8 @@ void SceneEditController::GetSceneTextVersion( std::uint64_t& outUuid,
 
 void SceneEditController::ReadAgentSceneSnapshot( bool& outHasDocument,
                                                   std::string& outDocument,
-                                                  RISE::Cst::CstHeadVersion& outVersion ) const
+                                                  RISE::Cst::CstHeadVersion& outVersion,
+                                                  double* const outSceneTime ) const
 {
 	// TERMINAL-LIFECYCLE REFUSAL FIRST, before borrowing mJob -- the same
 	// test StageProposal makes and the same one the agent-edit funnels'
@@ -11404,6 +11905,13 @@ void SceneEditController::ReadAgentSceneSnapshot( bool& outHasDocument,
 	const RISE::Cst::Document* doc = mJob.GetCstDocument();
 	outDocument    = doc ? RISE::Cst::SerializeCst( *doc ) : std::string();
 	outVersion     = mJob.GetCstHeadVersion();
+	if( outSceneTime ) {
+		// Scene time moves under this lock (ApplySceneTimeLocked_), so the pair is one moment.
+		double t = mEditor.LastSceneTime(), start = 0, end = 0;
+		unsigned int frames = 0;
+		if( TimelineRangeLocked_( start, end, frames ) && end > start ) t = std::min( std::max( t, start ), end );
+		*outSceneTime = t;
+	}
 }
 
 // Batched agent edits (2026-10-16): see the header doc -- ReadAgentSceneSnapshot's lifecycle refusal and lock,
@@ -11428,6 +11936,15 @@ int SceneEditController::ApplyAgentBatchElementToDocument( RISE::Cst::Document& 
 	 || mDestructionState.load( std::memory_order_acquire ) != DestructionOpen ) return 0;
 	std::lock_guard<std::mutex> lk( mMutex );   // the element reads live Job state (e.g. the active camera)
 	return mJob.ApplyCstBatchElement( doc, edit, outcome );
+}
+
+void SceneEditController::ReadAgentSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+{
+	// The terminal-lifecycle refusal and the lock of its siblings here.
+	if( mInDestructorTeardown.load( std::memory_order_acquire )
+	 || mDestructionState.load( std::memory_order_acquire ) != DestructionOpen ) return;
+	std::lock_guard<std::mutex> lk( mMutex );
+	mJob.GetSimulationSceneIdentity( sceneFile, sceneDirectory );
 }
 
 RISE::Cst::CstHeadVersion SceneEditController::ReadAgentHeadVersion() const
@@ -12003,8 +12520,7 @@ void SceneEditController::RenderLoop()
 					NowMs() - mLastEditTimeMs.load( std::memory_order_acquire );
 				if( sinceEditMs > kScrubWatchdogMs )
 				{
-					mEditor.EndComposite();
-					mScrubOpenedComposite = false;
+					CloseScrubLocked_();
 					mTimelineScrubWatchdogRecovered = true;
 					SetPreviewScaleIfUnpinned_( kPreviewScaleMin );
 					mPolishState.store( static_cast<int>( PolishState::None ),
@@ -14420,7 +14936,7 @@ bool SceneEditController::HasHomeView() const
 // -- that capture happens OUTSIDE mNamedViewsMutex (CaptureCurrentView takes
 // mMutex itself), so no two locks are ever held at once here.
 
-bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
+bool SceneEditController::CaptureCurrentView( CameraSnapshot& out, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -14428,12 +14944,12 @@ bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
 	// locks internally).  Otherwise capture the active scene camera under the
 	// cancel-and-park (its fields tear under a concurrent orbit-drag write —
 	// same reason SetHomeView / CloneActiveCamera park).
-	// user-review (round 2): the named-view CAPTURE surface is global and
-	// predates N-up -- keep it on PANE 0 (the legacy viewport alias), matching
-	// the §7.4 "unindexed = pane 0" contract, rather than silently retargeting
-	// the primary pane.
-	if( IsFreeFlyActive( 0 ) )
-		return GetViewportPose( out, 0 );
+	// user-review (round 2): the named-view CAPTURE surface predates N-up and
+	// defaults to PANE 0 (the legacy viewport alias), matching the §7.4
+	// "unindexed = pane 0" contract, rather than silently retargeting the
+	// primary pane.  doc 94 Q8: a harness may name another pane.
+	if( IsFreeFlyActive( pane ) )
+		return GetViewportPose( out, pane );
 
 	std::unique_lock<std::mutex> lk( mMutex );
 	const IScene* scene = mJob.GetScene();
@@ -14448,7 +14964,7 @@ bool SceneEditController::CaptureCurrentView( CameraSnapshot& out )
 	return CameraIntrospection::CaptureCameraSnapshot( *cam, out );
 }
 
-bool SceneEditController::CaptureNamedView( const String& name )
+bool SceneEditController::CaptureNamedView( const String& name, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -14458,7 +14974,7 @@ bool SceneEditController::CaptureNamedView( const String& name )
 	// would target the wrong view.
 	if( name.size() > 256 ) return false;   // RString size() includes the NUL
 	CameraSnapshot snap;
-	if( !CaptureCurrentView( snap ) ) return false;
+	if( !CaptureCurrentView( snap, pane ) ) return false;
 	NamedView v;
 	v.name = name;
 	v.pose = snap;
@@ -14581,7 +15097,7 @@ void SceneEditController::InvalidateAllSceneCameraNamedPanesLocked_()
 	}
 }
 
-bool SceneEditController::UpdateNamedView( unsigned int idx )
+bool SceneEditController::UpdateNamedView( unsigned int idx, unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
@@ -14598,7 +15114,7 @@ bool SceneEditController::UpdateNamedView( unsigned int idx )
 		targetName = mNamedViews[ idx ].name;
 	}
 	CameraSnapshot snap;
-	if( !CaptureCurrentView( snap ) ) return false;
+	if( !CaptureCurrentView( snap, pane ) ) return false;
 	String updatedName;
 	{
 		std::lock_guard<std::mutex> lk( mNamedViewsMutex );
@@ -14621,6 +15137,7 @@ bool SceneEditController::UpdateNamedView( unsigned int idx )
 			return false;
 		}
 		mNamedViews[idx].pose = snap;
+		mNamedViews[idx].harnessOwner.clear();   // doc 94 Q5 review P2: the user's update makes the view theirs
 		updatedName = targetName;
 	}
 	// review-r2 P1: panes bound to this view must follow it.  Called AFTER
@@ -14896,6 +15413,56 @@ void SceneEditController::SnapshotPaneSetForParkedRead( PaneSetSnapshot& out ) c
 				? mPaneConfigs[i].sceneCameraRef : mPaneConfigs[i].namedViewRef;
 		}
 	}
+}
+
+namespace
+{
+	//! The camera's real pose, from its live frame (see EffectivePose).  The look-at keeps the stored
+	//! look-at's distance from the rest location, so a pose handed back as location/lookat/up (with the
+	//! orientation fields zeroed) rebuilds the same frame.
+	bool EffectivePoseOf( const ICamera& cam, SceneEditController::EffectivePose& out )
+	{
+		const Implementation::CameraCommon* cc = dynamic_cast<const Implementation::CameraCommon*>( &cam );
+		if( !cc ) return false;
+		Point3 o; Vector3 r, u, f;
+		if( !cc->GetCameraFrame( o, r, u, f ) ) return false;
+		const Vector3 stored = Vector3Ops::mkVector3( cc->GetStoredLookAt(), cc->GetRestLocation() );
+		double d = Vector3Ops::Magnitude( stored );
+		if( !( d > 1e-9 ) ) d = 1.0;
+		out.valid = true;
+		out.location[0] = o.x; out.location[1] = o.y; out.location[2] = o.z;
+		out.lookat[0] = o.x + f.x * d; out.lookat[1] = o.y + f.y * d; out.lookat[2] = o.z + f.z * d;
+		out.up[0] = u.x; out.up[1] = u.y; out.up[2] = u.z;
+		return true;
+	}
+}
+
+// Doc 93 P6: the camera a pane shows, read the way SnapshotPaneSetForParkedRead reads the pane
+// set -- directly, the caller holding mMutex with the render parked, so the pose is the one the
+// frame copied in the same closure was drawn from.
+void SceneEditController::SnapshotViewportCameraForParkedRead( unsigned int pane, ViewportCameraSnapshot& out ) const
+{
+	out = ViewportCameraSnapshot();
+	if( pane >= kViewportPaneCount ) pane = mPrimaryPane;
+	const IScene* scene = mJob.GetScene();
+	if( !scene ) return;
+	const ICamera* sceneCam = scene->GetCamera();
+	if( sceneCam ) {
+		out.haveScene = CameraIntrospection::CaptureCameraSnapshot( *sceneCam, out.scene );
+		if( out.haveScene ) EffectivePoseOf( *sceneCam, out.scenePose );
+		out.sceneCameraName = mJob.GetActiveCameraName();
+	}
+	const ICamera* cam = PaneEffectiveCameraLocked_( pane, scene );
+	if( cam ) {
+		out.haveViewport = CameraIntrospection::CaptureCameraSnapshot( *cam, out.viewport );
+		if( out.haveViewport ) EffectivePoseOf( *cam, out.viewportPose );
+	}
+	// What the pane is bound to (the same reading SnapshotPaneSetForParkedRead makes).
+	PaneSetSnapshot panes;
+	SnapshotPaneSetForParkedRead( panes );
+	out.vantageKind = panes.panes[pane].vantageKind;
+	out.vantageName = std::string( panes.panes[pane].namedView.c_str() );
+	if( out.vantageKind == PaneVantageKind::SceneCamera ) out.vantageName = out.sceneCameraName;
 }
 
 bool SceneEditController::SetPrimaryPane( unsigned int pane )
@@ -16436,6 +17003,9 @@ bool SceneEditController::PromoteNamedViewToCamera(
 	edit.objectName     = finalName;
 	edit.cameraSnapshot = snapshot;
 	if( !mEditor.Apply( edit ) ) return false;
+	// Doc 94 Q5: a harness's promote (view{action:"named_promote"}) runs under its attribution: the step is
+	// labelled with the client's name and listed in the Harness activity.  The user's own promote has none.
+	NoteAttributedAgentCommitLocked_( "named_promote " + std::string( finalName.c_str() ), true );
 
 	{
 		const char* s = finalName.c_str();
@@ -16605,6 +17175,7 @@ SceneEditController::AgentCommitResult SceneEditController::InstantiateEntityTem
 	Category cat, unsigned int idx, String* outName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Add " ) + EntityTemplateLabel( cat, idx ).c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -16822,6 +17393,7 @@ SceneEditController::AgentCommitResult SceneEditController::CreateChunkNode(
 	const String& keyword, const String& baseName,
 	const std::vector<ChunkNodeArg>& args, String* outName )
 {
+	const UserActionLabelScope_ userAction( std::string( "Add " ) + keyword.c_str() );   // doc 94 Q3 fix round
 	// Same preamble as InstantiateEntityTemplate: defer the dirty
 	// notification until after the lock hold, then take the admission
 	// lock so the render-locked gate is evaluated exactly once for the
@@ -17022,6 +17594,16 @@ SceneEditController::RewireResult SceneEditController::RewireConnection(
 		newRefCategory, newRefName, baseVersionOrNull, false, nullptr );
 }
 
+SceneEditController::RewireResult SceneEditController::CheckRewire(
+	ChunkCategory targetCategory, const String& targetName,
+	const String& param, int occurrence,
+	ChunkCategory newRefCategory, const String& newRefName,
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+{
+	return RewireConnectionInner_( targetCategory, targetName, param, occurrence,
+		newRefCategory, newRefName, baseVersionOrNull, false, nullptr, /*dryRun=*/true );
+}
+
 SceneEditController::RewireResult SceneEditController::InsertScalarAdapterAndRewire(
 	ChunkCategory targetCategory, const String& targetName, const String& param, int occurrence,
 	ChunkCategory sourceCategory, const String& sourceName, String* outAdapterName,
@@ -17037,9 +17619,10 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 	const String& param, int occurrence,
 	ChunkCategory newRefCategory, const String& newRefName,
 	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
-	bool insertScalarAdapter, String* outAdapterName )
+	bool insertScalarAdapter, String* outAdapterName, bool dryRun )
 {
 	RewireResult out;
+	const UserActionLabelScope_ userAction( std::string( "Connect " ) + targetName.c_str() + "." + param.c_str() );   // doc 94 Q3 fix round
 
 	// Same preamble as CreateChunkNode: defer the dirty notification until
 	// after the lock hold, then take the admission lock so the WHOLE
@@ -17368,6 +17951,16 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 	if( !insertScalarAdapter && !adapterMismatch.empty() ) refusal = adapterMismatch;
 	if( !refusal.empty() ) { reject( refusal, /*retriable=*/false ); return out; }
 
+	if( dryRun ) {
+		// Doc 94 Q7: every gate above passed and nothing was written -- what CheckRewire reports.
+		std::lock_guard<std::mutex> hlk( mMutex );
+		out.commit.applied    = false;
+		out.commit.status     = String( "checked" );
+		out.commit.message    = String( "the canvas's checks accept this connection (advisory: the derive, an open edit or a newer head can still refuse the commit); nothing was changed" );
+		out.commit.headVersion = mJob.GetCstHeadVersion();
+		return out;
+	}
+
 	if( insertScalarAdapter ) {
 		out.canInsertScalarAdapter = false;
 		if( !adapterValidated ) {
@@ -17587,9 +18180,11 @@ std::string JoinNamesForDiagnostic( const std::vector<String>& names )
 SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	ChunkCategory category, const String& name,
 	GraphDeleteMode mode,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
 	DeleteResult out;
+	const UserActionLabelScope_ userAction( std::string( "Delete " ) + name.c_str() );   // doc 94 Q3 fix round
 
 	// Same preamble as RewireConnection: defer the dirty notification until
 	// after the lock hold, then take the admission lock so the WHOLE
@@ -17862,10 +18457,23 @@ SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	// one erase pass against one pre-erase Document, ONE re-derive, ONE undo
 	// step.  See the header for why this and not BeginTransaction/EndTransaction.
 	// -----------------------------------------------------------------
-	if( removeTargets.size() == 1 )
-		out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull );
-	else
-		out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull );
+	if( attribution.Empty() ) {
+		if( removeTargets.size() == 1 )
+			out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull );
+		else
+			out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull );
+	}
+	else {
+		// Doc 94 Q7 review P1: a harness's delete commits through the Crud bodies under the admission lock held
+		// here, with its attribution installed.  The public ApplyAgentRemoveChunk(s) measure the user's live runs
+		// (RunsToMeasure_ takes mLiveMutex), which would invert the documented order (mLiveMutex before
+		// mRenderAdmissionMutex) against a scrub; HarnessGraphEdit measures before it takes this lock instead.
+		AgentAttributionScope_ attributionScope( attribution );
+		if( removeTargets.size() == 1 )
+			out.commit = ApplyAgentChunkCrud_( /*isInsert*/ false, removeTargets[0], removeKinds[0], baseVersionOrNull );
+		else
+			out.commit = ApplyAgentRemoveChunksCrud_( removeTargets, removeKinds, baseVersionOrNull );
+	}
 
 	// The same APPLIED GUARD RewireResult carries: this call, not `reject`
 	// above, is what can still refuse -- mid-transaction, a stale baseVersion
@@ -18156,10 +18764,190 @@ SceneEditController::DuplicateResult SceneEditController::DuplicateGraphNode(
 	return out;
 }
 
+// =====================================================================
+// Doc 94 Q7 -- a harness's graph edit: the canvas's own gates, attributed.
+// =====================================================================
+namespace
+{
+	struct GraphCategoryName_ { const char* name; ChunkCategory category; };
+	const GraphCategoryName_ kGraphCategories_[] = {
+		{ "painter", ChunkCategory::Painter }, { "function", ChunkCategory::Function }, { "material", ChunkCategory::Material },
+		{ "geometry", ChunkCategory::Geometry }, { "modifier", ChunkCategory::Modifier }, { "object", ChunkCategory::Object },
+		{ "medium", ChunkCategory::Medium }, { "light", ChunkCategory::Light }
+	};
+
+	const char* GraphCategoryWire_( ChunkCategory c )
+	{
+		for( const GraphCategoryName_& g : kGraphCategories_ ) if( g.category == c ) return g.name;
+		return "";
+	}
+
+	std::vector<std::string> GraphNames_( const std::vector<String>& v )
+	{
+		std::vector<std::string> out;
+		for( const String& n : v ) out.push_back( n.c_str() );
+		return out;
+	}
+}
+
+SceneEditController::HarnessGraphResult SceneEditController::HarnessGraphEdit(
+	const HarnessGraphRequest& q, const AgentEditAttribution& who )
+{
+	HarnessGraphResult out;
+	const auto fail = [&]( const std::string& reason, const std::string& why, bool retriable ) {
+		out.ok = false;
+		out.reason = reason;
+		out.message = why;
+		out.retriable = retriable;
+		return out;
+	};
+	if( SceneClosingNow() ) return fail( "scene_closing", "the scene is closing; nothing was changed", false );
+	// Asked before the scene lock is: a render that owns the scene holds it for its whole run.
+	if( RenderOwnsSceneNow() )
+		return fail( "render_owns_scene", "a production or agent render owns the scene; retry when it ends", true );
+
+	const bool isRewire = q.action == "check" || q.action == "connect";
+
+	// ---- the nodes, by name (and category when the name is declared in more than one) ----
+	ChunkCategory targetCat = ChunkCategory::Painter, sourceCat = ChunkCategory::Painter;
+	{
+		const auto resolve = [&]( const std::string& name, const std::string& requested, ChunkCategory& cat,
+		                          std::string& wire, std::string& why, const char* role ) -> bool {
+			why.clear();
+			if( !requested.empty() ) {
+				bool known = false;
+				for( const GraphCategoryName_& g : kGraphCategories_ ) if( requested == g.name ) { cat = g.category; known = true; }
+				if( !known ) { why = std::string( "unknown " ) + role + " category `" + requested + "`"; return false; }
+				wire = requested;
+				return true;
+			}
+			std::lock_guard<std::mutex> lk( mMutex );
+			const RISE::Cst::Document* doc = mJob.GetCstDocument();
+			if( !doc ) { why = "no retained CST document to edit"; return false; }
+			std::vector<ChunkCategory> found;
+			for( const SceneReferenceGraph::DocumentChunk& c : SceneReferenceGraph::AllChunks( *doc ) ) {
+				if( !c.hasCategory || c.name.size() <= 1 || name != c.name.c_str() || !GraphCategoryWire_( c.category )[0] ) continue;
+				if( std::find( found.begin(), found.end(), c.category ) == found.end() ) found.push_back( c.category );
+			}
+			if( found.empty() ) { why = std::string( "no " ) + role + " node named `" + name + "`"; return false; }
+			if( found.size() > 1 ) {
+				why = std::string( "`" ) + name + "` names more than one kind of node (";
+				for( std::size_t i = 0; i < found.size(); ++i ) why += std::string( i ? ", " : "" ) + GraphCategoryWire_( found[i] );
+				why += "); pass the category";
+				return false;
+			}
+			cat = found[0];
+			wire = GraphCategoryWire_( cat );
+			return true;
+		};
+		std::string why;
+		if( !resolve( q.target, q.targetCategory, targetCat, out.targetCategory, why, "target" ) )
+			return fail( why.find( "more than one" ) != std::string::npos ? "ambiguous" : "unresolved", why, false );
+		if( isRewire && !resolve( q.source, q.sourceCategory, sourceCat, out.sourceCategory, why, "source" ) )
+			return fail( why.find( "more than one" ) != std::string::npos ? "ambiguous" : "unresolved", why, false );
+	}
+
+	const RISE::Cst::CstHeadVersion* base = q.hasBase ? &q.base : nullptr;
+	const String target( q.target.c_str() );
+	const auto closureReason = [&]( ClosureClassification c ) -> std::string {
+		switch( c ) {
+			case ClosureClassification::UnresolvedTarget:       return "unresolved";
+			case ClosureClassification::AmbiguousTargetName:    return "ambiguous";
+			case ClosureClassification::ExpressionDrivenTarget: return "expression_driven";
+			case ClosureClassification::SharedTarget:           return "shared";
+			default:                                            return std::string();
+		}
+	};
+	// The refusal a commit carries when no gate of the canvas named it.
+	const auto commitReason = [&]( const AgentCommitResult& c ) -> std::string {
+		const std::string status = c.status.c_str(), message = c.message.c_str();
+		if( c.conflict || status == "conflict" ) return "conflict";
+		if( message.find( "being destroyed" ) != std::string::npos ) return "scene_closing";
+		if( message.find( "render-locked" ) != std::string::npos || message.find( "render queued" ) != std::string::npos ) return "render_owns_scene";
+		if( c.retriable ) return "busy";
+		return "refused";
+	};
+	// Around a commit: the harness's attribution, the live-run measure (doc 93 P5), the follow-up after it.
+	const auto attributed = [&]( const std::function<void()>& body ) {
+		AgentAttributionScope_ scope( who );
+		const std::vector<std::string> runs = RunsToMeasure_( who );
+		{
+			std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+			std::unique_ptr<HarnessEditMeasure_> measure;
+			if( !mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+				measure.reset( new HarnessEditMeasure_( *this, runs, who ) );
+			body();
+		}
+		FollowHarnessEdit_( who );
+	};
+
+	if( isRewire ) {
+		RewireResult r;
+		if( q.action == "check" ) {
+			r = CheckRewire( targetCat, target, String( q.slot.c_str() ), q.occurrence, sourceCat, String( q.source.c_str() ), base );
+		} else {
+			attributed( [&]() {
+				r = RewireConnection( targetCat, target, String( q.slot.c_str() ), q.occurrence, sourceCat, String( q.source.c_str() ), base );
+			} );
+		}
+		const std::string status = r.commit.status.c_str();
+		out.head = r.commit.headVersion;
+		out.message = r.commit.message.c_str();
+		out.canInsertScalarAdapter = r.canInsertScalarAdapter;
+		out.shared = GraphNames_( r.sharedChunks );
+		out.referrers = GraphNames_( r.outOfClosureReferrers );
+		out.owners = GraphNames_( r.owners );
+		out.nowUnreferenced = GraphNames_( r.nowUnreferenced );
+		out.changed = r.commit.applied || status == "diagnosed";
+		out.retriable = r.commit.retriable;
+		out.ok = q.action == "check" ? status == "checked" : out.changed;
+		if( !out.ok ) {
+			out.reason = r.legalityRefused ? "illegal" : r.cycleRefused ? "cycle" : closureReason( r.closure );
+			if( out.reason.empty() ) out.reason = commitReason( r.commit );
+		}
+		return out;
+	}
+
+	if( q.action == "duplicate" ) {
+		DuplicateResult r;
+		attributed( [&]() { r = DuplicateGraphNode( targetCat, target, base ); } );
+		const std::string status = r.commit.status.c_str();
+		out.head = r.commit.headVersion;
+		out.message = r.commit.message.c_str();
+		out.changed = r.commit.applied || status == "diagnosed";
+		out.ok = out.changed;
+		out.retriable = r.commit.retriable;
+		if( out.ok ) out.newName = r.newName.c_str();
+		else {
+			out.reason = closureReason( r.closure );
+			if( out.reason.empty() ) out.reason = commitReason( r.commit );
+		}
+		return out;
+	}
+
+	// delete
+	DeleteResult r;
+	attributed( [&]() { r = DeleteGraphNode( targetCat, target, q.cascade ? GraphDeleteMode::Cascade : GraphDeleteMode::TargetOnly, base, who ); } );
+	const std::string status = r.commit.status.c_str();
+	out.head = r.commit.headVersion;
+	out.message = r.commit.message.c_str();
+	out.changed = r.commit.applied || status == "diagnosed";
+	out.ok = out.changed;
+	out.retriable = r.commit.retriable;
+	out.referrers = GraphNames_( r.referrers );
+	out.removed = GraphNames_( r.removed );
+	if( !out.ok ) {
+		out.reason = r.referenceRefused ? "still_referenced" : r.cascadeRefused ? "cascade_shared" : closureReason( r.closure );
+		if( out.reason.empty() ) out.reason = commitReason( r.commit );
+	}
+	return out;
+}
+
 SceneEditController::AgentCommitResult SceneEditController::DuplicateEntity(
 	Category cat, const String& name, String* outName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Duplicate " ) + name.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -18233,6 +19021,7 @@ SceneEditController::AgentCommitResult SceneEditController::DuplicateEntity(
 SceneEditController::AgentCommitResult SceneEditController::RemoveEntity( Category cat, const String& name )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Delete " ) + name.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -18423,26 +19212,117 @@ bool SceneEditController::SetEnvironmentRadianceParam_( const char* paramName, c
 	return true;
 }
 
+// Doc 94 Q3 leftovers: a panel action that writes a singleton chunk -- the Environment panel's (the active
+// rasterizer's radiance_* params, and the painter Add inserts or Set file edits), the Film inspector's and presets
+// (`film`) -- is ONE labelled history step.  Those writes set the live state and mirror it into the Document with
+// no re-derive and no record of their own; the step takes the chunk's text and the live state before, and after
+// it records a SceneEdit::PanelChunkSwap (Undo / Redo swap that chunk's text back, byte for byte, and replay the
+// live state -- nothing else in the Document is touched, so a later edit elsewhere survives), together with what
+// the action recorded itself (the painter insert, the `file` edit) as one record or a composite.  An action that
+// changed nothing records nothing.  A coordinated render that owns or blocks the scene refuses the action at
+// once, before the editor mutex that render holds.  A legacy scene (no retained Document) is unchanged.
+SceneEditController::PanelStep_::PanelStep_( SceneEditController& c, Domain d, const std::string& label, bool own )
+: mController( c ), mDomain( d ), mLabel( label )
+{
+	if( own ) {
+		mDeferral.reset( new SceneEditor::DirtyNotificationDeferral( c.mEditor.DeferDirtyNotifications() ) );
+		mAdmission = std::unique_lock<std::recursive_mutex>( c.mRenderAdmissionMutex );
+	}
+	if( c.mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ||
+	    c.mRenderOwnsScene.load( std::memory_order_acquire ) ) {
+		mRefused = true;
+		return;
+	}
+	std::lock_guard<std::mutex> lk( c.mMutex );
+	if( !c.mJob.HasRetainedCstDocument() ) return;
+	mKind = ( d == Film ) ? std::string( "film" ) : c.mJob.GetActiveRasterizerName();
+	if( mKind.empty() ) return;
+	mPreText = c.mJob.CstSingletonChunkText( mKind.c_str() );
+	mPreLive = ReadLive_();
+	mMarker  = c.mEditor.History().NextSeq();
+	mArmed   = true;
+}
+
+SceneEditController::PanelStep_::~PanelStep_()
+{
+	Finish();
+}
+
+// Caller holds mMutex.
+std::vector<std::string> SceneEditController::PanelStep_::ReadLive_() const
+{
+	std::vector<std::string> out;
+	if( mDomain == Film ) {
+		const IScene* scene = mController.mJob.GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		if( !film ) return out;
+		char buf[64];
+		std::snprintf( buf, sizeof( buf ), "%u", film->GetWidth() );  out.push_back( buf );
+		std::snprintf( buf, sizeof( buf ), "%u", film->GetHeight() ); out.push_back( buf );
+		std::snprintf( buf, sizeof( buf ), "%.17g", static_cast<double>( film->GetPixelAR() ) ); out.push_back( buf );
+		return out;
+	}
+	static const char* const kParams[4] = { "radiance_scale", "radiance_orient", "radiance_background", "radiance_map" };
+	for( const char* p : kParams ) out.push_back( mController.mJob.GetRasterizerParameter( mKind.c_str(), p ) );
+	return out;
+}
+
+void SceneEditController::PanelStep_::Finish()
+{
+	if( mFinished ) return;
+	mFinished = true;
+	if( mArmed ) {
+		std::lock_guard<std::mutex> lk( mController.mMutex );
+		const std::string postText = mController.mJob.CstSingletonChunkText( mKind.c_str() );
+		const std::vector<std::string> postLive = ReadLive_();
+		SceneEdit swap;
+		const bool hasSwap = ( postText != mPreText ) && postLive.size() == mPreLive.size() && !postLive.empty();
+		if( hasSwap ) {
+			swap.op                 = SceneEdit::PanelChunkSwap;
+			swap.objectName         = String( mLabel.c_str() );
+			swap.propertyName       = String( mKind.c_str() );
+			swap.agentOwnerPreText  = mPreText;
+			swap.agentOwnerPostText = postText;
+			swap.prevPropertyValue  = String( SceneEditor::EncodePanelLive( mPreLive ).c_str() );
+			swap.propertyValue      = String( SceneEditor::EncodePanelLive( postLive ).c_str() );
+		}
+		mController.mEditor.PushPanelStep( mMarker, mLabel, hasSwap, swap );
+	}
+	// The dirty notification goes out with no controller lock held (mDeferral drains as it goes).
+	if( mAdmission.owns_lock() ) mAdmission.unlock();
+	mDeferral.reset();
+}
+
 bool SceneEditController::SetEnvironmentScale( double scale )
 {
 	char buf[64];
 	std::snprintf( buf, sizeof(buf), "%g", scale );
-	return SetEnvironmentRadianceParam_( "radiance_scale", buf );
+	PanelStep_ step( *this, PanelStep_::Environment, "Set Environment Intensity", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_scale", buf );
 }
 
 bool SceneEditController::SetEnvironmentBackground( bool background )
 {
-	return SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
+	PanelStep_ step( *this, PanelStep_::Environment,
+		background ? "Show Environment Background" : "Hide Environment Background", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
 }
 
 bool SceneEditController::SetEnvironmentOrient( double xDeg, double yDeg, double zDeg )
 {
 	char buf[96];
 	std::snprintf( buf, sizeof(buf), "%g %g %g", xDeg, yDeg, zDeg );
-	return SetEnvironmentRadianceParam_( "radiance_orient", buf );
+	PanelStep_ step( *this, PanelStep_::Environment, "Rotate Environment", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_orient", buf );
 }
 
 bool SceneEditController::SetEnvironmentFile( const String& absPath )
+{
+	PanelStep_ step( *this, PanelStep_::Environment, "Set Environment", /*own*/ true );
+	return !step.Refused() && SetEnvironmentFileInner_( absPath );
+}
+
+bool SceneEditController::SetEnvironmentFileInner_( const String& absPath )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -18457,6 +19337,16 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 		painterName = mJob.GetRasterizerParameter( activeName.c_str(), "radiance_map" );
 	}
 	if( painterName.empty() ) return false;   // no environment bound to swap
+	// Doc 94 Q3 leftovers: the file already bound -> nothing to do, and no step.
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		const RISE::Cst::Document* doc = mJob.GetCstDocument();
+		const RISE::Cst::NodeId pid = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, painterName, nullptr, "painter", false ) : 0;
+		const RISE::Cst::NodeRef pchunk = pid ? RISE::Cst::DocResolveNodeId( *doc, pid ) : RISE::Cst::NodeRef();
+		bool present = false;
+		const std::string bound = pchunk ? RISE::Cst::ParamValueAsParsed( pchunk, "file", &present ) : std::string();
+		if( present && bound == std::string( absPath.c_str() ) ) return true;
+	}
 	// ApplyAgentParamEdit takes mMutex itself -> must be called with our lock released.
 	AgentCommitResult r = ApplyAgentParamEdit(
 		String( painterName.c_str() ), String( "painter" ), String( "file" ), absPath, nullptr );
@@ -18464,6 +19354,17 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 }
 
 SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( const String& hdriPath, String* outPainterName )
+{
+	PanelStep_ step( *this, PanelStep_::Environment, "Add Environment", /*own*/ true );   // doc 94 Q3 leftovers
+	if( step.Refused() ) {
+		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
+		roR.status = String( "rejected" ); roR.message = String( "scene is render-locked" );
+		return roR;
+	}
+	return AddEnvironmentInner_( hdriPath, outPainterName );
+}
+
+SceneEditController::AgentCommitResult SceneEditController::AddEnvironmentInner_( const String& hdriPath, String* outPainterName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -18490,12 +19391,23 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( cons
 	// bound-replacement path is SetEnvironmentFile / RemoveEnvironment-then-Add).
 	std::string activeName;
 	bool alreadyBound = false;
+	bool activeHasChunk = false;
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
 		activeName = mJob.GetActiveRasterizerName();
 		if( !activeName.empty() ) {
 			alreadyBound = !mJob.GetRasterizerParameter( activeName.c_str(), "radiance_map" ).empty();
+			activeHasChunk = !mJob.CstSingletonChunkText( activeName.c_str() ).empty();
 		}
+	}
+	// The step's undo swaps the active rasterizer's chunk text (PanelStep_), so an active
+	// rasterizer the scene has no chunk for (switched to in the viewport) would leave the
+	// binding unrecorded in whichever chunk the re-derive lands it in.
+	if( !activeName.empty() && !activeHasChunk ) {
+		rej.message = String( "the active rasterizer has no chunk in this scene; switch the viewport to the scene's own rasterizer first" );
+		std::lock_guard<std::mutex> hlk( mMutex );
+		rej.headVersion = mJob.GetCstHeadVersion();
+		return rej;
 	}
 	if( activeName.empty() || !RasterizerSupportsRadianceMapEdit( activeName ) ) {
 		rej.message = String( "the active rasterizer takes no environment map (use a PT/BDPT/VCM rasterizer)" );
@@ -18584,6 +19496,12 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( cons
 }
 
 bool SceneEditController::RemoveEnvironment()
+{
+	PanelStep_ step( *this, PanelStep_::Environment, "Remove Environment", /*own*/ true );   // doc 94 Q3 leftovers
+	return !step.Refused() && RemoveEnvironmentInner_();
+}
+
+bool SceneEditController::RemoveEnvironmentInner_()
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -18830,6 +19748,7 @@ bool SceneEditController::SetReferenceSlotPainterValue(
 	if( slotParam.size() <= 1 || valueStr.size() <= 1 ) return false;
 
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Edit " ) + slotParam.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return false;
@@ -19759,8 +20678,11 @@ std::string SceneEditController::ConsumeHistoryNotice()
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 	const String& entityName, const String& entityKind, const String& param,
 	const String& value, const RISE::Cst::CstHeadVersion* baseVersionOrNull,
-	int occ, bool occAddressed )
+	int occ, bool occAddressed,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -19781,12 +20703,17 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentParamEditInner_(
 			entityName, entityKind, param, value, baseVersionOrNull, occ, occAddressed );
 	}
 	mEditor.DrainDirtyNotification();
 	// Simulation M4: a live scene simulation follows the edited scene (a new key).
-	if( r.applied && LiveSimulationCount() > 0 ) {
+	if( r.applied && !attribution.Empty() && LiveSimulationCount() > 0 && !HarnessDrivesPlayback() ) {
+		// Doc 93 P5: a harness's edit under the user's run.  Its solver is set up again elsewhere: the edit
+		// is served on the endpoint's thread, and a revoke waits for it.
+		ResyncLater_( attribution.who.c_str() );
+	} else if( r.applied && LiveSimulationCount() > 0 ) {
 		std::string liveError;
 		if( !LiveSimulationResync( liveError ) )
 			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: %s", liveError.c_str() );
@@ -19794,10 +20721,86 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 	return r;
 }
 
+// The Film inspector's edit (SetPropertyInner_'s Film arm), inside the caller's PanelStep_.
+bool SceneEditController::SetFilmPropertyInner_( const String& name, const String& valueStr )
+{
+	if( mTxnOpen.load( std::memory_order_acquire ) ) {
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: film property edit refused inside an open transaction (not undoable -> rollback cannot revert it)." );
+		return false;
+	}
+	// SetFilm replaces the Scene's IFilm, resyncs every camera's
+	// projection, and reallocates Job's FrameStore — that's a
+	// scene mutation the render thread reads per-pixel, so the
+	// same cancel-and-park pattern as Rasterizer/Light applies.
+	// Undo: the caller's PanelStep_ records the edit (doc 94 Q3 leftovers).
+	std::unique_lock<std::mutex> lk( mMutex );
+	if( mRendering.load( std::memory_order_acquire ) ) {
+		mCancelProgress.RequestCancel();
+		mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
+	}
+	mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
+
+	const bool ok = FilmIntrospection::SetProperty( mJob, name, valueStr );
+	if( !ok ) return false;
+
+	// Refresh the full-res dim cache so bridge callers reading
+	// `GetCameraDimensions` between the unlock-and-notify below and
+	// the next render pass starting see the NEW dims (the render
+	// thread also refreshes them at the top of `DoOneRenderPass`).
+	// Without this, the brief window between SetFilm and the next
+	// pass exposes a stale cache that maps pointer events through
+	// the old projection.
+	const IScene* sceneRef = mJob.GetScene();
+	const IFilm*  filmRef  = sceneRef ? sceneRef->GetFilm() : nullptr;
+	if( filmRef ) {
+		mFullResW.store( filmRef->GetWidth(),  std::memory_order_release );
+		mFullResH.store( filmRef->GetHeight(), std::memory_order_release );
+	}
+
+	// CST-route the edit (Model-B P5): the live SetFilm above already mutated the scene, but on a CST-default
+	// load the retained Document still carries the AUTHORED dims -- a SAVE serializes that Document and a future
+	// D2 re-derives from it, so without recording the new dim here the edit is LIVE-ONLY and lost on save /
+	// reverted on the next D2.  Patch ONLY the edited param (the other two nullptr -> minimal diff), reading the
+	// LIVE post-SetFilm value (authoritative, post-clamp).  A Document-record failure is a SOFT warning (the live
+	// edit already succeeded) -- it must NOT fail the user-facing edit, but it is logged loudly inside ApplyCstFilmEdit.
+	if( mJob.HasRetainedCstDocument() && filmRef ) {
+		char vbuf[64];
+		const char* w = nullptr; const char* h = nullptr; const char* p = nullptr;
+		const std::string n( name.c_str() );
+		if( n == "width" ) {
+			std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetWidth() );  w = vbuf;
+		} else if( n == "height" ) {
+			std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetHeight() ); h = vbuf;
+		} else if( n == "pixelAR" ) {
+			// %.17g (NOT %.6g) so the edited double round-trips bit-for-bit -- matches the house
+			// scalar-serialization convention (FormatMatrix16 / FormatVec3 in SceneEditor.cpp, and the
+			// Cst.cpp derive path, all use %.17g).  %.6g truncated e.g. 1.7777778 -> 1.77778 (Delta~2e-6).
+			std::snprintf( vbuf, sizeof(vbuf), "%.17g", filmRef->GetPixelAR() ); p = vbuf;
+		}
+		if( w || h || p ) {
+			// Round-3 sibling fix + round-4 gate: mark dirty ONLY when the
+			// Document actually recorded the change (ApplyCstFilmEdit inserts
+			// a film chunk when absent, so 0 is pathological -- but the flag
+			// must never claim a change the Document does not carry, else
+			// Save clears dirty while serializing nothing).  Empty name ->
+			// the CST-head boolean channel; the listener fires under this
+			// held mMutex (see the SetDirtyChangedListener contract).
+			if( mJob.ApplyCstFilmEdit( w, h, p ) != 0 )
+				mEditor.MarkCstHeadDirty( "", nullptr );
+		}
+	}
+
+	mEditPending.store( true, std::memory_order_release );
+	lk.unlock();
+	mCV.notify_one();
+	return true;
+}
+
 bool SceneEditController::SetPropertyInner_(
 	Category targetCategory, const String& targetName,
 	const String& name, const String& valueStr )
 {
+	const UserActionLabelScope_ userAction( std::string( "Edit " ) + ( targetName.size() > 1 ? std::string( targetName.c_str() ) + " " : std::string() ) + name.c_str() );   // doc 94 Q3 fix round
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	// External-review P1 (2026-07-22): general dangling-reference guard.  Reject
 	// BEFORE any arm mutates the scene when this edit would persist a reference
@@ -20170,77 +21173,12 @@ bool SceneEditController::SetPropertyInner_(
 	}
 
 	case Category::Film: {
-		if( mTxnOpen.load( std::memory_order_acquire ) ) {
-			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: film property edit refused inside an open transaction (not undoable -> rollback cannot revert it)." );
-			return false;
-		}
-		// SetFilm replaces the Scene's IFilm, resyncs every camera's
-		// projection, and reallocates Job's FrameStore — that's a
-		// scene mutation the render thread reads per-pixel, so the
-		// same cancel-and-park pattern as Rasterizer/Light applies.
-		// No undo support (matches Rasterizer); Phase 4 may add a
-		// dedicated SetFilmProperty SceneEdit op.
-		std::unique_lock<std::mutex> lk( mMutex );
-		if( mRendering.load( std::memory_order_acquire ) ) {
-			mCancelProgress.RequestCancel();
-			mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
-		}
-		mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
-
-		const bool ok = FilmIntrospection::SetProperty( mJob, name, valueStr );
-		if( !ok ) return false;
-
-		// Refresh the full-res dim cache so bridge callers reading
-		// `GetCameraDimensions` between the unlock-and-notify below and
-		// the next render pass starting see the NEW dims (the render
-		// thread also refreshes them at the top of `DoOneRenderPass`).
-		// Without this, the brief window between SetFilm and the next
-		// pass exposes a stale cache that maps pointer events through
-		// the old projection.
-		const IScene* sceneRef = mJob.GetScene();
-		const IFilm*  filmRef  = sceneRef ? sceneRef->GetFilm() : nullptr;
-		if( filmRef ) {
-			mFullResW.store( filmRef->GetWidth(),  std::memory_order_release );
-			mFullResH.store( filmRef->GetHeight(), std::memory_order_release );
-		}
-
-		// CST-route the edit (Model-B P5): the live SetFilm above already mutated the scene, but on a CST-default
-		// load the retained Document still carries the AUTHORED dims -- a SAVE serializes that Document and a future
-		// D2 re-derives from it, so without recording the new dim here the edit is LIVE-ONLY and lost on save /
-		// reverted on the next D2.  Patch ONLY the edited param (the other two nullptr -> minimal diff), reading the
-		// LIVE post-SetFilm value (authoritative, post-clamp).  A Document-record failure is a SOFT warning (the live
-		// edit already succeeded) -- it must NOT fail the user-facing edit, but it is logged loudly inside ApplyCstFilmEdit.
-		if( mJob.HasRetainedCstDocument() && filmRef ) {
-			char vbuf[64];
-			const char* w = nullptr; const char* h = nullptr; const char* p = nullptr;
-			const std::string n( name.c_str() );
-			if( n == "width" ) {
-				std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetWidth() );  w = vbuf;
-			} else if( n == "height" ) {
-				std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetHeight() ); h = vbuf;
-			} else if( n == "pixelAR" ) {
-				// %.17g (NOT %.6g) so the edited double round-trips bit-for-bit -- matches the house
-				// scalar-serialization convention (FormatMatrix16 / FormatVec3 in SceneEditor.cpp, and the
-				// Cst.cpp derive path, all use %.17g).  %.6g truncated e.g. 1.7777778 -> 1.77778 (Delta~2e-6).
-				std::snprintf( vbuf, sizeof(vbuf), "%.17g", filmRef->GetPixelAR() ); p = vbuf;
-			}
-			if( w || h || p ) {
-				// Round-3 sibling fix + round-4 gate: mark dirty ONLY when the
-				// Document actually recorded the change (ApplyCstFilmEdit inserts
-				// a film chunk when absent, so 0 is pathological -- but the flag
-				// must never claim a change the Document does not carry, else
-				// Save clears dirty while serializing nothing).  Empty name ->
-				// the CST-head boolean channel; the listener fires under this
-				// held mMutex (see the SetDirtyChangedListener contract).
-				if( mJob.ApplyCstFilmEdit( w, h, p ) != 0 )
-					mEditor.MarkCstHeadDirty( "", nullptr );
-			}
-		}
-
-		mEditPending.store( true, std::memory_order_release );
-		lk.unlock();
-		mCV.notify_one();
-		return true;
+		// Doc 94 Q3 leftovers: one labelled history step (PanelStep_), recorded once the edit has landed.
+		const std::string n( name.c_str() );
+		const std::string label = n == "width" ? "Set Film Width" : n == "height" ? "Set Film Height"
+			: n == "pixelAR" ? "Set Film Pixel Aspect Ratio" : "Set Film " + n;
+		PanelStep_ step( *this, PanelStep_::Film, label, /*own*/ false );
+		return !step.Refused() && SetFilmPropertyInner_( name, valueStr );
 	}
 
 	case Category::Material: {
@@ -21309,13 +22247,87 @@ double SceneEditController::ClampToLiveFrames_( const double t ) const
 	return any && t > limit ? limit : t;
 }
 
-bool SceneEditController::ShowTimeNow_( const double t )	// PlaybackSeek
+bool SceneEditController::ShowTimeNow_( const double t, const bool withoutHistory )	// PlaybackSeek, HarnessSeek
 {
 	if( mPlayback->Playing() && mPlayback->Seek( t ) ) return true;
-	if( !OnTimeScrubBegin() ) return false;
-	const bool ok = OnTimeScrub( t );
+	if( !TimeScrubBegin_( withoutHistory ) ) return false;
+	const bool ok = TimeScrubTo_( t, withoutHistory );
 	OnTimeScrubEnd();
 	return ok;
+}
+
+struct SceneEditController::UserLiveCall_
+{
+	SceneEditController& controller;
+	explicit UserLiveCall_( SceneEditController& c ) : controller( c )
+	{
+		const std::unique_lock<std::mutex> controlLk = controller.UserTakesPlayback_();
+		++controller.mUserLiveCalls;
+	}
+	~UserLiveCall_()
+	{
+		const std::unique_lock<std::mutex> controlLk = controller.UserTakesPlayback_();
+		--controller.mUserLiveCalls;
+	}
+	UserLiveCall_( const UserLiveCall_& ) = delete;
+	UserLiveCall_& operator=( const UserLiveCall_& ) = delete;
+};
+
+std::unique_lock<std::mutex> SceneEditController::UserTakesPlayback_()
+{
+	// Every playback or live call of the window's own (its buttons, the timeline, the in-app agent)
+	// passes here first: a run a harness started is the user's from now on, and a harness start in
+	// progress is refused (the epoch).  The caller keeps the lock for what it does next.
+	std::unique_lock<std::mutex> controlLk( mPlaybackControlMutex );
+	mUserPlaybackEpoch.fetch_add( 1 );
+	SetHarnessRun_( std::string(), std::string() );
+	// Doc 94 Q4: a harness's timeline playback is the user's now too, and the playhead is where the user
+	// puts it: nothing of a harness's is restored at its session's end.
+	SetHarnessPlay_( std::string() );
+	mHarnessLeaseOwner.clear();
+	return controlLk;
+}
+
+void SceneEditController::SetHarnessPlay_( const std::string& owner )
+{
+	mHarnessPlayOwner = owner;
+	mHarnessPlays.store( !owner.empty() );
+}
+
+void SceneEditController::TakeLeaseLocked_( const std::string& who, const double before )
+{
+	// The first harness to move the playhead remembers where the user had it; a later session takes the
+	// lease over with that time (it is still where the USER had it).
+	if( mHarnessLeaseOwner.empty() ) mHarnessLeaseTime = before;
+	mHarnessLeaseOwner = who;
+	// Another session's clock that ran to its end is nobody's any more.
+	if( !mHarnessPlayOwner.empty() && mHarnessPlayOwner != who && !mPlayback->Playing() ) SetHarnessPlay_( std::string() );
+}
+
+void SceneEditController::SetHarnessRun_( const std::string& owner, const std::string& simulation )
+{
+	if( owner.empty() && mHarnessStore ) {
+		// The user's now, or over: no limit on what it may store.  One that had reached it plays on, and there
+		// is nothing left to tell.
+		mHarnessStore->bytes.store( 0 );
+		mHarnessStore.reset();
+		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+		const auto notice = mLiveNotices.find( mHarnessSimulation );
+		if( notice != mLiveNotices.end() && !notice->second.outlivesRun ) mLiveNotices.erase( notice );
+	}
+	mHarnessOwner = owner;
+	mHarnessSimulation = simulation;
+	mHarnessHasRun.store( !owner.empty() );
+}
+
+bool SceneEditController::StartClock_( const double start, const double end, const double fps, const bool loop,
+	const double timeScale, std::string& error )
+{
+	double from = mEditor.LastSceneTime();
+	if( !( from >= start ) || from >= end - 0.5 / std::max( fps, 1e-3 ) ) from = start;
+	if( mPlayback->Play( start, end, from, fps, loop, error, timeScale ) ) return true;
+	GlobalLog()->PrintEx( eLog_Warning, "SceneEditController::PlaybackPlay: %s", error.c_str() );
+	return false;
 }
 
 bool SceneEditController::PlaybackPlayRange( const double start, const double end, const double fps, const bool loop,
@@ -21323,24 +22335,28 @@ bool SceneEditController::PlaybackPlayRange( const double start, const double en
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
-	double from = mEditor.LastSceneTime();
-	if( !( from >= start ) || from >= end - 0.5 / std::max( fps, 1e-3 ) ) from = start;
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	if( !mPlayback->Playing() ) mClockWithoutHistory.store( false );
 	std::string error;
-	if( !mPlayback->Play( start, end, from, fps, loop, error, timeScale ) ) {
-		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController::PlaybackPlay: %s", error.c_str() );
-		return false;
-	}
-	return true;
+	return StartClock_( start, end, fps, loop, timeScale, error );
 }
 
 bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 {
+	double start = 0, end = 0, timeScale = 1.0;
+	return PlaybackArguments_( start, end, fps, timeScale ) && PlaybackPlayRange( start, end, fps, loop, timeScale );
+}
+
+bool SceneEditController::PlaybackArguments_( double& start, double& end, double& fps, double& timeScale )
+{
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
-	double start = 0, end = 0;
 	unsigned int frames = 0;
 	bool simulationAssets = false;
 	{
+		// Re-checked under admission: no render can then claim the scene while this reads it.
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
 		std::lock_guard<std::mutex> lk( mMutex );
 		if( !TimelineRangeLocked_( start, end, frames ) ) return false;
 		// Simulation assets: a declared simulation (baked or not), or any
@@ -21354,7 +22370,7 @@ bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 		if( !declared.any ) mJob.DescribeTimeVaryingAssets( ranges, false );   // time maps only; no I/O
 		simulationAssets = declared.any || !ranges.empty();
 	}
-	double timeScale = 1.0;
+	timeScale = 1.0;
 	if( !( fps > 0 ) ) {
 		// M5c: the Play button's rule (see the header).  Simulation assets
 		// play in real time on the timeline grid; an ordinary animation
@@ -21362,11 +22378,12 @@ bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 		fps = frames > 1 && end > start ? double( frames - 1 ) / ( end - start ) : 30.0;
 		if( !simulationAssets && LiveSimulationCount() == 0 ) timeScale = kFrameSteppingPlaybackFps / fps;
 	}
-	return PlaybackPlayRange( start, end, fps, loop, timeScale );
+	return true;
 }
 
 bool SceneEditController::PlaybackPause()
 {
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
 	mPlayback->Pause();
 	return true;
 }
@@ -21374,7 +22391,8 @@ bool SceneEditController::PlaybackPause()
 bool SceneEditController::PlaybackSeek( const double t )
 {
 	if( !std::isfinite( t ) ) return false;
-	return ShowTimeNow_( t );
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	return ShowTimeNow_( t, false );
 }
 
 bool SceneEditController::GetPlaybackStatus( Implementation::PlaybackStatus& status ) const
@@ -21394,12 +22412,12 @@ bool SceneEditController::GetTimeVaryingAssets( std::vector<Simulation::Timeline
 
 bool SceneEditController::RebindParked_( Implementation::LiveSimulation& live,
 	std::unique_ptr<Simulation::MeshCacheSource>& source, const double installTime,
-	const bool force, std::string& error )
+	const bool force, std::string& error, const bool withoutHistory )
 {
 	// Cancel, park, mutate, kick -- the time-scrub protocol.  `force` (teardown
 	// and detach) parks even behind an agent render and skips the check that
 	// the scene still holds the geometry: the baked cache goes back either way.
-	if( live.IsTransform() ) return DriveTransformsParked_( live, !force, installTime, force, error );
+	if( live.IsTransform() ) return DriveTransformsParked_( live, !force, installTime, force, error, withoutHistory );
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( !force && ( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) )
@@ -21418,12 +22436,8 @@ bool SceneEditController::RebindParked_( Implementation::LiveSimulation& live,
 		// Move scene time with the frame in the same park, so no pass renders
 		// the new source at a time it has not published (a restart starts
 		// over at its first frame; an attach cannot show past its latest).
-		if( installTime != mEditor.LastSceneTime() ) {
-			SceneEdit edit;
-			edit.op = SceneEdit::SetSceneTime;
-			edit.s  = installTime;
-			if( mEditor.Apply( edit ) ) InvalidateAllSceneCameraNamedPanesLocked_();
-		}
+		if( installTime != mEditor.LastSceneTime() &&
+			ApplySceneTimeLocked_( installTime, withoutHistory ) ) InvalidateAllSceneCameraNamedPanesLocked_();
 		unsigned int meshes = 0;
 		std::string installError;
 		if( !Implementation::InstallSimulatedMeshesAtTime( mJob, mEditor.LastSceneTime(), meshes, installError ) )
@@ -21439,7 +22453,7 @@ bool SceneEditController::RebindParked_( Implementation::LiveSimulation& live,
 }
 
 bool SceneEditController::DriveTransformsParked_( Implementation::LiveSimulation& live, const bool attach,
-	const double installTime, const bool force, std::string& error )
+	const double installTime, const bool force, std::string& error, const bool withoutHistory )
 {
 	// The transform twin of the mesh rebind: a live run of a transform producer
 	// (rigid.bodies) has no geometry to bind.  Attaching makes the Job derive
@@ -21461,10 +22475,10 @@ bool SceneEditController::DriveTransformsParked_( Implementation::LiveSimulation
 	if( std::isfinite( installTime ) && installTime != mEditor.LastSceneTime() ) {
 		// Move scene time with the frame in the same park (an attach cannot
 		// show past its latest frame; a restart starts over at its first).
-		SceneEdit edit;
-		edit.op = SceneEdit::SetSceneTime;
-		edit.s  = installTime;
-		if( mEditor.Apply( edit ) ) { InvalidateAllSceneCameraNamedPanesLocked_(); changed = false; }
+		if( ApplySceneTimeLocked_( installTime, withoutHistory ) ) {
+			InvalidateAllSceneCameraNamedPanesLocked_();
+			changed = false;
+		}
 	}
 	const IScene* scene = mJob.GetScene();
 	if( changed && scene ) scene->SetSceneTimeForPreview( mEditor.LastSceneTime() );
@@ -21485,6 +22499,7 @@ bool SceneEditController::LiveSimulationAttach( const std::string& geometry, con
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	const UserLiveCall_ userCall( *this );	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
@@ -21508,6 +22523,28 @@ bool SceneEditController::LiveSimulationAttach( const std::string& geometry, con
 	return AttachPrepared_( std::move( live ), error );
 }
 
+bool SceneEditController::AttachLiveLocked_( std::unique_ptr<Implementation::LiveSimulation>& live, std::string& error,
+	const bool withoutHistory )
+{
+	double latest = 0;
+	bool finished = false;
+	live->Latest( latest, finished );
+	std::unique_ptr<Simulation::MeshCacheSource> source = live->TakeBindSource();
+	if( !RebindParked_( *live, source, std::min( static_cast<double>( mEditor.LastSceneTime() ), latest ), false, error,
+		withoutHistory ) ) return false;
+	live->KeepOriginalSource( std::move( source ) );
+	{
+		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+		mLiveNotices.erase( live->SimulationName() );
+	}
+	{
+		std::lock_guard<std::mutex> lk( mResyncMutex );
+		mHarnessOver.erase( live->SimulationName() );
+	}
+	mLiveSims.push_back( std::move( live ) );
+	return true;
+}
+
 // Caller holds mLiveOpMutex.
 bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveSimulation> live, std::string& error )
 {
@@ -21518,10 +22555,7 @@ bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveS
 	const double now = mEditor.LastSceneTime();
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
-		std::unique_ptr<Simulation::MeshCacheSource> source = live->TakeBindSource();
-		if( !RebindParked_( *live, source, std::min( now, latest ), false, error ) ) return false;
-		live->KeepOriginalSource( std::move( source ) );
-		mLiveSims.push_back( std::move( live ) );
+		if( !AttachLiveLocked_( live, error ) ) return false;
 		if( mPlayback->Playing() ) {
 			std::string playError;
 			if( !mLiveSims.back()->Play( playError ) )
@@ -21533,20 +22567,46 @@ bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveS
 	return true;
 }
 
+//! What a live run of a scene simulation is configured from, detached from the scene.
+struct SceneEditController::SceneLiveConfig_
+{
+	std::string simulation, geometryName, solverId, fingerprint;
+	std::filesystem::path cacheDir;		//!< the simulation's `cache` as the scene resolves it (doc 94 Q6: Record)
+	std::vector<unsigned char> parameters;
+	std::shared_ptr<const Simulation::ISceneInputs> inputs;
+	std::vector<std::string> inputNames;
+	Simulation::MeshSourceOptions options;
+	Implementation::SimulatedMeshGeometry* mesh = nullptr;	//!< counted reference
+	Implementation::BoundMeshTopology bound;
+	bool hasBound = false, transform = false;
+	SceneLiveConfig_() = default;
+	~SceneLiveConfig_() { if( mesh ) mesh->release(); }
+	SceneLiveConfig_( const SceneLiveConfig_& ) = delete;
+	SceneLiveConfig_& operator=( const SceneLiveConfig_& ) = delete;
+};
+
 bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 	std::unique_ptr<Implementation::LiveSimulation>& live, std::string& error )
+{
+	SceneLiveConfig_ config;
+	return CaptureSceneLive_( simulation, false, config, error ) && BuildSceneLive_( config, live, error );
+}
+
+bool SceneEditController::SameSceneLive_( const Implementation::LiveSimulation& live, const SceneLiveConfig_& config )
+{
+	return live.Fingerprint() == config.fingerprint && live.IsTransform() == config.transform &&
+		( config.transform ? live.GeometryName() == config.geometryName : &live.Geometry() == config.mesh );
+}
+
+bool SceneEditController::CaptureSceneLive_( const std::string& simulation, const bool harness, SceneLiveConfig_& config,
+	std::string& error )
 {
 	// Everything read from the scene is read here, under the scene lock: the
 	// producer's declaration, its consumer, and its scene inputs (captured
 	// detached, so the solver samples them later from its own thread while
 	// the viewport renders and scrubs).  Configuring and the first step run
 	// after, off every scene lock.
-	std::string geometryName, solverId, fingerprint;
-	std::vector<unsigned char> parameters;
-	std::shared_ptr<const Simulation::ISceneInputs> inputs;
-	Simulation::MeshSourceOptions options;
-	Implementation::SimulatedMeshGeometry* mesh = nullptr;
-	bool transform = false;
+	config.simulation = simulation;
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
 		Job* job = dynamic_cast<Job*>( &mJob );
@@ -21561,13 +22621,16 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 		// drop the coupling, so it refuses and names the run to bake instead.
 		if( Simulation::SceneSimulationCoupled( specs, *spec ) ) {
 			const Simulation::SceneSimulationSpec* run = Simulation::SceneCoupledRunOf( specs, *spec );
+			// A harness bakes with sim_bake (doc 93 P1); the window's user with rise-sim (or Bake).
+			const std::string bake = harness ?
+				"bake `" + ( run ? run->name : simulation ) + "` with sim_bake and play its cache" :
+				run && run != spec ? "bake `" + run->name + "` (rise-sim bake <scene> " + run->name + ") and play its cache" :
+				"bake it (rise-sim bake <scene> " + simulation + ") and play its cache";
 			if( run && run != spec )
 				return LiveFail( error, "`" + simulation + "` is a member of simulation_group `" + run->name +
-					"` and runs only in that coupled run, which live playback cannot step; bake `" + run->name +
-					"` (rise-sim bake <scene> " + run->name + ") and play its cache" );
+					"` and runs only in that coupled run, which live playback cannot step; " + bake );
 			return LiveFail( error, "`" + simulation + "` reads other simulations through port_source and runs only "
-				"as that coupled run, which live playback cannot step; bake it (rise-sim bake <scene> " + simulation +
-				") and play its cache" );
+				"as that coupled run, which live playback cannot step; " + bake );
 		}
 		// Its consumer: a simulated_mesh_geometry some object renders, bound by `source`.
 		IGeometryManager* geometries = mJob.GetGeometries();
@@ -21583,19 +22646,20 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 			auto* candidate = dynamic_cast<Implementation::SimulatedMeshGeometry*>( geometries->GetItem( n.c_str() ) );
 			Simulation::SimulatedGeometryBinding binding;
 			if( !candidate || !job->SimulatedGeometryBindingOf( candidate, binding ) ) continue;
-			mesh = candidate;
-			geometryName = n;
-			options = binding.options;
+			config.mesh = candidate;
+			config.mesh->addref();
+			config.geometryName = n;
+			config.options = binding.options;
 			break;
 		}
-		if( !mesh ) {
+		if( !config.mesh ) {
 			// A transform producer (rigid.bodies) has no mesh: its consumers are the objects that follow its bodies.
 			const std::vector<std::string> followers = job->TransformSourceObjectsOf( simulation );
 			if( followers.empty() )
 				return LiveFail( error, "no simulated_mesh_geometry binds `source " + simulation +
 					".<output>` and no object follows it with `transform_source`" );
-			geometryName = followers.front();
-			transform = true;
+			config.geometryName = followers.front();
+			config.transform = true;
 		}
 		// Scene inputs.  One that shows another simulation's output needs that
 		// simulation's key, which planning the scene computes.
@@ -21607,6 +22671,9 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 			if( !provider.InputDependencies( input, deps, error ) ) return false;
 			upstream = upstream || !deps.empty();
 		}
+		if( upstream && harness )
+			return LiveFail( error, "`" + simulation + "` takes another simulation's output as a scene input; bake it with sim_bake instead" );
+		std::shared_ptr<const Simulation::ISceneInputs>& inputs = config.inputs;
 		if( upstream ) {
 			std::vector<Simulation::SceneSimulationPlan> plans;
 			std::vector<Simulation::SceneSimulationSpec> planned;
@@ -21619,25 +22686,36 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 			inputs = provider.Capture( spec->sceneInputs, {}, error );
 		}
 		if( !inputs ) return false;
-		if( !RISECBOR64::Encode( spec->parameters, parameters, &error ) ) return false;
-		solverId = spec->solverId;
+		if( !RISECBOR64::Encode( spec->parameters, config.parameters, &error ) ) return false;
+		config.solverId = spec->solverId;
+		config.cacheDir = spec->cacheDir;
 		std::string identities;
 		for( const auto& input : spec->sceneInputs ) {
 			std::string hash;
 			if( !inputs->Identity( input, hash, error ) ) return false;
 			identities += input + "=" + hash + ";";
+			config.inputNames.push_back( input );
 		}
-		fingerprint = RISECBOR64::SHA256Hex( parameters ) + "|" + identities;
-		if( mesh ) mesh->addref();
+		config.fingerprint = config.solverId + "|" + RISECBOR64::SHA256Hex( config.parameters ) + "|" + identities;
+		if( config.mesh && config.mesh->HasSource() ) {
+			config.bound.vertices = config.mesh->Source().VertexCount();
+			config.bound.indices = config.mesh->Source().Indices();
+			config.hasBound = true;
+		}
 	}
-	if( transform ) {
-		live = Implementation::LiveSimulation::CreateForTransformSimulation( simulation, geometryName, solverId, parameters,
-			inputs, fingerprint, error );
-		return live != nullptr;
-	}
-	live = Implementation::LiveSimulation::CreateForSimulation( simulation, geometryName, *mesh, solverId, parameters,
-		inputs, options, fingerprint, error );
-	mesh->release();
+	return true;
+}
+
+bool SceneEditController::BuildSceneLive_( const SceneLiveConfig_& config, std::unique_ptr<Implementation::LiveSimulation>& live,
+	std::string& error, const std::filesystem::path* record )
+{
+	if( config.transform )
+		live = Implementation::LiveSimulation::CreateForTransformSimulation( config.simulation, config.geometryName, config.solverId,
+			config.parameters, config.inputs, config.fingerprint, error, record );
+	else
+		live = Implementation::LiveSimulation::CreateForSimulation( config.simulation, config.geometryName, *config.mesh, config.solverId,
+			config.parameters, config.inputs, config.options, config.hasBound ? &config.bound : nullptr, config.fingerprint, error,
+			record );
 	return live != nullptr;
 }
 
@@ -21646,6 +22724,7 @@ bool SceneEditController::LiveSimulationAttachSimulation( const std::string& sim
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	const UserLiveCall_ userCall( *this );	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
@@ -21663,12 +22742,131 @@ bool SceneEditController::LiveSimulationAttachSimulation( const std::string& sim
 	return AttachPrepared_( std::move( live ), error );
 }
 
+// An edit changed what `owner`'s run was configured from.  Never set up again here: an edit call would
+// take the solver's setup time, and a revoke waits for the call.  False: the run is not `owner`'s any
+// more (the user took it over) and follows the edit as theirs does.
+bool SceneEditController::StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, const std::string& why,
+	std::string& error )
+{
+	EndHarnessPlayback( owner );
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		std::unique_lock<std::mutex> liveLk( mLiveMutex );
+		for( const auto& l : mLiveSims )
+			if( l->SimulationName() == simulation && mHarnessOwner != owner ) return false;
+	}
+	// Or the rebuilt scene does not take the run (its simulation or consumer is gone, or it became coupled,
+	// which live playback refuses): then a new start would be refused too, and the reason says what to do.
+	if( why.empty() ) {
+		error = "live run of `" + simulation + "` stopped: its setup changed; call sim_live_start again";
+		NoteLiveStop_( simulation, owner, error, "live run stopped, its setup changed", /*outlivesRun=*/true );
+	} else {
+		error = "live run of `" + simulation + "` stopped: " + why;
+		NoteLiveStop_( simulation, owner, error, "live run stopped: " + why, /*outlivesRun=*/true );
+	}
+	{
+		// The panel is the user's: there the last part says nothing.
+		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+		mLiveNotices[simulation].text = "the harness's live run of `" + simulation + "` stopped: " +
+			( why.empty() ? std::string( "an edit changed its setup" ) : why );
+	}
+	return true;
+}
+
+void SceneEditController::ResyncLater_( const std::string& harness )
+{
+	std::lock_guard<std::mutex> lk( mResyncMutex );
+	mResyncWanted = true;
+	if( !harness.empty() ) mResyncHarness = harness;
+	if( mResyncRunning || mHarnessShutdown.load() ) return;
+	mResyncRunning = true;
+	mResyncing = std::async( std::launch::async, [this]() {
+		for( ;; ) {
+			std::string byHarness;
+			{
+				std::lock_guard<std::mutex> loopLk( mResyncMutex );
+				if( !mResyncWanted || mHarnessShutdown.load() ) { mResyncRunning = false; return; }
+				byHarness.swap( mResyncHarness );
+				mResyncWanted = false;
+			}
+			std::string liveError;
+			bool done = false;
+			try { done = Resync_( /*background=*/true, byHarness, liveError ); }
+			catch( const std::exception& e ) { liveError = e.what(); }
+			if( !done ) GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: %s", liveError.c_str() );
+		}
+	} );
+}
+
 bool SceneEditController::LiveSimulationResync( std::string& error )
 {
+	{
+		// One is going on already, for another edit: it looks again when it is done, and this thread
+		// (often the window's) does not wait for the solver it is setting up.
+		std::lock_guard<std::mutex> lk( mResyncMutex );
+		if( mResyncRunning ) { mResyncWanted = true; return true; }
+	}
+	return Resync_( /*background=*/false, std::string(), error );
+}
+
+std::vector<std::string> SceneEditController::RunsToMeasure_( const AgentEditAttribution& attribution ) const
+{
+	std::vector<std::string> runs;
+	if( attribution.Empty() || HarnessDrivesPlayback() ) return runs;	// the user's edit; or the harness's own run, which just ends
+	std::lock_guard<std::mutex> liveLk( mLiveMutex );
+	for( const auto& live : mLiveSims ) if( !live->SimulationName().empty() ) runs.push_back( live->SimulationName() );
+	return runs;
+}
+
+bool SceneEditController::EstimateSimulation_( const std::string& simulation, Simulation::SetupEstimate& estimate ) const
+{
+	std::lock_guard<std::mutex> lk( mMutex );
+	const Job* job = dynamic_cast<const Job*>( &mJob );
+	if( !job || !mJob.GetScene() ) return false;
+	for( const Simulation::SceneSimulationSpec& spec : job->SimulationSpecs() ) {
+		if( spec.name != simulation ) continue;
+		const Simulation::ParameterSchema* schema = Simulation::FindSolverSchema( spec.solverId );
+		if( !schema || !schema->estimateSetup ) return false;
+		std::uint64_t inputBytes = 0;
+		if( !spec.sceneInputs.empty() ) {
+			Simulation::SceneObjectInputProvider provider( *mJob.GetScene(),
+				[job]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return job->SimulatedGeometryBindingOf( g, b ); } );
+			bool upstream = false;	// another simulation's output: not worth planning that one for a size
+			std::string ignored;
+			for( const auto& input : spec.sceneInputs ) {
+				std::vector<std::string> deps;
+				upstream = upstream || !provider.InputDependencies( input, deps, ignored ) || !deps.empty();
+			}
+			const std::shared_ptr<const Simulation::ISceneInputs> inputs = upstream ? nullptr : provider.Capture( spec.sceneInputs, {}, ignored );
+			for( const auto& input : spec.sceneInputs ) {
+				std::shared_ptr<const Simulation::Bytes> sample;
+				std::string codec;
+				if( inputs && inputs->Sample( input, 0.0, sample, codec, ignored ) && sample ) inputBytes += sample->size();
+			}
+		}
+		estimate = schema->estimateSetup( spec.parameters, inputBytes );
+		return true;
+	}
+	return false;
+}
+
+void SceneEditController::FollowHarnessEdit_( const AgentEditAttribution& attribution )
+{
+	bool over = false;
+	{
+		std::lock_guard<std::mutex> lk( mResyncMutex );
+		over = !mHarnessOver.empty();
+	}
+	if( over ) ResyncLater_( attribution.who.c_str() );
+}
+
+bool SceneEditController::Resync_( const bool background, const std::string& harness, std::string& error )
+{
+	constexpr double kSetUpHereSeconds = 0.25;	// longer (estimated) setups do not hold the editing thread
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
-	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
+	std::unique_lock<std::mutex> opLk( mLiveOpMutex );
 	std::vector<std::string> simulations;
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
@@ -21676,9 +22874,84 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 	}
 	bool ok = true;
 	for( const std::string& simulation : simulations ) {
+		std::string owner;	// doc 93 P5: "" = the user's run
+		{
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			if( mHarnessSimulation == simulation ) owner = mHarnessOwner;
+		}
+		// What the run would be configured from now, before any solver is: an edit that does not touch it
+		// costs no setup.
+		SceneLiveConfig_ config;
 		std::unique_ptr<Implementation::LiveSimulation> fresh;
-		std::string why;
-		const bool prepared = PrepareSceneLive_( simulation, fresh, why );
+		std::string why, who = harness;
+		// A harness's edit that made the user's run too large: taken before the scene is read, so what is read
+		// holds that edit.  Put back where this pass leaves the run as it is for a later one.
+		HarnessOver_ over;
+		{
+			std::lock_guard<std::mutex> lk( mResyncMutex );
+			const auto it = mHarnessOver.find( simulation );
+			if( it != mHarnessOver.end() ) { over = it->second; mHarnessOver.erase( it ); }
+		}
+		const auto later = [&]() {
+			if( over.who.empty() ) return;
+			std::lock_guard<std::mutex> lk( mResyncMutex );
+			mHarnessOver.emplace( simulation, over );
+		};
+		bool prepared = CaptureSceneLive_( simulation, !owner.empty(), config, why );
+		{
+			std::lock_guard<std::mutex> liveLk( mLiveMutex );
+			const auto it = std::find_if( mLiveSims.begin(), mLiveSims.end(),
+				[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->SimulationName() == simulation; } );
+			if( it == mLiveSims.end() || ( prepared && SameSceneLive_( **it, config ) ) ) continue;
+			if( !owner.empty() && prepared && ( *it )->Fingerprint() == config.fingerprint ) {
+				// Doc 93 P5: the edit rebuilt the scene and with it the consumer, not the setup.  A harness's
+				// run goes on in the new one (the user's restarts, as it always has).
+				std::unique_ptr<Simulation::MeshCacheSource> source;
+				double latest = 0;
+				bool finished = false;
+				( *it )->Latest( latest, finished );
+				if( ( *it )->AdoptConsumer( config.geometryName, config.mesh, why ) ) {
+					source = ( *it )->TakeBindSource();
+					ForTest_OnConsumerAdopted();
+					const bool bound = RebindParked_( **it, source,
+						std::min( static_cast<double>( mEditor.LastSceneTime() ), latest ), false, why, true );
+					( *it )->SettleConsumer( bound );
+					if( bound ) {
+						( *it )->KeepOriginalSource( std::move( source ) );
+						continue;
+					}
+				}
+			}
+		}
+		if( !owner.empty() && StopHarnessRunAfterEdit_( owner, simulation, prepared ? std::string() : why, error ) ) { ok = false; continue; }
+		if( prepared && owner.empty() ) {
+			Simulation::SetupEstimate setup;
+			std::string unknown;
+			if( !background && EstimateSetup_( config, setup, unknown ) && setup.seconds > kSetUpHereSeconds ) {
+				later();
+				ResyncLater_( std::string() );
+				continue;
+			}
+			if( !over.who.empty() && !HarnessMaySetUp_( config, unknown ) ) {
+				prepared = false;
+				who = over.who;
+				why = "a harness's edit made it too large to restart by itself, " + over.size + "; Live runs it all the same";
+			}
+		}
+		if( prepared ) {
+			// Set up with no lock held: the user's next edit, and their Stop, do not wait for it.
+			opLk.unlock();
+			prepared = BuildSceneLive_( config, fresh, why );
+			if( mHarnessShutdown.load() ) return ok;
+			opLk.lock();
+			SceneLiveConfig_ now;
+			std::string ignored;
+			if( !CaptureSceneLive_( simulation, !owner.empty(), now, ignored ) || now.fingerprint != config.fingerprint ||
+				now.mesh != config.mesh || now.geometryName != config.geometryName ) {
+				ResyncLater_( harness );	// the scene moved on meanwhile
+				continue;
+			}
+		}
 		std::unique_ptr<Implementation::LiveSimulation> retired;
 		std::unique_ptr<Simulation::MeshCacheSource> previous;
 		const bool playing = mPlayback->Playing();
@@ -21691,12 +22964,26 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 			Implementation::LiveSimulation& old = **it;
 			const bool sameConsumer = prepared && old.IsTransform() == fresh->IsTransform() &&
 				( old.IsTransform() ? old.GeometryName() == fresh->GeometryName() : &old.Geometry() == &fresh->Geometry() );
+			// (Also when the user stopped the run and started it again meanwhile.)
 			if( sameConsumer && old.Fingerprint() == fresh->Fingerprint() ) continue;
+			bool orphaned = false;
+			if( !old.IsTransform() ) {
+				// Read under the scene lock: an edit on another thread replaces the managers.
+				std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+				if( prepared && mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+					later();
+					ok = false;
+					error = "live simulation `" + simulation + "` did not restart: a production or agent render owns the scene";
+					continue;
+				}
+				std::lock_guard<std::mutex> lk( mMutex );
+				IGeometryManager* geometries = mJob.GetGeometries();
+				orphaned = !geometries || geometries->GetItem( old.GeometryName().c_str() ) != &old.Geometry();
+			}
+			// Paused, not waited for: a step in progress publishes into a run nothing will show, and is
+			// abandoned with it (a step may take minutes).
 			old.Pause();
 			std::string ignored;
-			old.WaitIdle( ignored );
-			IGeometryManager* geometries = mJob.GetGeometries();
-			const bool orphaned = !old.IsTransform() && ( !geometries || geometries->GetItem( old.GeometryName().c_str() ) != &old.Geometry() );
 			if( !prepared ) {
 				// The simulation or its consumer is gone, or no longer configures: stop it.
 				if( !orphaned ) {
@@ -21708,6 +22995,9 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 				mLiveSims.erase( it );
 				ok = false;
 				error = "live simulation `" + simulation + "` stopped: " + why;
+				// (The activity list cuts a line at 96 bytes: the size first.)
+				NoteLiveStop_( simulation, who, "live run of `" + simulation + "` stopped: " + why,
+					over.who.empty() ? "user's live run ended: " + why : "user's live run ended at " + over.size, /*outlivesRun=*/true );
 			} else {
 				std::unique_ptr<Simulation::MeshCacheSource> source = fresh->TakeBindSource();
 				first = fresh->IsTransform() ? fresh->FirstSceneTime() :
@@ -21748,7 +23038,7 @@ bool SceneEditController::GetSimulations( std::vector<Simulation::SceneSimulatio
 }
 
 bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapshot& snapshot, const bool blocking,
-	std::string& error, const bool checkUnsaved ) const
+	std::string& error, const bool checkUnsaved, const bool alwaysCompareFile ) const
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production render owns the scene; try again when it finishes" );
@@ -21760,7 +23050,7 @@ bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapsh
 	if( !mJob.DescribeSimulations( snapshot.simulations, error ) ) return false;
 	// The dirty trackers are conservative (an edit then its undo stays dirty);
 	// the bytes decide.  Only paid when the trackers say dirty.
-	if( !snapshot.scene.empty() && mEditor.HasUnsavedChanges() ) {
+	if( !snapshot.scene.empty() && ( alwaysCompareFile || mEditor.HasUnsavedChanges() ) ) {
 		snapshot.unsavedChanges = true;
 		const RISE::Cst::Document* doc = mJob.HasRetainedCstDocument() ? mJob.GetCstDocument() : nullptr;
 		if( doc && checkUnsaved ) {
@@ -21770,6 +23060,9 @@ bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapsh
 				snapshot.unsavedChanges = disk != RISE::Cst::SerializeCst( *doc );
 			}
 		}
+		if( alwaysCompareFile && snapshot.unsavedChanges )
+			snapshot.fileChangedOnDisk = !SameFileIdentity( CaptureFileIdentity( snapshot.scene.string().c_str() ),
+				mJob.GetCstLoadFileIdentity() );
 	}
 	return true;
 }
@@ -21923,6 +23216,7 @@ bool SceneEditController::LiveSimulationDetachSimulation( const std::string& sim
 
 bool SceneEditController::LiveSimulationDetach( const std::string& geometry, std::string& error )
 {
+	const UserLiveCall_ userCall( *this );	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	std::unique_ptr<Implementation::LiveSimulation> live;
 	std::unique_ptr<Simulation::MeshCacheSource> source;
@@ -21931,9 +23225,11 @@ bool SceneEditController::LiveSimulationDetach( const std::string& geometry, std
 		auto it = std::find_if( mLiveSims.begin(), mLiveSims.end(),
 			[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->GeometryName() == geometry; } );
 		if( it == mLiveSims.end() ) return LiveFail( error, "`" + geometry + "` has no live simulation" );
-		( *it )->Pause();
-		std::string ignored;
-		( *it )->WaitIdle( ignored );
+		( *it )->Pause();	// not waited for: the rebind takes the geometry off the run, whose step is then abandoned
+		{
+			std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+			mLiveNotices.erase( ( *it )->SimulationName() );
+		}
 		source = ( *it )->TakeOriginalSource();
 		if( !RebindParked_( **it, source, mEditor.LastSceneTime(), true, error ) ) {
 			( *it )->KeepOriginalSource( std::move( source ) );
@@ -21953,6 +23249,7 @@ bool SceneEditController::RestartLive_( const std::string& geometry, const std::
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	const UserLiveCall_ userCall( *this );	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	Implementation::LiveSimulation* live = nullptr;
 	{
@@ -21962,9 +23259,7 @@ bool SceneEditController::RestartLive_( const std::string& geometry, const std::
 	// Sessions leave mLiveSims only under mLiveOpMutex, which this holds.
 	if( !live ) return LiveFail( error, "`" + geometry + "` has no live simulation" );
 	const bool playing = mPlayback->Playing();
-	live->Pause();
-	std::string ignored;
-	live->WaitIdle( ignored );
+	live->Pause();	// not waited for: the replacement takes over first, then the old step is abandoned
 	const std::filesystem::path recordPath = record ? std::filesystem::path( *record ) : std::filesystem::path();
 	const auto resume = [&]() {
 		std::string playError;
@@ -21989,7 +23284,7 @@ bool SceneEditController::RestartLive_( const std::string& geometry, const std::
 				resume();
 				return false;
 			}
-			live->CommitRestart();	// the previous run's host goes (idle: joins at once)
+			live->CommitRestart();	// the previous run's host goes, whatever step it is in
 		}
 	}
 	source.reset();
@@ -22036,8 +23331,1650 @@ unsigned int SceneEditController::LiveSimulationCount() const
 	return static_cast<unsigned int>( mLiveSims.size() );
 }
 
+// ---------------------------------------------------------------------------
+// Doc 93 P5: playback an external harness drives.  See the header for who owns
+// what and which thread waits for what.
+// ---------------------------------------------------------------------------
+
+//! A run being configured, off every caller's thread.
+struct SceneEditController::HarnessBuild_
+{
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool done = false, ok = false;
+	bool abandoned = false;		//!< nobody waits any more: the run dies on its own thread
+	std::string error;
+	std::unique_ptr<Implementation::LiveSimulation> live;
+};
+
+//! One EndHarnessPlayback in progress.
+struct SceneEditController::HarnessEnd_
+{
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool attempted = false;		//!< the first attempt is over (the clock is stopped either way)
+	bool ended = false;
+};
+
+namespace
+{
+	constexpr int kHarnessLockWaitMs  = 2000;	//!< mLiveMutex: a scrub's park, or the user's own live call
+	constexpr int kHarnessBuildWaitMs = 20000;	//!< a setup the estimate let through; many times kHarnessSetupSeconds
+	const char* const kHarnessRenderBusy = "a production or agent render owns the scene; retry when it ends";
+	const char* const kHarnessClosing = "harness access is being changed, or the scene is closing";
+
+	bool FutureReady( const std::future<void>& f )
+	{
+		return !f.valid() || f.wait_for( std::chrono::seconds( 0 ) ) == std::future_status::ready;
+	}
+}
+
+bool SceneEditController::LockLiveBounded_( std::unique_lock<std::mutex>& liveLk )
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kHarnessLockWaitMs );
+	while( !liveLk.try_lock() ) {
+		if( std::chrono::steady_clock::now() >= deadline ) return false;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+	}
+	return true;
+}
+
+void SceneEditController::RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live )
+{
+	// Its destructor waits for the solver to leave its step; nothing in the scene refers to it any more.
+	std::lock_guard<std::mutex> lk( mRetiredMutex );
+	mRetired.push_back( std::async( std::launch::async, []( std::unique_ptr<Implementation::LiveSimulation> run ) {
+		run.reset();
+	}, std::move( live ) ) );
+}
+
+std::size_t SceneEditController::RetiringRuns_()
+{
+	std::lock_guard<std::mutex> lk( mRetiredMutex );
+	mRetired.erase( std::remove_if( mRetired.begin(), mRetired.end(), FutureReady ), mRetired.end() );
+	return mRetired.size();
+}
+
+// Caller holds mPlaybackControlMutex, so what this allows stays allowed until the caller is done.
+bool SceneEditController::HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r )
+{
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.reason = reason;
+		r.message = message;
+		return false;
+	};
+	if( who.empty() ) return refuse( false, "unsupported", "this session has no label" );
+	if( mHarnessShutdown.load() || mHarnessSuspended.load() ) return refuse( true, "closing", kHarnessClosing );
+	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
+		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return refuse( true, "render_owns_scene", kHarnessRenderBusy );
+	if( mHarnessOwner == who ) return true;
+	if( !mHarnessOwner.empty() )
+		return refuse( true, "another_harness", "another harness session's live run (`" + mHarnessSimulation + "`) is in the viewport" );
+	// Doc 94 Q4: a harness's timeline playback, while its clock runs (one that ran to its end is nobody's).
+	if( !mHarnessPlayOwner.empty() && mPlayback->Playing() ) {
+		if( mHarnessPlayOwner == who ) return true;
+		return refuse( true, "another_harness", "another harness session is playing the timeline" );
+	}
+	if( mUserLiveCalls > 0 ) return refuse( true, "user_live_call", "the user is starting or changing a live run" );
+	if( mPlayback->Playing() )
+		return refuse( true, "user_playing", "the user is playing the timeline (or took a live run over): only they can stop or move it" );
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return refuse( true, "busy", "the viewport is busy; retry" );
+		if( !mLiveSims.empty() )
+			return refuse( true, "user_live_run", "the user has `" + ( mLiveSims.front()->SimulationName().empty() ?
+				mLiveSims.front()->GeometryName() : mLiveSims.front()->SimulationName() ) +
+				"` running live (they started it, or took it over): only they can stop or move it" );
+	}
+	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return refuse( true, "render_owns_scene", kHarnessRenderBusy );
+	std::lock_guard<std::mutex> lk( mMutex );
+	// A drag held still for a while has its undo group closed by the watchdog; it is a drag all the same.
+	if( mTimelineScrubWatchdogRecovered || ( mScrubOpenedComposite && !mScrubWithoutHistory ) )
+		return refuse( true, "user_scrubbing", "the user is scrubbing the timeline" );
+	return true;
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart( const std::string& who,
+	const std::string& simulation, double fps )
+{
+	return HarnessLiveStart( who, simulation, fps, HarnessLiveOptions() );
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart( const std::string& who,
+	const std::string& simulation, double fps, const HarnessLiveOptions& options )
+{
+	HarnessPlaybackResult r;
+	const auto refuse = [&]( const bool retriable, const std::string& message ) {
+		r.ok = r.playing = false;
+		r.retriable = retriable;
+		r.message = message;
+		return r;
+	};
+	if( !std::isfinite( fps ) || fps > 1000.0 ) return refuse( false, "`fps` must be at most 1000" );
+	const std::string tookOver = "the user used the playback controls meanwhile; nothing was started";
+	const std::shared_ptr<HarnessBuild_> build = std::make_shared<HarnessBuild_>();
+	const std::shared_ptr<Simulation::StoreLimit> store = std::make_shared<Simulation::StoreLimit>();
+	std::uint64_t epoch = 0;
+	bool replacing = false;
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( !HarnessMayDrive_( who, r ) ) return r;
+		// Doc 94 Q6: Reset (and Record of an attached run) replaces the caller's own run of this simulation.
+		const bool own = mHarnessOwner == who && mHarnessSimulation == simulation;
+		if( options.restart && !own )
+			return refuse( false, "`" + simulation + "` does not run live for you" +
+				( mHarnessOwner == who ? "; `" + mHarnessSimulation + "` does" : std::string() ) +
+				": nothing to reset (sim_live_start it, without reset)" );
+		replacing = own && ( options.restart || !options.record.empty() );
+		if( !mHarnessOwner.empty() && !replacing )
+			return refuse( false, "`" + mHarnessSimulation + "` already runs live, and one live run is the limit: sim_live_stop it first" +
+				( own ? std::string( " (or pass reset:true to restart it)" ) : std::string() ) );
+		if( replacing && !options.record.empty() ) {
+			// The run being replaced holds its cache's writer lock until it ends, so a second recording of it
+			// would only fail as "busy" after its setup.
+			std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+			if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
+			for( const auto& l : mLiveSims )
+				if( l->SimulationName() == simulation && l->GetStatus().recording )
+					return refuse( false, "your run of `" + simulation + "` already records to its cache; sim_live_stop it first "
+						"(what it recorded stays, partial), then record again" );
+		}
+		// Doc 94 Q4: this session's own timeline playback gives way to the run (which plays it once).
+		if( mHarnessPlayOwner == who ) {
+			mPlayback->Pause();
+			SetHarnessPlay_( std::string() );
+		}
+		if( !FutureReady( mHarnessBuild ) || RetiringRuns_() > 0 )
+			return refuse( true, "the previous live run's solver is still finishing; retry shortly" );
+		epoch = mUserPlaybackEpoch.load();
+		store->bytes.store( mHarnessStoreBytes.load() );
+		const Simulation::StoreLimit* const limit = store.get();	// which owns this
+		store->reached = [this, simulation, who, limit]() {	// on the solver's thread, which ends before this controller
+			if( limit->bytes.load() == 0 ) return;	// taken over this instant: it goes on
+			NoteLiveStop_( simulation, who, "live run of `" + simulation + "` stopped: it reached the 1 GiB live limit; use sim_bake",
+				"live run stopped, it reached the 1 GiB live limit", /*outlivesRun=*/false );
+		};
+		const std::filesystem::path record = options.record;
+		mHarnessBuild = std::async( std::launch::async, [this, build, simulation, store, record]() {
+			std::unique_ptr<Implementation::LiveSimulation> live;
+			std::string error;
+			bool ok = false;
+			try {
+				SceneLiveConfig_ config;
+				ok = CaptureSceneLive_( simulation, true, config, error ) && HarnessMaySetUp_( config, error );
+				// Doc 94 Q6: the cache the caller judged is the one the scene names now (doc 93 P1's literal rule).
+				if( ok && !record.empty() && Simulation::ResolveCacheDirectory( config.cacheDir ) != record ) {
+					error = "`" + simulation + "`'s cache now resolves to " + Simulation::ResolveCacheDirectory( config.cacheDir ).string() +
+						", not " + record.string() + "; nothing was recorded (call sim_live_start again)";
+					ok = false;
+				}
+				ok = ok && BuildSceneLive_( config, live, error, record.empty() ? nullptr : &record );
+				if( ok ) live->SetStoreLimit( store );
+			}
+			catch( const std::exception& e ) { error = e.what(); }
+			{
+				std::lock_guard<std::mutex> lk( build->mutex );
+				build->ok = ok && live;
+				build->error = error;
+				if( !build->abandoned ) build->live = std::move( live );
+				build->done = true;
+			}
+			build->cv.notify_all();
+		} );
+	}
+	std::unique_ptr<Implementation::LiveSimulation> live;
+	{
+		const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds( mHarnessBuildWaitMs.load() > 0 ? mHarnessBuildWaitMs.load() : kHarnessBuildWaitMs );
+		std::unique_lock<std::mutex> lk( build->mutex );
+		while( !build->done ) {
+			const char* why = mHarnessSuspended.load() || mHarnessShutdown.load() ? kHarnessClosing :
+				mUserPlaybackEpoch.load() != epoch ? tookOver.c_str() :
+				std::chrono::steady_clock::now() >= deadline ?
+					"the solver took more than 20 s to set up: too heavy to play live, bake it with sim_bake" : nullptr;
+			if( why ) {
+				build->abandoned = true;
+				return refuse( true, why );
+			}
+			build->cv.wait_for( lk, std::chrono::milliseconds( 10 ) );
+		}
+		if( !build->ok ) return refuse( false, build->error.empty() ? "the live run could not be set up" : build->error );
+		live = std::move( build->live );
+	}
+	ForTest_OnHarnessRunBuilt();
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( mUserPlaybackEpoch.load() != epoch ) return refuse( true, tookOver );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	std::string error;
+	// Doc 94 Q6: the run it replaces goes first (it is still `who`'s: the epoch did not move); the playhead the
+	// user had before the first run is kept for whenever this one ends.
+	double userTime = 0;
+	if( replacing ) {
+		if( mHarnessOwner != who || mHarnessSimulation != simulation )
+			return refuse( false, "your live run of `" + simulation + "` ended meanwhile; nothing was restarted" );
+		userTime = mHarnessTimeBefore;
+		bool renderOwnsScene = false;
+		if( !EndHarnessRunLocked_( error, renderOwnsScene ) ) return refuse( true, error );
+	}
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
+		const double before = replacing ? userTime : static_cast<double>( mEditor.LastSceneTime() );
+		if( !AttachLiveLocked_( live, error, /*withoutHistory=*/true ) ) return refuse( true, error );
+		SetHarnessRun_( who, simulation );
+		mHarnessStore = store;
+		mHarnessTimeBefore = before;
+		TakeLeaseLocked_( who, before );	// doc 94 Q4
+		mHarnessLeftTime = std::numeric_limits<double>::quiet_NaN();	// HYGIENE-OK: "its clock has the playhead"; tested with isfinite
+	}
+	mHarnessPlayheadMoves.fetch_add( 1 );
+	mClockWithoutHistory.store( true );
+	double start = 0, end = 0, timeScale = 1.0;
+	if( !PlaybackArguments_( start, end, fps, timeScale ) ) error = kHarnessRenderBusy;
+	else if( StartClock_( start, end, fps, /*loop=*/false, timeScale, error ) ) {
+		// Doc 94 Q6 review P1: a recording's new generation is published only now, with the run attached,
+		// owned and playing (still under the playback-control lock, so no takeover came in between).  Any
+		// refusal before this left the cache there as it was.
+		bool published = true;
+		if( !options.record.empty() ) {
+			std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+			published = LockLiveBounded_( liveLk );
+			if( !published ) error = "the viewport is busy; retry";
+			for( const auto& l : mLiveSims )
+				if( published && l->SimulationName() == simulation ) published = l->CommitRecording( error );
+		}
+		if( published ) {
+			r = HarnessPlaybackResult();
+			r.ok = r.playing = true;
+			r.time = mEditor.LastSceneTime();
+			return r;
+		}
+		error = "the recording could not be published (" + error + "); the run was ended";
+	}
+	// Not left attached and still: a started run either plays or is gone (or, behind a render that began
+	// this instant, is still this session's, and ends with it).
+	std::string ignored;
+	bool renderOwnsScene = false;
+	EndHarnessRunLocked_( ignored, renderOwnsScene );
+	return refuse( true, error.empty() ? std::string( "playback did not start" ) : error );
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStop( const std::string& who, const std::string& simulation )
+{
+	HarnessPlaybackResult r;
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	if( mHarnessOwner != who || mHarnessSimulation != simulation ) {
+		r.message = "`" + simulation + "` does not run live";
+		if( mHarnessOwner == who ) r.message += "; `" + mHarnessSimulation + "` does";
+		return r;
+	}
+	bool renderOwnsScene = false;
+	r.ok = EndHarnessRunLocked_( r.message, renderOwnsScene );
+	r.retriable = !r.ok;
+	r.time = mEditor.LastSceneTime();
+	return r;
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessSeek( const std::string& who, double t )
+{
+	HarnessPlaybackResult r;
+	if( !std::isfinite( t ) ) { r.message = "`time` must be finite"; return r; }
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	{
+		// Within the timeline: the window's playhead has no place outside it.
+		double start = 0, end = 0, fps = 0, timeScale = 1.0;
+		if( !PlaybackArguments_( start, end, fps, timeScale ) ) { r.retriable = true; r.message = kHarnessRenderBusy; return r; }
+		if( end > start ) t = std::min( std::max( t, start ), end );
+		// And within its own run: the clock does not pass the latest frame, so that is where it goes.
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) { r.retriable = true; r.message = "the viewport is busy; retry"; return r; }
+		t = ClampToLiveFrames_( t );
+	}
+	const double before = mEditor.LastSceneTime();
+	r.ok = ShowTimeNow_( t, true );
+	if( r.ok ) mHarnessPlayheadMoves.fetch_add( 1 );
+	r.playing = r.ok && mPlayback->Playing();
+	r.time = r.playing ? t : static_cast<double>( mEditor.LastSceneTime() );
+	if( !r.ok ) { r.retriable = true; r.reason = "render_owns_scene"; r.message = kHarnessRenderBusy; return r; }
+	// Doc 94 Q4: the playhead this session moved goes back where the user had it when the session ends.
+	r.changed = true;
+	TakeLeaseLocked_( who, before );
+	mHarnessLeftTime = r.playing ? std::numeric_limits<double>::quiet_NaN() : r.time;	// HYGIENE-OK: NaN = "its clock has the playhead"; tested with isfinite
+	return r;
+}
+
+// Caller holds mPlaybackControlMutex and mHarnessOwner is set.  Stops the clock, then detaches the run
+// without waiting for its solver.  False: still attached (and still the harness's) -- a render owns the
+// scene (`renderOwnsScene`), or the viewport did not come free.
+bool SceneEditController::EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene )
+{
+	renderOwnsScene = false;
+	mPlayback->Pause();		// before mLiveMutex: it waits for the clock's frame in flight, which takes it
+	std::unique_ptr<Implementation::LiveSimulation> run;
+	std::unique_ptr<Simulation::MeshCacheSource> source;
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return LiveFail( error, "the viewport is busy; retry" );
+		const auto it = std::find_if( mLiveSims.begin(), mLiveSims.end(),
+			[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->SimulationName() == mHarnessSimulation; } );
+		if( it != mLiveSims.end() ) {	// else an edit already ended it (LiveSimulationResync)
+			( *it )->Pause();
+			// Held through the rebind: no render can claim the scene between the check and the park.
+			std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+			if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
+				mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+				renderOwnsScene = true;
+				return LiveFail( error, kHarnessRenderBusy );
+			}
+			source = ( *it )->TakeOriginalSource();
+			// The playhead goes back to where the user had it.
+			if( !RebindParked_( **it, source, mHarnessTimeBefore, true, error, /*withoutHistory=*/true ) ) {
+				( *it )->KeepOriginalSource( std::move( source ) );
+				return false;
+			}
+			run = std::move( *it );
+			mLiveSims.erase( it );	// (its notice goes with SetHarnessRun_)
+		}
+	}
+	const std::string owner = mHarnessOwner;
+	SetHarnessRun_( std::string(), std::string() );
+	source.reset();
+	if( run ) RetireLive_( std::move( run ) );
+	mHarnessPlayheadMoves.fetch_add( 1 );
+	// An edit may have shortened the timeline meanwhile.
+	double start = 0, end = 0, fps = 0, timeScale = 1.0;
+	const double now = mEditor.LastSceneTime();
+	if( PlaybackArguments_( start, end, fps, timeScale ) && end > start && ( now < start || now > end ) )
+		ShowTimeNow_( std::min( std::max( now, start ), end ), true );
+	// Doc 94 Q4: the run put the playhead back where it found it (inside the timeline); the session's lease
+	// goes on from there.
+	if( mHarnessLeaseOwner == owner ) mHarnessLeftTime = mEditor.LastSceneTime();
+	return true;
+}
+
+bool SceneEditController::EndHarnessPlayback( const std::string& who, const unsigned int waitMs )
+{
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( who.empty() || mHarnessOwner != who ) return true;
+	}
+	std::shared_ptr<HarnessEnd_> end;
+	{
+		std::lock_guard<std::mutex> lk( mHarnessEndMutex );
+		if( mHarnessShutdown.load() ) return true;	// ShutdownSimulation_ ends it
+		bool fresh = !mHarnessEnd || FutureReady( mHarnessEnding );
+		if( !fresh ) {
+			// One that has ended its run, its thread not quite gone: this run is another.
+			std::lock_guard<std::mutex> stateLk( mHarnessEnd->mutex );
+			fresh = mHarnessEnd->ended;
+		}
+		if( fresh ) {
+			mHarnessEnd = std::make_shared<HarnessEnd_>();
+			mHarnessEnding = std::async( std::launch::async, [this, who]( std::shared_ptr<HarnessEnd_> state ) {
+				for( bool ended = false; !ended && !mHarnessShutdown.load(); ) {
+					{
+						std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+						std::string ignored;
+						bool renderOwnsScene = false;
+						// Not `who`'s any more: ended, or the user took it over.
+						ended = mHarnessOwner != who || EndHarnessRunLocked_( ignored, renderOwnsScene );
+					}
+					{
+						std::lock_guard<std::mutex> stateLk( state->mutex );
+						state->attempted = true;
+						state->ended = ended;
+					}
+					state->cv.notify_all();
+					if( !ended ) std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+				}
+			}, mHarnessEnd );
+		}
+		end = mHarnessEnd;
+	}
+	std::unique_lock<std::mutex> stateLk( end->mutex );
+	end->cv.wait_for( stateLk, std::chrono::milliseconds( waitMs ), [&]{ return end->attempted; } );
+	return end->ended;
+}
+
+bool SceneEditController::EstimateSetup_( const SceneLiveConfig_& config, Simulation::SetupEstimate& estimate, std::string& error )
+{
+	const Simulation::ParameterSchema* schema = Simulation::FindSolverSchema( config.solverId );
+	if( !schema || !schema->estimateSetup )
+		return LiveFail( error, "solver `" + config.solverId + "` is not interactive" );
+	RISECBOR64::Value parameters;
+	if( !Simulation::ParseSolverParameters( config.parameters, std::size_t( 16 ) << 20, parameters, error ) ) return false;
+	std::uint64_t inputBytes = 0;
+	for( const std::string& input : config.inputNames ) {
+		std::shared_ptr<const Simulation::Bytes> sample;
+		std::string codec;
+		if( !config.inputs->Sample( input, 0.0, sample, codec, error ) ) return false;
+		inputBytes += sample ? sample->size() : 0;
+	}
+	estimate = schema->estimateSetup( parameters, inputBytes );
+	return true;
+}
+
+bool SceneEditController::HarnessMaySetUp_( const SceneLiveConfig_& config, std::string& error )
+{
+	const std::string bake = "; bake it with sim_bake instead";
+	Simulation::SetupEstimate e;
+	if( !EstimateSetup_( config, e, error ) ) return LiveFail( error, error + bake );
+	if( !e.interactive )
+		return LiveFail( error, "`" + config.simulation + "` is not interactive at this size (" + e.size + ")" + bake );
+	if( e.seconds <= kHarnessSetupSeconds && e.bytes <= kHarnessRunBytes ) return true;
+	char text[256];
+	std::snprintf( text, sizeof( text ), "` is too large for a harness to run live: %s need about %.1f s to set up and %.1f GiB; "
+		"the limits are %.0f s and %.0f GiB", e.size.c_str(), e.seconds, static_cast<double>( e.bytes ) / 1073741824.0,
+		kHarnessSetupSeconds, static_cast<double>( kHarnessRunBytes ) / 1073741824.0 );
+	return LiveFail( error, "`" + config.simulation + text + bake );
+}
+
+SceneEditController::PlayheadPoll SceneEditController::PollPlayhead( const double shown )
+{
+	PlayheadPoll poll;
+	// Never waits: a poll that finds playback busy tries again next time.
+	std::unique_lock<std::mutex> controlLk( mPlaybackControlMutex, std::try_to_lock );
+	if( !controlLk.owns_lock() ) return poll;
+	if( mPlayback->Playing() ) {
+		poll.harnessPlays = !mHarnessOwner.empty() || !mHarnessPlayOwner.empty();	// doc 94 Q4: its timeline playback too
+		if( mHarnessOwner.empty() && !mHarnessPlayOwner.empty() ) FollowHarnessRangeLocked_();
+		return poll;
+	}
+	{
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex, std::try_to_lock );
+		if( !admissionLk.owns_lock() || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return poll;
+		std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
+		if( !lk.owns_lock() || mScrubOpenedComposite || mTimelineScrubWatchdogRecovered ) return poll;
+	}
+	const std::uint64_t moves = mHarnessPlayheadMoves.load();
+	double time = shown;
+	// Also when the scene's time moved since the last poll and is not what the window shows: an undo or
+	// redo of a time change, after a clamp the window never recorded.  (A playhead the user just moved,
+	// not applied yet, leaves the scene's time where it was.)
+	const double scene = mEditor.LastSceneTime();
+	const bool movedElsewhere = std::isfinite( mPolledSceneTime ) && scene != mPolledSceneTime && scene != shown;
+	if( moves != mPolledPlayheadMoves || movedElsewhere ) {
+		mPolledPlayheadMoves = moves;
+		poll.moved = true;
+		time = scene;
+	}
+	double start = 0, end = 0, fps = 0, timeScale = 1.0;
+	if( mHarnessOwner.empty() && mUserLiveCalls == 0 && PlaybackArguments_( start, end, fps, timeScale ) && end > start &&
+		( time < start || time > end ) ) {
+		const double inside = std::min( std::max( time, start ), end );
+		if( ShowTimeNow_( inside, /*withoutHistory=*/true ) ) {
+			poll.moved = true;
+			time = mEditor.LastSceneTime();
+		}
+	}
+	mPolledSceneTime = mEditor.LastSceneTime();
+	poll.time = time;
+	return poll;
+}
+
+std::string SceneEditController::HarnessPlaybackOwner() const
+{
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	return mHarnessOwner;
+}
+
+std::string SceneEditController::HarnessSceneSwapRefusal( const std::string& who )
+{
+	// Doc 94 Q2: the playback rules a harness's live verbs follow (HarnessMayDrive_), then the edits in hand.
+	{
+		HarnessPlaybackResult r;
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( !HarnessMayDrive_( who, r ) ) return r.message;
+	}
+	if( IsTransactionOpen() ) return "the user is in the middle of an edit";
+	if( IsGizmoDragActive() ) return "the user is dragging in the viewport";
+	if( IsSaving() ) return "a save is in progress";
+	return std::string();
+}
+
+// ---------------------------------------------------------------------------
+// Doc 94 Q4: the timeline transport for a harness (see the header: ownership,
+// the playhead lease).  The same lock and checks as the live verbs above.
+// ---------------------------------------------------------------------------
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessTimeline( const std::string& who,
+	const HarnessTransport action, const double time, double fps, const bool loop )
+{
+	if( action == HarnessTransport::Seek ) return HarnessSeek( who, time );
+	HarnessPlaybackResult r;
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.reason = reason;
+		r.message = message;
+		return r;
+	};
+	if( action == HarnessTransport::Play && ( !std::isfinite( fps ) || fps < 0 || fps > 1000.0 ) )
+		return refuse( false, "invalid", "`fps` must be between 0 and 1000" );
+	if( action == HarnessTransport::Stop ) {
+		// What the session's end does, while the session goes on -- and as it does, never half done: a render
+		// that claims the scene after the checks holds up the rest, which is finished when it ends (pending).
+		bool had = false, moving = false;
+		double now = 0;
+		{
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			if( !HarnessMayDrive_( who, r ) ) return r;
+			const bool ownRun = mHarnessOwner == who;
+			had = ownRun || mHarnessPlayOwner == who || mHarnessLeaseOwner == who;
+			moving = ownRun || ( mPlayback->Playing() && mHarnessPlayOwner == who );
+			now = mEditor.LastSceneTime();
+		}
+		ForTest_OnHarnessStopAdmitted();
+		const bool finished = !had || EndHarnessSession( who, 2000 );
+		r.ok = true;
+		r.pending = !finished;
+		r.changed = had && ( moving || !finished || mEditor.LastSceneTime() != now );
+		if( !had ) r.message = "nothing of yours was playing, and you had not moved the playhead";
+		else if( !finished )
+			r.message = "a render owns the scene: your playback is stopped, and your live run ends and the playhead goes back when it is over";
+		r.playing = mPlayback->Playing();
+		r.time = r.playing ? mPlayback->GetStatus().time : static_cast<double>( mEditor.LastSceneTime() );
+		return r;
+	}
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	const bool ownRun = mHarnessOwner == who;
+	const bool ownClock = mPlayback->Playing() && ( ownRun || mHarnessPlayOwner == who );
+	const auto done = [&]() {
+		r.ok = true;
+		r.retriable = false;
+		r.reason.clear();
+		r.playing = mPlayback->Playing();
+		r.time = mPlayback->Playing() ? mPlayback->GetStatus().time : static_cast<double>( mEditor.LastSceneTime() );
+		if( r.changed ) mHarnessPlayheadMoves.fetch_add( 1 );	// the window's transport shows it
+		return r;
+	};
+	switch( action ) {
+		case HarnessTransport::Pause:
+			if( ownClock ) {
+				mPlayback->Pause();	// the live solvers too (the clock's hook)
+				r.changed = true;
+			}
+			if( mHarnessPlayOwner == who ) SetHarnessPlay_( std::string() );
+			if( r.changed && mHarnessLeaseOwner == who ) mHarnessLeftTime = mEditor.LastSceneTime();
+			if( !r.changed ) r.message = "nothing of yours was playing";
+			return done();
+		case HarnessTransport::Play: {
+			if( ownRun && loop ) return refuse( false, "live_run_plays_once", "your live run plays once: `loop` is not available while it is attached" );
+			if( !ownRun ) {
+				bool animated = false;
+				{
+					std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+					if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+						return refuse( true, "render_owns_scene", kHarnessRenderBusy );
+					std::lock_guard<std::mutex> lk( mMutex );
+					animated = HasAnimationLocked_();
+				}
+				if( !animated )
+					return refuse( false, "no_animation", "the scene has nothing to play: no keyframes, simulations, simulated "
+						"meshes or time-varying media (the window shows no Play button either)" );
+			}
+			double start = 0, end = 0, timeScale = 1.0;
+			if( !PlaybackArguments_( start, end, fps, timeScale ) ) return refuse( true, "render_owns_scene", kHarnessRenderBusy );
+			const double before = mEditor.LastSceneTime();
+			const std::string playOwnerBefore = mHarnessPlayOwner;
+			if( !ownRun ) SetHarnessPlay_( who );
+			mClockWithoutHistory.store( true );	// no undo record for any frame it shows
+			std::string error;
+			if( !StartClock_( start, end, fps, ownRun ? false : loop, timeScale, error ) ) {
+				SetHarnessPlay_( playOwnerBefore );
+				return refuse( true, "busy", error.empty() ? std::string( "playback did not start" ) : error );
+			}
+			TakeLeaseLocked_( who, before );
+			mHarnessLeftTime = std::numeric_limits<double>::quiet_NaN();	// HYGIENE-OK: "its clock has the playhead"; tested with isfinite
+			r.changed = true;
+			return done();
+		}
+		case HarnessTransport::Seek:	// (both handled above)
+		case HarnessTransport::Stop:
+			break;
+	}
+	return refuse( false, "invalid", "unknown action" );
+}
+
+void SceneEditController::FollowHarnessRangeLocked_()
+{
+	// The window stops the USER's playback when the range is edited (its options poll); a harness's it does
+	// not stop -- that would hand it to the user unasked -- so its clock takes the new range here: an end
+	// moved in wraps (or stops) there, an end moved out plays on to it.  Never waits for the scene.
+	double start = 0, end = 0;
+	unsigned int frames = 0;
+	{
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex, std::try_to_lock );
+		if( !admissionLk.owns_lock() || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return;
+		std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
+		if( !lk.owns_lock() || !TimelineRangeLocked_( start, end, frames ) || !( end > start ) ) return;
+	}
+	const Implementation::PlaybackStatus status = mPlayback->GetStatus();
+	if( !status.playing || ( status.start == start && status.end == end ) ) return;
+	std::string error;
+	if( !mPlayback->Play( start, end, std::min( std::max( status.time, start ), end ), status.fps, status.loop, error, status.timeScale ) )
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: a harness's playback kept its range: %s", error.c_str() );
+}
+
+bool SceneEditController::EndHarnessTimelineLocked_( const std::string& who )
+{
+	// The session's live run first: it puts the playhead back where IT found it (EndHarnessRunLocked_).
+	if( !who.empty() && mHarnessOwner == who ) return false;
+	if( !who.empty() && mHarnessPlayOwner == who ) {
+		if( mPlayback->Playing() ) {
+			mPlayback->Pause();
+			mHarnessPlayheadMoves.fetch_add( 1 );
+			if( mHarnessLeaseOwner == who ) mHarnessLeftTime = mEditor.LastSceneTime();	// stopped here, by us
+		}
+		SetHarnessPlay_( std::string() );
+	}
+	if( who.empty() || mHarnessLeaseOwner != who ) return true;
+	if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+		return false;
+	// Back where the user had it -- unless something other than this session moved it since (the user's
+	// Cmd-Z of a time change, a clamp after an edit shortened the timeline): then it stays.
+	const double now = mEditor.LastSceneTime();
+	// NaN: this session's clock had the playhead.  A clock that stopped by itself (a play without loop ran
+	// to its end) left it at the last time it showed; anything since (the user's Cmd-Z of a time change)
+	// moved it off that.
+	double left = mHarnessLeftTime;
+	if( !std::isfinite( left ) && !mPlayback->Playing() ) left = mPlayback->GetStatus().time;
+	if( std::isfinite( left ) && now != left ) {
+		mHarnessLeaseOwner.clear();
+		return true;
+	}
+	double t = mHarnessLeaseTime, start = 0, end = 0, fps = 0, timeScale = 1.0;
+	if( !PlaybackArguments_( start, end, fps, timeScale ) ) return false;	// a render began this instant
+	if( end > start ) t = std::min( std::max( t, start ), end );	// the timeline may be shorter now
+	if( t != now ) {
+		if( !ShowTimeNow_( t, /*withoutHistory=*/true ) ) {
+			if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+				return false;
+			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: the playhead a harness moved could not be put back at %g s", t );
+		}
+		mHarnessPlayheadMoves.fetch_add( 1 );
+	}
+	mHarnessLeaseOwner.clear();
+	return true;
+}
+
+bool SceneEditController::EndHarnessSession( const std::string& who, const unsigned int waitMs )
+{
+	const bool runEnded = EndHarnessPlayback( who, waitMs );
+	if( who.empty() ) return runEnded;
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( mHarnessPlayOwner != who && mHarnessLeaseOwner != who ) return runEnded;
+		if( EndHarnessTimelineLocked_( who ) ) return runEnded;
+	}
+	// A render owns the scene, or the run's own end is still waiting for one: finished in the background,
+	// in the order the run's end needs (EndHarnessTimelineLocked_ waits for it).
+	std::lock_guard<std::mutex> lk( mTimelineEndMutex );
+	mTimelineEndsPending.insert( who );
+	if( mTimelineEndRunning || mHarnessShutdown.load() ) return false;
+	mTimelineEndRunning = true;
+	mTimelineEnding = std::async( std::launch::async, [this]() {
+		for( ;; ) {
+			std::set<std::string> pending;
+			{
+				std::lock_guard<std::mutex> loopLk( mTimelineEndMutex );
+				if( mTimelineEndsPending.empty() || mHarnessShutdown.load() ) { mTimelineEndRunning = false; return; }
+				pending = mTimelineEndsPending;
+			}
+			for( const std::string& w : pending ) {
+				bool ended = false;
+				{
+					std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+					ended = EndHarnessTimelineLocked_( w );
+				}
+				if( ended ) {
+					std::lock_guard<std::mutex> loopLk( mTimelineEndMutex );
+					mTimelineEndsPending.erase( w );
+				}
+			}
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+	} );
+	return false;
+}
+
+void SceneEditController::ReadHarnessTimeline( const std::string& who, HarnessTimelineStatus& out, const unsigned int waitMs ) const
+{
+	out = HarnessTimelineStatus();
+	{
+		const Implementation::PlaybackStatus status = mPlayback->GetStatus();
+		out.playing = status.playing;
+		out.loop = status.loop;
+		out.fps = status.fps;
+		out.time = status.playing ? status.time : static_cast<double>( mEditor.LastSceneTime() );
+	}
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		out.harnessOwner = mHarnessOwner;
+		if( out.harnessOwner.empty() && !mHarnessPlayOwner.empty() && out.playing ) out.harnessOwner = mHarnessPlayOwner;
+		if( !who.empty() && mHarnessOwner == who ) out.yourLiveRun = mHarnessSimulation;
+		if( !who.empty() && mHarnessLeaseOwner == who ) {
+			out.restores = true;
+			out.restoreTime = mHarnessLeaseTime;
+		}
+	}
+	if( out.harnessOwner.empty() ) {
+		out.userOwns = out.playing;
+		if( !out.userOwns ) {
+			std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( std::min( waitMs, 50u ) );
+			bool locked = liveLk.try_lock();
+			while( !locked && std::chrono::steady_clock::now() < deadline ) {
+				std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+				locked = liveLk.try_lock();
+			}
+			out.userOwns = locked && !mLiveSims.empty();
+		}
+	}
+	if( SceneClosingNow() ) { out.unavailable = "the scene is closing"; return; }
+	if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+		out.unavailable = "a render owns the scene; the range is read when it ends";
+		return;
+	}
+	std::unique_lock<std::mutex> lk( mMutex, std::defer_lock );
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
+	bool locked = lk.try_lock();
+	while( !locked && std::chrono::steady_clock::now() < deadline ) {
+		std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		if( mRenderOwnsScene.load( std::memory_order_acquire ) ) break;
+		locked = lk.try_lock();
+	}
+	if( !locked ) { out.unavailable = "the scene stayed busy; the range was not read"; return; }
+	out.rangeRead = TimelineRangeLocked_( out.start, out.end, out.frames );
+	out.animated = HasAnimationLocked_();
+	if( !out.rangeRead ) out.unavailable = "the scene has no timeline range";
+}
+
+// ---------------------------------------------------------------------------
+// Doc 94 Q1 / Q3: what a Full-control harness sees of the window, and its Cmd-Z.
+// ---------------------------------------------------------------------------
+
+void SceneEditController::PublishHostWindowState( const HostWindowState& state )
+{
+	// The window's main thread.  First what a harness's undo or redo left for it: the selection is this
+	// thread's to write.  Never waits for the scene; a busy one is left for the next poll.
+	if( mSelectionRevalidatePending.load( std::memory_order_acquire ) &&
+		!mRenderOwnsScene.load( std::memory_order_acquire ) ) {
+		std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
+		if( lk.owns_lock() && mSelectionRevalidatePending.exchange( false, std::memory_order_acq_rel ) ) {
+			DropStaleSelection_();
+			ResyncObjectBoundSections_();
+		}
+	}
+	// Doc 94 Q5: a view lease the last harness session gave up is ended here, on the thread that writes the
+	// view.  Putting the user's view back parks the pass, as the user's own view change does (once per lease).
+	ProcessHarnessViewLease_();
+	const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch() ).count();
+	const Category category = mSelectionCategory;
+	const std::string name( mSelectionName.c_str() );
+	const Tool tool = mTool;
+	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+	mHostState = state;
+	mHostPublished = true;
+	mHostEditorTextKnown = true;
+	mHostPublishedMs = now;
+	mHostSelectionCategory = category;
+	mHostSelectionName = name;
+	mHostTool = tool;
+}
+
+void SceneEditController::SetHostEditorTextDirty( const bool dirty )
+{
+	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+	mHostState.editorTextDirty = dirty;
+	mHostEditorTextKnown = true;
+}
+
+std::vector<std::string> SceneEditController::UnsavedReasons( bool* editorTextKnown ) const
+{
+	std::vector<std::string> reasons;
+	if( mEditor.HasUnsavedChanges() ) reasons.push_back( "edits" );
+	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+	if( mHostState.editorTextDirty ) reasons.push_back( "editorText" );
+	if( editorTextKnown ) *editorTextKnown = mHostEditorTextKnown;
+	return reasons;
+}
+
+void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const unsigned int waitMs ) const
+{
+	out = HarnessAppStateRead();
+	// Leaf reads first: none of them waits for the scene.
+	out.scenePath = CstLoadIdentityPath();
+	out.unsavedReasons = UnsavedReasons();
+	out.unsavedChanges = mEditor.HasUnsavedChanges();
+	{
+		std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+		out.hostPublished = mHostPublished;
+		out.hostPublishedMs = mHostPublishedMs;
+		out.host = mHostState;
+		out.editorTextKnown = mHostEditorTextKnown;
+		out.editorTextDirty = mHostState.editorTextDirty;
+		out.selectionCategory = mHostSelectionCategory;
+		out.selectionName = mHostSelectionName;
+		out.tool = mHostTool;
+	}
+	{
+		std::lock_guard<std::mutex> viewsLk( mNamedViewsMutex );
+		for( const NamedView& v : mNamedViews ) { out.namedViews.push_back( std::string( v.name.c_str() ) ); out.namedViewOwners.push_back( v.harnessOwner ); }
+	}
+	{
+		const Implementation::PlaybackStatus status = mPlayback->GetStatus();
+		out.playing = status.playing;
+		out.playingLive = status.live;
+		out.playingLoop = status.loop;
+		out.time = status.playing ? status.time : static_cast<double>( mEditor.LastSceneTime() );
+		out.playbackFps = status.fps;
+	}
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		out.harnessOwner = mHarnessOwner;
+		out.harnessSimulation = mHarnessSimulation;
+		// Doc 94 Q4: a harness's timeline playback, while its clock runs.
+		if( out.harnessOwner.empty() && !mHarnessPlayOwner.empty() && mPlayback->Playing() ) out.harnessOwner = mHarnessPlayOwner;
+	}
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( std::min( waitMs, 50u ) );
+		bool locked = liveLk.try_lock();
+		while( !locked && std::chrono::steady_clock::now() < deadline ) {
+			std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+			locked = liveLk.try_lock();
+		}
+		if( locked ) {
+			out.liveRead = true;
+			for( const auto& live : mLiveSims )
+				out.liveRuns.push_back( live->SimulationName().empty() ? live->GeometryName() : live->SimulationName() );
+		}
+	}
+	// The parts the scene lock guards.  A closing scene, and a render that owns it, answer at once.
+	if( SceneClosingNow() ) {
+		out.sceneClosing = true;
+		out.sceneReason = "the scene is closing";
+		return;
+	}
+	out.renderOwnsScene = mRenderOwnsScene.load( std::memory_order_acquire ) ||
+		mAgentRenderBlocksInteractive.load( std::memory_order_acquire );
+	if( out.renderOwnsScene ) {
+		out.sceneReason = "a render owns the scene (the window's production render, or an agent's); retry when it ends";
+		return;
+	}
+	std::unique_lock<std::mutex> lk( mMutex, std::defer_lock );
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
+	bool locked = lk.try_lock();
+	while( !locked && std::chrono::steady_clock::now() < deadline ) {
+		std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		if( mRenderOwnsScene.load( std::memory_order_acquire ) ) break;
+		locked = lk.try_lock();
+	}
+	if( !locked ) {
+		out.sceneReason = mRenderOwnsScene.load( std::memory_order_acquire )
+			? "a render owns the scene (the window's production render, or an agent's); retry when it ends"
+			: "the scene stayed busy for " + std::to_string( waitMs ) + " ms; retry";
+		return;
+	}
+	out.sceneRead = true;
+	out.head = mJob.GetCstHeadVersion();
+	const char* undo = mEditor.History().LabelForUndo();
+	const char* redo = mEditor.History().LabelForRedo();
+	out.undoLabel = undo ? undo : "";
+	out.redoLabel = redo ? redo : "";
+	out.undoDepth = mEditor.History().UndoDepth();
+	out.redoDepth = mEditor.History().RedoDepth();
+	double start = 0, end = 0;
+	unsigned int frames = 0;
+	out.timelinePresent = TimelineRangeLocked_( start, end, frames );
+	if( out.timelinePresent ) {
+		out.timelineStart = start;
+		out.timelineEnd = end;
+		out.timelineFrames = frames;
+	}
+	out.xray = mViewportXray;
+	SnapshotPaneSetForParkedRead( out.panes );
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		const Implementation::ViewportRenderModeInfo* info = Implementation::FindViewportRenderModeInfo( out.panes.panes[i].mode );
+		out.paneModes[i] = info ? info->name : "preview";
+	}
+}
+
+bool SceneEditController::HarnessHistoryGateLocked_( const bool redo, HarnessHistoryResult& step,
+	const std::function<bool()>* accessEnded ) const
+{
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		step.ok = false;
+		step.retriable = retriable;
+		step.reason = reason;
+		step.message = message;
+		HarnessHistoryReportLocked_( step );
+		return false;
+	};
+	// The revoke latch, asked as late as possible: nothing lands after a revoke returns (doc 92 S9).
+	if( accessEnded && *accessEnded && ( *accessEnded )() )
+		return refuse( false, "revoked", "harness access was revoked (or changed) in the RISE window; nothing was undone or redone" );
+	// The user is in the middle of something; a drag held still is still a drag (doc 93 P5).
+	if( mPointerDown.load( std::memory_order_acquire ) )
+		return refuse( true, "user_gesture", "the user is dragging in the viewport; retry when they let go" );
+	if( mScrubInProgress.load( std::memory_order_acquire ) )
+		return refuse( true, "user_gesture", "the user is scrubbing a value in the properties panel; retry shortly" );
+	if( mTimelineScrubWatchdogRecovered || ( mScrubOpenedComposite && !mScrubWithoutHistory ) )
+		return refuse( true, "user_gesture", "the user is scrubbing the timeline; retry when they let go" );
+	if( mEditor.IsCompositeOpen() )
+		return refuse( true, "user_gesture", "an edit is still open in the window (a gesture in progress); retry shortly" );
+	if( redo ? mEditor.History().RedoDepth() == 0 : mEditor.History().UndoDepth() == 0 )
+		return refuse( false, redo ? "nothing_to_redo" : "nothing_to_undo",
+			redo ? "there is nothing to redo" : "there is nothing to undo" );
+	return true;
+}
+
+void SceneEditController::HarnessHistoryReportLocked_( HarnessHistoryResult& step ) const
+{
+	step.head = mJob.GetCstHeadVersion();
+	const char* undo = mEditor.History().LabelForUndo();
+	const char* redo = mEditor.History().LabelForRedo();
+	step.undoLabel = undo ? undo : "";
+	step.redoLabel = redo ? redo : "";
+	step.undoDepth = mEditor.History().UndoDepth();
+	step.redoDepth = mEditor.History().RedoDepth();
+}
+
+SceneEditController::HarnessHistoryResult SceneEditController::HarnessUndoRedo( const bool redo,
+	const AgentEditAttribution& who, const std::function<bool()>& accessEnded )
+{
+	HarnessHistoryResult r;
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.reason = reason;
+		r.message = message;
+		return r;
+	};
+	const char* const renderBusy = "a production or agent render owns the scene; retry when it ends";
+	if( SceneClosingNow() ) return refuse( false, "scene_closing", "the scene is closing; nothing was undone or redone" );
+	if( accessEnded && accessEnded() )
+		return refuse( false, "revoked", "harness access was revoked (or changed) in the RISE window; nothing was undone or redone" );
+	if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+		return refuse( true, "render_owns_scene", renderBusy );
+	if( mTxnOpen.load( std::memory_order_acquire ) )
+		return refuse( true, "transaction_open", "an editing transaction is open in the window; retry shortly" );
+	const std::vector<std::string> runs = RunsToMeasure_( who );
+	{
+		// Doc 93 P5's order: playback control, admission, the scene.  Held across the step, so the user's
+		// play button and a harness's live call wait for it (one step: at most one viewport pass).
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( mPlayback->Playing() )
+			return refuse( true, "playing", mHarnessOwner == std::string( who.who.c_str() )
+				? "your live run is playing: sim_live_stop it, or wait for it to end, then undo"
+				: mHarnessPlayOwner == std::string( who.who.c_str() )	// doc 94 Q4
+				? "your timeline playback is playing: timeline{action:\"pause\"} first, then undo"
+				: "the timeline is playing; retry when it stops" );
+		if( mUserLiveCalls > 0 ) return refuse( true, "live_call", "the user is starting or changing a live run; retry shortly" );
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return refuse( true, "render_owns_scene", renderBusy );
+		const HarnessEditMeasure_ measure( *this, runs, who );	// doc 93 P5: what it does to the user's live run
+		const bool stepped = redo ? RedoInner_( &r, &accessEnded ) : UndoInner_( &r, &accessEnded );
+		if( !stepped && r.reason.empty() ) {
+			r.ok = false;
+			if( r.stepLabel.empty() ) {
+				// Refused before the gate ran (UndoInner_'s own early checks).
+				r.retriable = true;
+				if( SceneClosingNow() ) {
+					r.retriable = false;
+					r.reason = "scene_closing";
+					r.message = "the scene is closing; nothing was undone or redone";
+				}
+				else if( mRenderOwnsScene.load( std::memory_order_acquire ) ) { r.reason = "render_owns_scene"; r.message = renderBusy; }
+				else if( mTxnOpen.load( std::memory_order_acquire ) ) {
+					r.reason = "transaction_open";
+					r.message = "an editing transaction is open in the window; retry shortly";
+				}
+				else { r.reason = "refused"; r.message = "the window refused the step; retry"; }
+			}
+			else {
+				// The step itself refused (a batch whose inverse would not derive): as the user is told.
+				r.reason = "refused";
+				if( r.message.empty() ) r.message = std::string( redo ? "the redo" : "the undo" ) +
+					" was refused by the window, as the user's " + ( redo ? "Shift-Cmd-Z" : "Cmd-Z" ) + " would be; nothing changed";
+			}
+		}
+	}
+	mEditor.DrainDirtyNotification();
+	// A live run follows the step as it follows a harness's edit (ApplyAgentParamEdit).
+	if( r.changed && LiveSimulationCount() > 0 ) {
+		if( !HarnessDrivesPlayback() ) ResyncLater_( std::string( who.who.c_str() ) );
+		else {
+			std::string liveError;
+			if( !LiveSimulationResync( liveError ) )
+				GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: %s", liveError.c_str() );
+		}
+	}
+	FollowHarnessEdit_( who );
+	return r;
+}
+
+// ===================== Doc 94 Q5: a harness drives the view =====================
+
+namespace
+{
+	bool SameCameraSnapshot_( const CameraSnapshot& a, const CameraSnapshot& b )
+	{
+		if( a.type != b.type || a.apertureBlades != b.apertureBlades ) return false;
+		for( int i = 0; i < 3; ++i )
+			if( a.location[i] != b.location[i] || a.lookat[i] != b.lookat[i] || a.up[i] != b.up[i] ||
+			    a.orientation[i] != b.orientation[i] ) return false;
+		for( int i = 0; i < 2; ++i )
+			if( a.target_orientation[i] != b.target_orientation[i] || a.viewportScale[i] != b.viewportScale[i] ) return false;
+		const double av[] = { a.exposure, a.scanningRate, a.pixelRate, a.pixelAR, a.nearClip, a.iso, a.fov, a.sensorSize,
+			a.focalLength, a.fstop, a.focusDistance, a.sceneUnitMeters, a.apertureRotation, a.anamorphicSqueeze, a.tiltX,
+			a.tiltY, a.shiftX, a.shiftY, a.fisheyeScale };
+		const double bv[] = { b.exposure, b.scanningRate, b.pixelRate, b.pixelAR, b.nearClip, b.iso, b.fov, b.sensorSize,
+			b.focalLength, b.fstop, b.focusDistance, b.sceneUnitMeters, b.apertureRotation, b.anamorphicSqueeze, b.tiltX,
+			b.tiltY, b.shiftX, b.shiftY, b.fisheyeScale };
+		for( std::size_t i = 0; i < sizeof( av ) / sizeof( av[0] ); ++i ) if( av[i] != bv[i] ) return false;
+		return true;
+	}
+
+	const char* ViewModeName_( int mode )
+	{
+		const Implementation::ViewportRenderModeInfo* info =
+			Implementation::FindViewportRenderModeInfo( static_cast<Implementation::ViewportRenderMode>( mode ) );
+		return info ? info->name : "preview";
+	}
+
+	const char* AxisName_( int axis, bool negative )
+	{
+		static const char* const kNames[] = { "+x", "-x", "+y", "-y", "+z", "-z" };
+		return kNames[( axis < 0 || axis > 2 ? 0 : axis ) * 2 + ( negative ? 1 : 0 )];
+	}
+}
+
+void SceneEditController::CaptureHarnessViewStateLocked_( HarnessViewState_& out ) const
+{
+	out = HarnessViewState_();
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		HarnessViewState_::Pane& p = out.panes[i];
+		// The pose lives in the registers while the pane is scheduled, in its slot otherwise (GetViewportPose).
+		const bool active = ( mCurrentPane == i ) ? mViewportPoseActive : mPaneRender[i].poseActive;
+		const CameraSnapshot& live = ( mCurrentPane == i ) ? mViewportPose : mPaneRender[i].poseSaved;
+		if( i == 0 ) {
+			p.kind  = static_cast<int>( active ? PaneVantageKind::FreeFly : PaneVantageKind::SceneCamera );
+			p.posed = active;
+			if( active ) p.pose = live;
+			p.mode  = static_cast<int>( mViewportRenderMode );
+			continue;
+		}
+		const PaneConfig& pc = mPaneConfigs[i];
+		p.kind = static_cast<int>( pc.vantageKind );
+		p.mode = static_cast<int>( pc.mode );
+		if( pc.vantageKind == PaneVantageKind::FreeFly ) {
+			p.posed = true;
+			// Not yet realized (configDirty: the next switch re-realizes from the config): the config's pose.
+			p.pose  = ( active && ( mCurrentPane == i || !mPaneRender[i].configDirty ) ) ? live : pc.pose;
+		}
+		else if( pc.vantageKind == PaneVantageKind::NamedView ) p.ref = pc.namedViewRef.c_str();
+		else if( pc.vantageKind == PaneVantageKind::SceneCameraNamed ) p.ref = pc.sceneCameraRef.c_str();
+	}
+	out.xray    = mViewportXray;
+	out.hasHome = mHasHomeView;
+	if( mHasHomeView ) out.home = mHomeView;
+	out.activeCamera = mJob.GetActiveCameraName();
+}
+
+bool SceneEditController::CaptureHarnessViewState_( HarnessViewState_& out ) const
+{
+	std::lock_guard<std::mutex> lk( mMutex );
+	if( !mJob.GetScene() ) return false;
+	CaptureHarnessViewStateLocked_( out );
+	return true;
+}
+
+bool SceneEditController::SameHarnessViewState_( const HarnessViewState_& a, const HarnessViewState_& b )
+{
+	// Every pane, shown or hidden: a hidden pane keeps its binding and mode, and shows them again when the layout
+	// does (review P1: comparing only the panes both layouts show let a pane the user set up after a layout switch
+	// be "given back").
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		const HarnessViewState_::Pane& p = a.panes[i];
+		const HarnessViewState_::Pane& q = b.panes[i];
+		if( p.kind != q.kind || p.posed != q.posed || p.ref != q.ref || p.mode != q.mode ) return false;
+		if( p.posed && !SameCameraSnapshot_( p.pose, q.pose ) ) return false;
+	}
+	if( a.xray != b.xray || a.hasHome != b.hasHome || a.activeCamera != b.activeCamera ) return false;
+	return !a.hasHome || SameCameraSnapshot_( a.home, b.home );
+}
+
+void SceneEditController::MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last )
+{
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		const HarnessViewState_::Pane& p = now.panes[i];
+		const HarnessViewState_::Pane& q = last.panes[i];
+		const bool sameBinding = p.kind == q.kind && p.ref == q.ref && p.posed == q.posed && ( !p.posed || SameCameraSnapshot_( p.pose, q.pose ) );
+		if( !sameBinding ) {
+			dst.panes[i].kind  = p.kind;
+			dst.panes[i].ref   = p.ref;
+			dst.panes[i].posed = p.posed;
+			dst.panes[i].pose  = p.pose;
+		}
+		if( p.mode != q.mode ) dst.panes[i].mode = p.mode;
+	}
+	if( now.xray != last.xray ) dst.xray = now.xray;
+	if( now.hasHome != last.hasHome || ( now.hasHome && !SameCameraSnapshot_( now.home, last.home ) ) ) {
+		dst.hasHome = now.hasHome;
+		dst.home    = now.home;
+	}
+	if( now.activeCamera != last.activeCamera ) dst.activeCamera = now.activeCamera;
+}
+
+bool SceneEditController::RestoreHarnessViewState_( const HarnessViewState_& s )
+{
+	// The user's own setters, in the order the user would use them: the active camera first (a pane on the
+	// scene camera follows it), then each pane, then x-ray and the home slot.  A pane the layout hides now is set
+	// the way its setters would (the setters refuse a hidden pane): it shows the user's view when it is shown.
+	HarnessViewState_ now;
+	if( !CaptureHarnessViewState_( now ) ) return false;
+	bool all = true;
+	if( !s.activeCamera.empty() && s.activeCamera != now.activeCamera ) {
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
+		std::unique_lock<std::mutex> lk( mMutex );
+		CancelAndParkRender_( lk );
+		IScenePriv* sp = mJob.GetScene();
+		if( sp && sp->SetActiveCamera( s.activeCamera.c_str() ) ) {
+			mEditPending.store( true, std::memory_order_release );
+			lk.unlock();
+			mCV.notify_one();
+		}
+		else all = false;   // the camera is gone (an edit since): the scene's own stays
+	}
+	unsigned int visible = 1;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		visible = PaneCountForLayout( mViewportLayout );
+	}
+	for( unsigned int i = 0; i < kViewportPaneCount; ++i ) {
+		const HarnessViewState_::Pane& want = s.panes[i];
+		const HarnessViewState_::Pane& have = now.panes[i];
+		if( i >= visible ) {
+			if( !RestoreHiddenPane_( i, want, have ) ) all = false;
+			continue;
+		}
+		if( want.mode != have.mode && !SetPaneRenderMode( i, ViewModeName_( want.mode ) ) ) all = false;
+		const bool sameBinding = want.kind == have.kind && want.ref == have.ref && want.posed == have.posed &&
+		                         ( !want.posed || SameCameraSnapshot_( want.pose, have.pose ) );
+		if( sameBinding ) continue;
+		bool ok = false;
+		switch( static_cast<PaneVantageKind>( want.kind ) ) {
+			case PaneVantageKind::FreeFly:          ok = SetViewportPose( want.pose, i ); break;
+			case PaneVantageKind::NamedView:        ok = SetPaneVantageNamedView( i, want.ref.c_str() ); break;
+			case PaneVantageKind::SceneCameraNamed: ok = SetPaneVantageSceneCameraNamed( i, want.ref.c_str() ); break;
+			case PaneVantageKind::SceneCamera:      ok = SetPaneVantageSceneCamera( i ); break;
+		}
+		// A named view or camera deleted since: the pane goes back to the scene camera.
+		if( !ok ) { all = false; SetPaneVantageSceneCamera( i ); }
+	}
+	if( s.xray != now.xray && !SetViewportXray( s.xray ) ) all = false;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		mHasHomeView = s.hasHome;
+		mHomeView    = s.hasHome ? s.home : CameraSnapshot();
+	}
+	return all;
+}
+
+bool SceneEditController::RestoreHiddenPane_( unsigned int i, const HarnessViewState_::Pane& want, const HarnessViewState_::Pane& have )
+{
+	const bool sameBinding = want.kind == have.kind && want.ref == have.ref && want.posed == have.posed &&
+	                         ( !want.posed || SameCameraSnapshot_( want.pose, have.pose ) );
+	if( sameBinding && want.mode == have.mode ) return true;
+	if( i == 0 || i >= kViewportPaneCount ) return false;   // pane 0 is always shown
+	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
+	std::unique_lock<std::mutex> lk( mMutex );
+	if( i < PaneCountForLayout( mViewportLayout ) ) return false;   // shown again meanwhile: not this path
+	CancelAndParkRender_( lk );   // a named scene camera's pose is read from the live manager
+	const IScene* scene = mJob.GetScene();
+	if( !scene ) return false;
+	PaneConfig& pc = mPaneConfigs[i];
+	bool ok = true;
+	if( want.mode != have.mode ) {
+		pc.mode = static_cast<Implementation::ViewportRenderMode>( want.mode );
+		mPaneModeSnapshots[i].store( want.mode, std::memory_order_release );
+	}
+	if( !sameBinding ) {
+		// As SetPaneVantage* / PaneEnterFreeFly write the config; a binding whose target is gone falls back to the
+		// scene camera, as the shown panes do.
+		PaneVantageKind kind = static_cast<PaneVantageKind>( want.kind );
+		CameraSnapshot pose = want.pose;
+		if( kind == PaneVantageKind::NamedView && !FindNamedViewPose( String( want.ref.c_str() ), pose ) ) { kind = PaneVantageKind::SceneCamera; ok = false; }
+		if( kind == PaneVantageKind::SceneCameraNamed && !CaptureNamedSceneCameraSnapshot( *scene, String( want.ref.c_str() ), pose ) ) { kind = PaneVantageKind::SceneCamera; ok = false; }
+		pc.vantageKind    = kind;
+		pc.pose           = kind == PaneVantageKind::SceneCamera ? CameraSnapshot() : pose;
+		pc.namedViewRef   = kind == PaneVantageKind::NamedView ? String( want.ref.c_str() ) : String();
+		pc.sceneCameraRef = kind == PaneVantageKind::SceneCameraNamed ? String( want.ref.c_str() ) : String();
+		mPaneRender[i].poseActive = false;   // realized from the config when the pane is shown
+	}
+	mPaneRender[i].configDirty = true;
+	mEditPending.store( true, std::memory_order_release );
+	lk.unlock();
+	mCV.notify_one();
+	return ok;
+}
+
+void SceneEditController::ProcessHarnessViewLease_()
+{
+	{
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewRestorePending ) return;
+	}
+	// Not now: the next poll.  A gesture in progress is the user moving the view; it ends the lease below.
+	if( SceneClosingNow() || RenderOwnsSceneNow() || mPointerDown.load( std::memory_order_acquire ) ||
+	    mScrubInProgress.load( std::memory_order_acquire ) ) return;
+	HarnessViewState_ now;
+	if( !CaptureHarnessViewState_( now ) ) return;
+	HarnessViewState_ target;
+	{
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewRestorePending ) return;   // a harness took the view again
+		// Part by part: what is still as the harnesses left it goes back to the user's; a part the user (or an
+		// edit) changed since is theirs now and stays.
+		target = mHarnessViewUser;
+		MergeChangedViewParts_( target, now, mHarnessViewLast );
+		mHarnessViewLeased = false;
+		mHarnessViewRestorePending = false;
+		mHarnessViewHolders.clear();
+	}
+	if( SameHarnessViewState_( now, target ) ) return;
+	if( !RestoreHarnessViewState_( target ) )
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: a harness's view lease ended; part of the view it "
+			"replaced could not be put back (a named view or camera was removed since, or the window refused)" );
+	mHarnessViewSerial.fetch_add( 1, std::memory_order_acq_rel );
+}
+
+void SceneEditController::ReleaseHarnessViewLease( const std::string& who )
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );   // leaf
+	if( !mHarnessViewLeased ) return;
+	mHarnessViewHolders.erase( std::remove( mHarnessViewHolders.begin(), mHarnessViewHolders.end(), who ),
+	                           mHarnessViewHolders.end() );
+	if( mHarnessViewHolders.empty() ) mHarnessViewRestorePending = true;
+}
+
+bool SceneEditController::ForTest_HarnessViewLeaseHeld() const
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+	return mHarnessViewLeased;
+}
+
+bool SceneEditController::ForTest_HarnessViewPane( unsigned int pane, int& kind, bool& posed, CameraSnapshot& pose,
+	std::string& mode ) const
+{
+	if( pane >= kViewportPaneCount ) return false;
+	HarnessViewState_ st;
+	if( !CaptureHarnessViewState_( st ) ) return false;
+	kind  = st.panes[pane].kind;
+	posed = st.panes[pane].posed;
+	pose  = st.panes[pane].pose;
+	mode  = ViewModeName_( st.panes[pane].mode );
+	return true;
+}
+
+bool SceneEditController::ForTest_HarnessViewRestorePending() const
+{
+	std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+	return mHarnessViewRestorePending;
+}
+
+SceneEditController::HarnessViewResult SceneEditController::HarnessApplyView( const HarnessViewRequest& request,
+	const AgentEditAttribution& who )
+{
+	HarnessViewResult r = HarnessApplyViewInner_( request, who );
+	if( !r.ok ) return r;
+	mHarnessViewSerial.fetch_add( 1, std::memory_order_acq_rel );
+	{
+		// This is the main thread, as the poll is: the board shows the selection at once.
+		const Category category = mSelectionCategory;
+		const std::string name( mSelectionName.c_str() );
+		std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+		mHostSelectionCategory = category;
+		mHostSelectionName = name;
+	}
+	if( request.action != "named_promote" ) {
+		// The Harness activity list, grouped: a run of view (or select) calls by one session is one row.  A
+		// promote is an attributed commit and has its own row, with its undo label.
+		AgentActivityEntry entry;
+		entry.label   = who.who.c_str();
+		entry.verb    = request.action == "select" ? "select" : "view";
+		entry.summary = SanitizeAgentLabelText( r.summary, 96 );
+		entry.timeMs  = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch() ).count();
+		RecordAgentActivity( entry, /*playback=*/true );
+	}
+	return r;
+}
+
+SceneEditController::HarnessViewResult SceneEditController::HarnessApplyViewInner_( const HarnessViewRequest& q,
+	const AgentEditAttribution& who )
+{
+	HarnessViewResult r;
+	const auto refuse = [&]( const bool retriable, const char* reason, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.reason = reason;
+		r.message = message;
+		return r;
+	};
+	const char* const renderBusy = "a production or agent render owns the scene; retry when it ends";
+	const std::string& a = q.action;
+	if( SceneClosingNow() ) return refuse( false, "scene_closing", "the scene is closing; the view did not change" );
+	if( RenderOwnsSceneNow() ) return refuse( true, "render_owns_scene", renderBusy );
+	unsigned int pane = 0, visible = 1;
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		if( !mJob.GetScene() ) return refuse( false, "refused", "no scene is loaded" );
+		// The user is in the middle of something; a drag held still is still a drag (the gizmo's included).
+		if( mPointerDown.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user is dragging in the viewport; retry when they let go" );
+		if( mScrubInProgress.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user is scrubbing a value in the properties panel; retry shortly" );
+		if( mTimelineScrubWatchdogRecovered || ( mScrubOpenedComposite && !mScrubWithoutHistory ) )
+			return refuse( true, "user_gesture", "the user is scrubbing the timeline; retry when they let go" );
+		if( mEditor.IsCompositeOpen() )
+			return refuse( true, "user_gesture", "an edit is still open in the window (a gesture in progress); retry shortly" );
+		if( mTxnOpen.load( std::memory_order_acquire ) )
+			return refuse( true, "transaction_open", "an editing transaction is open in the window; retry shortly" );
+		visible = PaneCountForLayout( mViewportLayout );
+		pane = q.pane >= 0 ? static_cast<unsigned int>( q.pane ) : ( a == "named_capture" || a == "named_update" ? 0u : mPrimaryPane );
+	}
+	r.pane = pane;
+	const bool paned = a != "named_delete" && a != "named_promote" && a != "select";
+	if( paned && pane >= visible )
+		return refuse( false, "no_such_pane", "the layout shows " + std::to_string( visible ) + " pane" + ( visible == 1 ? "" : "s" ) +
+			" (0" + ( visible > 1 ? ".." + std::to_string( visible - 1 ) : std::string() ) + "); app_state's viewport.panes lists them" );
+	const std::string paneText = "pane " + std::to_string( pane );
+
+	// Named views by name (they need not be unique: the user's panel allows twins).
+	const auto findView = [&]( const std::string& name, unsigned int& idx, std::string& owner ) {
+		std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+		int found = 0;
+		for( std::size_t i = 0; i < mNamedViews.size(); ++i ) {
+			if( !( mNamedViews[i].name == name.c_str() ) ) continue;
+			if( found++ == 0 ) { idx = static_cast<unsigned int>( i ); owner = mNamedViews[i].harnessOwner; }
+		}
+		return found;
+	};
+	const auto inCategory = [&]( Category cat, const std::string& name ) {
+		const unsigned int n = CategoryEntityCount( cat );
+		for( unsigned int i = 0; i < n; ++i ) if( std::string( CategoryEntityName( cat, i ).c_str() ) == name ) return true;
+		return false;
+	};
+	const auto refused = [&]( const std::string& what ) {
+		// The user's own setter said no.  Ask again why, in the words the user would be told.
+		if( RenderOwnsSceneNow() ) return refuse( true, "render_owns_scene", renderBusy );
+		if( mPointerDown.load( std::memory_order_acquire ) || mScrubInProgress.load( std::memory_order_acquire ) )
+			return refuse( true, "user_gesture", "the user started a gesture; retry when they let go" );
+		return refuse( false, "refused", "the window refused " + what );
+	};
+
+	// The lease: the user's view is kept before the first change a harness makes to it.
+	const bool leased = !( a == "named_capture" || a == "named_update" || a == "named_delete" ||
+	                       ( a == "select" && q.category != Category::Camera ) );
+	if( leased ) {
+		HarnessViewState_ now;
+		if( !CaptureHarnessViewState_( now ) ) return refuse( false, "refused", "no scene is loaded" );
+		std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+		if( !mHarnessViewLeased ) {
+			mHarnessViewUser = now;
+			mHarnessViewLast = now;
+			mHarnessViewLeased = true;
+		}
+		// A part changed since the harness's last change (the user's hand, or an edit or undo that re-derived the
+		// scene) is the one to give back for that part; the rest stays what the user had before the lease.
+		else MergeChangedViewParts_( mHarnessViewUser, now, mHarnessViewLast );
+		const std::string label( who.who.c_str() );
+		if( std::find( mHarnessViewHolders.begin(), mHarnessViewHolders.end(), label ) == mHarnessViewHolders.end() )
+			mHarnessViewHolders.push_back( label );
+		mHarnessViewRestorePending = false;
+	}
+
+	bool ok = false;
+	if( a == "free_fly" ) {
+		const bool posed = q.hasLocation || q.hasLookAt || q.hasUp || q.hasFov;
+		if( !posed ) {
+			ok = PaneEnterFreeFly( pane );
+			r.summary = "free_fly " + paneText;
+		}
+		else {
+			// From what the pane shows now (its effective pose: an orbit or roll included, as cameraArgument
+			// reports it), with the given parts replaced.  The orientation fields are zeroed so the pose IS
+			// location / lookat / up, as an external render{camera} is.
+			ViewportCameraSnapshot vs;
+			{
+				std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+				if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+					return refuse( true, "render_owns_scene", renderBusy );
+				std::unique_lock<std::mutex> lk( mMutex );
+				CancelAndParkRender_( lk );
+				SnapshotViewportCameraForParkedRead( pane, vs );
+				mEditPending.store( true, std::memory_order_release );   // the parked pass runs again
+				lk.unlock();
+				mCV.notify_one();
+			}
+			if( !vs.haveViewport ) return refuse( false, "refused", "the pane's camera cannot be read (an unsupported camera kind)" );
+			CameraSnapshot pose = vs.viewport;
+			if( vs.viewportPose.valid )
+				for( int i = 0; i < 3; ++i ) {
+					pose.location[i] = vs.viewportPose.location[i];
+					pose.lookat[i]   = vs.viewportPose.lookat[i];
+					pose.up[i]       = vs.viewportPose.up[i];
+				}
+			pose.orientation[0] = pose.orientation[1] = pose.orientation[2] = 0.0;
+			pose.target_orientation[0] = pose.target_orientation[1] = 0.0;
+			if( q.hasFov && pose.type != CameraSnapshot::Pinhole )
+				return refuse( false, "refused", "fov applies to a pinhole camera; this pane's camera is not one (leave fov out)" );
+			for( int i = 0; i < 3; ++i ) {
+				if( q.hasLocation ) pose.location[i] = q.location[i];
+				if( q.hasLookAt )   pose.lookat[i]   = q.lookat[i];
+				if( q.hasUp )       pose.up[i]       = q.up[i];
+			}
+			if( q.hasFov ) pose.fov = q.fovDegrees * ( 3.14159265358979323846 / 180.0 );
+			const double d[3] = { pose.lookat[0] - pose.location[0], pose.lookat[1] - pose.location[1], pose.lookat[2] - pose.location[2] };
+			const double dl = std::sqrt( d[0]*d[0] + d[1]*d[1] + d[2]*d[2] );
+			const double ul = std::sqrt( pose.up[0]*pose.up[0] + pose.up[1]*pose.up[1] + pose.up[2]*pose.up[2] );
+			const double cross[3] = { d[1]*pose.up[2] - d[2]*pose.up[1], d[2]*pose.up[0] - d[0]*pose.up[2], d[0]*pose.up[1] - d[1]*pose.up[0] };
+			const double cl = std::sqrt( cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2] );
+			if( !( dl > 1e-9 ) ) return refuse( false, "refused", "location and lookat are the same point: no viewing direction" );
+			if( !( ul > 1e-9 ) || !( cl > 1e-6 * dl * ul ) ) return refuse( false, "refused", "up is zero or parallel to the viewing direction" );
+			ok = SetViewportPose( pose, pane );
+			r.summary = "free_fly " + paneText + " (posed)";
+		}
+		if( !ok ) return refused( "the free-fly view" );
+	}
+	else if( a == "scene_camera" ) {
+		if( q.name.empty() ) {
+			ok = SetPaneVantageSceneCamera( pane );
+			r.summary = "scene_camera " + paneText;
+		}
+		else {
+			if( pane == 0 )
+				return refuse( false, "refused", "pane 0 shows the ACTIVE scene camera; select{category:\"camera\",name} makes another one "
+					"active (as the user's outliner pick does)" );
+			if( !inCategory( Category::Camera, q.name ) ) return refuse( false, "not_found", "no scene camera is named '" + q.name + "'" );
+			ok = SetPaneVantageSceneCameraNamed( pane, q.name.c_str() );
+			r.summary = "scene_camera " + paneText + " " + q.name;
+		}
+		if( !ok ) return refused( "the scene camera" );
+	}
+	else if( a == "named_restore" ) {
+		unsigned int idx = 0; std::string owner;
+		if( findView( q.name, idx, owner ) == 0 ) return refuse( false, "not_found", "no named view is called '" + q.name + "'" );
+		ok = SetPaneVantageNamedView( pane, q.name.c_str() );
+		r.summary = "named_restore " + q.name + " " + paneText;
+		if( !ok ) return refused( "the named view" );
+	}
+	else if( a == "home" ) {
+		bool has = false;
+		{
+			std::lock_guard<std::mutex> lk( mMutex );
+			has = mHasHomeView;
+		}
+		if( !has ) return refuse( false, "no_home", "no home view is set (view{action:\"set_home\"} sets one)" );
+		ok = GoToHomeView( pane );
+		r.summary = "home " + paneText;
+		if( !ok ) return refused( "the home view" );
+	}
+	else if( a == "set_home" ) {
+		ok = SetHomeView( pane );
+		r.summary = "set_home " + paneText;
+		if( !ok ) return refused( "setting the home view" );
+	}
+	else if( a == "axis" ) {
+		ok = SnapViewToAxis( q.axis, q.negative, pane );
+		r.summary = std::string( "axis " ) + AxisName_( q.axis, q.negative ) + " " + paneText;
+		if( !ok ) return refused( "the axis view" );
+	}
+	else if( a == "mode" ) {
+		r.summary = "mode";
+		if( !q.mode.empty() ) {
+			if( !SetPaneRenderMode( pane, q.mode.c_str() ) ) return refused( "the render mode (a viewport with no interactive renderer has none)" );
+			r.summary += " " + q.mode + " " + paneText;
+		}
+		if( q.xray >= 0 ) {
+			if( !SetViewportXray( q.xray == 1 ) ) return refused( "x-ray (a viewport with no interactive renderer has none)" );
+			r.summary += q.xray == 1 ? " x-ray on" : " x-ray off";
+		}
+		ok = true;
+	}
+	else if( a == "named_capture" ) {
+		unsigned int idx = 0; std::string owner;
+		if( findView( q.name, idx, owner ) > 0 )
+			return refuse( false, "name_taken", "a named view is already called '" + q.name + "' (named_update replaces one a harness captured)" );
+		if( !CaptureNamedView( String( q.name.c_str() ), pane ) ) return refused( "the capture" );
+		{
+			// This thread (the window's) is the list's one writer, so the view just added is the last.
+			std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+			if( !mNamedViews.empty() ) mNamedViews.back().harnessOwner = who.who.c_str();
+		}
+		r.summary = "named_capture " + q.name;
+	}
+	else if( a == "named_update" || a == "named_delete" || a == "named_promote" ) {
+		unsigned int idx = 0; std::string owner;
+		const int n = findView( q.name, idx, owner );
+		if( n == 0 ) return refuse( false, "not_found", "no named view is called '" + q.name + "'" );
+		if( n > 1 ) return refuse( false, "ambiguous", std::to_string( n ) + " named views are called '" + q.name + "'; the user's panel tells them apart" );
+		// Review P2: only a view THIS session captured (and the user has not updated since) may be overwritten or
+		// removed; the user's, and another harness's, are restore and promote only.
+		if( a != "named_promote" && owner.empty() )
+			return refuse( false, "user_view", "'" + q.name + "' is the user's named view (theirs, or one they updated), which a "
+				"harness may restore or promote but not " + ( a == "named_update" ? "overwrite" : "delete" ) +
+				" (named views are not saved and have no undo); capture one of your own" );
+		if( a != "named_promote" && owner != std::string( who.who.c_str() ) )
+			return refuse( false, "not_yours", "'" + q.name + "' was captured by another harness session; you may restore or "
+				"promote it, but update or delete only the views you captured" );
+		if( a != "named_update" ) r.pane = 0;
+		if( a == "named_update" ) {
+			if( !UpdateNamedView( idx, pane ) ) return refused( "the update" );
+			{
+				// UpdateNamedView marks the view the user's (it is the panel's action); this update is the harness's.
+				std::lock_guard<std::mutex> lk( mNamedViewsMutex );
+				if( idx < mNamedViews.size() && mNamedViews[idx].name == q.name.c_str() ) mNamedViews[idx].harnessOwner = who.who.c_str();
+			}
+			r.summary = "named_update " + q.name;
+		}
+		else if( a == "named_delete" ) {
+			if( !DeleteNamedView( idx ) ) return refused( "the delete" );
+			r.summary = "named_delete " + q.name;
+		}
+		else {
+			// A document edit: one undo step labelled with the client's name, and an attributed activity row.
+			char made[256] = { 0 };
+			bool promoted = false;
+			{
+				const AgentAttributionScope_ scope( who );
+				promoted = PromoteNamedViewToCamera( idx, String( ( q.camera.empty() ? q.name : q.camera ).c_str() ), made, sizeof( made ) );
+			}
+			mEditor.DrainDirtyNotification();
+			if( !promoted ) return refused( "the promotion" );
+			r.camera = made;
+			{
+				std::lock_guard<std::mutex> lk( mMutex );
+				r.head = mJob.GetCstHeadVersion();
+			}
+			r.summary = "named_promote " + q.name + " -> " + r.camera;
+		}
+	}
+	else if( a == "select" ) {
+		if( q.category == Category::None ) {
+			ok = SetSelection( Category::None, String() );
+			r.summary = "select (none)";
+		}
+		else {
+			if( !inCategory( q.category, q.name ) )
+				return refuse( false, "not_found", "nothing of that category is named '" + q.name + "'" );
+			ok = SetSelection( q.category, String( q.name.c_str() ) );
+			r.summary = "select " + q.name;
+		}
+		if( !ok ) return refused( "the selection" );
+	}
+	else return refuse( false, "refused", "unknown view action '" + a + "'" );
+
+	if( leased ) {
+		HarnessViewState_ after;
+		if( CaptureHarnessViewState_( after ) ) {
+			std::lock_guard<std::mutex> lk( mHarnessViewMutex );
+			mHarnessViewLast = after;
+		}
+	}
+	r.ok = true;
+	return r;
+}
+
 void SceneEditController::ShutdownSimulation_()
 {
+	// Doc 93 P5 first: a harness's run being configured or ended, on threads that use this controller.
+	mHarnessShutdown.store( true );
+	{
+		std::future<void> resyncing;
+		{
+			std::lock_guard<std::mutex> lk( mResyncMutex );
+			resyncing = std::move( mResyncing );
+		}
+		if( resyncing.valid() ) resyncing.wait();
+	}
+	{
+		std::lock_guard<std::mutex> lk( mHarnessEndMutex );
+		if( mHarnessEnding.valid() ) mHarnessEnding.wait();
+	}
+	{
+		// Doc 94 Q4: a session's timeline end waiting for a render (the closing scene is no one's to restore).
+		std::future<void> ending;
+		{
+			std::lock_guard<std::mutex> lk( mTimelineEndMutex );
+			ending = std::move( mTimelineEnding );
+			mTimelineEndsPending.clear();
+		}
+		if( ending.valid() ) ending.wait();
+	}
+	{
+		std::future<void> build;
+		{
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			build = std::move( mHarnessBuild );
+			SetHarnessRun_( std::string(), std::string() );
+			SetHarnessPlay_( std::string() );
+			mHarnessLeaseOwner.clear();
+		}
+		if( build.valid() ) build.wait();
+	}
 	// The clock first (its frame in flight finishes; its composite closes),
 	// then every live run: solver paused and joined, baked cache rebound
 	// under the park, host destroyed.  Nothing reads a publication after it.
@@ -22049,7 +24986,7 @@ void SceneEditController::ShutdownSimulation_()
 		all.swap( mLiveSims );
 	}
 	for( auto& live : all ) {
-		live->Pause();
+		live->Abandon();	// a step may take minutes: it ends at its next iteration
 		std::string error;
 		live->WaitIdle( error );
 		std::unique_ptr<Simulation::MeshCacheSource> source = live->TakeOriginalSource();
@@ -22061,4 +24998,10 @@ void SceneEditController::ShutdownSimulation_()
 		source.reset();
 		live.reset();
 	}
+	{
+		std::lock_guard<std::mutex> lk( mRetiredMutex );
+		for( auto& f : mRetired ) if( f.valid() ) f.wait();
+		mRetired.clear();
+	}
+	mHarnessShutdown.store( false );	// Start after Stop works as before
 }

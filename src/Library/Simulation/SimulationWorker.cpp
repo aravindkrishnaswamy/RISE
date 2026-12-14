@@ -19,6 +19,7 @@
 #include "SimulationProcess.h"
 #include "../Agent/Json.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -30,6 +31,8 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
+#include <sstream>
 #include <thread>
 
 namespace RISE { namespace Simulation {
@@ -43,6 +46,7 @@ using Clock = std::chrono::steady_clock;
 constexpr char jobName[] = "rise-sim.job.cbor";
 constexpr char checkpointName[] = "rise-sim.checkpoint";
 constexpr char statusName[] = "rise-sim.status.cbor";
+constexpr char sceneName[] = "rise-sim.scene.cbor";
 constexpr char checkpointMagic[] = "RISESIMC";
 constexpr std::size_t maximumParameterFile = 64u<<20;
 
@@ -51,6 +55,10 @@ constexpr std::size_t maximumParameterFile = 64u<<20;
 static_assert(ATOMIC_INT_LOCK_FREE==2,"stop flag must be lock-free");
 std::atomic<int> g_signal{0};
 extern "C" void OnStopSignal(int signal) { g_signal.store(signal); }
+// When this worker started, for the wall limit and for telling a stale stop file.
+Clock::time_point g_began=Clock::now();
+fs::file_time_type g_beganFile=fs::file_time_type::clock::now();
+std::string g_requester;   // WorkerOptions::requester
 
 bool Fail(std::string& error, const std::string& message)
 {
@@ -289,13 +297,14 @@ bool WriteStatus(const fs::path& root,const WorkerStatus& given,std::string& err
 {
 	WorkerStatus s=given;
 	StampProcess(s);
-	Bytes bytes;
-	return RISECBOR64::Encode(V::MapValue({{"format",V::String("rise.sim.status.v1")},{"state",V::String(s.state)},
+	V::Members record{{"format",V::String("rise.sim.status.v1")},{"state",V::String(s.state)},
 		{"solver",V::String(s.solver)},{"simulated",V::Float(s.simulatedTime)},{"end",V::Float(s.endTime)},
 		{"frames",V::Unsigned(s.framesWritten)},{"total",V::Unsigned(s.framesTotal)},
 		{"wall",V::Float(s.wallSeconds)},{"error",V::String(s.lastError)},{"detail",V::String(s.detail)},
-		{"pid",V::Unsigned(s.pid)},{"pid_start",V::Unsigned(s.pidStart)},{"host",V::String(s.host)}}),bytes,&error) &&
-		ReplaceFileDurably(root,statusName,bytes,error);
+		{"pid",V::Unsigned(s.pid)},{"pid_start",V::Unsigned(s.pidStart)},{"host",V::String(s.host)}};
+	if (!g_requester.empty()) record.emplace_back("requester",V::String(g_requester));
+	Bytes bytes;
+	return RISECBOR64::Encode(V::MapValue(record),bytes,&error) && ReplaceFileDurably(root,statusName,bytes,error);
 }
 
 bool StopFilePresent(const fs::path& root)
@@ -309,7 +318,7 @@ bool StopFilePresent(const fs::path& root)
 // "waiting-gpu" and keeps honouring stop requests.  Returns WorkerFinished
 // (0) when the run may go on, WorkerStopped when a stop came first.
 int AcquireGpu(const SolverDescription& d,const fs::path& root,const std::string& solver,const WorkerOptions& options,
-	std::uint64_t framesWritten,AdvisoryFileLock& lock,std::ostream& out,std::ostream& err)
+	std::uint64_t framesWritten,WorkerLimits& limits,AdvisoryFileLock& lock,std::ostream& out,std::ostream& err)
 {
 	if (!IsGpuBackend(d.capabilities.backend)) return WorkerFinished;
 	const fs::path path=options.gpuLock.empty() ? DefaultGpuLockPath() : options.gpuLock;
@@ -325,8 +334,9 @@ int AcquireGpu(const SolverDescription& d,const fs::path& root,const std::string
 			return WorkerFinished;
 		}
 		if (!busy) { err<<"rise-sim: GPU lock: "<<error<<"\n"; return WorkerFailed; }
-		if (g_signal!=0 || StopFilePresent(root)) {
-			WorkerStatus s; s.state="stopped"; s.solver=solver; s.wallSeconds=PriorWall(root);
+		const std::string limit=limits.Reached();
+		if (g_signal!=0 || !limit.empty() || StopFilePresent(root)) {
+			WorkerStatus s; s.state="stopped"; s.solver=solver; s.wallSeconds=PriorWall(root); s.lastError=limit;
 			s.endTime=d.cache.startTime+static_cast<double>(d.cache.count ? d.cache.count-1 : 0)*d.cache.interval;
 			s.framesTotal=d.cache.count;
 			s.framesWritten=framesWritten;
@@ -409,7 +419,7 @@ std::uint64_t CommittedIndices(const CacheSnapshot& s)
 // watcher thread polling SIGINT/SIGTERM and rise-sim.stop, periodic status/
 // checkpoint writes, and final cache sealing.
 int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer,const fs::path& root,
-	const Job& job,const Options& options,double priorWall,std::ostream& out,std::ostream& err)
+	const Job& job,const Options& options,WorkerLimits& limits,double priorWall,std::ostream& out,std::ostream& err)
 {
 	const auto began=Clock::now();
 	auto lastCheckpoint=began;
@@ -439,7 +449,23 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 	};
 	update("running","");
 
+	// A confined bake: the solver writes its side output by path, which the cache
+	// layer cannot check, so the directories are looked at again between steps,
+	// and everything in the side output about once a second (less often when the
+	// walk is slow: it never takes more than a fiftieth of the run).
+	auto nextWalk=Clock::now();
+	const auto confinedHere=[&](std::string& error) {
+		if (!CheckCacheWriteAllowed(root,error,d.sideOutput)) return false;
+		const auto now=Clock::now();
+		if (d.sideOutput.empty() || now<nextWalk) return true;
+		if (!CheckSideOutputTree(root,d.sideOutput,error)) return false;
+		const auto done=Clock::now();
+		nextWalk=done+std::max<Clock::duration>(std::chrono::seconds(1),50*(done-now));
+		return true;
+	};
 	std::atomic<bool> stop{false}, done{false};
+	std::mutex limitMutex;
+	std::string limit;
 	// RequestStop is sticky (honoured by the next Advance if none is running),
 	// so one request per stop is enough.
 	std::thread watcher([&]{
@@ -447,7 +473,11 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 		unsigned tick=0;
 		while (!done.load()) {
 			// M5: the stop file, checked about four times a second.
-			if (!requested && ++tick%12==0 && StopFilePresent(root)) stop=true;
+			if (!requested && ++tick%12==0) {
+				if (StopFilePresent(root)) stop=true;
+				const std::string reached=limits.Reached();
+				if (!reached.empty()) { { std::lock_guard<std::mutex> hold(limitMutex); limit=reached; } stop=true; }
+			}
 			if (!requested && (g_signal!=0 || stop.load())) { solver.RequestStop(); requested=true; }
 			std::this_thread::sleep_for(std::chrono::milliseconds(20));
 		}
@@ -458,6 +488,8 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 	StopProgress progress(stop,[&](double,const std::string& detail) {
 		status.detail=detail;
 		update("running","");
+		std::string moved;
+		if (!confinedHere(moved)) stop=true;   // the loop below fails the run
 	});
 	const auto firstIndex=solver.Position().nextIndex;
 	bool stopped=false;
@@ -466,7 +498,9 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 		if (g_signal!=0 || stop.load()) { stopped=true; break; }
 		AdvanceResult result;
 		std::string error;
+		if (!confinedHere(error)) return fail(error);
 		if (!solver.Advance(AdvanceRequest{},sink,nullptr,&progress,result,error)) return fail(error);
+		if (!confinedHere(error)) return fail(error);
 		if (result.position.finished) break;
 		if (result.status==AdvanceResult::Status::Stopped) { stopped=true; break; }
 		if (options.stopAfter &&
@@ -482,14 +516,17 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 	std::string error;
 	if (stopped) {
 		if (!checkpoint(error)) return fail("checkpoint at stop failed: "+error);
-		update("stopped","");
+		std::string why;
+		{ std::lock_guard<std::mutex> hold(limitMutex); why=limit; }
+		update("stopped",why);
+		if (!why.empty()) out<<"rise-sim: "<<why<<"\n";
 		out<<"rise-sim: stopped at t="<<solver.Position().time<<", "<<status.framesWritten<<"/"<<status.framesTotal
 			<<" frames; resume with: rise-sim resume "<<root.string()<<"\n";
 		return WorkerStopped;
 	}
 	if (!writer.Seal(error)) return fail("seal failed: "+error);
-	std::error_code ec;
-	fs::remove(root/checkpointName,ec);
+	std::string ignored;
+	RemoveSidecarFile(root,checkpointName,ignored);
 	update("finished","");
 	// M9: the solver's last progress detail (a liquid's volumes; a group bake prints its members' the same way).
 	if (!progress.latest.empty()) out<<"rise-sim: last progress: "<<progress.latest<<"\n";
@@ -518,7 +555,11 @@ bool PrepareSideOutput(ISimulationSolver& solver,const SolverDescription& d,cons
 {
 	if (d.sideOutput.empty()) return true;
 	if (!ValidSideOutputName(d.sideOutput)) return Fail(error,"invalid side output name");
-	const auto dir=root/d.sideOutput;
+	// Confined: everything below is relative to the opened cache directory, so a path swapped meanwhile
+	// cannot lead the removal elsewhere.
+	CacheDirectoryAnchor anchor;
+	if (!anchor.Enter(root,error)) return false;
+	const auto dir=anchor.Base()/d.sideOutput;
 	std::error_code ec;
 	const auto status=fs::symlink_status(dir,ec);
 	if (ec && ec!=std::errc::no_such_file_or_directory) return Fail(error,"cannot inspect side output directory");
@@ -527,7 +568,7 @@ bool PrepareSideOutput(ISimulationSolver& solver,const SolverDescription& d,cons
 	if (fresh && status.type()==fs::file_type::directory) {
 		// Rename first, so an interrupted removal never leaves a half-deleted
 		// directory under the live name.
-		const auto old=root/(".rise-sim.stale."+d.sideOutput);
+		const auto old=anchor.Base()/(".rise-sim.stale."+d.sideOutput);
 		fs::remove_all(old,ec);
 		fs::rename(dir,old,ec);
 		if (ec) return Fail(error,"cannot retire the previous side output: "+ec.message());
@@ -539,7 +580,9 @@ bool PrepareSideOutput(ISimulationSolver& solver,const SolverDescription& d,cons
 		if (!ec) fs::permissions(dir,fs::perms::owner_all,fs::perm_options::replace,ec);
 	}
 	if (ec || !fs::is_directory(fs::symlink_status(dir,ec))) return Fail(error,"cannot create side output directory "+dir.string());
-	return solver.SetSideOutputDirectory(dir,error);
+	// A resume keeps what is there, so what is there must not lead elsewhere.
+	return CheckCacheWriteAllowed(root,error,d.sideOutput) && CheckSideOutputTree(root,d.sideOutput,error) &&
+		solver.SetSideOutputDirectory(root/d.sideOutput,error);
 }
 
 double PriorWall(const fs::path& root)
@@ -591,19 +634,20 @@ int BakeWith(const std::string& id,const V& parameters,const ISceneInputs& input
 	CacheWriter writer;
 	if (!writer.Begin(root,d.cache,parent,false,options.budget,error)) { err<<"rise-sim: "<<error<<"\n"; return WorkerFailed; }
 	const Job job{d.solverId,d.version,d.cache.key,d.cache.epoch,d.effectiveParameters};
-	std::error_code ec;
-	fs::remove(root/checkpointName,ec);
+	std::string ignoredRemoval;
+	RemoveSidecarFile(root,checkpointName,ignoredRemoval);
 	// M5: a stop file left by an earlier run is not a request to this one.
-	fs::remove(root/kWorkerStopFileName,ec);
+	ClearStaleStopFile(root);
 	if (!WriteJob(root,job,error)) { err<<"rise-sim: "<<error<<"\n"; return WorkerFailed; }
 	AdvisoryFileLock gpu;
-	if (const int code=AcquireGpu(d,root,job.solver,options,0,gpu,out,err)) return code;
+	WorkerLimits limits(options,{root});
+	if (const int code=AcquireGpu(d,root,job.solver,options,0,limits,gpu,out,err)) return code;
 	if (!PrepareSideOutput(*solver,d,root,true,error) || !solver->Start(error)) {
 		WorkerStatus s; s.state="failed"; s.solver=job.solver; s.lastError=error;
 		std::string ignored; WriteStatus(root,s,ignored);
 		err<<"rise-sim: start: "<<error<<"\n"; return WorkerFailed;
 	}
-	return Run(*solver,d,writer,root,job,options,0,out,err);
+	return Run(*solver,d,writer,root,job,options,limits,0,out,err);
 }
 
 int Bake(const std::string& id,const fs::path& parameterFile,const fs::path& root,const Options& options,
@@ -648,10 +692,10 @@ int Resume(const fs::path& root,const Options& options,const ISceneInputs& input
 	CacheWriter writer;
 	if (!writer.Begin(root,d.cache,current.Digest(),true,options.budget,error)) { err<<"rise-sim: "<<error<<"\n"; return WorkerFailed; }
 	PrintNotes(d,out);
-	std::error_code ec;
-	fs::remove(root/kWorkerStopFileName,ec);   // M5: stale stop file (see BakeWith)
+	ClearStaleStopFile(root);   // M5 (see BakeWith)
 	AdvisoryFileLock gpu;
-	if (const int code=AcquireGpu(d,root,job.solver,options,CommittedIndices(writer.Snapshot()),gpu,out,err)) return code;
+	WorkerLimits limits(options,{root});
+	if (const int code=AcquireGpu(d,root,job.solver,options,CommittedIndices(writer.Snapshot()),limits,gpu,out,err)) return code;
 	if (!PrepareSideOutput(*solver,d,root,false,error)) { err<<"rise-sim: "<<error<<"\n"; return WorkerFailed; }
 	if (Exists(root/checkpointName)) {
 		SolverPosition position;
@@ -663,7 +707,7 @@ int Resume(const fs::path& root,const Options& options,const ISceneInputs& input
 			err<<"rise-sim: restored state disagrees with checkpoint header\n"; return WorkerFailed;
 		}
 	} else if (!solver->Start(error)) { err<<"rise-sim: start: "<<error<<"\n"; return WorkerFailed; }
-	return Run(*solver,d,writer,root,job,options,PriorWall(root),out,err);
+	return Run(*solver,d,writer,root,job,options,limits,PriorWall(root),out,err);
 }
 
 const char* StateName(CacheState s)
@@ -708,6 +752,10 @@ void Usage(std::ostream& err)
 		"       rise-sim status <scene.RISEscene>\n"
 		"options: --checkpoint-seconds S  --budget-mb N  --stop-after-frames N  --force (bake)\n"
 		"         --gpu-lock PATH  --no-upstream (scene bake)  --expect-key NAME=KEY (scene bake/resume)\n"
+		"         --expect-configuration NAME=DIGEST (scene bake/resume)\n"
+		"         --expect-cache NAME=DIR  --expect-upstream NAME=UP (scene bake/resume: confine the writes)\n"
+		"         --expect-root DEVICE:INODE:PATH (with --expect-cache)\n"
+		"         --requester LABEL  --wall-limit S  --disk-limit BYTES  -- (end of options)\n"
 		"exit: 0 finished, 1 failed, 2 usage, 3 stopped (resumable)\n";
 	const auto ids=RegisteredSolvers();
 	err<<"solvers:";
@@ -720,15 +768,58 @@ struct SignalScope {
 	Handler oldInt, oldTerm;
 	SignalScope() {
 		g_signal=0;
+		g_began=Clock::now();
+		g_beganFile=fs::file_time_type::clock::now();
 		oldInt=std::signal(SIGINT,OnStopSignal);
 		oldTerm=std::signal(SIGTERM,OnStopSignal);
 	}
 	~SignalScope() {
 		std::signal(SIGINT,oldInt==SIG_ERR?SIG_DFL:oldInt);
 		std::signal(SIGTERM,oldTerm==SIG_ERR?SIG_DFL:oldTerm);
+		g_signal=0;
 	}
 };
 } // namespace
+
+bool WorkerStopSignalled() { return g_signal!=0; }
+
+void ClearStaleStopFile(const fs::path& directory)
+{
+	std::error_code ec;
+	const auto written=fs::last_write_time(directory/kWorkerStopFileName,ec);
+	if (ec || written>=g_beganFile) return;   // none, or a request made since this worker started
+	std::string ignored;
+	RemoveSidecarFile(directory,kWorkerStopFileName,ignored);
+}
+
+WorkerLimits::WorkerLimits(const WorkerOptions& options,const std::vector<fs::path>& directories) :
+	wall_(options.wallLimitSeconds), disk_(options.diskLimitBytes), directories_(directories) {}
+
+std::string WorkerLimits::Reached()
+{
+	if (!reached_.empty()) return reached_;
+	const auto now=Clock::now();
+	const auto number=[](double v) { std::ostringstream s; s<<v; return s.str(); };
+	if (wall_>0 && std::chrono::duration<double>(now-g_began).count()>=wall_)
+		return reached_="the bake reached its wall-clock limit of "+number(wall_/3600)+
+			" h and stopped at a checkpoint; bake it again to continue";
+	if (disk_==0 || now<nextDisk_) return std::string();
+	nextDisk_=now+std::chrono::seconds(5);
+	std::uint64_t total=0;
+	for (const auto& d : directories_) {
+		std::error_code ec;
+		for (fs::recursive_directory_iterator it(d,ec),end; !ec && it!=end; it.increment(ec)) {
+			std::error_code e2;
+			if (it->is_symlink(e2) || !it->is_regular_file(e2)) continue;
+			const auto size=it->file_size(e2);
+			if (!e2) total+=size;
+		}
+	}
+	if (total>=disk_)
+		reached_="the bake's cache reached its disk limit of "+number(static_cast<double>(disk_)/(1u<<30))+
+			" GiB and stopped at a checkpoint; lower its frame count or resolution, or let the user bake it in RISE";
+	return reached_;
+}
 
 bool ReadWorkerJobRecord(const fs::path& root,std::string& solver,std::string& version,V& effectiveParameters,
 	std::string& key,std::string& error)
@@ -740,6 +831,23 @@ bool ReadWorkerJobRecord(const fs::path& root,std::string& solver,std::string& v
 	effectiveParameters=job.parameters;
 	key=job.key;
 	return true;
+}
+
+bool ReadSceneConfigurationRecord(const fs::path& root,std::string& configuration,std::string& key,std::string& error)
+{
+	V v;
+	std::string format;
+	if (!ReadRecord(root,sceneName,std::size_t(1)<<16,v,error)) return false;
+	if (v.GetType()!=V::Map || !Text(v,"format",format) || format!="rise.sim.scene.v1" ||
+		!Text(v,"configuration",configuration) || !Text(v,"key",key)) return Fail(error,"invalid scene configuration record");
+	return true;
+}
+
+bool WriteSceneConfigurationRecord(const fs::path& root,const std::string& configuration,const std::string& key,std::string& error)
+{
+	Bytes bytes;
+	return RISECBOR64::Encode(V::MapValue({{"format",V::String("rise.sim.scene.v1")},{"configuration",V::String(configuration)},
+		{"key",V::String(key)}}),bytes,&error) && ReplaceFileDurably(root,sceneName,bytes,error);
 }
 
 // M6: the status sidecar for a host other than this file's single-solver
@@ -775,6 +883,10 @@ bool ReadWorkerStatus(const fs::path& root,WorkerStatus& status,std::string& err
 	if (pid) s.pid=pid->GetIntegerArgument();
 	if (start) s.pidStart=start->GetIntegerArgument();
 	if (host) s.host=host->GetText();
+	if (const V* requester=v.Find("requester")) {
+		if (requester->GetType()!=V::Text) return Fail(error,"invalid worker status record");
+		s.requester=requester->GetText();
+	}
 	status=std::move(s);
 	return true;
 }
@@ -783,8 +895,17 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 {
 	std::vector<std::string> positional;
 	Options options;
+	bool optionsEnded=false;
+	// NAME=VALUE; a key holds no '=', so only a directory or an upstream name may.
+	const auto pairOf=[](const std::string& text,bool last,std::vector<std::pair<std::string,std::string>>& into) {
+		const auto eq=last ? text.rfind('=') : text.find('=');
+		if (eq==std::string::npos || eq==0 || eq+1>=text.size()) return false;
+		into.emplace_back(text.substr(0,eq),text.substr(eq+1));
+		return true;
+	};
 	for (std::size_t i=0;i<args.size();++i) {
 		const auto& a=args[i];
+		if (optionsEnded) { positional.push_back(a); continue; }
 		auto number=[&](double& value) {
 			if (i+1>=args.size()) return false;
 			char* end=nullptr;
@@ -792,7 +913,8 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 			return end && *end=='\0' && std::isfinite(value) && value>=0;
 		};
 		double value=0;
-		if (a=="--force") options.force=true;
+		if (a=="--") optionsEnded=true;
+		else if (a=="--force") options.force=true;
 		else if (a=="--all") options.all=true;
 		else if (a=="--no-upstream") options.noUpstream=true;
 		else if (a=="--gpu-lock") {
@@ -800,11 +922,36 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 			options.gpuLock=args[++i];
 		}
 		else if (a=="--expect-key") {
+			if (i+1>=args.size() || !pairOf(args[++i],true,options.expectKeys)) { Usage(err); return WorkerUsage; }
+		}
+		else if (a=="--expect-configuration") {
+			if (i+1>=args.size() || !pairOf(args[++i],true,options.expectConfigurations)) { Usage(err); return WorkerUsage; }
+		}
+		else if (a=="--expect-cache") {
+			if (i+1>=args.size() || !pairOf(args[++i],false,options.expectCaches)) { Usage(err); return WorkerUsage; }
+		}
+		else if (a=="--expect-upstream") {
+			if (i+1>=args.size() || !pairOf(args[++i],false,options.expectUpstreams)) { Usage(err); return WorkerUsage; }
+		}
+		else if (a=="--expect-root") {
+			const std::string text=i+1<args.size() ? args[++i] : std::string();
+			const auto first=text.find(':'), second=first==std::string::npos ? first : text.find(':',first+1);
+			char *end1=nullptr, *end2=nullptr;
+			if (second!=std::string::npos && second+1<text.size()) {
+				options.expectRoot.device=std::strtoull(text.c_str(),&end1,10);
+				options.expectRoot.inode=std::strtoull(text.c_str()+first+1,&end2,10);
+			}
+			if (!end1 || end1!=text.c_str()+first || first==0 || end2!=text.c_str()+second || second==first+1) { Usage(err); return WorkerUsage; }
+			options.expectRoot.path=text.substr(second+1);
+		}
+		else if (a=="--requester") {
 			if (i+1>=args.size()) { Usage(err); return WorkerUsage; }
-			const std::string& pair=args[++i];
-			const auto eq=pair.find('=');
-			if (eq==std::string::npos || eq==0 || eq+1>=pair.size()) { Usage(err); return WorkerUsage; }
-			options.expectKeys.emplace_back(pair.substr(0,eq),pair.substr(eq+1));
+			options.requester=args[++i];
+		}
+		else if (a=="--wall-limit") { if (!number(value) || value<=0) { Usage(err); return WorkerUsage; } options.wallLimitSeconds=value; }
+		else if (a=="--disk-limit") {
+			if (!number(value) || value<1 || value>9007199254740992.0) { Usage(err); return WorkerUsage; }
+			options.diskLimitBytes=static_cast<std::uint64_t>(value);
 		}
 		else if (a=="--checkpoint-seconds") { if (!number(value)) { Usage(err); return WorkerUsage; } options.checkpointSeconds=value; }
 		else if (a=="--budget-mb") {
@@ -820,12 +967,20 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 	}
 	if (positional.empty()) { Usage(err); return WorkerUsage; }
 	const auto& command=positional[0];
+	if (options.expectCaches.empty() && (options.expectRoot.IsSet() || !options.expectUpstreams.empty() ||
+		!options.requester.empty() || options.wallLimitSeconds>0 || options.diskLimitBytes>0)) {
+		// Whoever passes one of these means a confined bake; without the list it would not be one.
+		err<<"rise-sim: --expect-root, --expect-upstream, --requester, --wall-limit and --disk-limit need --expect-cache\n";
+		return WorkerUsage;
+	}
 	SignalScope signals;
+	g_requester=options.requester;
 	// M4: a scene file in place of a solver id or a cache directory.
 	if (positional.size()>=2 && IsSceneFilePath(positional[1]) && (command=="bake" || command=="resume" || command=="status"))
 		return SceneWorkerMain(command,positional[1],
 			std::vector<std::string>(positional.begin()+2,positional.end()),options,out,err);
-	if (options.all || options.noUpstream || !options.expectKeys.empty()) { Usage(err); return WorkerUsage; }
+	if (options.all || options.noUpstream || !options.expectKeys.empty() || !options.expectConfigurations.empty() || !options.expectCaches.empty() ||
+		!options.expectUpstreams.empty() || options.expectRoot.IsSet()) { Usage(err); return WorkerUsage; }
 	if (command=="bake" && positional.size()==4) return Bake(positional[1],positional[2],positional[3],options,out,err);
 	if (command=="resume" && positional.size()==2 && !options.force) return Resume(positional[1],options,EmptySceneInputs(),out,err);
 	if (command=="status" && positional.size()==2) return Status(positional[1],options,out,err);

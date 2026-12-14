@@ -397,15 +397,9 @@ struct ChatPanel: View {
         for provider in providers {
             guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { continue }
             group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 defer { group.leave() }
-                var url: URL?
-                if let data = item as? Data {
-                    url = URL(dataRepresentation: data, relativeTo: nil)
-                } else if let u = item as? URL {
-                    url = u
-                }
-                if let url {
+                if let url, url.isFileURL {
                     lock.lock()
                     urls.append(url)
                     lock.unlock()
@@ -1101,87 +1095,87 @@ struct ChatSettingsView: View {
 
             Divider()
 
-            // Secure-MCP slice 5c: the GUI-hosted external MCP endpoint.
-            // Off by default (no server, no external access). When ON,
-            // a SEPARATE process (a real MCP client — e.g. Claude Code
-            // pointed at this URL) can connect over loopback HTTP and
-            // PROPOSE edits into THIS scene; a human (you) still has to
-            // Approve them in the Proposals section of the chat panel
-            // before they touch the scene. Honest security framing: this
-            // is loopback-only + a per-launch bearer token (the same
-            // boundary `rise --agent-http` documents), not an internet-
-            // facing auth system — anyone who can run a process on THIS
-            // Mac as you could already edit the scene directly, so this
-            // toggle's real exposure is "another program on my own
-            // machine can suggest edits", not "the internet can reach my
-            // scene".
+            // Doc 92 S8: harness access -- the APP-LEVEL MCP endpoint a
+            // local harness (Claude Code, Codex CLI, ...) reaches through
+            // `rise mcp`.  Off by default.  Review: the harness PROPOSES
+            // edits you approve in the Proposals section; it can never
+            // commit.  The endpoint survives scene switches and auto-starts
+            // at launch while this is not Off; Off is the revoke.  Loopback
+            // only, with a per-launch token kept in a private (0600)
+            // discovery file that `rise mcp` reads -- the token is never
+            // shown here, logged, or put on a command line.  Doc 92 S9:
+            // Full: the harness COMMITS edits (labelled undo steps, listed
+            // under Harness activity); a one-time confirmation, then a
+            // persistent pill in the top bar with one-click Revoke.
             VStack(alignment: .leading, spacing: 4) {
-                Text("External agent (MCP) connections")
+                Text("Harness access (MCP)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Toggle("Allow external agent (MCP) connections", isOn: Binding(
-                    get: { chat.isHostingExternalAgent },
-                    set: { newValue in
-                        if newValue { chat.startExternalHosting() }
-                        else { chat.stopExternalHosting() }
-                    }
-                ))
-                .toggleStyle(.checkbox)
+                Picker("Harness access", selection: Binding(
+                    get: { chat.harnessAccess },
+                    set: { chat.setHarnessAccess($0) }
+                )) {
+                    Text("Off").tag(RISEHarnessAccessMode.off)
+                    Text("Review").tag(RISEHarnessAccessMode.review)
+                    Text("Full").tag(RISEHarnessAccessMode.full)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 .font(.caption)
-                .disabled(viewModel.viewportBridge == nil)
-                .help("A local MCP client (e.g. Claude Code) can connect and "
-                      + "PROPOSE edits you approve below — it can never commit "
-                      + "directly.")
+                .help("Review: a local MCP client (e.g. Claude Code) can read "
+                      + "the open scene and PROPOSE edits you approve below. "
+                      + "Full: it edits the scene directly; every edit is an "
+                      + "undo step and is listed under Harness activity. "
+                      + "Off stops the endpoint and disconnects every client.")
+                .alert("Give a local harness full control?",
+                       isPresented: Binding(
+                           get: { chat.fullControlConfirmationPending },
+                           set: { if !$0 { chat.cancelFullControlConfirmation() } })) {
+                    Button("Allow Full Control") { chat.confirmFullControl() }
+                    Button("Cancel", role: .cancel) { chat.cancelFullControlConfirmation() }
+                } message: {
+                    Text(ChatViewModel.fullControlConfirmationText)
+                }
 
-                if let error = chat.hostedServerError {
+                if chat.harnessAccess == .full {
+                    HarnessActivityList(chat: chat)
+                }
+
+                if let error = chat.harnessError {
                     Text(error)
                         .font(.caption2)
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if chat.isHostingExternalAgent {
+                if chat.harnessAccess != .off && chat.harnessError == nil {
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text("URL:")
-                                .foregroundColor(.secondary)
-                            Text("http://127.0.0.1:\(chat.hostedServerPort)/mcp")
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                            Button {
-                                Self.copyToPasteboard("http://127.0.0.1:\(chat.hostedServerPort)/mcp")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy the URL")
-                        }
-                        HStack(spacing: 4) {
-                            Text("Token:")
-                                .foregroundColor(.secondary)
-                            Text(chat.hostedServerToken)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Button {
-                                Self.copyToPasteboard(chat.hostedServerToken)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy the bearer token — paste it into your "
-                                  + "MCP client's config. This token is not "
-                                  + "logged anywhere; treat it like a password "
-                                  + "for the duration this toggle stays on.")
-                        }
-                        Text("Every request must present this token via "
-                             + "\u{201c}Authorization: Bearer <token>\u{201d}. "
-                             + "A new token is generated each time you turn "
-                             + "this on.")
+                        Text("Listening on 127.0.0.1:\(chat.harnessPort). Connect once with:")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if let command = chat.harnessConnectCommand {
+                            HStack(spacing: 4) {
+                                Text(command)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                Button {
+                                    Self.copyToPasteboard(command)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Copy the command. It works before or after "
+                                      + "RISE opens and across scene switches.")
+                            }
+                        } else {
+                            Text("This build has no embedded `rise` CLI; run "
+                                 + "`rise mcp` from a RISE build instead.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.leading, 2)
                 }
@@ -1230,5 +1224,150 @@ struct ChatSettingsView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(value, forType: .string)
+    }
+}
+
+
+// MARK: - Doc 92 S9: Full control activity feed and pill
+
+/// "Harness activity": the committed harness edits in the open scene,
+/// newest first, polled at the proposals cadence while Full control is on.
+struct HarnessActivityList: View {
+    @ObservedObject var chat: ChatViewModel
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Harness activity")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            if chat.harnessActivity.isEmpty {
+                Text("No harness edits yet in this scene.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(chat.harnessActivity.reversed()) { e in
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(e.time, style: .time)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Text(e.label)
+                            .font(.system(.caption2, design: .monospaced))
+                        Text(e.verb)
+                            .font(.caption2.weight(.semibold))
+                        Text(e.summary)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .help(e.undoLabel.isEmpty ? e.summary : "Undo label: \(e.undoLabel)")
+                }
+            }
+        }
+        .padding(.leading, 2)
+        .onAppear { chat.refreshHarnessActivity() }
+        .onReceive(timer) { _ in chat.refreshHarnessActivity() }
+    }
+}
+
+/// Doc 94 root approval (follow-up, 2026-12-12; owner ruling "Harness
+/// asks, I approve"): a connected harness asked to open or create a scene
+/// in a folder outside the project root.  RISE never lets a harness pick
+/// its own root (RISE runs outside the harness's sandbox), so the user
+/// answers here, in the window, and only here.  An in-window banner, not
+/// an app-modal alert: the rest of the window stays usable, and nothing
+/// happens until the user clicks.  The request expires after 5 minutes;
+/// Revoke clears it.
+struct HarnessRootRequestBanner: View {
+    @ObservedObject var chat: ChatViewModel
+
+    /// Review follow-up 5: harness-supplied or on-disk text shown to the
+    /// user with every control character and every bidirectional
+    /// formatting character (which can make a path read as another)
+    /// written out as `\u{XXXX}`, so what the user reads is what RISE uses.
+    static func visible(_ text: String) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let bidi = v == 0x061C || v == 0x200E || v == 0x200F || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v)
+            if bidi || scalar.properties.generalCategory == .control || scalar.properties.generalCategory == .format {
+                out += String(format: "\\u{%04X}", v)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Group {
+            if let rq = chat.harnessRootRequest {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .font(.system(size: 18))
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("A connected harness asks to use a folder")
+                            .font(.callout.weight(.semibold))
+                        // The label is harness-supplied text: quoted, never styled as RISE's own words.
+                        Text("\u{201C}\(Self.visible(rq.label))\u{201D} asked to \(rq.creates ? "create a scene" : "open a scene") here. "
+                             + "If you allow it, this folder becomes the project root of every connected harness with "
+                             + "Full control: RISE will open and create files and write in it for them until you Revoke, "
+                             + "quit RISE, or open a scene yourself:")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(Self.visible(rq.folder))
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Deny") { chat.answerHarnessRootRequest(allow: false) }
+                    Button("Allow") { chat.answerHarnessRootRequest(allow: true) }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.12))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Color.orange.opacity(0.5)).frame(height: 1)
+                }
+            }
+        }
+        .onReceive(timer) { _ in
+            if chat.harnessRootRequest != nil { chat.refreshHarnessRootRequest() }   // expiry, Revoke
+        }
+    }
+}
+
+/// The persistent Full-control indicator: "<client> · full control ·
+/// Revoke".  Shown in the top bar whenever Full control is on, whatever
+/// panel is open.  Revoke is Off (the real revoke).
+struct HarnessFullControlPill: View {
+    @ObservedObject var chat: ChatViewModel
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        if chat.harnessAccess == .full {
+            HStack(spacing: 6) {
+                Circle().fill(Color.orange).frame(width: 7, height: 7)
+                Text("\(chat.harnessPillClientName) · full control")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Button("Revoke") { chat.revokeHarnessAccess() }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .help("Turn harness access Off now: no harness edit lands after this, "
+                          + "and every connected client is disconnected.")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color.orange.opacity(0.15)))
+            .overlay(Capsule().stroke(Color.orange.opacity(0.6), lineWidth: 1))
+            .help("A local harness has full control of this scene (Settings: Harness access).")
+            .onReceive(timer) { _ in chat.refreshHarnessActivity() }
+        }
     }
 }

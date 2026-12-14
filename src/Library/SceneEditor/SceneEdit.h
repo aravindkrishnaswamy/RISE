@@ -441,6 +441,21 @@ namespace RISE
 			//!   * `agentChunkIndex`   = UNUSED.
 			AgentEditBatch,
 
+			//! Doc 94 Q3 leftovers: a PANEL edit of a singleton chunk that the panel applies live and mirrors
+			//! into the Document with no re-derive -- the Film inspector and presets (`film`), the Environment
+			//! panel's radiance_* edits (the active rasterizer chunk).  Undo and Redo do the same: they swap the
+			//! chunk's own text, byte for byte and nothing else (Job::ApplyCstSingletonChunkSwap), and replay the
+			//! live state the edit left or found.  When the chunk no longer holds the expected text the step
+			//! refuses with a notice; it never touches another chunk, so edits elsewhere survive.
+			//!
+			//! FIELD USE:
+			//!   * `propertyName`       = the chunk keyword ("film", or the rasterizer's).
+			//!   * `agentOwnerPreText`  / `agentOwnerPostText` = the chunk's text before / after ("" = absent).
+			//!   * `prevPropertyValue`  / `propertyValue` = the live state before / after
+			//!                            (SceneEditor::EncodePanelLive_: film w h pixelAR, or the four radiance_*).
+			//!   * `objectName`         = a DISPLAY-ONLY label; `cstEntityKind` left EMPTY (boolean CST-head channel).
+			PanelChunkSwap,
+
 			// Composite markers — bracket a user drag so undo
 			// collapses one drag into one history entry.
 			CompositeBegin,         ///< objectName = label for UI
@@ -495,6 +510,14 @@ namespace RISE
 		bool     lightCstColorSpaceComposite;
 		String   prevCstColorText;
 		String   prevCstColorSpaceText;
+
+		//! Doc 94 Q3 follow-up (SetLightProperty on a CST-routed light): the edited parameter's TEXT in the chunk
+		//! before the edit, so Undo writes back what the document said (`power 3.0`), not the live light's
+		//! `%g`-formatted value (`power 3`).  Captured only when the chunk spells the parameter at most once;
+		//! `lightCstPrevAbsent` = it did not spell it (Undo removes the line the edit added).
+		bool        lightCstPrevCaptured = false;
+		bool        lightCstPrevAbsent = false;
+		std::string lightCstPrevText;
 
 		//! Final matrix captured BEFORE mutation.  This is the fallback undo
 		//! representation for non-Transformable targets; Transformable objects
@@ -579,6 +602,20 @@ namespace RISE
 		//! record's exact-bytes inverse refuse.  Empty = not captured: the value replay below is the route.
 		std::string    agentOwnerPreText;
 		std::string    agentOwnerPostText;
+
+		//! Doc 92 S9: the undo/redo label of an ATTRIBUTED agent edit -- a harness session's commit, e.g.
+		//! "claude-code: insert_chunk sphere_geometry ball" (SceneEditController labels the record it just
+		//! pushed).  Empty = the op's generic name ("Agent Edit", ...), every pre-S9 record and every
+		//! unattributed commit.  Display only: never consulted by Apply/Undo/Redo.
+		std::string    agentUndoLabel;
+
+		//! Doc 94 Q3 follow-up (AgentRemoveChunk only): WHERE the removed bytes (`propertyValue`) sat, in terms a
+		//! re-parse cannot move: the chunk before and the chunk after (keyword, name path, and which of the
+		//! chunks with that identity), and the exact text between each of them and the removal point.  Undo puts
+		//! the bytes back at that point and Redo takes them out again, byte for byte, however a whole-document
+		//! re-parse has regrouped the trivia since (SceneEditor::EncodeRemovalAnchor).  Empty = not captured:
+		//! the positional `agentChunkIndex` route.
+		std::string    agentRemoveAnchor;
 
 		//! Shared-undo U2 (AgentRemoveChunk only): the top-level document index the removed chunk (and, if
 		//! tidied away with it, its own trailing separator) occupied at capture time -- the EXACT position
