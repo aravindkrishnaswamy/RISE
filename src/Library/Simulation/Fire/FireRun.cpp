@@ -302,8 +302,28 @@ namespace RISE
 			std::string error;
 			if(!BuildProductionCase(config,fuel,options.poolDiameterM,options.heatReleaseRateKW,
 				probe.caseDurationS,resolutionTier,probe.caseFramesPerS,r244LateralDouble,
-				r246TopDouble,probe.portedProductionTransport,authored,caseRecord,error)){
+				r246TopDouble,probe.portedProductionTransport,authored,caseRecord,error,options.manifoldV2)){
 				structuredError="case_derivation_failure:"+error;return false;}
+			if(options.manifoldV2){
+				// RunFireMethaneDriverV2's admissions: the CPU options and the V2 working set
+				// sized from the V2 descriptor (no V1 owner certificate).
+				if(!probe.cpuBackend)return true;
+				std::string reason;
+				if(!FireCPUBackendOptionsSupported(config,reason)){
+					structuredError="cpu_backend_option_unsupported:"+reason;return false;}
+				const FireSimulationMethaneRecord* fuelV2=FireRunFuelRecord(options.fuelId,true);
+				FireManifoldDescriptor manifold;
+				if(!fuelV2||!FireManifoldDescriptor::Build(*fuelV2,FireSimulationTransportRecord::ForFuel(*fuelV2),
+					manifold,&reason)){structuredError="manifold_v2_descriptor_failure:"+reason;return false;}
+				FireProductionProjectionShape shape;
+				shape.nx=static_cast<std::size_t>(caseRecord.derived.nx);
+				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
+				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
+				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
+				if(!FireCPUBackendAdmitsV2(shape,manifold,reason)){
+					structuredError="host_memory_preflight_refused:"+reason;return false;}
+				return true;
+			}
 
 			if(probe.cpuBackend){
 				// The driver's CPU scope refusal, reachable here only by the r246 study.

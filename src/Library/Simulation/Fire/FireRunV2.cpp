@@ -876,7 +876,7 @@ namespace RISE
 			FireCase::AuthoredV1 authored;
 			FireCase::RecordV1 caseRecord;
 			if(!BuildProductionCase(runConfig,*pCaseFuel,poolDiameterM,heatReleaseRateKW,caseDurationS,resolutionTier,
-				caseFramesPerS,false,false,persistence.portedProductionTransport,authored,caseRecord,error)){
+				caseFramesPerS,false,false,persistence.portedProductionTransport,authored,caseRecord,error,true)){
 				values.structuredError="case_derivation_failure:"+error;return values;}
 			const FireCase::DerivedV1& derived=caseRecord.derived;
 			// The V2 accepted-state bracket [250, 5000] K (§2.1) of the V2 record.

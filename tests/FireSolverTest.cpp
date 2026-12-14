@@ -729,8 +729,8 @@ void Configuration(const fs::path& root, bool metal)
 
 	// Phase 3 parameters: manifold (v1 default) and ambient_rh (0 default) enter the key only
 	// when non-default, so stating the defaults keeps the V1 key and effective parameters.
-	// Phase 3a refuses manifold v2 (Metal: needs backend cpu; cpu: not integrated yet) and a
-	// humid ambient on the V1 manifold.
+	// Phase 3a admits manifold v2 on the CPU backend (keyed; ambient_rh keyed when > 0) and
+	// refuses it on Metal (Phase 3b), and a humid ambient on the V1 manifold.
 	const auto manifoldDefaults = Configure(root, Window({{"manifold", V::String("v1")}, {"ambient_rh", V::Float(0.0)}}));
 	const auto manifoldV2Cpu = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")}}));
 	const auto manifoldV2Metal = Configure(root, Window({{"manifold", V::String("v2")}}));
@@ -738,14 +738,21 @@ void Configuration(const fs::path& root, bool metal)
 	const auto badManifold = Configure(root, Window({{"manifold", V::String("v3")}}));
 	const auto badHumidity = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
 		{"ambient_rh", V::Float(1.5)}}));
+	const auto humidV2 = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+		{"ambient_rh", V::Float(0.5)}}));
+	const auto cpuV1 = Configure(root, Window({{"backend", V::String("cpu")}}));
 	Check(manifoldDefaults.code == 0 && manifoldDefaults.key == base.key && manifoldDefaults.effective == base.effective,
 		"manifold v1 and ambient_rh 0 (the defaults) key like leaving them out", manifoldDefaults.output);
-	Check(manifoldV2Cpu.code != 0 && manifoldV2Cpu.output.find("not available yet (Phase 3a integration)") != std::string::npos &&
+	Check(manifoldV2Cpu.code == 0 && humidV2.code == 0 && cpuV1.code == 0 && manifoldV2Cpu.key.size() == 64u &&
+		manifoldV2Cpu.key != cpuV1.key && humidV2.key != manifoldV2Cpu.key &&
+		manifoldV2Cpu.effective.find("manifold") != std::string::npos &&
+		humidV2.effective.find("ambient_rh") != std::string::npos &&
 		manifoldV2Metal.code != 0 && manifoldV2Metal.output.find("needs backend cpu until Phase 3b") != std::string::npos &&
 		humidV1.code != 0 && humidV1.output.find("ambient_rh > 0 requires manifold v2") != std::string::npos &&
 		badManifold.code != 0 && badHumidity.code != 0,
-		"manifold v2 is refused until Phase 3a integration (and needs backend cpu); ambient_rh > 0 needs manifold v2",
-		manifoldV2Cpu.output + manifoldV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
+		"manifold v2 configures on the CPU backend under its own key (ambient_rh keyed too); Metal V2 and a humid "
+		"V1 ambient are refused",
+		manifoldV2Cpu.output + humidV2.output + manifoldV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
 	// Lane E: the V1-only Phase 2 wet companion is refused beside manifold v2 (which carries its
 	// water in the state), before the availability refusal, so the reason is the conflict.
 	const auto manifoldV2Wet = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
@@ -763,10 +770,14 @@ void Configuration(const fs::path& root, bool metal)
 		Check(completes && RISECBOR64::Encode(completedDefaults, defaultsBytes, &completeError) &&
 			RISECBOR64::Encode(completedBase, baseBytes, &completeError) && defaultsBytes == baseBytes &&
 			!completedDefaults.Find("manifold") && !completedDefaults.Find("ambient_rh") &&
+			schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+				{"backend", V::String("cpu")}})), completedDefaults, completeError) &&
+			completedDefaults.Find("manifold") &&
 			!schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
-				{"backend", V::String("cpu")}})), completedDefaults, refusedError) &&
-			refusedError.find("Phase 3a integration") != std::string::npos,
-			"the schema completion keys the manifold defaults like Configure and refuses manifold v2 the same way",
+				{"wet_companion", V::Bool(true)}, {"backend", V::String("cpu")}})), completedBase, refusedError) &&
+			refusedError.find("wet_companion") != std::string::npos,
+			"the schema completion keys the manifold defaults like Configure, keys manifold v2, and refuses v2 with "
+			"the wet companion the same way",
 			completeError + refusedError);
 	}
 

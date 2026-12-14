@@ -391,7 +391,7 @@ bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapston
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
 		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
 		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
-		capstone.fuelId,capstone.config,includeSteam);
+		capstone.fuelId,capstone.config,includeSteam,capstone.manifoldV2);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -2067,7 +2067,9 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 
 bool FireSolverManifoldV2Available()
 {
-	return false;
+	// Phase 3a integration: the CPU V2 path (Lanes A, B, C wired by Lane E).  Metal V2
+	// is Phase 3b (FireSolverAdmitManifold still refuses it); predictive stays refused.
+	return true;
 }
 
 bool FireSolverAdmitManifoldCompanion(const bool manifoldV2,const bool wetCompanion,std::string& error)
