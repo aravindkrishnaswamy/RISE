@@ -266,9 +266,9 @@ namespace RISE
 			FireProductionProjectedHeunV2Result step;            // Lane C's full publication (ledgers, gates)
 		};
 		//! Contract: true with exactly one of result.accepted / result.retryable set (a
-		//! retryable rejection -- the accepted-state EOS refusing a stage candidate, or
-		//! a projection missing its residual band -- halves trialStep); false is a hard
-		//! refusal with `error`.
+		//! retryable rejection -- the accepted-state EOS refusing a stage candidate, a
+		//! projection missing its residual band, or the FCT low state leaving its r60
+		//! envelope -- halves trialStep); false is a hard refusal with `error`.
 		bool FireRunV2TransportStep(const FireRunV2TransportStepRequest& request,
 			FireRunV2TransportStepResult& result,std::string* error=nullptr);
 		//! The FCT contract's invariant record fields of the V2 manifold: the A_3s

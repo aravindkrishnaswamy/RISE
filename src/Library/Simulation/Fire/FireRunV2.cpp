@@ -768,7 +768,10 @@ namespace RISE
 				result.velocityMPerS=result.step.acceptedVelocityMPerS;
 				return true;
 			}
-			if(!ok&&(eosRefused||stepError.find("missed its residual band")!=std::string::npos)){
+			// Physical, step-size dependent rejections: a stage candidate the EOS refuses, a
+			// projection missing its band, an FCT low (donor) state leaving the r60 envelope.
+			if(!ok&&(eosRefused||stepError.find("missed its residual band")!=std::string::npos||
+				stepError.find("low state exceeds its r60 envelope")!=std::string::npos)){
 				result.retryable=true;
 				if(error)*error="retryable V2 transport rejection: "+stepError;
 				return true;
