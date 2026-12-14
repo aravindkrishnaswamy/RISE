@@ -528,14 +528,14 @@ static void TestDescriptorFlags()
 	Check( flagged["hyperspectral_radiometric_rasterizer"]["checkpoint_prefix"] == OutputPathBase::WorkingDirectory,
 	       "hyperspectral checkpoint_prefix -> WorkingDirectory" );
 	for( const char* kw : { "cloth_simulation", "fire_simulation", "premixed_burner_simulation", "rigid_simulation",
-	                        "liquid_simulation", "simulation_group", "simulation_cache" } )
+	                        "liquid_simulation", "dispersed_parcels_simulation", "simulation_group", "simulation_cache" } )
 		Check( flagged[kw]["cache"] == OutputPathBase::SceneDirectory, std::string( kw ) + ".cache -> SceneDirectory" );
 	// The consumers' `cache` is a READ location: not flagged.
 	Check( !flagged.count( "simulated_mesh_geometry" ) && !flagged.count( "simulated_points_geometry" ),
 	       "simulated_*_geometry `cache` (a read path) is not flagged" );
 	std::size_t total = 0;
 	for( const auto& kv : flagged ) total += kv.second.size();
-	Check( total == 10, "exactly 10 flagged (keyword, param) pairs", std::to_string( total ) );
+	Check( total == 11, "exactly 11 flagged (keyword, param) pairs", std::to_string( total ) );
 	const std::set<std::string>& names = OutputPathParameterNames();
 	Check( names == std::set<std::string>( { "cache", "checkpoint_prefix", "output_prefix", "pattern" } ),
 	       "OutputPathParameterNames is {cache, checkpoint_prefix, output_prefix, pattern}" );
