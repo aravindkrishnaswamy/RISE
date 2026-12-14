@@ -620,11 +620,16 @@ namespace
 			Check(lit && others == 0.0 && r.couplingVeto == false && PositiveZeroOnly(r) &&
 				r.maximumAbsScaledDivergence > 0.0 && r.maximumAbsScaledDivergence <= 0.5,
 				"only the witnessed rim reacts; no veto; +0 canonical; |dt S_div| <= 0.5");
-			// The same burn with a 10 ms step exceeds alpha_sub = 0.5 of the fuel: retryable.
+			// A lean witnessed rim with a 10 ms step burns ~all of its fuel, beyond alpha_sub = 0.5,
+			// while its heat (and |dt S_div|) stays small: the cone alone makes it retryable.
+			FireStateV2 lean = Humid(0.8,2.0e-3);
+			for( int s=0; s<8; ++s ) lean[2+s] += 5.0e-4*primary[s];
+			lean[10] += 5.0e-4*Fuel().LowerHeatingValueJPerKG();
+			a.Set(contact,lean);
 			a.request.timeStepS = 1.0e-2f;
 			const bool big = a.Run(r,error);
 			Check(!big && r.outcome == FireSourceAuthorityV2Outcome::RetryableSubstepRejection &&
-				error.find("retryable") != std::string::npos,
+				error.find("alpha_sub cone at row 3") != std::string::npos,
 				"chemistry beyond the alpha_sub cone is a retryable substep rejection: "+error);
 		}
 		// 7. Interphase withdrawal beyond alpha_sub rho_v: clip, refund, veto.
