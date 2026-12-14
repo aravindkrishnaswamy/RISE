@@ -519,7 +519,13 @@ namespace
 			Check(std::fabs(gasWater-injectedWater)<=1.0e-5*waterScale,
 				"1x steam: the gas gains exactly the water the inlet carries (no double count)")&&
 			Check(std::fabs(bedWater-injectedWater)<=1.0e-6*waterScale,"the bed loses exactly the water it releases")&&
-			Check(certified&&growth<=certificate,"the V2 working-set certificate bounds the run's host memory growth");
+			// The admission (FireCPUBackendAdmitsV2) holds certificate + the 2 GiB scratch reserve
+			// under the host ceiling; the certificate itself covers Lane C's step only (the
+			// authority's and the 6-flux's arrays and the box's own state copies ride in the
+			// reserve), so the run's growth must fit certificate + reserve.
+			Check(certified&&certificate+(std::uint64_t(2u)<<30u)<=FireCPUBackendHostCeilingBytes()&&
+				growth<=certificate+(std::uint64_t(2u)<<30u),
+				"the V2 working-set certificate (with the admission's 2 GiB reserve) bounds the run's host memory growth");
 		if(fuelKGPerM2>0.0)
 			ok=ok&&Check(injectedFuel>0.0&&std::fabs(gasFuel-injectedFuel)<=1.0e-5*injectedFuel&&
 				std::fabs(bedFuel-injectedFuel)<=1.0e-6*injectedFuel,
