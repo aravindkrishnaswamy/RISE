@@ -218,6 +218,42 @@ namespace RISE
 				request.bottomFuelMask[y*request.shape.nx+x]!=0u;
 		}
 
+		// Phase 3 (Appendix A §4.4.2): the prescribed mass flux of a masked bed face.
+		// V1 (no water operand): the fuel flux itself.  V2: j_f + m_dot''_w,evap.
+		float BurnerMassFlux(const FireProductionProjectionRequest& request,std::size_t face)
+		{
+			return request.bottomWaterMassFluxKGPerM2S.empty()?
+				request.bottomFuelMassFluxKGPerM2S[face]:
+				request.bottomFuelMassFluxKGPerM2S[face]+request.bottomWaterMassFluxKGPerM2S[face];
+		}
+
+		// The injected-gas density of a masked bed face: V1's single
+		// injectedGasDensityKGPerM3, or V2's per-face rho_inj.
+		float BurnerInjectionDensity(const FireProductionProjectionRequest& request,std::size_t face)
+		{
+			return request.bottomInjectionDensityKGPerM3.empty()?
+				request.injectedGasDensityKGPerM3:request.bottomInjectionDensityKGPerM3[face];
+		}
+
+		// Phase 3 (Appendix A §4.3): the residual band of a multiphase-escalation
+		// solve, tested division-free.  Physical: max(0.005 U/L, max(0.005 S_max, tol));
+		// restoration: max(0.005 S_max, tol).
+		bool MultiphaseResidualWithinBand(float residual,float maximumVelocity,float length,
+			float maximumTarget,float tolerance,bool restoration)
+		{
+			if(!std::isfinite(residual))return false;
+			const float floor=std::max(0.005f*maximumTarget,tolerance);
+			if(residual<=floor)return true;
+			return !restoration&&residual*length<=0.005f*maximumVelocity;
+		}
+
+		float MultiphaseBand(float maximumVelocity,float length,float maximumTarget,
+			float tolerance,bool restoration)
+		{
+			const float floor=std::max(0.005f*maximumTarget,tolerance);
+			return restoration?floor:std::max(0.005f*maximumVelocity/length,floor);
+		}
+
 		// --- Variable-density MAC Poisson operator and multigrid V-cycle ---
 
 		// Arithmetic mean of adjacent cell densities at a staggered MAC face;
@@ -635,9 +671,48 @@ namespace RISE
 			workingSetBytes>(UINT64_C(1)<<31u) )
 			return Fail(error,"production projection working set exceeds 2 GiB");
 		const std::size_t cells=shape.CellCount();
+		if(!std::isfinite(request.projectionTolerancePerS)||request.projectionTolerancePerS<0.0f)
+			return Fail(error,"production projection tolerance is invalid");
+		const bool v2Bed=!request.bottomWaterMassFluxKGPerM2S.empty()||
+			!request.bottomInjectionDensityKGPerM3.empty();
+		if(v2Bed){
+			// Phase 3 (Appendix A §4.4.2): the V2 bed operands come as a pair, beside the
+			// inlet mask and fuel flux, on a multiphase-escalation solve only.
+			if(!request.multiphaseEscalation||request.bottomFuelMask.empty()||
+				request.bottomWaterMassFluxKGPerM2S.size()!=shape.nx*shape.ny||
+				request.bottomInjectionDensityKGPerM3.size()!=shape.nx*shape.ny||
+				request.bottomFuelMask.size()!=shape.nx*shape.ny||
+				request.boundary[4]!=FireProductionProjectionWall)
+				return Fail(error,"production projection V2 bed operands are invalid");
+			for(std::size_t face=0u;face<request.bottomFuelMask.size();++face){
+				const float water=request.bottomWaterMassFluxKGPerM2S[face];
+				const float density=request.bottomInjectionDensityKGPerM3[face];
+				const bool masked=request.bottomFuelMask[face]!=0u;
+				if(!std::isfinite(water)||water<0.0f||(!masked&&water!=0.0f)||
+					!std::isfinite(density)||(masked&&!(density>0.0f))||(!masked&&density!=0.0f))
+					return Fail(error,"production projection V2 bed flux or density is invalid");
+			}
+		}
+		if(request.multiphaseEscalation&&!request.bottomFuelMask.empty()&&
+			!HasOpenBoundary(request.boundary)){
+			// §4.3: a closed or periodic domain cannot absorb a mass-injecting bed;
+			// only zero-mass-flux bed faces may sit in a domain without an open side.
+			for(std::size_t face=0u;face<request.bottomFuelMask.size()&&
+				face<request.bottomFuelMassFluxKGPerM2S.size();++face)
+				if(request.bottomFuelMask[face]!=0u&&BurnerMassFlux(request,face)>0.0f)
+					return Fail(error,
+						"production projection refuses a mass-injecting bed without an open boundary");
+		}
 		if(request.bottomFuelMask.empty()){
 			if(!request.bottomFuelMassFluxKGPerM2S.empty()||request.injectedGasDensityKGPerM3!=0.0f)
 				return Fail(error,"production projection has orphan burner operands");
+		}else if(v2Bed){
+			for(std::size_t face=0u;face<request.bottomFuelMask.size();++face){
+				const float flux=request.bottomFuelMassFluxKGPerM2S[face];
+				if(request.bottomFuelMask[face]>1u||!std::isfinite(flux)||flux<0.0f||
+					(request.bottomFuelMask[face]==0u&&flux!=0.0f))
+					return Fail(error,"production projection burner mask or flux is invalid");
+			}
 		}else{
 			if(request.bottomFuelMask.size()!=shape.nx*shape.ny||
 				request.bottomFuelMassFluxKGPerM2S.size()!=request.bottomFuelMask.size()||
@@ -784,7 +859,7 @@ namespace RISE
 				for( std::size_t x=0;x<ex;++x ) {
 					const std::size_t face=FaceIndex(nx,ny,axis,x,y,z);
 					const bool burner=axis==2u&&z==0u&&BurnerFace(request,4u,x,y);
-					const float density=burner?ArithmeticMean(request.injectedGasDensityKGPerM3,
+					const float density=burner?ArithmeticMean(BurnerInjectionDensity(request,y*nx+x),
 						fine.density[CellIndex(nx,ny,x,y,0u)]):StoredFaceDensity(fine,request.boundary,
 						request.ambientDensityKGPerM3,axis,x,y,z);
 					result.faceDensityKGPerM3[axis][face]=density;
@@ -794,7 +869,7 @@ namespace RISE
 					const bool wall=(coordinate==0u||coordinate==extent)&&
 						EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall;
 					result.velocityMPerS[axis][face]=burner?
-						request.bottomFuelMassFluxKGPerM2S[y*nx+x]/density:wall?0.0f:
+						BurnerMassFlux(request,y*nx+x)/density:wall?0.0f:
 						request.provisionalMomentumKGPerM2S[axis][face]/density;
 				}
 			for( const float value : result.velocityMPerS[axis] )
@@ -913,9 +988,17 @@ namespace RISE
 			coarse.temporary.assign(count,0.0f);coarse.residual.assign(count,0.0f);
 			hierarchy.push_back(std::move(coarse));
 		}
-		const unsigned int cycleCount=HasOpenBoundary(request.boundary)?
+		// Phase 3 (Appendix A §4.3): a multiphase-escalation solve starts at 19
+		// V-cycles on every domain and escalates in place (below); the dry V1
+		// schedule (19/12/16) is untouched.
+		const bool multiphase=request.multiphaseEscalation;
+		const unsigned int cycleCount=multiphase?19u:HasOpenBoundary(request.boundary)?
 			(execution==CPUProjectionResidentPhysical?
 				request.residentPhysicalOpenVCycleCount:16u):12u;
+		// §4.3: S_max, hoisted above the V-cycles (the escalation's residual band).
+		float maximumTargetPerS=0.0f;
+		if( multiphase ) for( const float value:request.divergenceTargetPerS )
+			maximumTargetPerS=std::max(maximumTargetPerS,std::fabs(value));
 		// The face correction from a pressure field (the final publication, and the M8c
 		// fast-mode trial below; one definition so both use the same arithmetic).
 		auto correctFaces=[&](const std::vector<float>& pressure,
@@ -939,7 +1022,7 @@ namespace RISE
 					} else {
 						const unsigned int side=2u*axis+(coordinate?1u:0u);
 						if(BurnerFace(request,side,x,y)){
-							momentumOut[axis][face]=request.bottomFuelMassFluxKGPerM2S[y*nx+x];
+							momentumOut[axis][face]=BurnerMassFlux(request,y*nx+x);
 							velocityOut[axis][face]=momentumOut[axis][face]/
 								result.faceDensityKGPerM3[axis][face];continue;
 						}
@@ -1006,11 +1089,14 @@ namespace RISE
 		// the same final correction, so they take the same stop.
 		const bool adaptiveCycles=request.fastAdaptiveVCycles&&
 			request.cpuResidentSchedule&&execution==CPUProjectionResidentPhysical&&
-			HasOpenBoundary(request.boundary)&&cycleCount>=13u;
+			(HasOpenBoundary(request.boundary)||multiphase)&&cycleCount>=13u;
 		const float adaptiveLength=shape.cellWidthM*static_cast<float>(std::max(nx,std::max(ny,nz)));
 		std::array<std::vector<float>,3> trialMomentum,trialVelocity;
+		// The end of the current batch (V1: the whole schedule; §4.3: each of the
+		// 19, 38 and 64 batches, so an escalated solve may also stop early).
+		unsigned int adaptiveEnd=cycleCount;
 		auto adaptiveStop=[&](const unsigned int executed)->bool{
-			if( executed<11u||executed>=cycleCount||(executed-11u)%2u!=0u ) return false;
+			if( executed<11u||executed>=adaptiveEnd||(executed-11u)%2u!=0u ) return false;
 			trialMomentum=result.momentumKGPerM2S;trialVelocity=result.velocityMPerS;
 			float trialMaximum=maximumVelocity;
 			correctFaces(hierarchy[0].pressure,trialMomentum,trialVelocity,trialMaximum);
@@ -1019,11 +1105,53 @@ namespace RISE
 				for( std::size_t x=0;x<nx;++x ) trialResidual=std::max(trialResidual,
 					std::fabs(divergence(trialVelocity,x,y,z)-
 						request.divergenceTargetPerS[CellIndex(nx,ny,x,y,z)]));
+			if( multiphase ) return MultiphaseResidualWithinBand(trialResidual,trialMaximum,
+				adaptiveLength,maximumTargetPerS,request.projectionTolerancePerS,false);
 			bool trialPassed=false;
 			return FireProductionProjectionResidualWithinBand(trialResidual,trialMaximum,
 				adaptiveLength,trialPassed)&&trialPassed;
 		};
+		// The restoration pass measures its residual against the velocity it began
+		// from (hoisted here: the multiphase escalation checks it between batches).
+		std::array<std::vector<float>,3> beginningVelocity;
+		if( execution==CPUProjectionRestoration ) {
+			for( unsigned int axis=0u;axis<3u;++axis ) {
+				const std::size_t ex=axis==0u?nx+1u:nx;
+				const std::size_t ey=axis==1u?ny+1u:ny;
+				const std::size_t ez=axis==2u?nz+1u:nz;
+				beginningVelocity[axis].resize(FireProductionProjectionFaceCount(shape,axis));
+				for( std::size_t z=0u;z<ez;++z ) for( std::size_t y=0u;y<ey;++y )
+					for( std::size_t x=0u;x<ex;++x ) {
+						const std::size_t face=FaceIndex(nx,ny,axis,x,y,z);
+						const std::size_t coordinate=axis==0u?x:(axis==1u?y:z);
+						const std::size_t extent=axis==0u?nx:(axis==1u?ny:nz);
+						const unsigned int side=2u*axis+(coordinate==extent?1u:0u);
+						beginningVelocity[axis][face]=axis==2u&&z==0u&&BurnerFace(request,4u,x,y)?
+							BurnerMassFlux(request,y*nx+x)/result.faceDensityKGPerM3[axis][face]:
+							(coordinate==0u||coordinate==extent)&&
+							EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall?0.0f:
+							request.provisionalMomentumKGPerM2S[axis][face]/
+							result.faceDensityKGPerM3[axis][face];
+					}
+			}
+		}
+		// The maximum post-correction residual |div(u) - S| (restoration: relative
+		// to the beginning velocity), in the same cell order as before.
+		auto postResidual=[&](const std::array<std::vector<float>,3>& velocity){
+			float maximum=0.0f;
+			for( std::size_t z=0;z<nz;++z ) for( std::size_t y=0;y<ny;++y )
+				for( std::size_t x=0;x<nx;++x ) {
+					const std::size_t cell=CellIndex(nx,ny,x,y,z);
+					const float residual=execution==CPUProjectionRestoration?
+						divergence(velocity,x,y,z)-
+						divergence(beginningVelocity,x,y,z)-request.divergenceTargetPerS[cell]:
+						divergence(velocity,x,y,z)-request.divergenceTargetPerS[cell];
+					maximum=std::max(maximum,std::fabs(residual));
+				}
+			return maximum;
+		};
 		bool adaptiveStopped=false;
+		if( !multiphase ) {
 		for( unsigned int cycle=0;cycle<cycleCount;++cycle ) {
 			if( adaptiveStopped ) continue;
 			VCycle(hierarchy,0u,request.boundary,nullspace,
@@ -1031,6 +1159,30 @@ namespace RISE
 			++result.executedVCycleCount;
 			if( nullspace ) RemoveMean(hierarchy[0].pressure);
 			if( adaptiveCycles ) adaptiveStopped=adaptiveStop(cycle+1u);
+		}
+		} else {
+			// §4.3: warm-started in-place escalation 19 -> +19 (38) -> +26 (64) on the
+			// same pressure field (no outer restart).  Each batch's check starts its
+			// velocity maximum from the provisional maximum (batchMaxVelocity reset).
+			unsigned int batchEnd=cycleCount;
+			for( ;; ) {
+				adaptiveEnd=batchEnd;
+				while( result.executedVCycleCount<batchEnd&&!adaptiveStopped ) {
+					VCycle(hierarchy,0u,request.boundary,nullspace,
+						result.executedJacobiSweepCount);
+					++result.executedVCycleCount;
+					if( nullspace ) RemoveMean(hierarchy[0].pressure);
+					if( adaptiveCycles ) adaptiveStopped=adaptiveStop(result.executedVCycleCount);
+				}
+				if( adaptiveStopped||batchEnd>=64u ) break;
+				trialMomentum=result.momentumKGPerM2S;trialVelocity=result.velocityMPerS;
+				float batchMaxVelocity=maximumVelocity;
+				correctFaces(hierarchy[0].pressure,trialMomentum,trialVelocity,batchMaxVelocity);
+				if( MultiphaseResidualWithinBand(postResidual(trialVelocity),batchMaxVelocity,
+					adaptiveLength,maximumTargetPerS,request.projectionTolerancePerS,
+					execution==CPUProjectionRestoration) ) break;
+				batchEnd=batchEnd<38u?38u:64u;
+			}
 		}
 		result.pressurePa=hierarchy[0].pressure;
 		correctFaces(result.pressurePa,result.momentumKGPerM2S,result.velocityMPerS,maximumVelocity);
@@ -1064,38 +1216,8 @@ namespace RISE
 					}
 			}
 		}
-		std::array<std::vector<float>,3> beginningVelocity;
-		if( execution==CPUProjectionRestoration ) {
-			for( unsigned int axis=0u;axis<3u;++axis ) {
-				const std::size_t ex=axis==0u?nx+1u:nx;
-				const std::size_t ey=axis==1u?ny+1u:ny;
-				const std::size_t ez=axis==2u?nz+1u:nz;
-				beginningVelocity[axis].resize(FireProductionProjectionFaceCount(shape,axis));
-				for( std::size_t z=0u;z<ez;++z ) for( std::size_t y=0u;y<ey;++y )
-					for( std::size_t x=0u;x<ex;++x ) {
-						const std::size_t face=FaceIndex(nx,ny,axis,x,y,z);
-						const std::size_t coordinate=axis==0u?x:(axis==1u?y:z);
-						const std::size_t extent=axis==0u?nx:(axis==1u?ny:nz);
-						const unsigned int side=2u*axis+(coordinate==extent?1u:0u);
-						beginningVelocity[axis][face]=axis==2u&&z==0u&&BurnerFace(request,4u,x,y)?
-							request.bottomFuelMassFluxKGPerM2S[y*nx+x]/result.faceDensityKGPerM3[axis][face]:
-							(coordinate==0u||coordinate==extent)&&
-							EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall?0.0f:
-							request.provisionalMomentumKGPerM2S[axis][face]/
-							result.faceDensityKGPerM3[axis][face];
-					}
-			}
-		}
-		for( std::size_t z=0;z<nz;++z ) for( std::size_t y=0;y<ny;++y )
-			for( std::size_t x=0;x<nx;++x ) {
-				const std::size_t cell=CellIndex(nx,ny,x,y,z);
-				const float residual=execution==CPUProjectionRestoration?
-					divergence(result.velocityMPerS,x,y,z)-
-					divergence(beginningVelocity,x,y,z)-request.divergenceTargetPerS[cell]:
-					divergence(result.velocityMPerS,x,y,z)-request.divergenceTargetPerS[cell];
-				result.maximumPostProjectionResidualPerS=std::max(
-					result.maximumPostProjectionResidualPerS,std::fabs(residual));
-			}
+		result.maximumPostProjectionResidualPerS=std::max(
+			result.maximumPostProjectionResidualPerS,postResidual(result.velocityMPerS));
 		for( unsigned int side=0;side<6u;++side ) {
 			if( request.boundary[side]!=FireProductionProjectionPressureOpen ) continue;
 			const unsigned int axis=side/2u;const bool positive=(side&1u)!=0u;
@@ -1126,9 +1248,16 @@ namespace RISE
 		if( execution==CPUProjectionRestoration ) for( const float value:
 			request.divergenceTargetPerS ) maximumRestorationTarget=
 				std::max(maximumRestorationTarget,std::fabs(value));
-		result.validationBandPerS=execution==CPUProjectionRestoration?
+		result.validationBandPerS=multiphase?MultiphaseBand(maximumVelocity,length,
+			maximumTargetPerS,request.projectionTolerancePerS,execution==CPUProjectionRestoration):
+			execution==CPUProjectionRestoration?
 			0.005f*maximumRestorationTarget:0.005f*maximumVelocity/length;
-		const bool validBand=execution==CPUProjectionRestoration?
+		if( multiphase ) result.validationPassed=MultiphaseResidualWithinBand(
+			result.maximumPostProjectionResidualPerS,maximumVelocity,length,maximumTargetPerS,
+			request.projectionTolerancePerS,execution==CPUProjectionRestoration);
+		const bool validBand=multiphase?std::isfinite(result.validationBandPerS)&&
+			std::isfinite(result.maximumPostProjectionResidualPerS):
+			execution==CPUProjectionRestoration?
 			FireProductionRestorationProjectionResidualWithinBand(
 				result.maximumPostProjectionResidualPerS,maximumRestorationTarget,
 				result.validationPassed):FireProductionProjectionResidualWithinBand(
@@ -1173,6 +1302,11 @@ namespace RISE
 		FireProductionProjectionResult& result, std::string* error )
 	{
 		try {
+			// §4.3: a multiphase-escalation solve escalates in place inside the
+			// implementation; it bypasses this restart loop.
+			if( request.cpuResidentSchedule&&request.multiphaseEscalation )
+				return ProjectFireProductionCPUImplementation(request,
+					CPUProjectionResidentPhysical,result,error);
 			if( request.cpuResidentSchedule ) {
 				const bool open=HasOpenBoundary(request.boundary);
 				FireProductionProjectionRequest attempt=request;

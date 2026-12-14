@@ -22,12 +22,14 @@
 #include "FireProductionTransport.h"
 #include "ExactContentHashMemo.h"
 #include "FireCase.h"
+#include "FireManifoldDescriptor.h"
 
 #include "FireProductionAdvection.h"
 #include "FireSimulationRecords.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -4636,5 +4638,1343 @@ namespace RISE
 			return false;
 		}
 		return SolveFireProductionScalarFCTFluxPairCPU(request,fluxPair,result,error);
+	}
+
+	// =====================================================================
+	// Phase 3a (Lane C): V2 (11-component) CPU transport (Appendix A §2.2.3,
+	// §4.1.1, §4.4.2).  Separate functions: the V1 (9-component) arithmetic
+	// above is untouched.
+	// =====================================================================
+
+	namespace
+	{
+		constexpr std::size_t kV2Components=RISE::FireManifoldV2::ComponentCount;          // 11
+		constexpr std::size_t kV2MassComponents=RISE::FireManifoldV2::MassStateDimension;  // 10
+		constexpr std::size_t kV2Species=RISE::FireManifoldV2::SpeciesCount;              // 8
+		constexpr std::size_t kV2SpeciesBegin=RISE::FireManifoldV2::SpeciesBegin;         // 2
+		constexpr std::size_t kV2GasEnd=RISE::FireManifoldV2::GasEnd;                     // 8
+		constexpr std::size_t kV2CondensedEnd=RISE::FireManifoldV2::CondensedEnd;         // 10
+		constexpr std::size_t kV2Energy=RISE::FireManifoldV2::EnergyComponent;            // 10
+		constexpr std::size_t kV2Rows=RISE::FireManifoldV2::InequalityRows;               // 13
+		constexpr std::size_t kV2MassRows=RISE::FireManifoldV2::MassInequalityRows;       // 11
+		//! §2.2.3 D_mol = mu_mol/(rho_tot Sc).  Appendix A states the relationship
+		//! but no value, and the V2 transport record declares it without a
+		//! molecular Schmidt number; 0.7 is the record's only declared Schmidt
+		//! number (turbulent_schmidt) and the conventional gas value.  Owner-pending.
+		constexpr double kFireV2MolecularSchmidt=0.7;
+
+		std::size_t V2SideFaceCount(const FireProductionProjectionShape& shape,const unsigned int side)
+		{
+			return side<2u?shape.ny*shape.nz:(side<4u?shape.nx*shape.nz:shape.nx*shape.ny);
+		}
+
+		std::size_t V2SideIndex(const FireProductionProjectionShape& shape,const unsigned int side,
+			const std::size_t x,const std::size_t y,const std::size_t z)
+		{
+			return side<2u?z*shape.ny+y:(side<4u?z*shape.nx+x:y*shape.nx+x);
+		}
+
+		bool V2ValidShape(const FireProductionProjectionShape& shape)
+		{
+			return shape.nx>=4u&&shape.nx<=1024u&&shape.ny>=4u&&shape.ny<=1024u&&
+				shape.nz>=4u&&shape.nz<=1024u&&shape.cellWidthM>0.0f&&
+				std::isfinite(shape.cellWidthM)&&std::isfinite(1.0f/shape.cellWidthM);
+		}
+
+		std::array<std::size_t,3> V2PackedOffsets(const FireProductionProjectionShape& shape,
+			std::size_t& allFaces)
+		{
+			std::array<std::size_t,3> offset={{0u,FireProductionProjectionFaceCount(shape,0u),0u}};
+			offset[2]=offset[1]+FireProductionProjectionFaceCount(shape,1u);
+			allFaces=offset[2]+FireProductionProjectionFaceCount(shape,2u);
+			return offset;
+		}
+
+		// The masked-inlet / bed checks of §4.4.2.
+		bool V2ValidBottomBed(const FireProductionBottomBedV2& bed,
+			const FireProductionProjectionShape& shape,
+			const std::array<FireProductionProjectionBoundary,6>& boundary,std::string* error)
+		{
+			if(!bed.Active()){
+				if(!bed.fuelMassFluxKGPerM2S.empty()||!bed.waterMassFluxKGPerM2S.empty()||
+					!bed.thermalFluxWPerM2.empty())return Fail(error,"V2 bed operands lack an inlet mask");
+				return true;
+			}
+			const std::size_t count=shape.nx*shape.ny;
+			if(boundary[4]!=FireProductionProjectionWall||bed.inletMask.size()!=count||
+				bed.fuelMassFluxKGPerM2S.size()!=count||bed.waterMassFluxKGPerM2S.size()!=count||
+				bed.thermalFluxWPerM2.size()!=count)return Fail(error,"V2 bed extent is invalid");
+			for(std::size_t face=0u;face<count;++face){
+				const float fuel=bed.fuelMassFluxKGPerM2S[face],water=bed.waterMassFluxKGPerM2S[face];
+				const bool injecting=fuel>0.0f||water>0.0f;
+				if(bed.inletMask[face]>1u||!std::isfinite(fuel)||!std::isfinite(water)||
+					fuel<0.0f||water<0.0f||!std::isfinite(bed.thermalFluxWPerM2[face])||
+					(bed.inletMask[face]!=0u)!=injecting)
+					return Fail(error,"V2 bed mask is not (j_f > 0) || (m_w > 0) or a flux is invalid");
+			}
+			return true;
+		}
+
+		bool V2BedInlet(const FireProductionBottomBedV2& bed,const std::size_t face)
+		{
+			return bed.Active()&&bed.inletMask[face]!=0u;
+		}
+
+		// CPU ReportFCTRefusal: names the stage, row, cell, excess and scale.
+		bool V2FCTRefusal(std::string* error,const char* stage,const std::size_t row,
+			const std::size_t cell,const float excess,const float scale)
+		{
+			if(error){
+				char text[256];
+				std::snprintf(text,sizeof(text),
+					"V2 scalar FCT %s state exceeds its r60 envelope: row %u cell %llu excess %.9g scale %.9g",
+					stage,static_cast<unsigned int>(row),static_cast<unsigned long long>(cell),
+					static_cast<double>(excess),static_cast<double>(scale));
+				*error=text;
+			}
+			return false;
+		}
+	}
+
+	float FireProductionBottomBedV2ImposedFlux(const FireProductionBottomBedV2& bed,
+		const std::size_t face,const std::size_t component)
+	{
+		switch(component){
+		case 0u: case 2u: return bed.fuelMassFluxKGPerM2S[face];
+		case 1u: case 6u: return bed.waterMassFluxKGPerM2S[face];
+		case 10u: return bed.thermalFluxWPerM2[face];
+		default: return 0.0f;
+		}
+	}
+
+	float FireProductionScalarFCTV2MassBlockScale(const float* state,const float nuH2OMass)
+	{
+		float sum=std::max(1.0f,nuH2OMass)*std::fabs(state[0]);
+		for(std::size_t component=1u;component<kV2Energy;++component)
+			sum+=std::fabs(state[component]);
+		return std::max(1.0f,sum);
+	}
+
+	float FireProductionScalarFCTV2EnergyBlockScale(const float* state,const float* enthalpyBounds)
+	{
+		float sum=std::fabs(state[kV2Energy]);
+		for(std::size_t species=0u;species<kV2Species;++species)
+			sum+=(std::fabs(enthalpyBounds[species])+std::fabs(enthalpyBounds[kV2Species+species]))*
+				std::fabs(state[kV2SpeciesBegin+species]);
+		return std::max(1.0f,sum);
+	}
+
+	float FireProductionScalarFCTV2Inequality(const float* value,const std::size_t row,
+		const float nuH2OMass,const float* enthalpyBounds)
+	{
+		if(row==0u)return -value[0];
+		if(row==1u)return -(nuH2OMass*value[0]+value[1]);
+		if(row==2u){
+			float closure=value[0]+value[1];
+			for(std::size_t species=0u;species<kV2Species;++species)
+				closure-=value[kV2SpeciesBegin+species];
+			return closure;
+		}
+		if(row<kV2MassRows)return -value[row-1u];
+		if(row==kV2MassRows){
+			float lower=-value[kV2Energy];
+			for(std::size_t species=0u;species<kV2Species;++species)
+				lower+=enthalpyBounds[species]*value[kV2SpeciesBegin+species];
+			return lower;
+		}
+		float upper=value[kV2Energy];
+		for(std::size_t species=0u;species<kV2Species;++species)
+			upper-=enthalpyBounds[kV2Species+species]*value[kV2SpeciesBegin+species];
+		return upper;
+	}
+
+	namespace
+	{
+		bool ValidateScalarFCTV2Request(const FireProductionScalarFCTV2Request& request,
+			std::string* error)
+		{
+			const FireProductionProjectionShape& shape=request.shape;
+			if(!V2ValidShape(shape)||!(request.timeStepS>0.0f)||!std::isfinite(request.timeStepS))
+				return Fail(error,"V2 scalar FCT shape or time step is invalid");
+			if(request.nullity==0u||request.nullity>kV2MassComponents||
+				request.nullspaceBasis.size()!=kV2MassComponents*request.nullity||
+				request.coordinateProjector.size()!=request.nullity*request.nullity)
+				return Fail(error,"V2 scalar FCT advective nullspace (A_3s, 10 x nullity) is invalid");
+			if(!std::isfinite(request.feasibilityFactor)||request.feasibilityFactor<=0.0f||
+				!std::isfinite(request.assemblyReserveFactor)||
+				request.assemblyReserveFactor<0.0f||
+				request.assemblyReserveFactor>request.feasibilityFactor||
+				!std::isfinite(request.nuH2OMass)||request.nuH2OMass<0.0f)
+				return Fail(error,"V2 scalar FCT envelope factors or nuH2OMass are invalid");
+			const std::size_t cells=shape.CellCount();
+			if(request.beginning.size()!=kV2Components*cells||
+				request.sourceDelta.size()!=kV2Components*cells)
+				return Fail(error,"V2 scalar FCT cell tuple shape is invalid");
+			if(!V2ValidBottomBed(request.bottomBed,shape,request.boundary,error))return false;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const FireProductionProjectionBoundary lower=request.boundary[2u*axis];
+				const FireProductionProjectionBoundary upper=request.boundary[2u*axis+1u];
+				if(lower<FireProductionProjectionPeriodic||lower>FireProductionProjectionWall||
+					upper<FireProductionProjectionPeriodic||upper>FireProductionProjectionWall||
+					((lower==FireProductionProjectionPeriodic)!=(upper==FireProductionProjectionPeriodic)))
+					return Fail(error,"V2 scalar FCT boundary pairing is invalid");
+				if(request.frozenVelocityMPerS[axis].size()!=FireProductionProjectionFaceCount(shape,axis))
+					return Fail(error,"V2 scalar FCT velocity shape is invalid");
+				for(const float velocity:request.frozenVelocityMPerS[axis])
+					if(!std::isfinite(velocity))return Fail(error,"V2 scalar FCT velocity is nonfinite");
+				if(lower==FireProductionProjectionPeriodic&&
+					!PeriodicFaceSeamBitEqual(shape,request.frozenVelocityMPerS[axis],axis))
+					return Fail(error,"V2 scalar FCT periodic velocity seam is invalid");
+			}
+			for(unsigned int side=0u;side<6u;++side){
+				if(request.pressureOpenInflow[side].size()!=V2SideFaceCount(shape,side))
+					return Fail(error,"V2 scalar FCT inflow shape is invalid");
+				for(const unsigned char value:request.pressureOpenInflow[side])
+					if(value>1u||(request.boundary[side]!=FireProductionProjectionPressureOpen&&value!=0u))
+						return Fail(error,"V2 scalar FCT inflow value is invalid");
+			}
+			for(const float value:request.beginning)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT beginning is nonfinite");
+			for(const float value:request.sourceDelta)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT source is nonfinite");
+			for(const float value:request.ambient)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT ambient tuple is nonfinite");
+			for(const float value:request.nullspaceBasis)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT nullspace basis is nonfinite");
+			for(const float value:request.coordinateProjector)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT coordinate projector is nonfinite");
+			for(const float value:request.enthalpyBoundsJPerKG)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT enthalpy bound is nonfinite");
+			return true;
+		}
+	}
+
+	bool BuildFireProductionScalarFCTFluxPairV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		FireProductionScalarFCTFluxPair& result, std::string* error )
+	{
+		result=FireProductionScalarFCTFluxPair();
+		try {
+			if(!ValidateScalarFCTV2Request(request,error))return false;
+			const FireProductionProjectionShape& shape=request.shape;
+			const std::size_t cells=shape.CellCount();
+			std::size_t allFaces=0u;
+			const std::array<std::size_t,3> offset=V2PackedOffsets(shape,allFaces);
+			std::uint64_t outputBytes=0u;
+			if(!AddBytes(2u*kV2Components*allFaces,sizeof(float),outputBytes)||
+				outputBytes>(std::uint64_t(2u)<<30u))return Fail(error,
+				"V2 scalar FCT flux pair exceeds two GiB");
+			FireProductionScalarFCTFluxPair computed;
+			computed.shape=shape;computed.timeStepS=request.timeStepS;
+			computed.boundary=request.boundary;computed.packedFaceOffset=offset;
+			computed.lowFlux.assign(kV2Components*allFaces,0.0f);
+			computed.fluxDelta.assign(kV2Components*allFaces,0.0f);
+			auto stageValue=[&](const std::size_t component,std::size_t x,std::size_t y,
+				std::size_t z,const unsigned int axis,const int shift){
+				const int coordinate=static_cast<int>(AxisCoordinate(axis,x,y,z))+shift;
+				const int extent=static_cast<int>(AxisCoordinateExtent(shape,axis));
+				if(coordinate>=0&&coordinate<extent){SetAxisCoordinate(axis,
+					static_cast<std::size_t>(coordinate),x,y,z);return request.beginning[
+					component*cells+CellIndex(shape,x,y,z)];}
+				const unsigned int side=2u*axis+(coordinate>=extent?1u:0u);
+				const FireProductionProjectionBoundary eff=EffectiveFireBoundary(
+					request.boundary,side,z,shape.sideWallMinZ);
+				if(eff==FireProductionProjectionPeriodic){
+					SetAxisCoordinate(axis,coordinate<0?AxisCoordinateExtent(shape,axis)-1u:0u,
+						x,y,z);return request.beginning[component*cells+CellIndex(shape,x,y,z)];}
+				SetAxisCoordinate(axis,coordinate<0?0u:AxisCoordinateExtent(shape,axis)-1u,x,y,z);
+				const float interior=request.beginning[component*cells+CellIndex(shape,x,y,z)];
+				return eff==FireProductionProjectionPressureOpen&&
+					request.pressureOpenInflow[side][V2SideIndex(shape,side,x,y,z)]!=0u?
+					request.ambient[component]:interior;
+			};
+			auto mc=[](const float backward,const float forward)->float{
+				if(backward*forward<=0.0f)return 0.0f;
+				const float centered=0.5f*(backward+forward);
+				const float sign=centered<0.0f?-1.0f:1.0f;
+				return sign*std::min(std::fabs(centered),2.0f*std::min(
+					std::fabs(backward),std::fabs(forward)));
+			};
+			// MC slopes of the mass block are limited in the advective nullspace
+			// coordinates of A_3s (10 x nullity), as V1's are in A's.
+			auto massSlope=[&](const std::size_t component,const std::size_t x,
+				const std::size_t y,const std::size_t z,const unsigned int axis){
+				std::array<float,10> coordinateSlope={{}};
+				for(std::size_t basis=0u;basis<request.nullity;++basis){
+					float backward=0.0f,forward=0.0f;
+					for(std::size_t row=0u;row<kV2MassComponents;++row){
+						const float center=request.beginning[row*cells+CellIndex(shape,x,y,z)];
+						const float coefficient=request.nullspaceBasis[row*request.nullity+basis];
+						backward+=coefficient*(center-stageValue(row,x,y,z,axis,-1));
+						forward+=coefficient*(stageValue(row,x,y,z,axis,1)-center);
+					}
+					coordinateSlope[basis]=mc(backward,forward);
+				}
+				float slope=0.0f;
+				for(std::size_t basis=0u;basis<request.nullity;++basis){
+					float projected=0.0f;
+					for(std::size_t column=0u;column<request.nullity;++column)
+						projected+=request.coordinateProjector[basis*request.nullity+column]*
+							coordinateSlope[column];
+					slope+=request.nullspaceBasis[component*request.nullity+basis]*projected;
+				}
+				return slope;
+			};
+			for(std::size_t component=0u;component<kV2Components;++component)
+				for(unsigned int axis=0u;axis<3u;++axis){
+					const std::size_t extent=AxisCoordinateExtent(shape,axis);
+					const std::size_t xEnd=shape.nx+(axis==0u?1u:0u);
+					const std::size_t yEnd=shape.ny+(axis==1u?1u:0u);
+					const std::size_t zEnd=shape.nz+(axis==2u?1u:0u);
+					FireProductionCPUParallelFor(zEnd,[&](const std::size_t zBegin,const std::size_t zStop){
+					for(std::size_t z=zBegin;z<zStop;++z)for(std::size_t y=0u;y<yEnd;++y)
+						for(std::size_t x=0u;x<xEnd;++x){
+							const std::size_t face=FaceIndex(shape,axis,x,y,z);
+							const std::size_t output=component*allFaces+offset[axis]+face;
+							const std::size_t coordinate=AxisCoordinate(axis,x,y,z);
+							const float velocity=request.frozenVelocityMPerS[axis][face];
+							// §4.4.2 masked bed face: the advective carrier u_z Q(cell 0).
+							if(axis==2u&&z==0u&&V2BedInlet(request.bottomBed,face)){
+								computed.lowFlux[output]=velocity*request.beginning[
+									component*cells+CellIndex(shape,x,y,0u)];
+								continue;}
+							const bool boundaryFace=coordinate==0u||coordinate==extent;
+							const FireProductionProjectionBoundary eff=boundaryFace?EffectiveFireBoundary(
+								request.boundary,2u*axis+(coordinate==extent?1u:0u),z,shape.sideWallMinZ):
+								FireProductionProjectionPeriodic;
+							if(boundaryFace&&eff==FireProductionProjectionWall)continue;
+							if(boundaryFace&&eff!=FireProductionProjectionPeriodic){
+								const float donor=stageValue(component,x,y,z,axis,velocity>=0.0f?-1:0);
+								computed.lowFlux[output]=velocity*donor;continue;
+							}
+							const std::size_t rightCoordinate=coordinate==extent?0u:coordinate;
+							const std::size_t leftCoordinate=rightCoordinate==0u?extent-1u:
+								rightCoordinate-1u;
+							std::size_t lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+							SetAxisCoordinate(axis,leftCoordinate,lx,ly,lz);
+							SetAxisCoordinate(axis,rightCoordinate,rx,ry,rz);
+							const bool fromLeft=velocity>=0.0f;
+							const std::size_t dx=fromLeft?lx:rx,dy=fromLeft?ly:ry,dz=fromLeft?lz:rz;
+							const float donor=request.beginning[component*cells+CellIndex(shape,dx,dy,dz)];
+							const float slope=component<kV2MassComponents?massSlope(component,dx,dy,dz,axis):
+								mc(donor-stageValue(component,dx,dy,dz,axis,-1),
+									stageValue(component,dx,dy,dz,axis,1)-donor);
+							const float high=donor+(fromLeft?0.5f:-0.5f)*slope;
+							computed.lowFlux[output]=velocity*donor;
+							computed.fluxDelta[output]=velocity*(high-donor);
+						}
+					},1u);
+				}
+			for(const float value:computed.lowFlux)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT low flux is nonfinite");
+			for(const float value:computed.fluxDelta)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT flux delta is nonfinite");
+			result=std::move(computed);if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionScalarFCTFluxPair();
+			FailWithoutThrow(error,"V2 scalar FCT flux pair allocation failed");return false;}
+	}
+
+	bool SolveFireProductionScalarFCTFluxPairV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		const FireProductionScalarFCTFluxPair& fluxPair,
+		FireProductionScalarFCTV2Result& result, std::string* error )
+	{
+		result=FireProductionScalarFCTV2Result();
+		try {
+			if(!ValidateScalarFCTV2Request(request,error))return false;
+			const FireProductionProjectionShape& shape=request.shape;
+			const std::size_t cells=shape.CellCount();
+			std::size_t allFaces=0u;
+			const std::array<std::size_t,3> offset=V2PackedOffsets(shape,allFaces);
+			std::uint64_t outputBytes=0u;
+			if(!AddBytes(2u*kV2Components*allFaces+2u*kV2Components*cells+kV2Rows*cells+
+				7u*allFaces,sizeof(float),outputBytes)||outputBytes>(std::uint64_t(2u)<<30u))
+				return Fail(error,"V2 scalar FCT output exceeds two GiB");
+			const FireProductionProjectionShape& pairShape=fluxPair.shape;
+			if(pairShape.nx!=shape.nx||pairShape.ny!=shape.ny||pairShape.nz!=shape.nz||
+				pairShape.cellWidthM!=shape.cellWidthM||fluxPair.timeStepS!=request.timeStepS||
+				fluxPair.boundary!=request.boundary||fluxPair.packedFaceOffset!=offset||
+				fluxPair.lowFlux.size()!=kV2Components*allFaces||
+				fluxPair.fluxDelta.size()!=kV2Components*allFaces)
+				return Fail(error,"V2 scalar FCT supplied flux pair identity is invalid");
+			for(const float value:fluxPair.lowFlux)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT supplied low flux is nonfinite");
+			for(const float value:fluxPair.fluxDelta)if(!std::isfinite(value))
+				return Fail(error,"V2 scalar FCT supplied flux delta is nonfinite");
+			FireProductionScalarFCTV2Result computed;
+			computed.packedFaceOffset=offset;
+			computed.lowFlux=fluxPair.lowFlux;computed.fluxDelta=fluxPair.fluxDelta;
+			for(unsigned int axis=0u;axis<3u;++axis)if(
+				request.boundary[2u*axis]==FireProductionProjectionPeriodic){
+				const std::size_t extent=AxisCoordinateExtent(shape,axis);
+				const std::size_t xEnd=axis==0u?1u:shape.nx,yEnd=axis==1u?1u:shape.ny,
+					zEnd=axis==2u?1u:shape.nz;
+				for(std::size_t z=0u;z<zEnd;++z)for(std::size_t y=0u;y<yEnd;++y)
+					for(std::size_t x=0u;x<xEnd;++x){
+						std::size_t hx=x,hy=y,hz=z;SetAxisCoordinate(axis,extent,hx,hy,hz);
+						const std::size_t low=offset[axis]+FaceIndex(shape,axis,x,y,z);
+						const std::size_t high=offset[axis]+FaceIndex(shape,axis,hx,hy,hz);
+						for(std::size_t component=0u;component<kV2Components;++component)
+							if(!SameFloatBits(computed.lowFlux[component*allFaces+low],
+								computed.lowFlux[component*allFaces+high])||
+								!SameFloatBits(computed.fluxDelta[component*allFaces+low],
+									computed.fluxDelta[component*allFaces+high]))
+								return Fail(error,"V2 scalar FCT supplied periodic flux seam differs");
+					}
+			}
+			const float* bounds=request.enthalpyBoundsJPerKG.data();
+			const float nu=request.nuH2OMass;
+			auto rowValue=[&](const float* value,const std::size_t row){
+				return FireProductionScalarFCTV2Inequality(value,row,nu,bounds);};
+			// §4.1.1: rows 0..10 use the shared mass-block scale, rows 11..12 the
+			// r60 energy-block scale; the same two scales bound the low state, the
+			// limiter budget and the accepted (committed) state.
+			auto rowScale=[&](const float* value,const std::size_t row){
+				return row<kV2MassRows?FireProductionScalarFCTV2MassBlockScale(value,nu):
+					FireProductionScalarFCTV2EnergyBlockScale(value,bounds);};
+			auto packedCellFace=[&](const std::size_t cell,const unsigned int axis,const bool upper){
+				std::size_t x=cell%shape.nx,y=(cell/shape.nx)%shape.ny,z=cell/(shape.nx*shape.ny);
+				if(upper)SetAxisCoordinate(axis,AxisCoordinate(axis,x,y,z)+1u,x,y,z);
+				return offset[axis]+FaceIndex(shape,axis,x,y,z);
+			};
+			computed.lowState.assign(kV2Components*cells,0.0f);
+			std::array<std::vector<float>,6> correction;
+			for(auto& direction:correction)direction.assign(kV2Components*cells,0.0f);
+			const float scale=request.timeStepS/shape.cellWidthM;
+			FireProductionCPUFirstFailure lowFailure;
+			FireProductionCPUParallelFor(cells,[&](const std::size_t cellBegin,const std::size_t cellEnd){
+			for(std::size_t cell=cellBegin;cell<cellEnd;++cell)for(std::size_t component=0u;
+				component<kV2Components;++component){
+				float low=request.beginning[component*cells+cell]+request.sourceDelta[component*cells+cell];
+				for(unsigned int axis=0u;axis<3u;++axis){
+					const std::size_t lower=packedCellFace(cell,axis,false);
+					const std::size_t upper=packedCellFace(cell,axis,true);
+					low+=scale*(computed.lowFlux[component*allFaces+lower]-
+						computed.lowFlux[component*allFaces+upper]);
+					correction[2u*axis][component*cells+cell]=scale*
+						computed.fluxDelta[component*allFaces+lower];
+					correction[2u*axis+1u][component*cells+cell]=-scale*
+						computed.fluxDelta[component*allFaces+upper];
+				}
+				if(!std::isfinite(low)){lowFailure.Record(cell,"V2 scalar FCT low state is nonfinite");return;}
+				computed.lowState[component*cells+cell]=low;
+			}});
+			if(lowFailure.Failed())return Fail(error,lowFailure.Message().c_str());
+			// Low-state envelope, serial so the refusal is the first row of the first cell.
+			for(std::size_t cell=0u;cell<cells;++cell){
+				std::array<float,11> low={{}};
+				for(std::size_t component=0u;component<kV2Components;++component)
+					low[component]=computed.lowState[component*cells+cell];
+				for(std::size_t row=0u;row<kV2Rows;++row){
+					const float excess=rowValue(low.data(),row);
+					const float envelope=rowScale(low.data(),row);
+					if(!std::isfinite(excess)||excess>request.feasibilityFactor*envelope)
+						return V2FCTRefusal(error,"low",row,cell,excess,envelope);
+				}
+			}
+			computed.limiterRatio.assign(kV2Rows*cells,1.0f);
+			FireProductionCPUFirstFailure ratioFailure;
+			for(std::size_t row=0u;row<kV2Rows;++row)
+				FireProductionCPUParallelFor(cells,[&](const std::size_t cellBegin,const std::size_t cellEnd){
+				for(std::size_t cell=cellBegin;cell<cellEnd;++cell){
+					std::array<float,11> low={{}},minimum={{}};
+					std::array<std::array<float,11>,6> local={{}};
+					for(std::size_t component=0u;component<kV2Components;++component){
+						low[component]=computed.lowState[component*cells+cell];
+						float lower=low[component],upper=low[component];
+						for(unsigned int direction=0u;direction<6u;++direction){
+							const float delta=correction[direction][component*cells+cell];
+							local[direction][component]=delta;
+							if(delta<0.0f)lower+=delta;else upper+=delta;
+						}
+						// The smallest magnitude any partial correction can reach.
+						minimum[component]=lower<=0.0f&&upper>=0.0f?0.0f:
+							std::min(std::fabs(lower),std::fabs(upper));
+					}
+					const float budgetScale=rowScale(minimum.data(),row);
+					float requested=0.0f;
+					for(unsigned int direction=0u;direction<6u;++direction)requested+=
+						std::max(0.0f,rowValue(local[direction].data(),row));
+					const float budget=std::max(0.0f,(request.feasibilityFactor-
+						request.assemblyReserveFactor)*budgetScale-rowValue(low.data(),row));
+					const float ratio=requested>0.0f?std::min(1.0f,budget/requested):1.0f;
+					if(!std::isfinite(ratio)||ratio<0.0f||ratio>1.0f){
+						ratioFailure.Record(row*cells+cell,"V2 scalar FCT limiter ratio is invalid");return;}
+					computed.limiterRatio[row*cells+cell]=ratio;
+				}});
+			if(ratioFailure.Failed())return Fail(error,ratioFailure.Message().c_str());
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::size_t faceCount=FireProductionProjectionFaceCount(shape,axis);
+				computed.sharedFaceAlpha[axis].assign(faceCount,1.0f);
+				const std::size_t extent=AxisCoordinateExtent(shape,axis);
+				const std::size_t xEnd=shape.nx+(axis==0u?1u:0u),
+					yEnd=shape.ny+(axis==1u?1u:0u),zEnd=shape.nz+(axis==2u?1u:0u);
+				const bool periodic=request.boundary[2u*axis]==FireProductionProjectionPeriodic;
+				for(std::size_t z=0u;z<zEnd;++z)for(std::size_t y=0u;y<yEnd;++y)
+					for(std::size_t x=0u;x<xEnd;++x){
+						const std::size_t face=FaceIndex(shape,axis,x,y,z);
+						const std::size_t packed=offset[axis]+face;
+						const std::size_t coordinate=AxisCoordinate(axis,x,y,z);
+						const bool haveLeft=periodic||coordinate>0u;
+						const bool haveRight=periodic||coordinate<extent;
+						std::size_t lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+						SetAxisCoordinate(axis,coordinate?coordinate-1u:extent-1u,lx,ly,lz);
+						SetAxisCoordinate(axis,coordinate==extent?0u:coordinate,rx,ry,rz);
+						const std::size_t left=haveLeft?CellIndex(shape,lx,ly,lz):0u;
+						const std::size_t right=haveRight?CellIndex(shape,rx,ry,rz):0u;
+						float accepted=1.0f;std::array<float,11> faceCorrection={{}};
+						for(std::size_t row=0u;row<kV2Rows;++row){
+							for(std::size_t component=0u;component<kV2Components;++component)
+								faceCorrection[component]=-scale*computed.fluxDelta[component*allFaces+packed];
+							if(haveLeft&&rowValue(faceCorrection.data(),row)>0.0f)
+								accepted=std::min(accepted,computed.limiterRatio[row*cells+left]);
+							for(float& value:faceCorrection)value=-value;
+							if(haveRight&&rowValue(faceCorrection.data(),row)>0.0f)
+								accepted=std::min(accepted,computed.limiterRatio[row*cells+right]);
+						}
+						if(!std::isfinite(accepted)||accepted<0.0f||accepted>1.0f)
+							return Fail(error,"V2 scalar FCT shared alpha is invalid");
+						computed.sharedFaceAlpha[axis][face]=accepted;
+					}
+			}
+			computed.accepted=computed.lowState;
+			FireProductionCPUFirstFailure acceptedFailure;
+			FireProductionCPUParallelFor(cells,[&](const std::size_t cellBegin,const std::size_t cellEnd){
+			for(std::size_t cell=cellBegin;cell<cellEnd;++cell)for(std::size_t component=0u;
+				component<kV2Components;++component){
+				float value=computed.lowState[component*cells+cell];
+				for(unsigned int axis=0u;axis<3u;++axis){
+					const std::size_t lower=packedCellFace(cell,axis,false);
+					const std::size_t upper=packedCellFace(cell,axis,true);
+					value+=scale*(computed.sharedFaceAlpha[axis][lower-offset[axis]]*
+						computed.fluxDelta[component*allFaces+lower]-
+						computed.sharedFaceAlpha[axis][upper-offset[axis]]*
+						computed.fluxDelta[component*allFaces+upper]);
+				}
+				if(!std::isfinite(value)){acceptedFailure.Record(cell,"V2 scalar FCT accepted state is nonfinite");return;}
+				computed.accepted[component*cells+cell]=value;
+			}});
+			if(acceptedFailure.Failed())return Fail(error,acceptedFailure.Message().c_str());
+			// The scalar commit: every row of every accepted cell inside the same envelope.
+			for(std::size_t cell=0u;cell<cells;++cell){
+				std::array<float,11> value={{}};
+				for(std::size_t component=0u;component<kV2Components;++component)
+					value[component]=computed.accepted[component*cells+cell];
+				for(std::size_t row=0u;row<kV2Rows;++row){
+					const float excess=rowValue(value.data(),row);
+					const float envelope=rowScale(value.data(),row);
+					if(!std::isfinite(excess)||excess>request.feasibilityFactor*envelope)
+						return V2FCTRefusal(error,"accepted",row,cell,excess,envelope);
+				}
+			}
+			// §2.2.3: J_g sums the gas components 2..7; the total-mixture carrier
+			// (the V2 MAC momentum's mass flux) sums all eight species 2..9.
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::size_t faces=FireProductionProjectionFaceCount(shape,axis);
+				computed.acceptedGasFluxKGPerM2S[axis].assign(faces,0.0f);
+				computed.acceptedTotalMassFluxKGPerM2S[axis].assign(faces,0.0f);
+				for(std::size_t face=0u;face<faces;++face){
+					const std::size_t packed=offset[axis]+face;
+					float gas=0.0f,total=0.0f;
+					for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component){
+						const float flux=computed.lowFlux[component*allFaces+packed]+
+							computed.sharedFaceAlpha[axis][face]*computed.fluxDelta[component*allFaces+packed];
+						if(component<kV2GasEnd)gas+=flux;
+						total+=flux;
+					}
+					if(!std::isfinite(gas)||!std::isfinite(total))
+						return Fail(error,"V2 scalar FCT accepted carrier flux is nonfinite");
+					computed.acceptedGasFluxKGPerM2S[axis][face]=gas;
+					computed.acceptedTotalMassFluxKGPerM2S[axis][face]=total;
+				}
+			}
+			// The commuting identity on the total-mixture density rho_tot (components
+			// 2..9): the face restriction of the accepted rho_tot equals the restricted
+			// base advanced by the compatible momentum carrier's divergence.
+			std::vector<float> baseTotal(cells,0.0f),acceptedTotal(cells,0.0f);
+			float ambientTotal=0.0f;
+			for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component)
+				ambientTotal+=request.ambient[component];
+			for(std::size_t cell=0u;cell<cells;++cell)for(std::size_t component=kV2SpeciesBegin;
+				component<kV2CondensedEnd;++component){
+				baseTotal[cell]+=request.beginning[component*cells+cell]+
+					request.sourceDelta[component*cells+cell];
+				acceptedTotal[cell]+=computed.accepted[component*cells+cell];
+			}
+			FireProductionCompatibleFCTMomentumRequest identityRequest;
+			identityRequest.shape=shape;identityRequest.boundary=request.boundary;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::size_t faces=FireProductionProjectionFaceCount(shape,axis);
+				identityRequest.lowGasFluxKGPerM2S[axis]=computed.acceptedTotalMassFluxKGPerM2S[axis];
+				identityRequest.highGasFluxKGPerM2S[axis]=computed.acceptedTotalMassFluxKGPerM2S[axis];
+				identityRequest.sharedFaceAlpha[axis].assign(faces,0.0f);
+				identityRequest.frozenVelocityMPerS[axis].assign(faces,1.0f);
+			}
+			FireProductionCompatibleFCTMomentumResult identityRate;
+			if(!EvaluateFireProductionCompatibleFCTMomentumCPU(identityRequest,identityRate,error))
+				return false;
+			computed.commutingIdentityAvailable=true;
+			for(unsigned int component=0u;component<3u;++component){
+				const std::size_t xEnd=shape.nx+(component==0u?1u:0u),
+					yEnd=shape.ny+(component==1u?1u:0u),zEnd=shape.nz+(component==2u?1u:0u),
+					extent=AxisCoordinateExtent(shape,component);
+				for(std::size_t z=0u;z<zEnd;++z)for(std::size_t y=0u;y<yEnd;++y)
+					for(std::size_t x=0u;x<xEnd;++x){
+						const std::size_t normal=AxisCoordinate(component,x,y,z),
+							face=FaceIndex(shape,component,x,y,z);
+						const bool boundaryFace=normal==0u||normal==extent;
+						const unsigned int side=2u*component+(normal==extent?1u:0u);
+						if(boundaryFace&&EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==
+							FireProductionProjectionWall){
+							std::uint32_t rateBits=0u;std::memcpy(&rateBits,
+								&identityRate.advectionRateKGPerM2S2[component][face],sizeof(rateBits));
+							if(rateBits!=0u)return Fail(error,
+								"V2 scalar FCT wall commuting rate is not positive zero");
+							continue;
+						}
+						auto restricted=[&](const std::vector<float>& total){
+							std::size_t lowX=x,lowY=y,lowZ=z,highX=x,highY=y,highZ=z;
+							if(!boundaryFace){SetAxisCoordinate(component,normal-1u,lowX,lowY,lowZ);
+								return 0.5f*(total[CellIndex(shape,lowX,lowY,lowZ)]+
+									total[CellIndex(shape,highX,highY,highZ)]);}
+							if(request.boundary[side]==FireProductionProjectionPeriodic){
+								SetAxisCoordinate(component,extent-1u,lowX,lowY,lowZ);
+								SetAxisCoordinate(component,0u,highX,highY,highZ);
+								return 0.5f*(total[CellIndex(shape,lowX,lowY,lowZ)]+
+									total[CellIndex(shape,highX,highY,highZ)]);}
+							SetAxisCoordinate(component,normal==extent?extent-1u:0u,highX,highY,highZ);
+							return 0.5f*(total[CellIndex(shape,highX,highY,highZ)]+ambientTotal);
+						};
+						const float base=restricted(baseTotal),acceptedValue=restricted(acceptedTotal);
+						float advanced=base-request.timeStepS*
+							identityRate.advectionRateKGPerM2S2[component][face];
+						float boundaryMass=0.0f;
+						for(unsigned int derivative=0u;derivative<3u;++derivative){
+							if(derivative==component)continue;
+							const std::size_t position=AxisCoordinate(derivative,x,y,z),
+								derivativeExtent=AxisCoordinateExtent(shape,derivative);
+							for(unsigned int upper=0u;upper<2u;++upper){
+								if(EffectiveFireBoundary(request.boundary,2u*derivative+upper,z,
+									shape.sideWallMinZ)!=FireProductionProjectionWall||
+									(upper?position+1u!=derivativeExtent:position!=0u))continue;
+								std::size_t lx=x,ly=y,lz=z,hx=x,hy=y,hz=z;
+								SetAxisCoordinate(component,normal?normal-1u:0u,lx,ly,lz);
+								SetAxisCoordinate(component,normal<extent?normal:extent-1u,hx,hy,hz);
+								SetAxisCoordinate(derivative,upper?derivativeExtent:0u,lx,ly,lz);
+								SetAxisCoordinate(derivative,upper?derivativeExtent:0u,hx,hy,hz);
+								const float restrictedFlux=0.5f*(computed.acceptedTotalMassFluxKGPerM2S[
+									derivative][FaceIndex(shape,derivative,lx,ly,lz)]+
+									computed.acceptedTotalMassFluxKGPerM2S[derivative][
+									FaceIndex(shape,derivative,hx,hy,hz)]);
+								boundaryMass+=upper?-restrictedFlux:restrictedFlux;
+							}
+						}
+						if(boundaryFace)boundaryMass*=0.5f;
+						if(boundaryMass!=0.0f)advanced+=(request.timeStepS/shape.cellWidthM)*boundaryMass;
+						computed.commutingIdentityScaleKGPerM3=std::max(
+							computed.commutingIdentityScaleKGPerM3,std::max(std::fabs(base),
+							std::fabs(acceptedValue)));
+						const float residual=std::fabs(acceptedValue-advanced);
+						if(residual>computed.maximumCommutingResidualKGPerM3){
+							computed.maximumCommutingResidualKGPerM3=residual;
+							computed.commutingIdentityRestrictedAcceptedKGPerM3=acceptedValue;
+							computed.commutingIdentityAdvancedKGPerM3=advanced;
+							computed.commutingIdentityComponent=component;
+							computed.commutingIdentityFace=face;
+						}
+					}
+			}
+			result=std::move(computed);if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionScalarFCTV2Result();
+			FailWithoutThrow(error,"V2 scalar FCT allocation failed");return false;}
+	}
+
+	bool EvaluateFireProductionScalarFCTV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		FireProductionScalarFCTV2Result& result, std::string* error )
+	{
+		FireProductionScalarFCTFluxPair fluxPair;
+		if(!BuildFireProductionScalarFCTFluxPairV2CPU(request,fluxPair,error)){
+			result=FireProductionScalarFCTV2Result();return false;}
+		return SolveFireProductionScalarFCTFluxPairV2CPU(request,fluxPair,result,error);
+	}
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2CPU(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& request,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result, std::string* error )
+	{
+		result=FireProductionScalarPhysicalFluxPrerequisiteV2Result();
+		try {
+			const FireProductionProjectionShape& shape=request.shape;
+			const RISE::FireSimulationMethaneRecord* pRecord=request.fuelRecordId.empty()?
+				&RISE::FireSimulationMethaneRecord::PhysicalMethaneV2():
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(request.fuelRecordId);
+			if(!pRecord||!pRecord->IsValid()||pRecord->SchemaVersion()!=2u)
+				return Fail(error,"V2 physical flux fuel record is not a V2 record");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
+			const RISE::FireCertifiedNullspace& projection=record.NonadvectiveFluxProjection();
+			if(!V2ValidShape(shape)||projection.stateDimension!=kV2MassComponents||
+				projection.nullity==0u||projection.nullity>kV2MassComponents||
+				projection.constraintMatrix.size()!=projection.constraintRows*kV2MassComponents||
+				record.SpeciesOrder().size()!=kV2Species)
+				return Fail(error,"V2 physical flux shape or record is invalid");
+			const std::size_t cells=shape.CellCount();
+			std::size_t allFaces=0u;
+			const std::array<std::size_t,3> offset=V2PackedOffsets(shape,allFaces);
+			std::uint64_t workingSetBytes=0u;
+			if(!AddBytes(cells,(kV2Components+3u)*sizeof(float),workingSetBytes)||
+				!AddBytes(allFaces,(kV2MassComponents+3u)*sizeof(float),workingSetBytes)||
+				workingSetBytes>(std::uint64_t(2u)<<30u))
+				return Fail(error,"V2 physical flux working set exceeds two GiB");
+			if(request.conservativeValues.size()!=kV2Components*cells||request.temperatureK.size()!=cells||
+				request.diffusivityM2PerS.size()!=cells||request.conductivityWPerMK.size()!=cells||
+				!std::isfinite(request.ambientTemperatureK)||
+				static_cast<double>(request.ambientTemperatureK)<record.TemperatureMinK()||
+				static_cast<double>(request.ambientTemperatureK)>record.TemperatureMaxK())
+				return Fail(error,"V2 physical flux cell input is invalid");
+			if(!V2ValidBottomBed(request.bottomBed,shape,request.boundary,error))return false;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const FireProductionProjectionBoundary lower=request.boundary[2u*axis],
+					upper=request.boundary[2u*axis+1u];
+				if(lower<FireProductionProjectionPeriodic||lower>FireProductionProjectionWall||
+					upper<FireProductionProjectionPeriodic||upper>FireProductionProjectionWall||
+					((lower==FireProductionProjectionPeriodic)!=(upper==FireProductionProjectionPeriodic))||
+					request.frozenVelocityMPerS[axis].size()!=FireProductionProjectionFaceCount(shape,axis))
+					return Fail(error,"V2 physical flux boundary or velocity shape is invalid");
+				for(const float value:request.frozenVelocityMPerS[axis])if(!std::isfinite(value))
+					return Fail(error,"V2 physical flux velocity is nonfinite");
+			}
+			for(unsigned int side=0u;side<6u;++side){
+				if(request.pressureOpenInflow[side].size()!=V2SideFaceCount(shape,side))
+					return Fail(error,"V2 physical flux inflow shape is invalid");
+				for(const unsigned char value:request.pressureOpenInflow[side])if(value>1u||
+					(request.boundary[side]!=FireProductionProjectionPressureOpen&&value!=0u))
+					return Fail(error,"V2 physical flux inflow value is invalid");
+			}
+			for(const float value:request.conservativeValues)if(!std::isfinite(value))
+				return Fail(error,"V2 physical flux conservative value is nonfinite");
+			for(const float value:request.ambient)if(!std::isfinite(value))
+				return Fail(error,"V2 physical flux ambient value is nonfinite");
+			for(std::size_t cell=0u;cell<cells;++cell)if(
+				!std::isfinite(request.temperatureK[cell])||
+				static_cast<double>(request.temperatureK[cell])<record.TemperatureMinK()||
+				static_cast<double>(request.temperatureK[cell])>record.TemperatureMaxK()||
+				!std::isfinite(request.diffusivityM2PerS[cell])||request.diffusivityM2PerS[cell]<0.0f||
+				!std::isfinite(request.conductivityWPerMK[cell])||request.conductivityWPerMK[cell]<0.0f)
+				return Fail(error,"V2 physical flux transport value is invalid");
+			auto enthalpy=[&](const std::size_t species,const float temperature,float& value){
+				double h=0.0;
+				if(!record.SensibleEnthalpyJPerKG(record.SpeciesOrder()[species].c_str(),
+					static_cast<double>(temperature),h,0))return false;
+				value=static_cast<float>(h);return std::isfinite(value);
+			};
+			FireProductionScalarPhysicalFluxPrerequisiteV2Result computed;
+			computed.shape=shape;computed.boundary=request.boundary;computed.packedFaceOffset=offset;
+			computed.physicalMassFluxKGPerM2S.assign(kV2MassComponents*allFaces,0.0f);
+			computed.physicalEnergyFluxWPerM2.assign(allFaces,0.0f);
+			for(unsigned int axis=0u;axis<3u;++axis){
+				computed.physicalGasFluxKGPerM2S[axis].assign(FireProductionProjectionFaceCount(shape,axis),0.0f);
+				computed.physicalTotalMassFluxKGPerM2S[axis].assign(FireProductionProjectionFaceCount(shape,axis),0.0f);
+			}
+			computed.methaneRecordId=record.RecordId();
+			auto totalAt=[&](const std::size_t cell){
+				float total=0.0f;
+				for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component)
+					total+=request.conservativeValues[component*cells+cell];
+				return total;
+			};
+			float ambientTotal=0.0f;
+			for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component)
+				ambientTotal+=request.ambient[component];
+			const double epsilon=std::numeric_limits<double>::epsilon();
+			const double gamma=(10.0*epsilon)/(1.0-10.0*epsilon);
+			// The V2 records carry no V1 feasibility envelope.  The fixed N (N^T raw)
+			// projection with an orthonormal 10 x nullity N (|N_ik| <= 1, nullity <= 7)
+			// has a componentwise forward error below gamma_17 * 7 * sum|raw| (about
+			// 119 eps64 sum|raw|); the V1 certificate's 1040 eps64 covers it.
+			const double projectionFactor=1040.0;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::size_t xEnd=shape.nx+(axis==0u?1u:0u),yEnd=shape.ny+(axis==1u?1u:0u),
+					zEnd=shape.nz+(axis==2u?1u:0u),extent=AxisCoordinateExtent(shape,axis);
+				for(std::size_t z=0u;z<zEnd;++z)for(std::size_t y=0u;y<yEnd;++y)
+					for(std::size_t x=0u;x<xEnd;++x){
+						std::size_t normal=AxisCoordinate(axis,x,y,z);
+						const std::size_t face=FaceIndex(shape,axis,x,y,z),packed=offset[axis]+face;
+						if(axis==2u&&z==0u&&request.bottomBed.Active()){
+							if(V2BedInlet(request.bottomBed,face)){
+								// §4.4.2 PrescribedInlet carrier subtraction: physical =
+								// F_imposed - u_z Q(cell 0), so composite low = F_imposed.
+								const float velocity=request.frozenVelocityMPerS[2][face];
+								const std::size_t cell=CellIndex(shape,x,y,0u);
+								for(std::size_t component=0u;component<kV2Components;++component){
+									const float value=FireProductionBottomBedV2ImposedFlux(
+										request.bottomBed,face,component)-velocity*
+										request.conservativeValues[component*cells+cell];
+									if(!std::isfinite(value))return Fail(error,"V2 bed physical flux is nonfinite");
+									if(component<kV2MassComponents)
+										computed.physicalMassFluxKGPerM2S[component*allFaces+packed]=value;
+									else computed.physicalEnergyFluxWPerM2[packed]=value;
+								}
+								float gasDensity=0.0f;
+								for(std::size_t component=kV2SpeciesBegin;component<kV2GasEnd;++component)
+									gasDensity+=request.conservativeValues[component*cells+cell];
+								const float injected=request.bottomBed.fuelMassFluxKGPerM2S[face]+
+									request.bottomBed.waterMassFluxKGPerM2S[face];
+								computed.physicalGasFluxKGPerM2S[2][face]=injected-velocity*gasDensity;
+								computed.physicalTotalMassFluxKGPerM2S[2][face]=injected-velocity*totalAt(cell);
+								continue;
+							}
+							// §4.4.2: an unmasked bed face is a conductive wall carrying q
+							// only, written before the Wall early return.
+							computed.physicalEnergyFluxWPerM2[packed]=request.bottomBed.thermalFluxWPerM2[face];
+							continue;
+						}
+						bool boundaryFace=normal==0u||normal==extent;
+						if(request.boundary[2u*axis]==FireProductionProjectionPeriodic){
+							boundaryFace=false;if(normal==extent)normal=0u;}
+						std::size_t left=0u,right=0u;
+						float leftTemperature=0.0f,rightTemperature=0.0f,rhoD=0.0f,conductivity=0.0f,
+							distance=shape.cellWidthM;
+						bool leftAmbient=false,rightAmbient=false;
+						if(boundaryFace){
+							const bool upper=normal==extent;const unsigned int side=2u*axis+(upper?1u:0u);
+							if(EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==
+								FireProductionProjectionWall||
+								request.pressureOpenInflow[side][V2SideIndex(shape,side,x,y,z)]==0u)continue;
+							std::size_t ix=x,iy=y,iz=z;SetAxisCoordinate(axis,upper?extent-1u:0u,ix,iy,iz);
+							const std::size_t interior=CellIndex(shape,ix,iy,iz);left=right=interior;
+							leftAmbient=!upper;rightAmbient=upper;
+							leftTemperature=leftAmbient?request.ambientTemperatureK:request.temperatureK[interior];
+							rightTemperature=rightAmbient?request.ambientTemperatureK:request.temperatureK[interior];
+							const float total=totalAt(interior);
+							if(!(total>0.0f))return Fail(error,"V2 physical flux boundary mass is invalid");
+							rhoD=total*request.diffusivityM2PerS[interior];
+							conductivity=request.conductivityWPerMK[interior];distance=0.5f*shape.cellWidthM;
+						}else{
+							std::size_t lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+							SetAxisCoordinate(axis,normal==0u?extent-1u:normal-1u,lx,ly,lz);
+							SetAxisCoordinate(axis,normal==extent?0u:normal,rx,ry,rz);
+							left=CellIndex(shape,lx,ly,lz);right=CellIndex(shape,rx,ry,rz);
+							leftTemperature=request.temperatureK[left];rightTemperature=request.temperatureK[right];
+							const float totalLeft=totalAt(left),totalRight=totalAt(right);
+							if(!(totalLeft>0.0f)||!(totalRight>0.0f))
+								return Fail(error,"V2 physical flux interior mass is invalid");
+							auto harmonic=[](float a,float b){return a>0.0f&&b>0.0f?2.0f*a*b/(a+b):0.0f;};
+							// §2.2.3: rho_tot D on the total co-moving mixture.
+							rhoD=harmonic(totalLeft*request.diffusivityM2PerS[left],
+								totalRight*request.diffusivityM2PerS[right]);
+							conductivity=harmonic(request.conductivityWPerMK[left],
+								request.conductivityWPerMK[right]);
+						}
+						const float totalLeft=leftAmbient?ambientTotal:totalAt(left);
+						const float totalRight=rightAmbient?ambientTotal:totalAt(right);
+						if(!(totalLeft>0.0f)||!(totalRight>0.0f))
+							return Fail(error,"V2 physical flux face mass is invalid");
+						std::array<double,10> raw64={{}},projected64={{}};
+						double rawScale=0.0;
+						for(std::size_t component=0u;component<kV2MassComponents;++component){
+							const float ql=leftAmbient?request.ambient[component]:
+								request.conservativeValues[component*cells+left];
+							const float qr=rightAmbient?request.ambient[component]:
+								request.conservativeValues[component*cells+right];
+							const float raw=-rhoD*(qr/totalRight-ql/totalLeft)/distance;
+							raw64[component]=static_cast<double>(raw);
+							rawScale+=std::fabs(raw64[component]);
+						}
+						std::string projectionError;
+						if(!projection.Project(raw64.data(),raw64.size(),projected64.data(),
+							projected64.size(),&projectionError))return Fail(error,projectionError.c_str());
+						std::array<float,10> projected={{}};
+						for(std::size_t component=0u;component<kV2MassComponents;++component){
+							projected[component]=static_cast<float>(projected64[component]);
+							if(!std::isfinite(projected[component]))
+								return Fail(error,"V2 physical flux projection cast is nonfinite");
+						}
+						for(std::size_t row=0u;row<projection.constraintRows;++row){
+							double residual=0.0,referenceResidual=0.0,castBound=0.0,
+								arithmeticScale=0.0,referenceScale=0.0,constraintNorm=0.0;
+							for(std::size_t component=0u;component<kV2MassComponents;++component){
+								const double coefficient=projection.constraintMatrix[row*kV2MassComponents+component];
+								constraintNorm+=std::fabs(coefficient);
+								residual+=coefficient*static_cast<double>(projected[component]);
+								referenceResidual+=coefficient*projected64[component];
+								referenceScale+=std::fabs(coefficient*projected64[component]);
+								castBound+=std::fabs(coefficient)*std::fabs(
+									static_cast<double>(projected[component])-projected64[component]);
+								arithmeticScale+=std::fabs(coefficient*static_cast<double>(projected[component]));
+							}
+							const double referenceBound=projectionFactor*epsilon*
+								std::max(1.0,rawScale)*std::max(1.0,constraintNorm)+gamma*referenceScale;
+							if(!std::isfinite(referenceResidual)||!std::isfinite(referenceBound)||
+								std::fabs(referenceResidual)>referenceBound)
+								return Fail(error,"V2 physical flux fp64 reference exceeds its certificate");
+							const double bound=referenceBound+castBound+gamma*arithmeticScale;
+							computed.maximumConstraintResidualKGPerM2S=std::max(
+								computed.maximumConstraintResidualKGPerM2S,std::fabs(residual));
+							computed.constraintForwardErrorBoundKGPerM2S=std::max(
+								computed.constraintForwardErrorBoundKGPerM2S,bound);
+							if(!std::isfinite(residual)||!std::isfinite(bound)||std::fabs(residual)>bound)
+								return Fail(error,"V2 physical flux fp64 identity check failed");
+						}
+						const float faceTemperature=0.5f*(leftTemperature+rightTemperature);
+						float energy=0.0f,gas=0.0f,total=0.0f;
+						for(std::size_t component=0u;component<kV2MassComponents;++component){
+							computed.physicalMassFluxKGPerM2S[component*allFaces+packed]=projected[component];
+							if(component>=kV2SpeciesBegin&&component<kV2GasEnd)gas+=projected[component];
+							if(component>=kV2SpeciesBegin)total+=projected[component];
+						}
+						for(std::size_t species=0u;species<kV2Species;++species){
+							float h=0.0f;
+							if(!enthalpy(species,faceTemperature,h))
+								return Fail(error,"V2 physical flux enthalpy is invalid");
+							energy+=h*projected[kV2SpeciesBegin+species];
+						}
+						energy-=conductivity*(rightTemperature-leftTemperature)/distance;
+						if(!std::isfinite(energy)||!std::isfinite(gas)||!std::isfinite(total))
+							return Fail(error,"V2 physical flux aggregate is nonfinite");
+						computed.physicalEnergyFluxWPerM2[packed]=energy;
+						computed.physicalGasFluxKGPerM2S[axis][face]=gas;
+						computed.physicalTotalMassFluxKGPerM2S[axis][face]=total;
+					}
+			}
+			result=std::move(computed);if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionScalarPhysicalFluxPrerequisiteV2Result();
+			FailWithoutThrow(error,"V2 physical flux allocation failed");return false;}
+	}
+
+	namespace
+	{
+		void V2StageCarriers(const FireProductionProjectionShape& shape,
+			const std::array<std::size_t,3>& offset,const std::size_t allFaces,
+			const FireProductionScalarFCTFluxPair& advective,FireProductionScalarHeunFluxStageV2& stage)
+		{
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::size_t faces=FireProductionProjectionFaceCount(shape,axis);
+				stage.advectiveGasLowFluxKGPerM2S[axis].assign(faces,0.0f);
+				stage.advectiveGasFluxDeltaKGPerM2S[axis].assign(faces,0.0f);
+				stage.advectiveTotalLowFluxKGPerM2S[axis].assign(faces,0.0f);
+				stage.advectiveTotalFluxDeltaKGPerM2S[axis].assign(faces,0.0f);
+				for(std::size_t face=0u;face<faces;++face){
+					const std::size_t packed=offset[axis]+face;
+					float gasLow=0.0f,gasDelta=0.0f,totalLow=0.0f,totalDelta=0.0f;
+					for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component){
+						const std::size_t index=component*allFaces+packed;
+						if(component<kV2GasEnd){gasLow+=advective.lowFlux[index];gasDelta+=advective.fluxDelta[index];}
+						totalLow+=advective.lowFlux[index];totalDelta+=advective.fluxDelta[index];
+					}
+					stage.advectiveGasLowFluxKGPerM2S[axis][face]=gasLow;
+					stage.advectiveGasFluxDeltaKGPerM2S[axis][face]=gasDelta;
+					stage.advectiveTotalLowFluxKGPerM2S[axis][face]=totalLow;
+					stage.advectiveTotalFluxDeltaKGPerM2S[axis][face]=totalDelta;
+				}
+			}
+		}
+	}
+
+	bool ComposeFireProductionScalarHeunFluxStageV2CPU(
+		const FireProductionScalarHeunFluxRole role,
+		const FireProductionScalarFCTV2Request& advectiveRequest,
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& physicalRequest,
+		FireProductionScalarHeunFluxStageV2& result, std::string* error )
+	{
+		result=FireProductionScalarHeunFluxStageV2();
+		try {
+			const FireProductionProjectionShape& shape=advectiveRequest.shape;
+			if((role!=FireProductionScalarHeunFluxRole::R0&&role!=FireProductionScalarHeunFluxRole::R1)||
+				physicalRequest.shape.nx!=shape.nx||physicalRequest.shape.ny!=shape.ny||
+				physicalRequest.shape.nz!=shape.nz||physicalRequest.shape.cellWidthM!=shape.cellWidthM||
+				physicalRequest.boundary!=advectiveRequest.boundary||
+				!SameFloatVectorBits(physicalRequest.conservativeValues,advectiveRequest.beginning)||
+				physicalRequest.pressureOpenInflow!=advectiveRequest.pressureOpenInflow||
+				physicalRequest.bottomBed.inletMask!=advectiveRequest.bottomBed.inletMask||
+				!SameFloatVectorBits(physicalRequest.bottomBed.fuelMassFluxKGPerM2S,
+					advectiveRequest.bottomBed.fuelMassFluxKGPerM2S)||
+				!SameFloatVectorBits(physicalRequest.bottomBed.waterMassFluxKGPerM2S,
+					advectiveRequest.bottomBed.waterMassFluxKGPerM2S)||
+				!SameFloatVectorBits(physicalRequest.bottomBed.thermalFluxWPerM2,
+					advectiveRequest.bottomBed.thermalFluxWPerM2))
+				return Fail(error,"V2 scalar Heun raw stage identity is invalid");
+			for(unsigned int axis=0u;axis<3u;++axis)if(!SameFloatVectorBits(
+				physicalRequest.frozenVelocityMPerS[axis],advectiveRequest.frozenVelocityMPerS[axis]))
+				return Fail(error,"V2 scalar Heun raw stage velocity differs");
+			for(std::size_t component=0u;component<kV2Components;++component)
+				if(!SameFloatBits(physicalRequest.ambient[component],advectiveRequest.ambient[component]))
+					return Fail(error,"V2 scalar Heun raw stage ambient differs");
+			FireProductionScalarFCTFluxPair advective;
+			if(!BuildFireProductionScalarFCTFluxPairV2CPU(advectiveRequest,advective,error))return false;
+			FireProductionScalarPhysicalFluxPrerequisiteV2Result physical;
+			if(!BuildFireProductionScalarPhysicalFluxPrerequisiteV2CPU(physicalRequest,physical,error))
+				return false;
+			std::size_t allFaces=0u;
+			const std::array<std::size_t,3> offset=V2PackedOffsets(shape,allFaces);
+			FireProductionScalarHeunFluxStageV2 computed;
+			computed.compositeFluxPair=advective;
+			computed.bottomBed=physicalRequest.bottomBed;
+			computed.physicalMassFluxKGPerM2S=physical.physicalMassFluxKGPerM2S;
+			computed.physicalEnergyFluxWPerM2=physical.physicalEnergyFluxWPerM2;
+			computed.physicalGasFluxKGPerM2S=physical.physicalGasFluxKGPerM2S;
+			computed.physicalTotalMassFluxKGPerM2S=physical.physicalTotalMassFluxKGPerM2S;
+			computed.methaneRecordId=physical.methaneRecordId;
+			computed.role=role;
+			computed.physicalConstraintForwardErrorBoundKGPerM2S=physical.constraintForwardErrorBoundKGPerM2S;
+			for(std::size_t component=0u;component<kV2MassComponents;++component)
+				for(std::size_t face=0u;face<allFaces;++face){
+					const std::size_t index=component*allFaces+face;
+					computed.compositeFluxPair.lowFlux[index]=advective.lowFlux[index]+
+						computed.physicalMassFluxKGPerM2S[index];
+				}
+			for(std::size_t face=0u;face<allFaces;++face)computed.compositeFluxPair.lowFlux[
+				kV2Energy*allFaces+face]=advective.lowFlux[kV2Energy*allFaces+face]+
+				computed.physicalEnergyFluxWPerM2[face];
+			// §4.4.2: a masked bed face's composite flux is F_imposed exactly
+			// (low = high), not the rounded carrier + (F_imposed - carrier).
+			if(physicalRequest.bottomBed.Active())
+				for(std::size_t face=0u;face<physicalRequest.bottomBed.inletMask.size();++face)
+					if(physicalRequest.bottomBed.inletMask[face])
+						for(std::size_t component=0u;component<kV2Components;++component){
+							const std::size_t index=component*allFaces+offset[2]+face;
+							computed.compositeFluxPair.lowFlux[index]=FireProductionBottomBedV2ImposedFlux(
+								physicalRequest.bottomBed,face,component);
+							computed.compositeFluxPair.fluxDelta[index]=0.0f;
+						}
+			V2StageCarriers(shape,offset,allFaces,advective,computed);
+			result=std::move(computed);if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionScalarHeunFluxStageV2();
+			FailWithoutThrow(error,"V2 scalar Heun flux-stage allocation failed");return false;}
+	}
+
+	bool AverageFireProductionScalarHeunFluxStagesV2CPU(
+		const FireProductionScalarHeunFluxStageV2& first,
+		const FireProductionScalarHeunFluxStageV2& second,
+		FireProductionScalarHeunFluxStageV2& result, std::string* error )
+	{
+		result=FireProductionScalarHeunFluxStageV2();
+		try {
+			const FireProductionScalarFCTFluxPair& a=first.compositeFluxPair;
+			const FireProductionScalarFCTFluxPair& b=second.compositeFluxPair;
+			if(first.role!=FireProductionScalarHeunFluxRole::R0||
+				second.role!=FireProductionScalarHeunFluxRole::R1||
+				a.shape.nx!=b.shape.nx||a.shape.ny!=b.shape.ny||a.shape.nz!=b.shape.nz||
+				a.shape.cellWidthM!=b.shape.cellWidthM||a.timeStepS!=b.timeStepS||
+				a.boundary!=b.boundary||a.packedFaceOffset!=b.packedFaceOffset||
+				a.lowFlux.size()!=b.lowFlux.size()||a.fluxDelta.size()!=b.fluxDelta.size()||
+				first.physicalMassFluxKGPerM2S.size()!=second.physicalMassFluxKGPerM2S.size()||
+				first.physicalEnergyFluxWPerM2.size()!=second.physicalEnergyFluxWPerM2.size()||
+				first.methaneRecordId!=second.methaneRecordId||
+				first.bottomBed.inletMask!=second.bottomBed.inletMask)
+				return Fail(error,"V2 scalar Heun stages do not average");
+			auto average=[](const std::vector<float>& x,const std::vector<float>& y,std::vector<float>& out){
+				out.resize(x.size());
+				for(std::size_t i=0u;i<x.size();++i){out[i]=0.5f*(x[i]+y[i]);
+					if(!std::isfinite(out[i]))return false;}
+				return true;};
+			FireProductionScalarHeunFluxStageV2 computed;
+			computed.compositeFluxPair=a;
+			computed.methaneRecordId=first.methaneRecordId;
+			computed.role=FireProductionScalarHeunFluxRole::HeunAverage;
+			computed.physicalConstraintForwardErrorBoundKGPerM2S=std::max(
+				first.physicalConstraintForwardErrorBoundKGPerM2S,
+				second.physicalConstraintForwardErrorBoundKGPerM2S);
+			bool finite=average(a.lowFlux,b.lowFlux,computed.compositeFluxPair.lowFlux)&&
+				average(a.fluxDelta,b.fluxDelta,computed.compositeFluxPair.fluxDelta)&&
+				average(first.physicalMassFluxKGPerM2S,second.physicalMassFluxKGPerM2S,
+					computed.physicalMassFluxKGPerM2S)&&
+				average(first.physicalEnergyFluxWPerM2,second.physicalEnergyFluxWPerM2,
+					computed.physicalEnergyFluxWPerM2);
+			for(unsigned int axis=0u;axis<3u&&finite;++axis)
+				finite=average(first.physicalGasFluxKGPerM2S[axis],second.physicalGasFluxKGPerM2S[axis],
+					computed.physicalGasFluxKGPerM2S[axis])&&
+					average(first.physicalTotalMassFluxKGPerM2S[axis],second.physicalTotalMassFluxKGPerM2S[axis],
+						computed.physicalTotalMassFluxKGPerM2S[axis])&&
+					average(first.advectiveGasLowFluxKGPerM2S[axis],second.advectiveGasLowFluxKGPerM2S[axis],
+						computed.advectiveGasLowFluxKGPerM2S[axis])&&
+					average(first.advectiveGasFluxDeltaKGPerM2S[axis],second.advectiveGasFluxDeltaKGPerM2S[axis],
+						computed.advectiveGasFluxDeltaKGPerM2S[axis])&&
+					average(first.advectiveTotalLowFluxKGPerM2S[axis],second.advectiveTotalLowFluxKGPerM2S[axis],
+						computed.advectiveTotalLowFluxKGPerM2S[axis])&&
+					average(first.advectiveTotalFluxDeltaKGPerM2S[axis],second.advectiveTotalFluxDeltaKGPerM2S[axis],
+						computed.advectiveTotalFluxDeltaKGPerM2S[axis]);
+			if(!finite)return Fail(error,"V2 scalar Heun averaged flux is nonfinite");
+			// The bed of the average is the averaged imposed flux; masked faces keep
+			// low = high = F_imposed (the average of two equal masks' fluxes).
+			computed.bottomBed=first.bottomBed;
+			if(first.bottomBed.Active()&&(!average(first.bottomBed.fuelMassFluxKGPerM2S,
+				second.bottomBed.fuelMassFluxKGPerM2S,computed.bottomBed.fuelMassFluxKGPerM2S)||
+				!average(first.bottomBed.waterMassFluxKGPerM2S,second.bottomBed.waterMassFluxKGPerM2S,
+					computed.bottomBed.waterMassFluxKGPerM2S)||
+				!average(first.bottomBed.thermalFluxWPerM2,second.bottomBed.thermalFluxWPerM2,
+					computed.bottomBed.thermalFluxWPerM2)))
+				return Fail(error,"V2 scalar Heun averaged bed flux is nonfinite");
+			result=std::move(computed);if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionScalarHeunFluxStageV2();
+			FailWithoutThrow(error,"V2 scalar Heun average allocation failed");return false;}
+	}
+
+	bool SolveFireProductionScalarHeunFluxStageV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		const FireProductionScalarHeunFluxStageV2& stage,
+		FireProductionScalarFCTV2Result& result, std::string* error )
+	{
+		result=FireProductionScalarFCTV2Result();
+		const RISE::FireSimulationMethaneRecord* pRecord=
+			RISE::FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(stage.methaneRecordId);
+		if(!pRecord)return Fail(error,"V2 scalar Heun stage fuel record is unknown");
+		const RISE::FireCertifiedNullspace& projection=pRecord->NonadvectiveFluxProjection();
+		const FireProductionProjectionShape& shape=stage.compositeFluxPair.shape;
+		std::size_t allFaces=0u;
+		const std::array<std::size_t,3> offset=V2PackedOffsets(shape,allFaces);
+		if(stage.compositeFluxPair.lowFlux.size()!=kV2Components*allFaces||
+			stage.physicalMassFluxKGPerM2S.size()!=kV2MassComponents*allFaces||
+			stage.physicalEnergyFluxWPerM2.size()!=allFaces||
+			projection.stateDimension!=kV2MassComponents||
+			stage.bottomBed.inletMask!=request.bottomBed.inletMask||
+			!(stage.physicalConstraintForwardErrorBoundKGPerM2S>=0.0))
+			return Fail(error,"V2 scalar Heun stage payload shape is invalid");
+		if(!V2ValidBottomBed(stage.bottomBed,shape,stage.compositeFluxPair.boundary,error))return false;
+		for(std::size_t face=0u;face<allFaces;++face){
+			if(face>=offset[2]&&face-offset[2]<stage.bottomBed.inletMask.size()&&
+				V2BedInlet(stage.bottomBed,face-offset[2])){
+				// §4.4.2: imposed bed faces carry F_imposed and are exempt from C_3s.
+				for(std::size_t component=0u;component<kV2Components;++component){
+					const std::size_t index=component*allFaces+face;
+					if(!SameFloatBits(stage.compositeFluxPair.lowFlux[index],
+						FireProductionBottomBedV2ImposedFlux(stage.bottomBed,face-offset[2],component))||
+						!SameFloatBits(stage.compositeFluxPair.fluxDelta[index],0.0f))
+						return Fail(error,"V2 scalar Heun imposed bed flux differs");
+				}
+				continue;
+			}
+			// Heun averaging adds one rounding per component to the certified f_N.
+			for(std::size_t row=0u;row<projection.constraintRows;++row){
+				double residual=0.0,scale=0.0;
+				for(std::size_t component=0u;component<kV2MassComponents;++component){
+					const double term=projection.constraintMatrix[row*kV2MassComponents+component]*
+						static_cast<double>(stage.physicalMassFluxKGPerM2S[component*allFaces+face]);
+					residual+=term;scale+=std::fabs(term);
+				}
+				const double bound=stage.physicalConstraintForwardErrorBoundKGPerM2S+
+					(stage.role==FireProductionScalarHeunFluxRole::HeunAverage?
+						1.1920928955078125e-07*scale:0.0);
+				if(!std::isfinite(residual)||std::fabs(residual)>bound)
+					return Fail(error,"V2 scalar Heun physical C_3s certificate differs");
+			}
+		}
+		return SolveFireProductionScalarFCTFluxPairV2CPU(request,stage.compositeFluxPair,result,error);
+	}
+
+	bool ComputeFireProductionGasDensityV2CPU(const FireProductionProjectionShape& shape,
+		const std::vector<float>& conservativeValues,std::vector<float>& gasDensityKGPerM3)
+	{
+		const std::size_t cells=shape.CellCount();
+		gasDensityKGPerM3.clear();
+		if(cells==0u||conservativeValues.size()!=kV2Components*cells)return false;
+		gasDensityKGPerM3.assign(cells,0.0f);
+		for(std::size_t cell=0u;cell<cells;++cell){
+			float sum=0.0f;
+			for(std::size_t component=kV2SpeciesBegin;component<kV2GasEnd;++component)
+				sum+=conservativeValues[component*cells+cell];
+			if(!std::isfinite(sum)||!(sum>0.0f)){gasDensityKGPerM3.clear();return false;}
+			gasDensityKGPerM3[cell]=sum;
+		}
+		return true;
+	}
+
+	bool ComputeFireProductionTotalMixtureDensityV2CPU(const FireProductionProjectionShape& shape,
+		const std::vector<float>& conservativeValues,std::vector<float>& totalDensityKGPerM3)
+	{
+		const std::size_t cells=shape.CellCount();
+		totalDensityKGPerM3.clear();
+		if(cells==0u||conservativeValues.size()!=kV2Components*cells)return false;
+		totalDensityKGPerM3.assign(cells,0.0f);
+		for(std::size_t cell=0u;cell<cells;++cell){
+			float sum=0.0f;
+			for(std::size_t component=kV2SpeciesBegin;component<kV2CondensedEnd;++component)
+				sum+=conservativeValues[component*cells+cell];
+			if(!std::isfinite(sum)||!(sum>0.0f)){totalDensityKGPerM3.clear();return false;}
+			totalDensityKGPerM3[cell]=sum;
+		}
+		return true;
+	}
+
+	bool FireProductionV2DivergenceFromDiscreteRate(
+		const RISE::FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
+		const double temperatureK,double& result,std::string* error )
+	{
+		result=0.0;
+		if(fuel.SchemaVersion()!=2u||fuel.SpeciesOrder().size()!=kV2Species||!state||!rate||
+			!std::isfinite(temperatureK)||!(temperatureK>0.0))
+			return Fail(error,"V2 discrete-rate divergence input is invalid");
+		std::array<double,8> cp={{}},enthalpy={{}};
+		if(!fuel.CpBySpeciesOrderJPerKGK(temperatureK,cp.data(),cp.size(),error)||
+			!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(temperatureK,enthalpy.data(),enthalpy.size(),error))
+			return false;
+		// d ln(p/p0)/dt at fixed volume: the gas moles (FUEL..CO, positive parts)
+		// plus the temperature, whose rate takes the whole mixture's heat capacity.
+		double gasDensity=0.0,inverseMeanWeightSum=0.0,heatCapacity=0.0;
+		for(std::size_t species=0u;species<kV2Species;++species){
+			const double density=std::max(0.0,state[kV2SpeciesBegin+species]);
+			heatCapacity+=density*cp[species];
+			if(species+kV2SpeciesBegin<kV2GasEnd){
+				gasDensity+=density;
+				const RISE::FireThermochemistrySpecies* item=fuel.FindSpecies(fuel.SpeciesOrder()[species].c_str());
+				if(!item)return Fail(error,"V2 discrete-rate divergence species is unknown");
+				inverseMeanWeightSum+=density/item->molecularWeightKGPerKMol;
+			}
+		}
+		if(!(gasDensity>0.0)||!(inverseMeanWeightSum>0.0)||!(heatCapacity>0.0))
+			return Fail(error,"V2 discrete-rate divergence has no gas or heat capacity");
+		const double heatCapacityTemperature=heatCapacity*temperatureK;
+		double candidate=rate[kV2Energy]/heatCapacityTemperature;
+		for(std::size_t species=0u;species<kV2Species;++species){
+			const double component=rate[kV2SpeciesBegin+species];
+			candidate-=enthalpy[species]/heatCapacityTemperature*component;
+			if(species+kV2SpeciesBegin<kV2GasEnd){
+				const RISE::FireThermochemistrySpecies* item=fuel.FindSpecies(fuel.SpeciesOrder()[species].c_str());
+				candidate+=component/(item->molecularWeightKGPerKMol*inverseMeanWeightSum);
+			}
+		}
+		if(!std::isfinite(candidate))return Fail(error,"V2 discrete-rate divergence overflowed");
+		result=candidate;return true;
+	}
+
+	bool EvaluateFireProductionMolecularTransportV2CPU(
+		const FireProductionMolecularTransportV2Request& request,
+		FireProductionMolecularTransportV2Result& result, std::string* error )
+	{
+		result=FireProductionMolecularTransportV2Result();
+		try {
+			const FireProductionProjectionShape& shape=request.shape;
+			const RISE::FireSimulationMethaneRecord* pFuel=request.fuelRecordId.empty()?
+				&RISE::FireSimulationMethaneRecord::PhysicalMethaneV2():
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(request.fuelRecordId);
+			if(!pFuel||pFuel->SchemaVersion()!=2u||pFuel->SpeciesOrder().size()!=kV2Species)
+				return Fail(error,"V2 molecular transport fuel record is not a V2 record");
+			const RISE::FireSimulationMethaneRecord& fuel=*pFuel;
+			const RISE::FireSimulationTransportRecord& transport=RISE::FireSimulationTransportRecord::ForFuel(fuel);
+			if(!transport.IsValid()||transport.SchemaVersion()!=2u)
+				return Fail(error,"V2 molecular transport record is not a V2 record");
+			if(!V2ValidShape(shape))return Fail(error,"V2 molecular transport shape is invalid");
+			const std::size_t cells=shape.CellCount();
+			if(request.conservativeValues.size()!=kV2Components*cells||request.temperatureK.size()!=cells)
+				return Fail(error,"V2 molecular transport cell input is invalid");
+			for(unsigned int axis=0u;axis<3u;++axis)
+				if(request.velocityMPerS[axis].size()!=FireProductionProjectionFaceCount(shape,axis))
+					return Fail(error,"V2 molecular transport velocity shape is invalid");
+			result.diffusivityM2PerS.assign(cells,0.0f);
+			result.conductivityWPerMK.assign(cells,0.0f);
+			result.molecularKinematicViscosityM2PerS.assign(cells,0.0f);
+			result.molecularViscosityPaS.assign(cells,0.0);
+			result.totalDensityKGPerM3.assign(cells,0.0);
+			// Cell-centred velocity and its central-difference gradient (walls and
+			// inlets reflect the face velocity; open sides copy the cell value), as
+			// the V1 stage transport's Vreman input.
+			std::array<std::vector<double>,3> cellVelocity;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				cellVelocity[axis].assign(cells,0.0);
+				for(std::size_t cell=0u;cell<cells;++cell){
+					std::size_t x=cell%shape.nx,y=(cell/shape.nx)%shape.ny,z=cell/(shape.nx*shape.ny);
+					const std::size_t lower=FaceIndex(shape,axis,x,y,z);
+					SetAxisCoordinate(axis,AxisCoordinate(axis,x,y,z)+1u,x,y,z);
+					const std::size_t upper=FaceIndex(shape,axis,x,y,z);
+					cellVelocity[axis][cell]=0.5*(static_cast<double>(request.velocityMPerS[axis][lower])+
+						static_cast<double>(request.velocityMPerS[axis][upper]));
+				}
+			}
+			const double width=static_cast<double>(shape.cellWidthM);
+			const double widths[3]={width,width,width};
+			FireProductionCPUFirstFailure failure;
+			FireProductionCPUParallelFor(cells,[&](const std::size_t begin,const std::size_t end){
+			for(std::size_t cell=begin;cell<end;++cell){
+				const double temperature=static_cast<double>(request.temperatureK[cell]);
+				if(!std::isfinite(temperature)||temperature<fuel.TemperatureMinK()||
+					temperature>fuel.TemperatureMaxK()){failure.Record(cell,
+						"V2 molecular transport temperature is outside the V2 record");return;}
+				std::array<double,8> positive={{}};
+				double gas=0.0,total=0.0;
+				for(std::size_t species=0u;species<kV2Species;++species){
+					positive[species]=std::max(0.0,static_cast<double>(
+						request.conservativeValues[(kV2SpeciesBegin+species)*cells+cell]));
+					if(species<kV2GasEnd-kV2SpeciesBegin)gas+=positive[species];
+					total+=positive[species];
+				}
+				if(!(gas>0.0)||!std::isfinite(total)){failure.Record(cell,
+					"V2 molecular transport has no gas mass");return;}
+				std::array<double,6> massFraction={{}};
+				std::array<double,8> cp={{}};
+				std::string cellError;
+				if(!fuel.CpBySpeciesOrderJPerKGK(temperature,cp.data(),cp.size(),&cellError)){
+					failure.Record(cell,cellError);return;}
+				// The volumetric heat capacity of the whole co-moving mixture (gas,
+				// C(gr) and H2O(l)): the eddy heat flux moves all of its enthalpy.
+				double volumetricHeatCapacity=0.0;
+				for(std::size_t species=0u;species<kV2Species;++species)
+					volumetricHeatCapacity+=positive[species]*cp[species];
+				for(std::size_t species=0u;species<massFraction.size();++species)
+					massFraction[species]=positive[species]/gas;
+				double viscosity=0.0,conductivity=0.0;
+				if(!transport.MixturePropertiesBySpeciesOrder(massFraction.data(),massFraction.size(),
+					fuel,temperature,viscosity,conductivity,&cellError)){failure.Record(cell,cellError);return;}
+				double gradient[3][3]={};
+				const std::size_t xyz[3]={cell%shape.nx,(cell/shape.nx)%shape.ny,cell/(shape.nx*shape.ny)};
+				const std::size_t extentOf[3]={shape.nx,shape.ny,shape.nz};
+				for(unsigned int derivative=0u;derivative<3u;++derivative){
+					const std::size_t coordinate=xyz[derivative],extent=extentOf[derivative];
+					const bool periodic=request.boundary[2u*derivative]==FireProductionProjectionPeriodic;
+					auto neighbour=[&](const std::size_t position){
+						std::size_t x=xyz[0],y=xyz[1],z=xyz[2];
+						SetAxisCoordinate(derivative,position,x,y,z);return CellIndex(shape,x,y,z);};
+					for(unsigned int component=0u;component<3u;++component){
+						double previous=0.0,next=0.0;
+						if(coordinate>0u||periodic)previous=cellVelocity[component][neighbour(
+							coordinate>0u?coordinate-1u:extent-1u)];
+						else{
+							std::size_t x=xyz[0],y=xyz[1],z=xyz[2];
+							const bool open=EffectiveFireBoundary(request.boundary,2u*derivative,z,
+								shape.sideWallMinZ)==FireProductionProjectionPressureOpen;
+							const double face=component==derivative?static_cast<double>(
+								request.velocityMPerS[component][FaceIndex(shape,component,x,y,z)]):0.0;
+							previous=open?cellVelocity[component][cell]:2.0*face-cellVelocity[component][cell];
+						}
+						if(coordinate+1u<extent||periodic)next=cellVelocity[component][neighbour(
+							coordinate+1u<extent?coordinate+1u:0u)];
+						else{
+							std::size_t x=xyz[0],y=xyz[1],z=xyz[2];
+							SetAxisCoordinate(derivative,extent,x,y,z);
+							const bool open=EffectiveFireBoundary(request.boundary,2u*derivative+1u,xyz[2],
+								shape.sideWallMinZ)==FireProductionProjectionPressureOpen;
+							const double face=component==derivative?static_cast<double>(
+								request.velocityMPerS[component][FaceIndex(shape,component,x,y,z)]):0.0;
+							next=open?cellVelocity[component][cell]:2.0*face-cellVelocity[component][cell];
+						}
+						gradient[derivative][component]=(next-previous)/(2.0*widths[derivative]);
+					}
+				}
+				double eddy=0.0;
+				if(!request.dns&&!transport.VremanEddyViscosityM2PerS(gradient,widths,eddy,&cellError)){
+					failure.Record(cell,cellError);return;}
+				// §2.2.3 V2: D_mol = mu_mol/(rho_tot Sc), rho_tot D_eff = mu_mol/Sc +
+				// rho_tot nu_t/Sc_t, and k_eff = k + (sum_s rho_s c_p,s) nu_t/Pr_t.
+				const double activeEddy=request.dns?0.0:eddy;
+				const double molecularD=viscosity/(total*kFireV2MolecularSchmidt);
+				const double totalD=molecularD+activeEddy/transport.TurbulentSchmidt();
+				const double effectiveConductivity=conductivity+
+					volumetricHeatCapacity*activeEddy/transport.TurbulentPrandtl();
+				if(!(molecularD>0.0)||!std::isfinite(totalD)||!std::isfinite(effectiveConductivity)||
+					!(volumetricHeatCapacity>0.0)){failure.Record(cell,"V2 effective transport is invalid");return;}
+				result.diffusivityM2PerS[cell]=static_cast<float>(totalD);
+				result.conductivityWPerMK[cell]=static_cast<float>(effectiveConductivity);
+				result.molecularKinematicViscosityM2PerS[cell]=static_cast<float>(viscosity/total);
+				result.molecularViscosityPaS[cell]=viscosity;
+				result.totalDensityKGPerM3[cell]=total;
+				if(!std::isfinite(result.diffusivityM2PerS[cell])||
+					!std::isfinite(result.conductivityWPerMK[cell])||
+					!std::isfinite(result.molecularKinematicViscosityM2PerS[cell])){
+					failure.Record(cell,"V2 molecular transport overflowed");return;}
+			}},64u);
+			if(failure.Failed()){result=FireProductionMolecularTransportV2Result();
+				return Fail(error,failure.Message().c_str());}
+			if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionMolecularTransportV2Result();
+			FailWithoutThrow(error,"V2 molecular transport allocation failed");return false;}
 	}
 }

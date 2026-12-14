@@ -29,6 +29,9 @@
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireProductionAdvection.h"
+#include "../src/Library/Utilities/FireManifoldDescriptor.h"
+#include "../src/Library/Utilities/FireProductionForce.h"
+#include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
 #include "../src/Library/Interfaces/ILogPriv.h"
 #include "../src/Library/Interfaces/ILogPrinter.h"
@@ -49,6 +52,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -728,9 +732,163 @@ void SceneSelection(const fs::path& root)
 	CommittedWoodSmokeScene(root, tool, trust);
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 3a (Lane C): V2 CPU step cases, with Lane A's accepted-state EOS
+// (FireRun::MakeFireProductionV2AcceptedStateEOS over [250, 5000] K).
+// ---------------------------------------------------------------------------
+constexpr std::size_t kV2D = FireManifoldV2::ComponentCount;
+
+const FireSimulationMethaneRecord& V2Fuel() { return FireSimulationMethaneRecord::PhysicalMethaneV2(); }
+
+std::array<double, kV2D> V2Tuple(double vapour, double dry, double liquid, double t)
+{
+	std::array<double, 8> h{};
+	V2Fuel().SensibleEnthalpiesBySpeciesOrderJPerKG(t, h.data(), h.size());
+	const std::array<double, 8> rho{{0.0, 0.233 * dry, 0.767 * dry, 0.0, vapour, 0.0, 0.0, liquid}};
+	std::array<double, kV2D> q{};
+	q[1] = vapour + liquid;
+	for (std::size_t s = 0; s < 8u; ++s) { q[2u + s] = rho[s]; q[10] += rho[s] * h[s]; }
+	return q;
+}
+
+FireProductionProjectedHeunV2Request V2Request(std::size_t n, float dt)
+{
+	FireProductionProjectedHeunV2Request r;
+	FireProductionScalarFCTV2Request& c = r.scalarContract;
+	c.shape.nx = c.shape.ny = c.shape.nz = n; c.shape.cellWidthM = 0.05f; c.timeStepS = dt;
+	c.boundary.fill(FireProductionProjectionWall);
+	const FireCertifiedNullspace& basis = V2Fuel().ConservativeReconstruction();
+	c.nullity = basis.nullity;
+	for (double v : basis.orthonormalBasis) c.nullspaceBasis.push_back(static_cast<float>(v));
+	c.coordinateProjector.assign(c.nullity * c.nullity, 0.0f);
+	for (std::size_t i = 0; i < c.nullity; ++i) c.coordinateProjector[i * c.nullity + i] = 1.0f;
+	std::array<double, 8> lower{}, upper{};
+	V2Fuel().SensibleEnthalpiesBySpeciesOrderJPerKG(V2Fuel().TemperatureMinK(), lower.data(), 8u);
+	V2Fuel().SensibleEnthalpiesBySpeciesOrderJPerKG(V2Fuel().TemperatureMaxK(), upper.data(), 8u);
+	for (std::size_t s = 0; s < 8u; ++s) {
+		c.enthalpyBoundsJPerKG[s] = static_cast<float>(lower[s]);
+		c.enthalpyBoundsJPerKG[8u + s] = static_cast<float>(upper[s]);
+	}
+	c.nuH2OMass = static_cast<float>(V2Fuel().WaterProductMassPerFuelMass());
+	// The V2 records carry no feasibility envelope: the binary32 producer factors are V1's.
+	const FireAcceptedStateFeasibilityEnvelope& envelope = FireSimulationMethaneRecord::PhysicalV1().AcceptedStateFeasibilityEnvelope();
+	c.feasibilityFactor = static_cast<float>(envelope.kappaEpsilon32 * static_cast<double>(std::numeric_limits<float>::epsilon()));
+	c.assemblyReserveFactor = static_cast<float>(envelope.remapFactorEpsilon32 * static_cast<double>(std::numeric_limits<float>::epsilon()));
+	const std::size_t cells = c.shape.CellCount();
+	r.beginningConservativeValues.assign(kV2D * cells, 0.0f);
+	r.beginningTemperatureK.assign(cells, 300.0f);
+	r.sourceDelta.assign(kV2D * cells, 0.0f);
+	r.divergenceTargetPerS.assign(cells, 0.0f);
+	for (unsigned axis = 0; axis < 3u; ++axis)
+		r.beginningMomentumKGPerM2S[axis].assign(FireProductionProjectionFaceCount(c.shape, axis), 0.0f);
+	r.forceContract.vremanCoefficient = 0.07f;
+	r.forceContract.gravityMPerS2 = {{0.0f, 0.0f, -9.80665f}};
+	return r;
+}
+
+void SetV2(FireProductionProjectedHeunV2Request& r, std::size_t cell, const std::array<double, kV2D>& q)
+{
+	const std::size_t cells = r.scalarContract.shape.CellCount();
+	for (std::size_t c = 0; c < kV2D; ++c) r.beginningConservativeValues[c * cells + cell] = static_cast<float>(q[c]);
+}
+
+void CPUV2Cases()
+{
+	FireManifoldDescriptor manifold;
+	std::string error;
+	const bool built = FireManifoldDescriptor::Build(V2Fuel(), FireSimulationTransportRecord::ForFuel(V2Fuel()), manifold, &error);
+	Check(built && manifold.IsV2(), "the methane V2 manifold descriptor builds", error);
+	FireManifoldDescriptor v1;
+	FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(), FireSimulationTransportRecord::OpenV1(), v1);
+	FireProductionProjectionShape shape; shape.nx = shape.ny = shape.nz = 32u; shape.cellWidthM = 0.05f;
+	std::uint64_t v2Bytes = 0, v1Bytes = 0, v2Bigger = 0;
+	FireManifoldDescriptor wider = manifold; wider.componentCount += 1u;
+	Check(built && FireRun::FireCPUBackendWorkingSetBytesV2(shape, manifold, v2Bytes) &&
+		FireRun::FireCPUBackendWorkingSetBytes(shape, v1Bytes) && v2Bytes > 0 &&
+		!FireRun::FireCPUBackendWorkingSetBytesV2(shape, v1, v2Bigger) &&
+		!FireRun::FireCPUBackendWorkingSetBytesV2(shape, wider, v2Bigger),
+		"the V2 working set is sized from the V2 descriptor only (a V1 or altered descriptor is refused)");
+	std::string reason;
+	FireProductionProjectionShape huge; huge.nx = huge.ny = huge.nz = 1024u; huge.cellWidthM = 0.01f;
+	Check(FireRun::FireCPUBackendAdmitsV2(shape, manifold, reason) && !FireRun::FireCPUBackendAdmitsV2(huge, manifold, reason) &&
+		reason.find("V2 CPU fire step needs") != std::string::npos,
+		"a 32^3 V2 step is admitted under the host ceiling; 1024^3 is refused with its size", reason);
+
+	// Quiescent mist: uniform humid air carrying 0.3 kg/m^3 of H2O(l) in a closed box, the
+	// ambient total-mixture density equal to the cell rho_tot.  The step must leave every
+	// byte of the state and a zero momentum field (buoyancy on rho_tot, not rho_g).
+	{
+		auto r = V2Request(8u, 0.01f);
+		const std::size_t cells = r.scalarContract.shape.CellCount();
+		const auto q = V2Tuple(0.012, 1.15, 0.3, 300.0);
+		for (std::size_t cell = 0; cell < cells; ++cell) SetV2(r, cell, q);
+		float total = 0.0f; for (std::size_t c = 2u; c < 10u; ++c) total += static_cast<float>(q[c]);
+		r.forceContract.ambientDensityKGPerM3 = total;
+		FireProductionProjectedHeunV2Result result;
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), result, 4u, &error);
+		bool rest = ok && result.acceptedConservativeValues == r.beginningConservativeValues;
+		for (unsigned axis = 0; ok && axis < 3u; ++axis)
+			for (float m : result.acceptedMomentumKGPerM2S[axis]) rest = rest && m == 0.0f;
+		Check(rest && result.commutingIdentityPassed && result.projectionVCycles[0] == 19u,
+			"a quiescent humid mist box stays exactly at rest (rho_tot buoyancy, 19 V-cycles closed)", error);
+	}
+	// A falling mist column: H2O(l) only inside a central column of a closed box.  The
+	// condensed weight (rho_tot - rho_amb) g pulls the column down while the
+	// surroundings rise; the column's face momentum is bounded by the free-fall
+	// increment dt (rho_tot - rho_amb) g.
+	{
+		auto r = V2Request(8u, 0.005f);
+		auto& c = r.scalarContract;
+		const std::size_t n = 8u, cells = c.shape.CellCount();
+		const auto air = V2Tuple(0.012, 1.15, 0.0, 300.0), mist = V2Tuple(0.012, 1.15, 0.4, 300.0);
+		for (std::size_t z = 0; z < n; ++z) for (std::size_t y = 0; y < n; ++y) for (std::size_t x = 0; x < n; ++x)
+			SetV2(r, (z * n + y) * n + x, (x >= 3u && x < 5u && y >= 3u && y < 5u) ? mist : air);
+		float ambient = 0.0f; for (std::size_t k = 2u; k < 10u; ++k) ambient += static_cast<float>(air[k]);
+		r.forceContract.ambientDensityKGPerM3 = ambient;
+		FireProductionProjectedHeunV2Result one, four;
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok1 = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), one, 1u, &error);
+		const bool ok4 = ok1 && FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), four, 4u, &error);
+		const std::size_t columnFace = (4u * n + 3u) * n + 3u;   // z face at z = 4 inside the column
+		const std::size_t outsideFace = (4u * n + 0u) * n + 0u;
+		const float column = ok1 ? one.acceptedMomentumKGPerM2S[2][columnFace] : 0.0f;
+		const float outside = ok1 ? one.acceptedMomentumKGPerM2S[2][outsideFace] : 0.0f;
+		const float freeFall = 0.005f * 0.4f * 9.80665f;
+		std::cout << "V2 mist column: column m_z " << column << " outside m_z " << outside << " free fall " << freeFall << "\n";
+		Check(ok1 && column < 0.0f && outside > 0.0f && -column <= freeFall && one.commutingIdentityPassed,
+			"a mist column sinks under its condensed weight and the surroundings rise (total-mixture momentum)", error);
+		Check(ok4 && one.acceptedConservativeValues == four.acceptedConservativeValues &&
+			one.acceptedMomentumKGPerM2S == four.acceptedMomentumKGPerM2S && one.pressurePa == four.pressurePa,
+			"the V2 step is bit-identical at 1 and 4 workers", error);
+		(void)cells;
+	}
+	// A mass-injecting bed in a closed V2 domain fails closed (§4.3 guard).
+	{
+		auto r = V2Request(6u, 0.005f);
+		const std::size_t cells = r.scalarContract.shape.CellCount(), faces = 36u;
+		const auto air = V2Tuple(0.012, 1.15, 0.0, 300.0);
+		for (std::size_t cell = 0; cell < cells; ++cell) SetV2(r, cell, air);
+		FireProductionBottomBedV2& bed = r.scalarContract.bottomBed;
+		bed.inletMask.assign(faces, 0u); bed.fuelMassFluxKGPerM2S.assign(faces, 0.0f);
+		bed.waterMassFluxKGPerM2S.assign(faces, 0.0f); bed.thermalFluxWPerM2.assign(faces, 0.0f);
+		bed.inletMask[14] = 1u; bed.waterMassFluxKGPerM2S[14] = 0.01f;
+		r.bottomInjectionDensityKGPerM3.assign(faces, 0.0f); r.bottomInjectionDensityKGPerM3[14] = 0.6f;
+		float ambient = 0.0f; for (std::size_t k = 2u; k < 10u; ++k) ambient += static_cast<float>(air[k]);
+		r.forceContract.ambientDensityKGPerM3 = ambient;
+		FireProductionProjectedHeunV2Result result;
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), result, 1u, &error);
+		Check(!ok && error.find("open boundary") != std::string::npos,
+			"a V2 step with a mass-injecting bed and no open boundary fails closed", error);
+	}
+}
+
 void CPUOnly(const fs::path& root)
 {
 	SlicedHashMatchesSerial();
+	CPUV2Cases();
 	const auto t0 = std::chrono::steady_clock::now();
 	std::string a, b, c, d, e;
 	// Fast mode: the same strict binary32 C++ as certified (the CPU backend has no fast

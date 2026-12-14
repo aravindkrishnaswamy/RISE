@@ -142,6 +142,8 @@ def transform(text: str, name: str, suffix: str) -> str:
         '#include "FireSimulationRecords.h"',
         '#include "../../src/Library/Utilities/FireSimulationRecords.h"',
     )
+    text = text.replace('#include "FireManifoldDescriptor.h"',
+                        '#include "../../src/Library/Utilities/FireManifoldDescriptor.h"')
     text = text.replace(
         '#include "FireCase.h"',
         '#include "../../src/Library/Utilities/FireCase.h"',

@@ -542,10 +542,174 @@ namespace
 			}
 		return maximum;
 	}
+
+	// Phase 3 (Appendix A §4.3, §4.4.2): the in-place multiphase escalation, the
+	// open-boundary guard of a mass-injecting bed, and the V2 bed faces.  V1's
+	// 19/12/16 schedule is checked unchanged alongside.
+	std::size_t Phase3Hash( std::size_t value )
+	{
+		value^=value>>17u;value*=0xed5ad4bbu;value^=value>>11u;value*=0xac4c1b51u;
+		value^=value>>15u;return value;
+	}
+
+	// A hard multiphase projection: a 1000:1 mist/gas density contrast in a
+	// layered checker pattern and a pseudo-random provisional momentum.
+	RISE::FireProductionProjectionRequest Phase3HardRequest( std::size_t n,
+		RISE::FireProductionProjectionBoundary kind )
+	{
+		auto request=EmptyRequest(n,n,n);
+		SetBoundary(request,kind);
+		for( std::size_t z=0;z<n;++z ) for( std::size_t y=0;y<n;++y )
+			for( std::size_t x=0;x<n;++x )
+				request.gasDensityKGPerM3[Cell(request.shape,x,y,z)]=
+					((x/2u+y/2u+z/2u)%2u)?1000.0f:1.0f;
+		for( unsigned int axis=0;axis<3u;++axis ) {
+			std::vector<float>& momentum=request.provisionalMomentumKGPerM2S[axis];
+			for( std::size_t face=0;face<momentum.size();++face )
+				momentum[face]=static_cast<float>(static_cast<int>(
+					Phase3Hash(face*3u+axis)%2001u)-1000)*1.0e-3f;
+		}
+		if( kind==RISE::FireProductionProjectionPeriodic ) {
+			// Periodic seams carry equal momenta.
+			const auto& shape=request.shape;
+			for( std::size_t a=0;a<n;++a ) for( std::size_t b=0;b<n;++b ) {
+				request.provisionalMomentumKGPerM2S[0][Face(shape,0u,n,a,b)]=
+					request.provisionalMomentumKGPerM2S[0][Face(shape,0u,0u,a,b)];
+				request.provisionalMomentumKGPerM2S[1][Face(shape,1u,a,n,b)]=
+					request.provisionalMomentumKGPerM2S[1][Face(shape,1u,a,0u,b)];
+				request.provisionalMomentumKGPerM2S[2][Face(shape,2u,a,b,n)]=
+					request.provisionalMomentumKGPerM2S[2][Face(shape,2u,a,b,0u)];
+			}
+		}
+		return request;
+	}
+
+	void Phase3ProjectionChecks()
+	{
+		using namespace RISE;
+		std::string error;
+		// V1 schedule unchanged (multiphaseEscalation false): closed 12, open
+		// standalone 16, resident physical the caller's 19.
+		{
+			auto closed=Phase3HardRequest(8u,FireProductionProjectionWall);
+			auto open=Phase3HardRequest(8u,FireProductionProjectionPressureOpen);
+			FireProductionProjectionResult closedResult,openResult,residentResult;
+			const bool closedOK=ProjectFireProductionCPU(closed,closedResult,&error);
+			const bool openOK=ProjectFireProductionCPU(open,openResult,&error);
+			open.residentPhysicalOpenVCycleCount=19u;
+			const bool residentOK=ProjectFireProductionResidentPhysicalCPU(open,residentResult,&error);
+			Check(closedOK&&openOK&&residentOK&&closedResult.executedVCycleCount==12u&&
+				openResult.executedVCycleCount==16u&&residentResult.executedVCycleCount==19u,
+				"Phase 3: the dry V1 projection schedule stays 12/16/19 V-cycles");
+		}
+		// §4.3 in place 19 -> 38 -> 64: a multiphase solve that misses the band after
+		// 19 cycles continues on the same pressure field.  It must equal, bit for
+		// bit, one uninterrupted fixed-count solve of the cycle count it reports
+		// (the independent reference: the V1 resident schedule at that count).
+		{
+			auto hard=Phase3HardRequest(40u,FireProductionProjectionPressureOpen);
+			hard.boundary[4]=FireProductionProjectionWall;
+			hard.multiphaseEscalation=true;
+			hard.cpuResidentSchedule=true;
+			FireProductionProjectionResult escalated;
+			const bool escalatedOK=ProjectFireProductionCPU(hard,escalated,&error);
+			if( !escalatedOK ) std::cerr<<"Phase 3 escalation detail: "<<error<<'\n';
+			auto fixed=hard;fixed.multiphaseEscalation=false;fixed.cpuResidentSchedule=false;
+			fixed.residentPhysicalOpenVCycleCount=escalated.executedVCycleCount;
+			FireProductionProjectionResult reference;
+			const bool referenceOK=escalated.executedVCycleCount>=1u&&
+				escalated.executedVCycleCount<=64u&&
+				ProjectFireProductionResidentPhysicalCPU(fixed,reference,&error);
+			Check(escalatedOK&&escalated.executedVCycleCount>19u&&
+				(escalated.executedVCycleCount==38u||escalated.executedVCycleCount==64u),
+				"Phase 3: a hard multiphase projection escalates in place past 19 V-cycles");
+			Check(referenceOK&&reference.pressurePa==escalated.pressurePa&&
+				reference.momentumKGPerM2S==escalated.momentumKGPerM2S&&
+				reference.executedJacobiSweepCount==escalated.executedJacobiSweepCount,
+				"Phase 3: in-place escalation equals one uninterrupted solve of the same cycle count");
+			// The band includes the S_max and tolerance floors.
+			float maximumVelocity=0.0f;
+			for( unsigned int axis=0;axis<3u;++axis ) {
+				for( const float value:escalated.velocityMPerS[axis] )
+					maximumVelocity=std::max(maximumVelocity,std::fabs(value));
+				for( std::size_t face=0;face<hard.provisionalMomentumKGPerM2S[axis].size();++face )
+					maximumVelocity=std::max(maximumVelocity,std::fabs(
+						hard.provisionalMomentumKGPerM2S[axis][face]/escalated.faceDensityKGPerM3[axis][face]));
+			}
+			Check(escalatedOK&&escalated.validationBandPerS==0.005f*maximumVelocity/
+				(hard.shape.cellWidthM*40.0f),
+				"Phase 3: the multiphase band is 0.005 U/L when S_max and the tolerance are zero");
+			// projectionTolerancePerS raises the band floor: a loose tolerance passes
+			// after the first 19-cycle batch.
+			auto loose=hard;loose.projectionTolerancePerS=1.0e6f;
+			FireProductionProjectionResult looseResult;
+			Check(ProjectFireProductionCPU(loose,looseResult,&error)&&
+				looseResult.executedVCycleCount==19u&&looseResult.validationPassed&&
+				looseResult.validationBandPerS==1.0e6f,
+				"Phase 3: projectionTolerancePerS floors the band and stops after 19 V-cycles");
+		}
+		// §4.3 closed and periodic domains also start at 19 V-cycles (V1: 12).
+		{
+			auto closed=Phase3HardRequest(8u,FireProductionProjectionWall);
+			closed.multiphaseEscalation=true;closed.projectionTolerancePerS=1.0e6f;
+			auto periodic=Phase3HardRequest(8u,FireProductionProjectionPeriodic);
+			periodic.multiphaseEscalation=true;periodic.projectionTolerancePerS=1.0e6f;
+			FireProductionProjectionResult closedResult,periodicResult;
+			Check(ProjectFireProductionCPU(closed,closedResult,&error)&&
+				ProjectFireProductionCPU(periodic,periodicResult,&error)&&
+				closedResult.executedVCycleCount==19u&&periodicResult.executedVCycleCount==19u,
+				"Phase 3: multiphase closed and periodic projections start at 19 V-cycles");
+		}
+		// §4.3 fail-closed guard and §4.4.2 V2 bed faces.
+		{
+			auto bed=EmptyRequest(8u,6u,4u);
+			SetBoundary(bed,FireProductionProjectionWall);
+			bed.multiphaseEscalation=true;
+			bed.bottomFuelMask.assign(48u,0u);
+			bed.bottomFuelMassFluxKGPerM2S.assign(48u,0.0f);
+			bed.bottomWaterMassFluxKGPerM2S.assign(48u,0.0f);
+			bed.bottomInjectionDensityKGPerM3.assign(48u,0.0f);
+			const std::size_t face=2u*8u+3u;
+			bed.bottomFuelMask[face]=1u;
+			bed.bottomFuelMassFluxKGPerM2S[face]=0.03125f;
+			bed.bottomWaterMassFluxKGPerM2S[face]=0.015625f;
+			bed.bottomInjectionDensityKGPerM3[face]=0.375f;
+			FireProductionProjectionResult refused;
+			const bool closedAccepted=ProjectFireProductionCPU(bed,refused,&error);
+			Check(!closedAccepted&&error.find("open boundary")!=std::string::npos,
+				"Phase 3: a mass-injecting bed in a closed multiphase domain fails closed");
+			auto quiet=bed;quiet.bottomFuelMassFluxKGPerM2S[face]=0.0f;
+			quiet.bottomWaterMassFluxKGPerM2S[face]=0.0f;
+			FireProductionProjectionResult quietResult;
+			Check(ProjectFireProductionCPU(quiet,quietResult,&error),
+				"Phase 3: a zero-mass-flux bed face is admitted in a closed multiphase domain");
+			auto open=bed;
+			for( unsigned int side=0;side<6u;++side ) if( side!=4u )
+				open.boundary[side]=FireProductionProjectionPressureOpen;
+			open.provisionalMomentumKGPerM2S[2][face]=-0.25f;
+			FireProductionProjectionResult projected;
+			const bool openOK=ProjectFireProductionCPU(open,projected,&error);
+			if( !openOK ) std::cerr<<"Phase 3 bed detail: "<<error<<'\n';
+			// Hand computation: rho_face = (rho_inj + rho_cell)/2 = (0.375 + 1)/2 = 0.6875,
+			// m = j_f + m_w = 0.046875, u = 0.046875/0.6875 (all exact binary32 values
+			// except the quotient, rounded once).
+			Check(openOK&&projected.faceDensityKGPerM3[2][face]==0.6875f&&
+				projected.momentumKGPerM2S[2][face]==0.046875f&&
+				projected.velocityMPerS[2][face]==static_cast<float>(0.046875/0.6875)&&
+				projected.pressureOpenInflow[4][face]==0u,
+				"Phase 3: a V2 bed face imposes j_f + m_w at the per-face injection density");
+			// V2 operands are refused outside a multiphase solve.
+			auto v1=open;v1.multiphaseEscalation=false;
+			FireProductionProjectionResult v1Result;
+			Check(!ProjectFireProductionCPU(v1,v1Result,&error),
+				"Phase 3: V2 bed operands are refused on a V1 projection");
+		}
+	}
 }
 
 int main()
 {
+	Phase3ProjectionChecks();
 	using namespace RISE;
 	std::string error;
 	{

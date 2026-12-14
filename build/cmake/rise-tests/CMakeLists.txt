@@ -321,6 +321,7 @@ set(RISE_STRICT_FP_TESTS
     FireSolverTest
     FireWindowMetadataTest
     FireManifoldDescriptorTest
+    FireProductionTransportV2Test
     FireSixFluxV2Test
     FireRunV2Test
     FireV2IntegrationGateTest

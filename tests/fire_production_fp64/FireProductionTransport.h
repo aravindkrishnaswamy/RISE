@@ -2055,6 +2055,222 @@ namespace RISEFireProductionFP64
 		FireProductionMetalDualMomentumResidentResult& result,
 		std::string* error=0 );
 #endif
+
+	// =====================================================================
+	// Phase 3a (Lane C): the V2 (11-component) CPU transport.  Appendix A
+	// §2.2.3, §4.1.1, §4.4.2.  Tuples are component-major [11][cells] in the
+	// FireManifoldV2 order Q = [rho Z_f, rho Z_w, FUEL, O2, N2, CO2, H2O, CO,
+	// C(gr), H2O(l), H_s]; mass components are 0..9, the energy row is 10.
+	// The V1 (9-component) functions above are untouched; nothing in the V1
+	// path calls these.  CPU only (Metal V2 is Phase 3b).
+	// =====================================================================
+
+	//! The V2 bottom bed on the lower-z wall (§4.4.2), nx*ny faces each (empty:
+	//! no bed).  inletMask is bottomInletMask = (j_f > 0) || (m_w > 0); masked
+	//! faces inject F_imposed = [j_f, m_w, j_f, 0, 0, 0, m_w, 0, 0, 0, q] through
+	//! carrier subtraction; unmasked faces are conductive walls that carry only
+	//! the thermal flux q (W/m^2, positive into the gas).
+	struct FireProductionBottomBedV2
+	{
+		std::vector<unsigned char> inletMask;
+		std::vector<double> fuelMassFluxKGPerM2S;       // j_f
+		std::vector<double> waterMassFluxKGPerM2S;      // m_dot''_w,evap
+		std::vector<double> thermalFluxWPerM2;          // q''_bed,tot (inlet) or q_thermal (wall)
+		bool Active() const { return !inletMask.empty(); }
+	};
+
+	//! F_imposed[component] of one masked bed face (§4.4.2).
+	double FireProductionBottomBedV2ImposedFlux(const FireProductionBottomBedV2& bed,
+		std::size_t face,std::size_t component);
+
+	//! §4.1.1 shared V2 mass-block scale of the FCT rows 0..10, the scalar commit
+	//! and the CPU EOS validation: max(1, max(1, nu)|Q0| + sum_{c=1}^{9}|Qc|).
+	//! Binary32, summed in component order (FireManifoldV2MassBlockScale<double>).
+	double FireProductionScalarFCTV2MassBlockScale(const double* state,double nuH2OMass);
+	//! §4.1.1 r60 energy-block scale of rows 11..12: max(1, |Q10| +
+	//! sum_s (|lower_s| + |upper_s|)|Q_{2+s}|), bounds = [lower 8, upper 8].
+	double FireProductionScalarFCTV2EnergyBlockScale(const double* state,const double* enthalpyBounds);
+	//! Row r (0..12) of the 13 V2 FCT/admissibility inequalities dot(row, Q) <= 0.
+	double FireProductionScalarFCTV2Inequality(const double* state,std::size_t row,
+		double nuH2OMass,const double* enthalpyBounds);
+
+	//! V2 scalar FCT request (the V1 FireProductionScalarFCTRequest at D = 11).
+	struct FireProductionScalarFCTV2Request
+	{
+		FireProductionProjectionShape shape;
+		double timeStepS=0.0;
+		std::array<FireProductionProjectionBoundary,6> boundary;
+		std::vector<double> beginning;      // [11][cells]
+		std::vector<double> sourceDelta;    // [11][cells]
+		std::array<std::vector<double>,3> frozenVelocityMPerS;
+		std::array<double,11> ambient={{}};
+		std::array<std::vector<unsigned char>,6> pressureOpenInflow;
+		FireProductionBottomBedV2 bottomBed;
+		//! Advective nullspace of A_3s: 10 x nullity row-major (nullity 7) and its
+		//! nullity x nullity coordinate projector.
+		std::size_t nullity=0u;
+		std::vector<double> nullspaceBasis;
+		std::vector<double> coordinateProjector;
+		//! [h_s(T_min) for the 8 species, h_s(T_max) for the 8 species].
+		std::array<double,16> enthalpyBoundsJPerKG={{}};
+		double nuH2OMass=0.0;
+		double feasibilityFactor=0.0;
+		double assemblyReserveFactor=0.0;
+
+		FireProductionScalarFCTV2Request() { boundary.fill(FireProductionProjectionWall); }
+	};
+
+	//! V2 scalar FCT result: the V1 fields (limiterRatio is 13 rows; the
+	//! accepted gas flux sums the gas components 2..7, J_g for S_div) plus the
+	//! total-mixture mass flux (components 2..9, S = 8), the V2 momentum carrier
+	//! whose commuting identity this solve checks.
+	struct FireProductionScalarFCTV2Result : FireProductionScalarFCTResult
+	{
+		std::array<std::vector<double>,3> acceptedTotalMassFluxKGPerM2S;
+	};
+
+	//! Builds the advective donor/MC pair (11 components; masked bed faces carry
+	//! the carrier u_z Q(cell 0), unmasked bed faces are walls).
+	bool BuildFireProductionScalarFCTFluxPairV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		FireProductionScalarFCTFluxPair& result, std::string* error=0 );
+	//! Solves one fresh 13-row shared limiter for a supplied (composite) pair.  A
+	//! refusal names the stage, row, cell, excess and scale (CPU ReportFCTRefusal).
+	bool SolveFireProductionScalarFCTFluxPairV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		const FireProductionScalarFCTFluxPair& fluxPair,
+		FireProductionScalarFCTV2Result& result, std::string* error=0 );
+	//! Advective-only pair + solve.
+	bool EvaluateFireProductionScalarFCTV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		FireProductionScalarFCTV2Result& result, std::string* error=0 );
+
+	//! V2 nonadvective physical flux input (V1 prerequisite at D = 11).
+	struct FireProductionScalarPhysicalFluxPrerequisiteV2Request
+	{
+		FireProductionProjectionShape shape;
+		std::array<FireProductionProjectionBoundary,6> boundary;
+		std::vector<double> conservativeValues;   // [11][cells]
+		std::vector<double> temperatureK;
+		std::vector<double> diffusivityM2PerS;
+		std::vector<double> conductivityWPerMK;
+		std::array<std::vector<double>,3> frozenVelocityMPerS;
+		std::array<double,11> ambient={{}};
+		double ambientTemperatureK=0.0;
+		std::array<std::vector<unsigned char>,6> pressureOpenInflow;
+		FireProductionBottomBedV2 bottomBed;
+		//! The V2 (schema 2) fuel record id; empty: methane V2.
+		std::string fuelRecordId;
+
+		FireProductionScalarPhysicalFluxPrerequisiteV2Request() { boundary.fill(FireProductionProjectionWall); }
+	};
+
+	//! f_N (component-major [10][faces]), the energy flux, J_g (gas components
+	//! 2..7) and the total-mixture physical flux (components 2..9).  Masked bed
+	//! faces carry F_imposed minus the carrier (exempt from C_3s); unmasked bed
+	//! faces carry the wall thermal flux q only.
+	struct FireProductionScalarPhysicalFluxPrerequisiteV2Result
+	{
+		FireProductionProjectionShape shape;
+		std::array<FireProductionProjectionBoundary,6> boundary;
+		std::array<std::size_t,3> packedFaceOffset={{}};
+		std::vector<double> physicalMassFluxKGPerM2S;
+		std::vector<double> physicalEnergyFluxWPerM2;
+		std::array<std::vector<double>,3> physicalGasFluxKGPerM2S;
+		std::array<std::vector<double>,3> physicalTotalMassFluxKGPerM2S;
+		std::string methaneRecordId;
+		double maximumConstraintResidualKGPerM2S=0.0;
+		double constraintForwardErrorBoundKGPerM2S=0.0;
+
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result() { boundary.fill(FireProductionProjectionWall); }
+	};
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2CPU(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& request,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result, std::string* error=0 );
+
+	//! One V2 projected-Heun scalar flux stage: the composite pair (advective low
+	//! + f_N, advective-only delta; masked bed faces low = high = F_imposed), the
+	//! retained f_N, and the gas and total-mixture carriers for the momentum.
+	struct FireProductionScalarHeunFluxStageV2
+	{
+		FireProductionScalarFCTFluxPair compositeFluxPair;
+		FireProductionBottomBedV2 bottomBed;
+		std::vector<double> physicalMassFluxKGPerM2S;
+		std::vector<double> physicalEnergyFluxWPerM2;
+		std::array<std::vector<double>,3> physicalGasFluxKGPerM2S;
+		std::array<std::vector<double>,3> physicalTotalMassFluxKGPerM2S;
+		std::array<std::vector<double>,3> advectiveGasLowFluxKGPerM2S;
+		std::array<std::vector<double>,3> advectiveGasFluxDeltaKGPerM2S;
+		std::array<std::vector<double>,3> advectiveTotalLowFluxKGPerM2S;
+		std::array<std::vector<double>,3> advectiveTotalFluxDeltaKGPerM2S;
+		std::string methaneRecordId;
+		FireProductionScalarHeunFluxRole role=static_cast<FireProductionScalarHeunFluxRole>(0u);
+		double physicalConstraintForwardErrorBoundKGPerM2S=0.0;
+	};
+
+	bool ComposeFireProductionScalarHeunFluxStageV2CPU(
+		FireProductionScalarHeunFluxRole role,
+		const FireProductionScalarFCTV2Request& advectiveRequest,
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& physicalRequest,
+		FireProductionScalarHeunFluxStageV2& result, std::string* error=0 );
+	//! The Heun average of an R0 and an R1 stage (role HeunAverage).
+	bool AverageFireProductionScalarHeunFluxStagesV2CPU(
+		const FireProductionScalarHeunFluxStageV2& first,
+		const FireProductionScalarHeunFluxStageV2& second,
+		FireProductionScalarHeunFluxStageV2& result, std::string* error=0 );
+	//! Checks a stage (shapes, finite values, F_imposed on masked bed faces, the
+	//! C_3s certificate of f_N on every other face) and solves its fresh limiter.
+	bool SolveFireProductionScalarHeunFluxStageV2CPU(
+		const FireProductionScalarFCTV2Request& request,
+		const FireProductionScalarHeunFluxStageV2& stage,
+		FireProductionScalarFCTV2Result& result, std::string* error=0 );
+
+	//! §2.2.3 V2 densities: rho_g = sum of components 2..7 (EOS, S_div,
+	//! medium_state.rho_g) and rho_tot = sum of components 2..9 (MAC momentum
+	//! inertia and buoyancy).
+	bool ComputeFireProductionGasDensityV2CPU(const FireProductionProjectionShape& shape,
+		const std::vector<double>& conservativeValues,std::vector<double>& gasDensityKGPerM3);
+	bool ComputeFireProductionTotalMixtureDensityV2CPU(const FireProductionProjectionShape& shape,
+		const std::vector<double>& conservativeValues,std::vector<double>& totalDensityKGPerM3);
+
+	//! §2.2.3 V2 molecular transport from the V2 transport record (clamped
+	//! lookup): mu and k of the gas mixture, nu_mol = mu / rho_tot, D_mol =
+	//! mu/(rho_tot Sc) with Sc = 0.7 (owner-pending), D_eff = D_mol + nu_t/Sc_t
+	//! and k_eff = k + (sum_s rho_s c_p,s) nu_t/Pr_t.
+	struct FireProductionMolecularTransportV2Request
+	{
+		FireProductionProjectionShape shape;
+		std::array<FireProductionProjectionBoundary,6> boundary;
+		std::vector<double> conservativeValues;   // [11][cells]
+		std::vector<double> temperatureK;
+		std::array<std::vector<double>,3> velocityMPerS;
+		std::string fuelRecordId;                // empty: methane V2
+		bool dns=false;
+		unsigned int workers=1u;
+
+		FireProductionMolecularTransportV2Request() { boundary.fill(FireProductionProjectionWall); }
+	};
+
+	struct FireProductionMolecularTransportV2Result
+	{
+		std::vector<double> diffusivityM2PerS;                 // mu/(rho_tot Sc) + nu_t/Sc_t
+		std::vector<double> conductivityWPerMK;                // k + (sum rho_s c_p,s) nu_t/Pr_t
+		std::vector<double> molecularKinematicViscosityM2PerS; // mu / rho_tot
+		std::vector<double> molecularViscosityPaS;            // mu (gas mixture)
+		std::vector<double> totalDensityKGPerM3;              // rho_tot
+	};
+
+	//! §2.2.3 V2 thermal-expansion tangent d ln(p/p0)/dt of a cell tuple Q (11
+	//! components) under the rate dQ/dt at T: gas moles FUEL..CO (positive parts)
+	//! plus dT/T, whose heat capacity is the whole mixture's (condensed included).
+	bool FireProductionV2DivergenceFromDiscreteRate(
+		const RISE::FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
+		double temperatureK,double& result,std::string* error=0 );
+
+	bool EvaluateFireProductionMolecularTransportV2CPU(
+		const FireProductionMolecularTransportV2Request& request,
+		FireProductionMolecularTransportV2Result& result, std::string* error=0 );
 }
 
 #endif
