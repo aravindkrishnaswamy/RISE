@@ -282,6 +282,12 @@ namespace RISE
 		std::function<bool(SolverFrameValues&,std::string&)> restoreValues;
 		//! Phase 2 coupling bridge (null on all uncoupled dry V1 runs).
 		FireCouplingBridge* coupling=nullptr;
+		//! Phase 3: run the 11-component (Z_f, Z_w) manifold (RunFireMethaneDriver
+		//! dispatches to RunFireMethaneDriverV2, FireRunV2.h) with the ambient
+		//! relative humidity in [0, 1] that only it can carry.  Neutral (V1) at the
+		//! defaults.
+		bool manifoldV2=false;
+		double ambientRelativeHumidity=0.0;
 		//! Test-only hooks; null in production.
 		const FireRunTestHooks* testHooks=nullptr;
 		const FireRunTestHooks& Test() const

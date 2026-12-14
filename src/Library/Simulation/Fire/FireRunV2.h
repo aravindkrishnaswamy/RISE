@@ -1,14 +1,20 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  FireRunV2.h - Phase 3 V2 run integration interface (fire-private)
+//  FireRunV2.h - Phase 3 V2 run integration (fire-private)
 //
-//  Interface skeleton (Phase 3a, Lane 0) for Lane E: the V2 manifold
-//  path selection and the V2 checkpoint slot and state (Appendix A
-//  §2.2.3 carries, §4.4.2 bed).  Checkpoint codec versions 14
-//  (condensable organics) and 15 (Phase 2 wet companion and char bed) are
-//  already taken, so V2 runs write version 16; V1 runs keep writing 13..15
-//  exactly as before.  Until Lane E fills them, the codec functions fail
-//  closed and the path selection refuses V2.
+//  The 11-component (Z_f, Z_w) manifold's run integration (Appendix A
+//  §2.2.3, §4.1.1, §4.2.2, §4.4.2), kept beside the byte-frozen V1 driver
+//  so no V1 path executes any of it:
+//   - path selection (V2 needs the CPU backend until Phase 3b);
+//   - the V2 fuel record and the runtime humid ambient along (0, Z_w);
+//   - the V2 checkpoint codec, version 16 (14 and 15 are the condensable
+//     organics and the Phase 2 wet companion / char bed; V1 runs keep
+//     writing 13..15 byte for byte);
+//   - the V2 step driver RunFireMethaneDriverV2, which RunFireMethaneDriver
+//     dispatches to when FireRunPersistenceOptions::manifoldV2 is set.
+//  The V2 source authority (Lane A), radiation and bed (Lane B) and CPU
+//  transport (Lane C) are called through their own interfaces; until they
+//  are integrated the run refuses with their reason.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -17,10 +23,13 @@
 #ifndef RISE_SIMULATION_FIRE_RUN_V2_H
 #define RISE_SIMULATION_FIRE_RUN_V2_H
 
-#include "FireRunCheckpoint.h"
+#include "FireRunDriver.h"
+#include "FireCharBedV2.h"
+#include "../../Utilities/FireManifoldDescriptor.h"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -28,42 +37,203 @@ namespace RISE
 {
 	namespace FireRun
 	{
-		//! Lane E (checkpoint v2): the codec version a V2 run writes (14 and 15 are taken).
+		//! The codec version a V2 run writes (14 and 15 are taken).
 		constexpr std::uint64_t FireRunCheckpointV2Version=16u;
 
-		//! Lane E (§2.2.3, §4.2.2, §4.4.2): V2 state a checkpoint must carry beside the
-		//! V1 prefix: the 11-component tuple, the staggered interphase carries, the
-		//! radiation sync carry and the V2 bed.
+		//! V2 state a checkpoint carries beside the V1 run prefix (§2.2.3, §4.2.2,
+		//! §4.4.2): the 11-component tuple, the accepted temperatures, the
+		//! staggered interphase carries, the radiation sync carry and the V2 bed.
 		struct FireRunV2CheckpointState
 		{
 			std::vector<double> conservativeV2;                  // [11][cells], component-major
-			std::vector<double> interphaseMassCarryKGPerM3;      // per cell, <= 0
-			std::vector<double> interphaseEnthalpyCarryJPerM3;   // per cell
-			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S; // MAC faces x, y, z
-			std::vector<double> radSyncCarryJPerM3;              // per cell
+			std::vector<double> temperatureK;                    // per cell, the accepted inversion
+			FireStateProducerPrecision producerPrecision=FireStateProducerPrecision::Binary32;
+			std::vector<double> interphaseMassCarryKGPerM3;      // per cell, <= 0; empty = none
+			std::vector<double> interphaseEnthalpyCarryJPerM3;   // per cell; empty = none
+			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S; // MAC faces x, y, z; empty = none
+			std::vector<double> radSyncCarryJPerM3;              // per cell; empty = none
 			FireSim::FireCharBedState bedState;                  // V2 bed (hasBottomBed)
 
 			bool Active() const { return !conservativeV2.empty(); }
+			std::size_t CellCount() const
+			{
+				return conservativeV2.size()/FireManifoldV2::ComponentCount;
+			}
 		};
 
-		//! Lane E (checkpoint v2): the V2 section of a version-16 checkpoint payload.
+		//! The V2 section of a version-16 checkpoint payload.  The writer refuses an
+		//! inactive or inconsistent state; the reader refuses anything it did not write
+		//! (tag, component count, sizes, signs, finiteness, binary32 representability).
 		bool WriteFireRunV2CheckpointState(CheckpointWriter& writer,
 			const FireRunV2CheckpointState& state);
 		bool ReadFireRunV2CheckpointState(CheckpointReader& reader,
 			FireRunV2CheckpointState& state);
 
-		//! Lane E (§2.2.3): the step path a run takes.
+		//! A whole V2 checkpoint: the V1 run prefix (identity, MAC momentum and
+		//! velocity, run values, statistics integrals and the accepted timeline; its
+		//! 9-component `states` stay empty) plus the V2 section.
+		struct FireRunV2Checkpoint
+		{
+			MethaneRunCheckpoint run;
+			FireRunV2CheckpointState v2;
+		};
+
+		//! The version-16 file: the V1 48-byte header ("RISEFIRECHKPT1", version 16,
+		//! endian tag, payload length, FNV-1a), the payload, and a payload binding.
+		bool SerializeFireRunV2Checkpoint(const FireRunV2Checkpoint& checkpoint,
+			RISECBOR64::Bytes& file,std::string& error);
+		bool SaveFireRunV2Checkpoint(const std::filesystem::path& path,
+			const FireRunV2Checkpoint& checkpoint,std::string& error);
+		//! Refuses every version but 16 (a V1 checkpoint names LoadMethaneRunCheckpoint),
+		//! a truncated or corrupt file, and an accepted timeline or V2 section that
+		//! does not match its own dimensions.  Not an EOS check: the driver's resume
+		//! validates the tuple with ValidateAcceptedConservativeStateV2.
+		bool LoadFireRunV2Checkpoint(const std::filesystem::path& path,
+			FireRunV2Checkpoint& checkpoint,std::string& error);
+		//! The header version of a fire run checkpoint file (0 with `error` if it has none).
+		std::uint64_t FireRunCheckpointFileVersion(const std::filesystem::path& path,std::string& error);
+
+		//! The step path a run takes.
 		enum class FireRunManifoldPath : std::uint8_t
 		{
 			V1=1u,      // the byte-frozen 9-component path (Metal or CPU)
 			V2CPU=2u    // the 11-component CPU path (Phase 3a; Metal V2 is Phase 3b)
 		};
 
-		//! Lane E (§2.2.3): selects the path from the configured manifold and backend.
-		//! V1 is always selectable; V2 needs the CPU backend and is refused until the
-		//! V2 path is integrated (FireSolverManifoldV2Available).
+		//! Selects the path from the configured manifold and backend: V1 always, V2
+		//! only with the CPU backend.  (Admission of V2 for a scene stays with
+		//! FireSolverAdmitManifold, which refuses it until FireSolverManifoldV2Available.)
 		bool SelectFireRunManifoldPath(bool manifoldV2,bool cpuBackend,
 			FireRunManifoldPath& path,std::string* error=nullptr);
+
+		//! The physical fuel record of a run: the V1 record, or for manifold v2 the
+		//! schema-2 record of the same fuel.  Null for an unknown fuel id.
+		const FireSimulationMethaneRecord* FireRunFuelRecord(const std::string& fuelId,bool manifoldV2);
+
+		//! Saturation pressure of liquid water p_sat,l(T) [Pa]: the IAPWS-95 auxiliary
+		//! equation (Wagner and Pruss 2002) on [273.16, 647.096] K and the Murphy and
+		//! Koop (2005) supercooled-liquid equation on [250, 273.16) K.  False outside
+		//! [250, 647.096] K.
+		bool FireRunLiquidWaterSaturationPressurePa(double temperatureK,double& pressurePa,
+			std::string* error=nullptr);
+
+		//! A runtime V2 boundary tuple (§4.1.1): the ambient (humid along (0, Z_w)) or
+		//! the injected fuel stream.
+		struct FireRunStateV2
+		{
+			std::array<double,FireManifoldV2::ComponentCount> state{};
+			double temperatureK=0.0;
+			double gasDensityKGPerM3=0.0;      // sum of the six gas constituents
+			double totalDensityKGPerM3=0.0;    // rho_tot: sum of all eight constituents
+			double waterVapourMoleFraction=0.0;
+			double saturationPressurePa=0.0;   // p_sat,l(T) (0 for a dry state)
+		};
+
+		//! rho_tot of a V2 tuple: the eight constituent densities summed in component order.
+		double FireRunV2TotalDensityKGPerM3(const double* state);
+		//! rho_tot of the binary32 representation of a V2 tuple (each component rounded
+		//! to float, summed in double in component order): the cell density the CPU
+		//! backend sees for a binary32 state, and so the force contract's ambient density.
+		double FireRunV2RepresentedTotalDensityKGPerM3(const double* state);
+
+		//! The runtime humid ambient (§4.1.1): the record's dry air at the case's
+		//! ambientTemperatureK mixed isobarically with water vapour at mole fraction
+		//! x_w = rh p_sat,l(T)/p0, i.e. moved along (0, Z_w) in ker(A_3s): Q0 = 0 and
+		//! Q1 = rho_H2O exactly.  With rh = 0 every density is computed exactly as the
+		//! V1 driver computes its ambient (so a V2 record with V1's dry air gives the V1
+		//! densities bit for bit).  Refuses a non-V2 record, a record whose dry air
+		//! already carries water, rh outside [0, 1] and x_w >= 1.
+		bool BuildFireRunAmbientV2(const FireSimulationMethaneRecord& fuel,double ambientTemperatureK,
+			double ambientRelativeHumidity,FireRunStateV2& ambient,std::string* error=nullptr);
+		//! The injected fuel stream at the record's injected temperature (Z_f = 1, Z_w = 0).
+		bool BuildFireRunInjectedV2(const FireSimulationMethaneRecord& fuel,FireRunStateV2& injected,
+			std::string* error=nullptr);
+
+		//! §2.2.3 two-sided gravity-wave reduced gravity on rho_tot:
+		//! 9.80665 |rho_amb,tot - rho_tot| / rho_tot (0 for rho_tot <= 0).
+		double FireRunV2ReducedGravity(double ambientTotalDensityKGPerM3,double totalDensityKGPerM3);
+
+		//! Appendix A §2.2.3 substep bound of one interphase-, bed- or saturation-active
+		//! cell: the largest dt_sub with dt_sub (outflow/dx + 6 D/dx^2 + h_conv/(rho_g cp_g dx))
+		//! <= 0.40, so alpha_sub = 0.50 > beta_macro = 0.45 holds.  outflowSpeedMPerS is the
+		//! sum of the cell's outward face speeds; floorConvectionWPerM2K is the bed's
+		//! convective coefficient on a z = 0 cell (0 elsewhere).  +infinity when every rate
+		//! is zero; 0 on invalid input.  (Here rather than in FireCase, whose source the fp64
+		//! mirror manifest pins.)
+		double FireRunV2ActiveCellSubstepS(double cellWidthM,double outflowSpeedMPerS,
+			double diffusivityM2PerS,double floorConvectionWPerM2K,double gasDensityKGPerM3,
+			double gasCpJPerKGK);
+
+		//! §2.2.3 steam frame value of a cell from its H2O(l) density Q9 [kg/m^3]:
+		//! (q9 > 0) ? q9 : +0 in binary32 (the frame writer converts to g/m^3).
+		float FireRunV2SteamFrameValue(double liquidWaterKGPerM3);
+
+		//! The coupling ports' interphase increments for one substep as the V2 tuple
+		//! delta [11][cells] (§2.2.3 Delta_interphase): fuel vapour on FUEL and Z_f,
+		//! water vapour on H2O and Z_w (the water stream), enthalpy on H_s.  Empty when
+		//! the input has no source.
+		bool BuildFireRunV2InterphaseDelta(const FireSim::FireWetInterphaseInput& input,
+			std::size_t cells,double timeStepS,std::vector<double>& delta,std::string* error=nullptr);
+
+		//! Fast-mode conservation closure over an accepted-stage budget laid out for a
+		//! D-component manifold with S species (§2.2.3): species rows
+		//! [D - S - 1, D - 1), the energy row D - 1 and the total-mass row D; the
+		//! element matrix is 4 x S.  V1 is D = 9, S = 7.
+		struct FastModeConservationClosure
+		{
+			double massRelative=0.0,energyRelative=0.0,speciesRelative=0.0,worstElement=0.0;
+			unsigned int worstSpecies=0u;
+			std::array<double,4> elementRelative{};
+			bool passed=false;
+		};
+		bool EvaluateFastModeConservationClosure(const FireProductionAcceptedStageBudget::Row* rows,
+			std::size_t rowCount,std::size_t componentCount,std::size_t speciesCount,
+			const std::vector<double>& elementMatrix,FastModeConservationClosure& closure,
+			std::string& error);
+
+		//! Lane C seam (CPU V2 transport): one projected-Heun CPU step of the
+		//! 11-component tuple.  Fails closed until the CPU V2 owner is integrated.
+		struct FireRunV2TransportStepRequest
+		{
+			const FireManifoldDescriptor* manifold=nullptr;
+			FireProductionProjectionShape shape;
+			float timeStepS=0.0f;
+			std::vector<float> beginningConservativeValues;      // [11][cells]
+			std::vector<float> sourceDelta;                      // [11][cells] from the V2 authority
+			std::vector<float> divergenceTargetPerS;             // per cell
+			std::array<std::vector<float>,3> beginningMomentumKGPerM2S;
+			std::array<std::vector<float>,3> externalMomentumRateKGPerM2S2;
+			const OpenBoundaryConfig3D* openBoundary=nullptr;    // V1 geometry; the V2 tuples below
+			std::array<double,FireManifoldV2::ComponentCount> ambientState{};
+			std::array<double,FireManifoldV2::ComponentCount> injectedState{};
+			float forceAmbientDensityKGPerM3=0.0f;               // rho_amb,tot (§2.2.3 total-mixture force)
+			std::vector<FireCharBedV2Face> bottomBedFaces;       // empty without a bed (hasBottomBed)
+			float projectionTolerancePerS=0.0f,endpointVelocityToleranceMPerS=0.0f;
+			unsigned int workerCount=1u;
+			const FireRunConfig* runConfig=nullptr;
+		};
+		struct FireRunV2TransportStepResult
+		{
+			bool accepted=false;
+			bool retryable=false;                                // a retryable rejection: halve trialStep
+			std::vector<float> conservativeValues;               // [11][cells]
+			std::vector<float> temperatureK;                     // per cell
+			std::array<std::vector<float>,3> momentumKGPerM2S;
+			std::array<std::vector<float>,3> velocityMPerS;
+		};
+		bool FireRunV2TransportStep(const FireRunV2TransportStepRequest& request,
+			FireRunV2TransportStepResult& result,std::string* error=nullptr);
+
+		//! The V2 production driver (same arguments and options as RunFireMethaneDriver,
+		//! which dispatches here for manifold v2).  Admits only the plain CPU production
+		//! owner with the solver adapter's options (window end, rendezvous, observers,
+		//! cooperative stop, general resume from a version-16 checkpoint).
+		SolverFrameValues RunFireMethaneDriverV2(const unsigned int workerCount,
+			const unsigned int minimumStepCount,const double targetTimeS,
+			const double caseDurationS,const double caseFramesPerS,
+			const double resolutionTier,const double poolDiameterM,
+			const double heatReleaseRateKW,
+			const FireRunPersistenceOptions& persistence);
 	}
 }
 

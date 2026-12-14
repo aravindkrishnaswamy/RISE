@@ -12,6 +12,7 @@
 
 #include "pch.h"
 #include "FireRun.h"
+#include "FireRunV2.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireFastMode.h"
 #include "../../Utilities/FireOptics.h"
@@ -151,6 +152,8 @@ namespace RISE
 		geometryOptions.productionMetal=r246TopDouble;
 		geometryOptions.portedProductionTransport=r246TopDouble;
 		geometryOptions.fuelId=options.fuelId;
+		geometryOptions.manifoldV2=options.manifoldV2;
+		geometryOptions.ambientRelativeHumidity=options.ambientRelativeHumidity;
 		const double poolDiameterM=options.poolDiameterM;
 		const double heatReleaseRateKW=options.heatReleaseRateKW;
 		const SolverFrameValues beginning=RunFireMethaneDriver(1u,0u,0.0,
@@ -168,6 +171,8 @@ namespace RISE
 		// M8b: RISE_FIRE_BACKEND=cpu (the solver's backend parameter) selects the CPU step.
 		persistence.cpuBackend=FireCPUBackendRequested(config);
 		persistence.fuelId=options.fuelId;
+		persistence.manifoldV2=options.manifoldV2;
+		persistence.ambientRelativeHumidity=options.ambientRelativeHumidity;
 		persistence.r244LateralDouble=r244LateralDouble;
 		persistence.r246TopDouble=r246TopDouble;
 		launch.launchCase=RunFireMethaneDriver(1u,0u,0.0,targetTimeS,1.0/frameCadenceS,
@@ -286,9 +291,9 @@ namespace RISE
 			if(r244LateralDouble&&(resolutionTier!=6.0||options.poolDiameterM!=CapstonePoolDiameterM||
 				options.heatReleaseRateKW!=CapstoneHeatReleaseRateKW)){
 				structuredError="r244_domain_study_scope_conflict";return false;}
-			const FireSimulationMethaneRecord* pFuel=options.fuelId.empty()?
-				&FireSimulationMethaneRecord::PhysicalV1():
-				FireSimulationMethaneRecord::FindPhysicalFuelById(options.fuelId);
+			// The V2 manifold derives its case from the schema-2 record of the same fuel,
+			// exactly as RunFireMethaneDriverV2 does.
+			const FireSimulationMethaneRecord* pFuel=FireRunFuelRecord(options.fuelId,options.manifoldV2);
 			if(!pFuel){structuredError="unknown_fuel_id:"+options.fuelId;return false;}
 			const FireSimulationMethaneRecord& fuel=*pFuel;
 			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
@@ -435,6 +440,7 @@ namespace RISE
 		// M8b: the CPU backend's step is not byte-identical to Metal's; the receipt says which ran.
 		if(persistence.cpuBackend)receipt<<"backend cpu-m8-v1\n";
 		if(!options.fuelId.empty()&&options.fuelId!="methane")receipt<<"fuel "<<options.fuelId<<"\n";
+		if(options.manifoldV2)receipt<<"manifold v2\nambient_rh "<<options.ambientRelativeHumidity<<"\n";
 		// r271 A/B: the opt-in compact viscous stencil does not change the case, and both
 		// settings share one kernel source text, so the receipt records the selection.
 		// v2 adds the compact-diagonal nu_t for heat, species and the combustion mixing
@@ -557,7 +563,7 @@ namespace RISE
 				dimensions,result.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,
 				true,options.poolDiameterM,options.heatReleaseRateKW,false,0.0,
 				resolutionTier,true,manifestFrames,targetTimeS,1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,
-				options.fuelId,persistence.config);
+				options.fuelId,persistence.config,false,options.manifoldV2);
 			const std::filesystem::path manifestPath=
 				outputDirectory/"sequence_manifest.rise-fire.cbor";
 			std::ofstream manifestOutput(manifestPath,std::ios::binary|std::ios::trunc);

@@ -340,11 +340,14 @@ namespace RISE
 		const double authoredCaseDurationS,const double authoredCaseFramesPerS,
 		const bool prescribedProductionBurner,const bool r244LateralDouble,
 		const bool r246TopDouble,const std::string& fuelId,const FireRunConfig& config,
-		const bool includeSteam)
+		const bool includeSteam,const bool manifoldV2)
 	{
 		using RISECBOR64::Value;
 		std::string error;
-		const FireSimulationMethaneRecord* pFuelRecord = fuelId.empty()
+		// Phase 3: a V2 run's case binds the schema-2 record of its fuel.
+		const FireSimulationMethaneRecord* pFuelRecord = manifoldV2
+			? FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelId)
+			: fuelId.empty()
 			? &FireSimulationMethaneRecord::PhysicalV1()
 			: FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId);
 		if(!pFuelRecord)return {};

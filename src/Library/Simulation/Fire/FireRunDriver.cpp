@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "FireRunDriver.h"
+#include "FireRunV2.h"
 #include "FireProductionAcceptedFuelBudget.h"
 #include "FireProductionAcceptedStageBudget.h"
 #include "FireProductionOnsetEvidence.h"
@@ -1367,6 +1368,52 @@ namespace RISE
 		const unsigned int every=FastModeConservationEvery(config);
 		return RISE::FireSim::FireFastMode(config)&&every!=0u&&(acceptedSteps+1u)%every==0u;
 	}
+	// Relative closure |end - begin - source + out - in| / (|begin| + |source| + in + out) of an
+	// accepted-stage budget laid out for D components and S species (Appendix A §2.2.3):
+	// species rows [D - S - 1, D - 1), energy row D - 1, total-mass row D, a 4 x S element
+	// matrix.  For V1 (D = 9, S = 7) the arithmetic is the historical check's, in its order.
+	bool EvaluateFastModeConservationClosure(const FireProductionAcceptedStageBudget::Row* rows,
+		const std::size_t rowCount,const std::size_t componentCount,const std::size_t speciesCount,
+		const std::vector<double>& elementMatrix,FastModeConservationClosure& closure,std::string& error)
+	{
+		closure=FastModeConservationClosure();
+		if(!rows||speciesCount==0u||componentCount<speciesCount+2u||rowCount!=componentCount+1u||
+			elementMatrix.size()!=4u*speciesCount){
+			error="fast-mode conservation ledger layout does not match the manifold";return false;}
+		const std::size_t speciesBegin=componentCount-speciesCount-1u;
+		const std::size_t energyRow=componentCount-1u,totalMassRow=componentCount;
+		auto relative=[](const long double value,const long double scale){
+			return static_cast<double>(scale>0.0L?std::fabs(value)/scale:std::fabs(value));};
+		auto scaleOf=[](const FireProductionAcceptedStageBudget::Row& row){long double scale=
+			std::fabs(row.beginning)+std::fabs(row.source);
+			for(unsigned int side=0u;side<6u;++side)scale+=row.inflow[side]+row.outflow[side];return scale;};
+		// Elements C, H, O, N from the species rows.
+		std::array<long double,4> elementClosure{},elementScale{};
+		for(std::size_t species=0u;species<speciesCount;++species){
+			const FireProductionAcceptedStageBudget::Row& row=rows[speciesBegin+species];
+			for(unsigned int element=0u;element<4u;++element){
+				const long double fraction=elementMatrix[element*speciesCount+species];
+				elementClosure[element]+=fraction*row.closure;elementScale[element]+=fraction*scaleOf(row);}
+		}
+		closure.massRelative=relative(rows[totalMassRow].closure,scaleOf(rows[totalMassRow]));
+		closure.energyRelative=relative(rows[energyRow].closure,scaleOf(rows[energyRow]));
+		// Species closures are measured against the total-mass throughput: a trace species (soot or CO
+		// early in a run) carries binary32 mixture rounding far above its own tiny scale.
+		for(std::size_t row=speciesBegin;row<speciesBegin+speciesCount;++row){
+			const double value=relative(rows[row].closure,scaleOf(rows[totalMassRow]));
+			if(value>closure.speciesRelative){closure.speciesRelative=value;
+				closure.worstSpecies=static_cast<unsigned int>(row-speciesBegin);}}
+		for(unsigned int element=0u;element<4u;++element){
+			closure.elementRelative[element]=relative(elementClosure[element],elementScale[element]);
+			closure.worstElement=std::max(closure.worstElement,closure.elementRelative[element]);}
+		// Binary32 state rounding alone gives about 1e-7; 1e-5 flags a real leak, not noise.
+		constexpr double tolerance=1.0e-5;
+		closure.passed=closure.massRelative<=tolerance&&closure.energyRelative<=tolerance&&
+			closure.speciesRelative<=tolerance&&closure.worstElement<=tolerance&&
+			std::isfinite(closure.massRelative+closure.energyRelative+closure.speciesRelative+closure.worstElement);
+		return true;
+	}
+
 	bool FastModeConservationCheck(const FireRunConfig& config,FireRunState& state,
 		const FireProductionProjectedHeunMetalOwnerRequest& request,
 		FireProductionProjectedHeunMetalOwnerResult& owner,const std::uint64_t stepIndex,
@@ -1377,41 +1424,22 @@ namespace RISE
 		FireProductionAcceptedStageBudget::Step step;
 		if(!FireProductionAcceptedStageBudget::Reduce(request,owner,stepIndex,footprint,step,error)){
 			error="fast-mode conservation ledger unavailable: "+error;return false;}
-		// Relative closure |end - begin - source + out - in| / (|begin| + |source| + in + out).
-		auto relative=[](const long double closure,const long double scale){
-			return static_cast<double>(scale>0.0L?std::fabs(closure)/scale:std::fabs(closure));};
-		auto scaleOf=[](const FireProductionAcceptedStageBudget::Row& row){long double scale=
-			std::fabs(row.beginning)+std::fabs(row.source);
-			for(unsigned int side=0u;side<6u;++side)scale+=row.inflow[side]+row.outflow[side];return scale;};
-		// Elements C, H, O, N from species rows 1..7 (FUEL, O2, N2, CO2, H2O, CO, C(s)).
 		const FireSimulationMethaneRecord* pFuel=
 			FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
 				request.lineage.frozenSource.MethaneRecordId());
 		if(!pFuel||pFuel->ElementMassFractionMatrix().size()!=28u){
 			error="fast-mode conservation fuel record missing";return false;}
-		const std::vector<double>& elementMatrix=pFuel->ElementMassFractionMatrix();
-		std::array<long double,4> elementClosure{},elementScale{};
-		for(std::size_t species=0u;species<7u;++species){
-			const FireProductionAcceptedStageBudget::Row& row=step.rows[1u+species];
-			for(unsigned int element=0u;element<4u;++element){
-				const long double fraction=elementMatrix[element*7u+species];
-				elementClosure[element]+=fraction*row.closure;elementScale[element]+=fraction*scaleOf(row);}
-		}
-		const double massRelative=relative(step.rows[9].closure,scaleOf(step.rows[9]));
-		const double energyRelative=relative(step.rows[8].closure,scaleOf(step.rows[8]));
-		// Species closures are measured against the total-mass throughput: a trace species (soot or CO
-		// early in a run) carries binary32 mixture rounding far above its own tiny scale.
-		double speciesRelative=0.0;unsigned int worstSpecies=0u;
-		for(unsigned int row=1u;row<=7u;++row){const double value=relative(step.rows[row].closure,scaleOf(step.rows[9]));
-			if(value>speciesRelative){speciesRelative=value;worstSpecies=row-1u;}}
-		std::array<double,4> elementRelative{};double worstElement=0.0;
-		for(unsigned int element=0u;element<4u;++element){
-			elementRelative[element]=relative(elementClosure[element],elementScale[element]);
-			worstElement=std::max(worstElement,elementRelative[element]);}
-		// Binary32 state rounding alone gives about 1e-7; 1e-5 flags a real leak, not noise.
+		// V1 layout: D = 9 components, S = 7 species (rows 1..7, energy 8, total mass 9).
+		FastModeConservationClosure closure;
+		if(!EvaluateFastModeConservationClosure(step.rows.data(),step.rows.size(),
+			FireManifoldV1::ComponentCount,FireManifoldV1::SpeciesCount,
+			pFuel->ElementMassFractionMatrix(),closure,error))return false;
+		const double massRelative=closure.massRelative,energyRelative=closure.energyRelative,
+			speciesRelative=closure.speciesRelative,worstElement=closure.worstElement;
+		const unsigned int worstSpecies=closure.worstSpecies;
+		const std::array<double,4>& elementRelative=closure.elementRelative;
 		constexpr double tolerance=1.0e-5;
-		const bool passed=massRelative<=tolerance&&energyRelative<=tolerance&&speciesRelative<=tolerance&&
-			worstElement<=tolerance&&std::isfinite(massRelative+energyRelative+speciesRelative+worstElement);
+		const bool passed=closure.passed;
 		const std::uint64_t checks=++state.fastModeConservationChecks;
 		const std::uint64_t logEvery=[&config](){const char* value=config.Get(FireRunSetting::FastConservationLogEvery);
 			const unsigned long parsed=value?std::strtoul(value,nullptr,10):10u;return parsed>0u?parsed:10u;}();
@@ -1716,6 +1744,13 @@ namespace RISE
 		const double heatReleaseRateKW,
 		const FireRunPersistenceOptions& persistence )
 	{
+		// Phase 3: the 11-component manifold has its own driver (FireRunV2.cpp); no
+		// V1 run reaches it, and nothing below changes for V1.
+		if(persistence.manifoldV2)return RunFireMethaneDriverV2(workerCount,minimumStepCount,targetTimeS,
+			caseDurationS,caseFramesPerS,resolutionTier,poolDiameterM,heatReleaseRateKW,persistence);
+		if(persistence.ambientRelativeHumidity!=0.0){
+			SolverFrameValues refused;
+			refused.structuredError="ambient_rh_requires_manifold_v2";return refused;}
 		const bool injectSolverFailure=persistence.Test().injectSolverFailure;
 		// The run's settings and mutable state (FireRunConfig.h, FireRunState); no
 		// process environment and no process-wide state.
@@ -2104,6 +2139,12 @@ namespace RISE
 		config.transport.ambientGasDensityKGPerM3=rho;
 		config.transport.producerPrecision=persistence.productionMetal?
 			FireStateProducerPrecision::Binary32:FireStateProducerPrecision::Binary64;
+		// Appendix A §2.1: the accepted-state inversion bracket of every V1 site is the case's
+		// [acceptedTemperatureMinK, acceptedTemperatureMaxK], which for a V1 record is the
+		// historical [300, 2300] K (the oracle's ambient and adiabatic temperatures).
+		Check(caseRecord.derived.acceptedTemperatureMinK==config.transport.ambientTemperatureK&&
+			caseRecord.derived.acceptedTemperatureMaxK==caseRecord.derived.maximumAcceptedTemperatureK,
+			"the V1 accepted-temperature bracket is the historical [300, 2300] K");
 		Check(config.transport.adiabaticTemperatureK==2300.0&&
 			config.transport.adiabaticTemperatureK<
 				FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().TemperatureMaxK(),
@@ -4448,8 +4489,8 @@ namespace RISE
 						trialTemperature=acceptedProductionTemperatureK;
 						advancedOK=trialTemperature.size()==advanced.conservative.size();
 					}else advancedOK=InvertPeriodicTemperaturesWithinBounds(advanced.conservative,fuel,
-						config.transport.ambientTemperatureK,
-						caseRecord.derived.maximumAcceptedTemperatureK,
+						caseRecord.derived.acceptedTemperatureMinK,
+						caseRecord.derived.acceptedTemperatureMaxK,
 						advanceOutputPrecision,trialTemperature,&error,workerCount);
 					if(advancedOK&&std::any_of(trialTemperature.begin(),trialTemperature.end(),
 						[&caseRecord](const double temperatureK){return !std::isfinite(temperatureK)||
@@ -4567,8 +4608,8 @@ namespace RISE
 					acceptedTemperature=acceptedProductionTemperatureK;
 					advancedOK=acceptedTemperature.size()==advanced.conservative.size();
 				}else advancedOK=InvertPeriodicTemperaturesWithinBounds(advanced.conservative,fuel,
-					config.transport.ambientTemperatureK,
-					caseRecord.derived.maximumAcceptedTemperatureK,
+					caseRecord.derived.acceptedTemperatureMinK,
+					caseRecord.derived.acceptedTemperatureMaxK,
 					advanceOutputPrecision,acceptedTemperature,&error,workerCount);
 				const bool measurePilotApproach=!values.pilotApproachComplete&&
 					simulationTimeS<pilotEndS;
