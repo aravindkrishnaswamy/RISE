@@ -91,6 +91,13 @@ namespace RISE
 		std::vector<std::array<float,3> > uG;
 	};
 
+	//! medium_state viscosity and conductivity of one cell: the transport record is
+	//! evaluated at T clamped to the intersection of the transport and thermochemistry
+	//! domains (a 3500 K flame cell is valid); false only on a genuine evaluation error.
+	bool FireMediumStateTransportProperties(const FireSimulationTransportRecord& transport,
+		const FireSimulationMethaneRecord& fuel,const double* massFractions,std::size_t count,
+		double temperatureK,double& viscosityPaS,double& conductivityWPerMK,std::string& error);
+
 	//! Per-run Phase 2 coupling bridge between FireSolver and RunFireMethaneDriver.
 	//! Null on all uncoupled dry V1 runs (preserving 100% byte identity).
 	struct FireCouplingBridge

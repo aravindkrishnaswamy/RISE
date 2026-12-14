@@ -1430,6 +1430,62 @@ namespace RISE
 
 	// ------------------------------------------------------------------ fast-mode conservation and r245/r246 budget publication
 
+	bool FireMediumStateTransportProperties(const FireSimulationTransportRecord& transport,
+		const FireSimulationMethaneRecord& fuel,const double* massFractions,const std::size_t count,
+		const double temperatureK,double& viscosityPaS,double& conductivityWPerMK,std::string& error)
+	{
+		// The transport record covers a narrower range ([300, 3000] K) than the
+		// thermochemistry ([300, 5000] K): evaluate mu and k on the intersection (held
+		// constant beyond it) and fail only on a genuine evaluation error.
+		const double lo=std::max(fuel.TemperatureMinK(),transport.TemperatureMinK());
+		const double hi=std::min(fuel.TemperatureMaxK(),transport.TemperatureMaxK());
+		if(!std::isfinite(temperatureK)||!(hi>=lo)){error="medium_state transport temperature is invalid";return false;}
+		const double t=std::clamp(temperatureK,lo,hi);
+		viscosityPaS=0.0;conductivityWPerMK=0.0;
+		if(!transport.MixturePropertiesBySpeciesOrder(massFractions,count,fuel,t,viscosityPaS,conductivityWPerMK,&error))
+			return false;
+		if(!std::isfinite(viscosityPaS)||!(viscosityPaS>0.0)||!std::isfinite(conductivityWPerMK)||!(conductivityWPerMK>0.0)){
+			error="medium_state transport properties are nonpositive";return false;}
+		return true;
+	}
+
+	// The accepted projected-Heun step's effective gas mass flux [kg/(m^2*s)] per MAC face:
+	// the sum over the six gas species of the accepted (Heun-averaged, limited) scalar
+	// flux low + alpha*delta (FireProductionAcceptedStageBudget layout).  The core's own
+	// continuity advances rho_g with exactly this flux, so the wet companion carried on
+	// it keeps a uniform mass fraction uniform.
+	bool AcceptedGasMassFluxKGPerM2S(const PeriodicMACShape& shape,
+		const FireProductionProjectedHeunMetalOwnerResult& owner,
+		std::array<std::vector<double>,3>& flux,std::string& error)
+	{
+		const std::array<std::size_t,3> counts={{(shape.nx+1u)*shape.ny*shape.nz,
+			shape.nx*(shape.ny+1u)*shape.nz,shape.nx*shape.ny*(shape.nz+1u)}};
+		const std::size_t faces=counts[0]+counts[1]+counts[2];
+		const auto& payload=owner.acceptedBudgetPayload;
+		if(payload.size()!=72u+26u*faces*sizeof(float)||owner.acceptedFaceAlpha.size()!=faces){
+			error="wet companion: the accepted step published no accepted scalar flux";return false;}
+		std::size_t offset=0u;
+		for(unsigned int axis=0u;axis<3u;++axis){
+			flux[axis].assign(counts[axis],0.0);
+			for(std::size_t f=0u;f<counts[axis];++f){
+				const std::size_t face=offset+f;
+				const double alpha=static_cast<double>(owner.acceptedFaceAlpha[face]);
+				double sum=0.0;
+				for(std::size_t field=1u;field<=6u;++field){
+					float low=0.0f,delta=0.0f;
+					std::memcpy(&low,payload.data()+72u+(field*faces+face)*sizeof(float),sizeof(float));
+					std::memcpy(&delta,payload.data()+72u+((9u+field)*faces+face)*sizeof(float),sizeof(float));
+					sum+=static_cast<double>(low)+alpha*static_cast<double>(delta);
+				}
+				if(!std::isfinite(sum)||!std::isfinite(alpha)||alpha<0.0||alpha>1.0){
+					error="wet companion: accepted scalar flux is nonfinite";return false;}
+				flux[axis][f]=(sum==0.0)?0.0:sum;
+			}
+			offset+=counts[axis];
+		}
+		return true;
+	}
+
 	// Reduces an accepted projected-Heun step into pending r245 budget rows and, on retained frames,
 	// independently verifies GPU Merkle roots and captures central-column momentum/payload dumps.
 	bool PrepareR245Budget(const FireProductionProjectedHeunMetalOwnerRequest& request,
@@ -2343,8 +2399,26 @@ namespace RISE
 				values.structuredError="checkpoint_resume_failure:unexpected condensable organics state in checkpoint";
 				return values;
 			}
+			// Phase 2 state is fail-closed in both directions: a wet or bed checkpoint never
+			// resumes a dry configuration (it would silently switch wet physics on), and a
+			// v13/v14 checkpoint never resumes a wet or bed configuration (it would silently
+			// start a fresh companion or bed mid-run).
+			const bool wetConfigured=(persistence.coupling&&persistence.coupling->wetCompanionEnabled)||charBedEnabled;
+			if(checkpoint.wetCompanionState.Active()!=wetConfigured){
+				values.structuredError=wetConfigured?
+					"checkpoint_resume_failure:wet companion configuration needs a checkpoint with wet companion state":
+					"checkpoint_resume_failure:wet companion state in checkpoint for a dry configuration";
+				return values;
+			}
+			if(checkpoint.charBedState.Active()!=charBedEnabled){
+				values.structuredError=charBedEnabled?
+					"checkpoint_resume_failure:char_bed configuration needs a checkpoint with char-bed state":
+					"checkpoint_resume_failure:char-bed state in checkpoint for a configuration without char_bed";
+				return values;
+			}
 			if(checkpoint.wetCompanionState.Active()){
 				if(checkpoint.wetCompanionState.dimensions!=std::array<std::size_t,3>{{shape.nx,shape.ny,shape.nz}}||
+					checkpoint.wetCompanionState.cellWidthM!=shape.cellWidthM||
 					checkpoint.wetCompanionState.vaporKGPerM3.size()!=shape.CellCount()||
 					checkpoint.wetCompanionState.liquidKGPerM3.size()!=shape.CellCount()){
 					values.structuredError="checkpoint_resume_failure:wet companion state mismatch";
@@ -2354,6 +2428,7 @@ namespace RISE
 			}
 			if(checkpoint.charBedState.Active()){
 				if(checkpoint.charBedState.nx!=shape.nx||checkpoint.charBedState.ny!=shape.ny||
+					checkpoint.charBedState.cellWidthM!=shape.cellWidthM||
 					checkpoint.charBedState.cells.size()!=shape.nx*shape.ny){
 					values.structuredError="checkpoint_resume_failure:char bed state mismatch";
 					return values;
@@ -2673,8 +2748,10 @@ namespace RISE
 		const double windowEndTimeS=persistence.windowEndTimeS>0.0?persistence.windowEndTimeS:
 			(persistence.windowS>0.0?simulationTimeS+persistence.windowS:
 			std::numeric_limits<double>::infinity());
-		auto captureMediumState=[&](const double escapeFactor){
-			if(!persistence.coupling)return;
+		// False (with `error`) when a cell's transport properties cannot be evaluated:
+		// the offered medium_state never silently falls back to air properties.
+		auto captureMediumState=[&](const double escapeFactor)->bool{
+			if(!persistence.coupling)return true;
 			constexpr double kSigma=5.670374419e-8;
 			const std::size_t cells=shape.CellCount();
 			auto& ms=persistence.coupling->mediumState;
@@ -2707,9 +2784,12 @@ namespace RISE
 					if(s==MethaneH2O)rhoS+=qV;
 					yGas[s]=rhoS/rhoTot;
 				}
-				double mu=1.846e-5,kCond=0.02624;
-				std::string ignored;
-				transportRecord.MixturePropertiesBySpeciesOrder(yGas.data(),yGas.size(),fuel,T,mu,kCond,&ignored);
+				double mu=0.0,kCond=0.0;
+				std::string transportError;
+				if(!FireMediumStateTransportProperties(transportRecord,fuel,yGas.data(),yGas.size(),T,mu,kCond,transportError)){
+					error="medium_state transport properties failed in cell "+std::to_string(c)+": "+transportError;
+					return false;
+				}
 				auto f32=[](const double v){float f=static_cast<float>(v);return f==0.0f?0.0f:f;};
 				ms.temperatureK[c]=f32(T);
 				ms.molarMassKGPerKMol[c]=f32(wBar);
@@ -2731,6 +2811,7 @@ namespace RISE
 					}
 				}
 			}
+			return true;
 		};
 		// Frame zero at a zero origin is the initialized state, before ignition or transport.
 		const bool initialFrameDue=!persistence.temporalSnapshotDirectory.empty()&&persistence.temporalSnapshotCadenceS>0.0&&
@@ -2738,7 +2819,8 @@ namespace RISE
 		const bool initialMacroPark=persistence.coupling&&persistence.coupling->macroControl&&
 			acceptedSteps==0u&&persistence.coupling->macroEndTimeS<=simulationTimeS;
 		if(initialFrameDue||initialMacroPark){
-			if(persistence.coupling)captureMediumState(1.0);
+			if(persistence.coupling&&!captureMediumState(1.0)){
+				values.structuredError="medium_state_failure:"+error;return values;}
 			if(initialFrameDue){
 				if(!writeTemporalFrame()){values.structuredError=error;return values;}
 				nextTemporalSnapshotS=persistence.temporalSnapshotCadenceS;
@@ -2774,6 +2856,9 @@ namespace RISE
 			if(wetCompanionState.Active()){
 				eligibilityGrid.companionWaterVaporKGPerM3=wetCompanionState.vaporKGPerM3;
 				eligibilityGrid.companionWaterLiquidKGPerM3=wetCompanionState.liquidKGPerM3;
+				eligibilityGrid.companionWater.latentHeatRefJPerKG=WetCompanionLatentHeatRefJPerKG();
+				eligibilityGrid.companionWater.liquidCpJPerKGK=WetCompanionLiquidCpRefJPerKGK();
+				eligibilityGrid.companionWater.boilingTemperatureK=WetCompanionBoilingTemperatureK();
 			}
 			for(std::size_t cell=0;cell<shape.CellCount();++cell){
 				eligibilityGrid.pilotMask[cell]=!persistence.Test().forceZeroSourceForTest&&
@@ -2945,14 +3030,32 @@ namespace RISE
 			}
 			const bool wetCompanionStepActive=wetCompanionState.Active();
 			const bool charBedStepActive=charBedState.Active();
+			// The wet companion and char bed are wired only into the projected-Heun owner's
+			// canonical source authority (postReactionAugment, accepted carrier flux); every
+			// other advance path would silently drop their sources or wipe their state.
+			if((wetCompanionStepActive||charBedStepActive)&&
+				(!persistence.UsesProjectedHeunOwner()||persistence.singleStageFCTDiagnostic)){
+				values.structuredError="wet_companion_unsupported_path:wet_companion and char_bed require the "
+					"projected-Heun owner advance (ported production transport); this run uses another path";
+				return values;
+			}
 			WetCompanionSubstepResult acceptedWetSubstep;
 			FireCharBedSubstepResult acceptedBedSubstep;
+			std::array<std::vector<double>,3> acceptedWetCarrierFluxKGPerM2S;
 			if(persistence.Test().burnerLauncherFixture)values.burnerFixtureQ0SHA=ProductionBeginningFieldSHA256(
 				caseRecord.caseRecordId,shape,states,momentum,advanced.velocityMPerS);
 			solverPhase="resident step attempt";
 			for(unsigned int reduction=0;
 				reduction<RISE::FireStepRejectionRetryCap&&!advancedOK;++reduction) {
 				solverPhase="step setup";
+				// Wet/bed steps retry rejected attempts by halving (they do not break on a
+				// resident rejection), so a systematically infeasible companion coupling
+				// would otherwise spin at vanishing steps.  Fail fast instead.
+				if((wetCompanionStepActive||charBedStepActive)&&reduction>0u&&!(trialStep>=1.0e-7)){
+					values.structuredError="wet_companion_step_collapse:trial step "+std::to_string(trialStep)+
+						" s fell below 1e-7 s ("+lastAdvanceError+")";
+					return values;
+				}
 				pendingBudget=R245PendingBudget();
 				if(injectSolverFailure){lastAdvanceError="injected_solver_failure";break;}
 				if(persistence.productionMetal)
@@ -3178,6 +3281,9 @@ namespace RISE
 					if(packetOK&&wetCompanionStepActive){
 						sourceRequest.externalWaterVaporKGPerM3=&wetCompanionState.vaporKGPerM3;
 						sourceRequest.externalWaterLiquidKGPerM3=&wetCompanionState.liquidKGPerM3;
+						sourceRequest.externalWaterLatentHeatRefJPerKG=WetCompanionLatentHeatRefJPerKG();
+						sourceRequest.externalWaterLiquidCpJPerKGK=WetCompanionLiquidCpRefJPerKGK();
+						sourceRequest.externalWaterBoilingTemperatureK=WetCompanionBoilingTemperatureK();
 						sourceRequest.symmetricExpansionBound=true;
 						std::array<FireCondensableBoundaryKind,6> wetBoundary;
 						for(unsigned int side=0u;side<6u;++side)
@@ -3435,7 +3541,7 @@ namespace RISE
 									projectedHeunRequest,error,persistence.portedProductionTransport?
 										&config.openBoundary:nullptr);
 								projectedHeunRequest.captureAcceptedBudgetFlux=persistence.r245AcceptedBudget||persistence.Test().r245ObservationFixture||
-									FastModeConservationDue(runConfig,acceptedSteps);
+									FastModeConservationDue(runConfig,acceptedSteps)||wetCompanionStepActive;
 								if(wetCompanionStepActive){
 									projectedHeunRequest.externalMomentumRateKGPerM2S2=
 										trialWetSubstep.externalMomentumRateKGPerM2S2;
@@ -3587,6 +3693,24 @@ namespace RISE
 						const bool heunDiagReady=!persistence.UsesProjectedHeunOwner()||
 							(!projectedHeunDiagnostics.heunStressMomentumRateKGPerM2S2[2].empty()&&
 							 !projectedHeunDiagnostics.heunEddyKinematicViscosityM2PerS.empty());
+						// A momentum audit never silently skips when an owner published no Heun
+						// stress/eddy diagnostics (the CPU backend): an explicitly requested audit
+						// (MomentumAuditPath, the matched-time observation) fails the step; the
+						// opportunistic onset-threshold capture is skipped with a stated note.
+						if(attemptComputed&&
+							disposition==RISE::FireProductionResidentStepAttemptDisposition::Accepted&&
+							!effectiveMomentumAuditPath.empty()&&!heunDiagReady){
+							const bool auditMandatory=runConfig.Get(FireRunSetting::MomentumAuditPath)!=nullptr||
+								exactTimeObservation;
+							if(auditMandatory){
+								lastAdvanceError="production momentum audit requested but the projected-Heun owner "
+									"published no Heun stress/eddy diagnostics";
+								mandatoryEvidenceFailure=true;advancedOK=false;break;}
+							std::fprintf(stderr,"production onset momentum audit skipped at step %u: the projected-Heun "
+								"owner (CPU backend) publishes no Heun stress/eddy diagnostics\n",acceptedSteps+1u);
+							if(onsetThresholdIndex<productionOnsetVelocityThresholds.size())
+								productionOnsetThresholdCaptured[onsetThresholdIndex]=true;
+						}
 						if(attemptComputed&&
 							disposition==RISE::FireProductionResidentStepAttemptDisposition::Accepted&&
 							!effectiveMomentumAuditPath.empty()&&heunDiagReady){
@@ -4237,6 +4361,11 @@ namespace RISE
 										static_cast<double>(production.forceDiagnostics.outwardLambdaPerS),
 										minimumAuxiliaryFaceDensity,maximumTransportedMomentum);
 								}
+								// The wet companion rides the core's accepted gas mass flux (read before the
+								// r245 ledger may take the payload).
+								if(wetCompanionStepActive&&!AcceptedGasMassFluxKGPerM2S(shape,projectedHeunDiagnostics,
+									acceptedWetCarrierFluxKGPerM2S,error)){
+									advancedOK=false;lastAdvanceError=error;break;}
 								if(persistence.Test().r245ObservationFixture&&!persistence.Test().burnerLauncherFixture){
 			values.structuredError="r245_observer_fixture_scope_conflict";return values;}
 		// Ordinary tier 8 uses the same exact ledger without lateral-study frame
@@ -4573,9 +4702,11 @@ namespace RISE
 					if(wetCompanionStepActive){
 						const std::size_t cellCount=shape.CellCount();
 						std::vector<double> wetDiff(cellCount,0.0),wetRhoG(cellCount,0.0);
+						if(acceptedBeginningStates.size()!=cellCount){
+							error="wet companion lacks the accepted step's beginning state";advancedOK=false;break;}
 						for(std::size_t c=0u;c<cellCount;++c){
 							wetDiff[c]=cellTransportEvaluations[c].totalDiffusivityM2PerS;
-							wetRhoG[c]=states[c].GasDensity();
+							wetRhoG[c]=acceptedBeginningStates[c].GasDensity();
 						}
 						FireWetCompanionTransportInput wetTrans;
 						wetTrans.dimensions={{shape.nx,shape.ny,shape.nz}};
@@ -4585,11 +4716,20 @@ namespace RISE
 								FireCondensableBoundaryAdiabaticWall:FireCondensableBoundaryPressureOpen;
 						wetTrans.sideWallMinZ=config.openBoundary.sideWallMinZ;
 						for(unsigned int axis=0u;axis<3u;++axis)
-							wetTrans.faceVelocityMPerS[axis]=&advanced.velocityMPerS.component[axis];
+							wetTrans.faceMassFluxKGPerM2S[axis]=&acceptedWetCarrierFluxKGPerM2S[axis];
 						wetTrans.diffusivityM2PerS=&wetDiff;
 						wetTrans.carrierGasDensityKGPerM3=&wetRhoG;
 						wetTrans.dtS=reaction.deltaTimeS;
+						const double clipBefore=wetCompanionState.cumulativePositivityClipKG;
 						if(!CommitAndAdvanceWetCompanionFCT(wetCompanionState,acceptedWetSubstep,wetTrans,&error)){
+							advancedOK=false;break;
+						}
+						// The positivity CFL makes every clip round-off; more is a broken
+						// transport step and is refused rather than silently creating water.
+						const double clipStep=wetCompanionState.cumulativePositivityClipKG-clipBefore;
+						if(clipStep>1e-9*std::max(wetCompanionState.TotalWaterInventoryKG(),1e-12)){
+							error="wet companion positivity clip "+std::to_string(clipStep)+
+								" kg exceeds round-off in one step";
 							advancedOK=false;break;
 						}
 						if(persistence.coupling&&!persistence.coupling->staggeredPolicy&&acceptedWetSubstep.couplingClipped){
@@ -4597,6 +4737,16 @@ namespace RISE
 						}
 					}
 					if(charBedStepActive){
+						// Bed heat the gas's alpha_sub cone could not admit stays in the bed
+						// (§4.4 item 2): bank it in the tentative bed before committing.
+						if(wetCompanionStepActive&&acceptedWetSubstep.bedUnappliedEnthalpyJPerM3.size()==shape.CellCount()){
+							bool banked=true;
+							for(std::size_t face=0u;banked&&face<shape.nx*shape.ny;++face)
+								banked=BankUnappliedBedEnthalpy(acceptedBedSubstep.nextState.cells[face],
+									acceptedWetSubstep.bedUnappliedEnthalpyJPerM3[face]*shape.cellWidthM,
+									caseRecord.derived.pilotAmbientTemperatureK,&error);
+							if(!banked){advancedOK=false;break;}
+						}
 						charBedState=std::move(acceptedBedSubstep.nextState);
 					}
 					config.transport.producerPrecision=advanceOutputPrecision;
@@ -4821,8 +4971,9 @@ namespace RISE
 				// M2 track C: the solver adapter's rendezvous (may block; see FireRunDriver.h).
 				const bool macroBoundaryReached=persistence.coupling&&persistence.coupling->macroControl&&
 					simulationTimeS>=persistence.coupling->macroEndTimeS;
-				if(persistence.coupling&&(temporalSnapshotDue||macroBoundaryReached||!moreWork||simulationTimeS>=windowEndTimeS)){
-					captureMediumState(escape.accepted);
+				if(persistence.coupling&&(temporalSnapshotDue||macroBoundaryReached||!moreWork||simulationTimeS>=windowEndTimeS)&&
+					!captureMediumState(escape.accepted)){
+					values.structuredError="medium_state_failure:"+error;return values;
 				}
 				if(persistence.acceptedStepRendezvous){
 					FireRunStepRendezvous rendezvous;

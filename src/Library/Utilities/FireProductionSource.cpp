@@ -349,6 +349,9 @@ namespace RISE
 					ignition.companionWaterVaporKGPerM3=*request.externalWaterVaporKGPerM3;
 				if(request.externalWaterLiquidKGPerM3&&request.externalWaterLiquidKGPerM3->size()==cells)
 					ignition.companionWaterLiquidKGPerM3=*request.externalWaterLiquidKGPerM3;
+				ignition.companionWater.latentHeatRefJPerKG=request.externalWaterLatentHeatRefJPerKG;
+				ignition.companionWater.liquidCpJPerKGK=request.externalWaterLiquidCpJPerKGK;
+				ignition.companionWater.boilingTemperatureK=request.externalWaterBoilingTemperatureK;
 				std::vector<bool> eligible;
 				if(!BuildIgnitionEligibility(ignition,fuel,fuel,transport,eligible,error))return false;
 				if(!request.sourceBoundaryContactMask.empty()){
@@ -373,7 +376,7 @@ namespace RISE
 						const double qL=cell<ignition.companionWaterLiquidKGPerM3.size()?
 							ignition.companionWaterLiquidKGPerM3[cell]:0.0;
 						if(!StoichiometricParcelPassesCFT(candidate,fuel,fuel,
-							transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
+							transport.CriticalFlameTemperatureK(),passes,error,qV,qL,&ignition.companionWater))return false;
 						if(passes)eligible[cell]=true;
 					}
 				}

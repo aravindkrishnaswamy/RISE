@@ -67,6 +67,16 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos();
 //! (pilot_duration; the schema's completion leaves it out the same way).
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter);
 
+//! The Phase 2 parameters' effective-parameter form, shared by FireSolver::Configure
+//! and FireParameterSchema's completion so a predicted key equals the configured one:
+//! wet_companion / char_bed / char_bed_isothermal_init (Bool or Unsigned 0/1) become
+//! Bool(true) or are left out (`keep` false); char_bed_* numbers (Text, Float64 or
+//! Unsigned) become the shortest round-trip text of their value; empty text is left
+//! out.  False (with `error`) for any other name or an unparsable value.
+bool FireSolverCanonicalPhase2Parameter(const std::string& parameter,const RISECBOR64::Value& authored,
+	RISECBOR64::Value& canonical,bool& keep,std::string& error);
+bool FireSolverIsPhase2Parameter(const std::string& parameter);
+
 //! Canonical v5 soot-closure default resolution shared by FireSolver::Configure and
 //! FireParameterSchema::Complete so scene key prediction and solver configuration
 //! produce identical effective parameters.

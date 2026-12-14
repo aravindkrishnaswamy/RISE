@@ -976,6 +976,11 @@ namespace RISE
 			((checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())?15u:
 			 (checkpoint.condensableState.Active()?14u:13u)):requestedVersion;
 		if(version<5u||version>15u){error="run checkpoint output version is invalid";return false;}
+		// Only version 15 serializes the Phase 2 wet companion and char bed: an explicit
+		// older version would silently drop that state, so it is refused.
+		if(version<15u&&(checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())){
+			error="run checkpoint version "+std::to_string(version)+
+				" cannot hold the active wet companion or char-bed state (version 15 required)";return false;}
 		if(path.has_parent_path())std::filesystem::create_directories(path.parent_path());
 #if defined(_WIN32)
 		const long long processId=static_cast<long long>(::_getpid());
@@ -1010,6 +1015,11 @@ namespace RISE
 			((checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())?15u:
 			 (checkpoint.condensableState.Active()?14u:13u)):requestedVersion;
 		if(version<5u||version>15u){error="run checkpoint output version is invalid";return false;}
+		// Only version 15 serializes the Phase 2 wet companion and char bed: an explicit
+		// older version would silently drop that state, so it is refused.
+		if(version<15u&&(checkpoint.wetCompanionState.Active()||checkpoint.charBedState.Active())){
+			error="run checkpoint version "+std::to_string(version)+
+				" cannot hold the active wet companion or char-bed state (version 15 required)";return false;}
 		RISECBOR64::Bytes candidate;
 		CheckpointWriter writer(InMemoryCheckpointFile{},candidate);
 		const char magic[16]={'R','I','S','E','F','I','R','E','C','H','K','P','T','1',0,0};

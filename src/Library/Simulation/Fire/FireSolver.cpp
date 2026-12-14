@@ -421,6 +421,68 @@ float UnpackF32Word(std::uint32_t w)
 	return v;
 }
 
+// The coupling medium_state snapshot in a solver checkpoint: a restored solver
+// re-offers exactly the medium_state it offered when the checkpoint was taken.
+V MediumStateRecord(const FireRun::FireMediumStateSnapshot& ms)
+{
+	auto floats=[](const std::vector<float>& v){
+		Bytes b(v.size()*4u);
+		for (std::size_t i=0u;i<v.size();++i) {
+			const std::uint32_t w=PackF32Word(v[i]);
+			for (unsigned k=0u;k<4u;++k) b[i*4u+k]=static_cast<unsigned char>((w>>(8u*k))&0xffu);
+		}
+		return V::BytesValue(std::move(b));
+	};
+	std::vector<float> u;
+	u.reserve(ms.uG.size()*3u);
+	for (const auto& c : ms.uG) u.insert(u.end(),c.begin(),c.end());
+	return V::MapValue({{"T",floats(ms.temperatureK)},{"W_g",floats(ms.molarMassKGPerKMol)},
+		{"Y_FUEL",floats(ms.yFuel)},{"Y_H2O",floats(ms.yH2O)},{"cell_width_m",V::Float(ms.cellWidthM)},
+		{"dimensions",V::ArrayValue({V::Unsigned(ms.dimensions[0]),V::Unsigned(ms.dimensions[1]),
+			V::Unsigned(ms.dimensions[2])})},
+		{"k_g",floats(ms.kG)},{"mu_g",floats(ms.muG)},{"radiation_G",floats(ms.radiationG)},
+		{"rho_g",floats(ms.rhoG)},{"u_g",floats(u)}});
+}
+
+bool RestoreMediumStateRecord(const V& r,FireRun::FireMediumStateSnapshot& ms,std::string& error)
+{
+	ms=FireRun::FireMediumStateSnapshot();
+	const V* d=r.GetType()==V::Map?r.Find("dimensions"):nullptr;
+	const V* w=r.GetType()==V::Map?r.Find("cell_width_m"):nullptr;
+	if (!d || d->GetType()!=V::Array || d->GetArray().size()!=3u || !w || w->GetType()!=V::Float64 ||
+		!std::isfinite(w->GetFloat()) || !(w->GetFloat()>0.0))
+		return Fail(error,"fire checkpoint medium_state is malformed");
+	for (unsigned a=0u;a<3u;++a) {
+		if (d->GetArray()[a].GetType()!=V::UnsignedInteger || d->GetArray()[a].GetIntegerArgument()==0u ||
+			d->GetArray()[a].GetIntegerArgument()>65536u)
+			return Fail(error,"fire checkpoint medium_state dimensions are invalid");
+		ms.dimensions[a]=static_cast<std::size_t>(d->GetArray()[a].GetIntegerArgument());
+	}
+	ms.cellWidthM=w->GetFloat();
+	const std::size_t cells=ms.dimensions[0]*ms.dimensions[1]*ms.dimensions[2];
+	auto floats=[&](const char* key,std::vector<float>& out,std::size_t count)->bool{
+		const V* v=r.Find(key);
+		if (!v || v->GetType()!=V::ByteString || v->GetBytes().size()!=count*4u) return false;
+		out.resize(count);
+		for (std::size_t i=0u;i<count;++i) {
+			std::uint32_t word=0u;
+			for (unsigned k=0u;k<4u;++k) word|=std::uint32_t(v->GetBytes()[i*4u+k])<<(8u*k);
+			out[i]=UnpackF32Word(word);
+			if (!std::isfinite(out[i])) return false;
+		}
+		return true;
+	};
+	std::vector<float> u;
+	if (!floats("T",ms.temperatureK,cells) || !floats("W_g",ms.molarMassKGPerKMol,cells) ||
+		!floats("Y_FUEL",ms.yFuel,cells) || !floats("Y_H2O",ms.yH2O,cells) || !floats("k_g",ms.kG,cells) ||
+		!floats("mu_g",ms.muG,cells) || !floats("radiation_G",ms.radiationG,cells) ||
+		!floats("rho_g",ms.rhoG,cells) || !floats("u_g",u,3u*cells))
+		return Fail(error,"fire checkpoint medium_state fields are malformed");
+	ms.uG.resize(cells);
+	for (std::size_t c=0u;c<cells;++c) ms.uG[c]={{u[3u*c],u[3u*c+1u],u[3u*c+2u]}};
+	return true;
+}
+
 bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,Bytes& bytes,std::string& error)
 {
 	const std::size_t nx=ms.dimensions[0], ny=ms.dimensions[1], nz=ms.dimensions[2];
@@ -889,48 +951,43 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"parameter backend must be \"metal\" or \"cpu\"");
 		cpu_=v->GetText()=="cpu";
 	}
-	if (const V* v=given("wet_companion")) {
-		if (v->GetType()==V::Boolean) wetCompanion_=v->GetBoolean();
-		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
-			wetCompanion_=v->GetIntegerArgument()==1;
-		else return Fail(error,"parameter wet_companion must be true or false");
-	}
-	if (const V* v=given("char_bed")) {
-		if (v->GetType()==V::Boolean) charBedConfig_.enabled=v->GetBoolean();
-		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
-			charBedConfig_.enabled=v->GetIntegerArgument()==1;
-		else return Fail(error,"parameter char_bed must be true or false");
-	}
-	auto parseBedDouble=[&](const char* name,double& dest,double lo,double hi,bool& wasSet)->bool{
-		wasSet=false;
+	// Phase 2 parameters: one canonicalization (FireSolverCanonicalPhase2Parameter) for
+	// both the value used here and the keyed form, shared with the schema completion,
+	// so a predicted key equals the configured one by construction.
+	V::Members phase2Keyed;
+	auto phase2=[&](const char* name,V& canonical,bool& keep)->bool{
+		keep=false;
 		const V* v=given(name);
 		if (!v) return true;
-		double val=0.0;
-		if (v->GetType()==V::Text) {
-			if (v->GetText().empty()) return true;
-			if (!ParseDouble(v->GetText(),val)) return Fail(error,std::string("parameter ")+name+" must be a finite number");
-		} else if (!Number(v,val)) {
-			return Fail(error,std::string("parameter ")+name+" must be a finite number");
-		}
-		if (!std::isfinite(val) || val<lo || val>hi)
-			return Fail(error,std::string("parameter ")+name+" out of range");
-		dest=val;
-		wasSet=true;
+		if (!FireSolverCanonicalPhase2Parameter(name,*v,canonical,keep,error)) return false;
+		if (keep) phase2Keyed.emplace_back(name,canonical);
 		return true;
 	};
+	auto phase2Flag=[&](const char* name,bool& dest)->bool{
+		V canonical;bool keep=false;
+		if (!phase2(name,canonical,keep)) return false;
+		dest=keep;
+		return true;
+	};
+	auto parseBedDouble=[&](const char* name,double& dest,double lo,double hi,bool& wasSet)->bool{
+		V canonical;
+		if (!phase2(name,canonical,wasSet)) return false;
+		if (!wasSet) return true;
+		double val=0.0;
+		if (!ParseDouble(canonical.GetText(),val) || !std::isfinite(val) || val<lo || val>hi)
+			return Fail(error,std::string("parameter ")+name+" out of range");
+		dest=val;
+		return true;
+	};
+	if (!phase2Flag("wet_companion",wetCompanion_) || !phase2Flag("char_bed",charBedConfig_.enabled)) return false;
 	bool bedTempSet=false, bedCharSet=false, bedWaterSet=false, bedEpsSet=false, bedConvSet=false;
 	if (!parseBedDouble("char_bed_temperature_k",charBedConfig_.initialTemperatureK,300.0,2300.0,bedTempSet) ||
 		!parseBedDouble("char_bed_char_kg_m2",charBedConfig_.initialCharKGPerM2,0.01,500.0,bedCharSet) ||
 		!parseBedDouble("char_bed_water_kg_m2",charBedConfig_.initialWaterKGPerM2,0.0,500.0,bedWaterSet) ||
 		!parseBedDouble("char_bed_emissivity",charBedConfig_.emissivity,0.0,1.0,bedEpsSet) ||
-		!parseBedDouble("char_bed_convection_w_m2k",charBedConfig_.convectionWPerM2K,0.0,500.0,bedConvSet))
+		!parseBedDouble("char_bed_convection_w_m2k",charBedConfig_.convectionWPerM2K,0.0,500.0,bedConvSet) ||
+		!phase2Flag("char_bed_isothermal_init",charBedConfig_.isothermalInit))
 		return false;
-	if (const V* v=given("char_bed_isothermal_init")) {
-		if (v->GetType()==V::Boolean) charBedConfig_.isothermalInit=v->GetBoolean();
-		else if (v->GetType()==V::UnsignedInteger && v->GetIntegerArgument()<=1)
-			charBedConfig_.isothermalInit=v->GetIntegerArgument()==1;
-		else return Fail(error,"parameter char_bed_isothermal_init must be true or false");
-	}
 	if (!charBedConfig_.enabled && (bedTempSet || bedCharSet || bedWaterSet || bedEpsSet || bedConvSet || charBedConfig_.isothermalInit))
 		return Fail(error,"char_bed_* parameters require char_bed TRUE");
 	if (charBedConfig_.enabled && charBedConfig_.initialWaterKGPerM2>0.0 && charBedConfig_.initialTemperatureK>373.15)
@@ -1130,16 +1187,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		{"tier",V::Unsigned(static_cast<std::uint64_t>(tier_))}};
 	if (cpu_) members.emplace_back("backend",V::String("cpu"));
 	if (fuelId!="methane") members.emplace_back("fuel",V::String(fuelId));
-	if (wetCompanion_) members.emplace_back("wet_companion",V::Bool(true));
-	if (charBedConfig_.enabled) {
-		members.emplace_back("char_bed",V::Bool(true));
-		if (bedTempSet) members.emplace_back("char_bed_temperature_k",V::String(ShortestText(charBedConfig_.initialTemperatureK)));
-		if (bedCharSet) members.emplace_back("char_bed_char_kg_m2",V::String(ShortestText(charBedConfig_.initialCharKGPerM2)));
-		if (bedWaterSet) members.emplace_back("char_bed_water_kg_m2",V::String(ShortestText(charBedConfig_.initialWaterKGPerM2)));
-		if (bedEpsSet) members.emplace_back("char_bed_emissivity",V::String(ShortestText(charBedConfig_.emissivity)));
-		if (bedConvSet) members.emplace_back("char_bed_convection_w_m2k",V::String(ShortestText(charBedConfig_.convectionWPerM2K)));
-		if (charBedConfig_.isothermalInit) members.emplace_back("char_bed_isothermal_init",V::Bool(true));
-	}
+	// Keyed exactly as canonicalized (char_bed_* are refused above unless char_bed is TRUE).
+	for (auto& m : phase2Keyed) members.push_back(std::move(m));
 	// An option keyed only when set (pilot_duration) is left out unset, so every
 	// existing fire configuration keeps its effective parameters and key.
 	for (auto& m : options)
@@ -1175,13 +1224,20 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		c.outputs.push_back(std::move(bed));
 	}
 	c.physicalRecords=envelope;
+	// In-flight mass dose gains weight under the FIRE's gravity: the V1 fire case's
+	// gravity is frozen at (0, 0, -9.80665) m/s^2 (FireRunDriver config.gravityMPerS2,
+	// asserted there), so the accepting fire states exactly that vector.
+	constexpr double kFireGravityZ=-9.80665;
 	PortDeclaration continuumAccept=Parcels::ContinuumSourcesPort(false);
-	continuumAccept.doseTransfers.push_back({"mass_rate_fuel","momentum_rate_z",0,0,-9.80665});
-	continuumAccept.doseTransfers.push_back({"mass_rate_h2o","momentum_rate_z",0,0,-9.80665});
+	continuumAccept.doseTransfers.push_back({"mass_rate_fuel","momentum_rate_z",0,0,kFireGravityZ});
+	continuumAccept.doseTransfers.push_back({"mass_rate_h2o","momentum_rate_z",0,0,kFireGravityZ});
 	out.ports={Parcels::MediumStatePort(true),continuumAccept};
 	if (charBedConfig_.enabled) {
-		PortDeclaration bedAccept=Parcels::BedDepositionPort(false);
-		bedAccept.doseTransfers.push_back({"mass_rate","momentum_rate",0,2,-9.80665});
+		// The 2D bed carries deposited liquid as water (CharBed water inventory, water's
+		// enthalpy reference): the accept states the water substance domain, so a
+		// bed_deposition offer of any other substance is refused at Connect.
+		PortDeclaration bedAccept=Parcels::BedDepositionPort(false,"water");
+		bedAccept.doseTransfers.push_back({"mass_rate","momentum_rate",0,2,kFireGravityZ});
 		out.ports.push_back(std::move(bedAccept));
 	}
 	std::string cpuDetail;
@@ -1197,8 +1253,14 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	out.capabilities.deterministic=cpu_ || !fast_;
 	out.capabilities.resumable=true;
 	out.capabilities.externalMacroStep=true;
+	// SaveState/RestoreState snapshot the whole run (the driver checkpoint plus the
+	// offered medium_state), so rollback is real for every configuration.  A coupling
+	// veto needs a non-staggered interphase policy; every run is staggered (clips are
+	// banked in the interphase carry, FireCouplingBridge::staggeredPolicy), so no
+	// configuration can raise one, and declaring it would make every group holding a
+	// fire transactional (SimulationGroup) for nothing.
 	out.capabilities.rollback=true;
-	out.capabilities.couplingVeto=true;
+	out.capabilities.couplingVeto=false;
 	out.capabilities.threadCountInvariant=cpu_ || !fast_;
 	out.capabilities.modes={"certified","fast"};
 	out.capabilities.backend=cpu_ ? "cpu" : "metal";   // M4: the backend this configuration runs on (not keyed)
@@ -1274,6 +1336,7 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	p.legacyFrameExport=LegacyExport();
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
 	coupling_.charBedConfig=charBedConfig_;
+	coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
 	p.coupling=(wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
 	runner_->Bind(p);
 	std::error_code ec;
@@ -1367,6 +1430,14 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 	}
 	if (kind!="running" || fireBytes==0 || next>frames_) return Fail(error,"invalid fire solver checkpoint state");
 	if (!RISECBOR64::Encode(*t.Find("values"),supplement_,&error)) return false;
+	FireRun::FireMediumStateSnapshot restoredMedium;
+	if (const V* medium=t.Find("medium_state")) {
+		if (!RestoreMediumStateRecord(*medium,restoredMedium,error)) return false;
+		const auto& c=launch_.launchCase;
+		if (restoredMedium.dimensions!=std::array<std::size_t,3>{{c.dimensions[0],c.dimensions[1],c.dimensions[2]}} ||
+			restoredMedium.cellWidthM!=c.cellWidthM)
+			return Fail(error,"fire checkpoint medium_state does not match the fire grid");
+	}
 	fs::path run;
 	if (!RunDirectory(run,error)) return false;
 	{
@@ -1382,6 +1453,7 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 		return false;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	coupling_.mediumState=std::move(restoredMedium);
 	restored_=true;
 	phase_=Phase::Ready;
 	return true;
@@ -1751,11 +1823,15 @@ bool FireSolver::AppendTrailer(Bytes& state,const char* kind,const V& values,std
 	std::string& error) const
 {
 	Bytes trailer;
-	if (!RISECBOR64::Encode(V::MapValue({{"configuration",V::String(ConfigurationDigest())},
+	V::Members members={{"configuration",V::String(ConfigurationDigest())},
 		{"fire_sha256",V::String(RISECBOR64::SHA256Hex(state.data(),static_cast<std::size_t>(fireBytes)))},
 		{"fire_size",V::Unsigned(fireBytes)},{"format",V::String(checkpointFormat)},
 		{"next",V::Unsigned(static_cast<std::uint64_t>(next_))},{"state",V::String(kind)},{"steps",V::Unsigned(steps_)},
-		{"time",V::Float(time_)},{"values",values}}),trailer,&error)) return false;
+		{"time",V::Float(time_)},{"values",values}};
+	// Coupled runs: the offered medium_state survives a disk checkpoint (absent on uncoupled runs).
+	if (std::string(kind)=="running" && !coupling_.mediumState.temperatureK.empty())
+		members.emplace_back("medium_state",MediumStateRecord(coupling_.mediumState));
+	if (!RISECBOR64::Encode(V::MapValue(members),trailer,&error)) return false;
 	state.insert(state.end(),trailer.begin(),trailer.end());
 	for (unsigned i=0;i<8;++i) state.push_back(static_cast<unsigned char>(std::uint64_t(trailer.size())>>(8*i)));
 	state.insert(state.end(),checkpointMagic,checkpointMagic+8);
@@ -1877,6 +1953,45 @@ bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 		parameter=="char_bed_char_kg_m2" || parameter=="char_bed_water_kg_m2" ||
 		parameter=="char_bed_emissivity" || parameter=="char_bed_convection_w_m2k" ||
 		parameter=="char_bed_isothermal_init";
+}
+
+bool FireSolverIsPhase2Parameter(const std::string& parameter)
+{
+	return parameter=="wet_companion" || parameter=="char_bed" || parameter=="char_bed_isothermal_init" ||
+		parameter=="char_bed_temperature_k" || parameter=="char_bed_char_kg_m2" ||
+		parameter=="char_bed_water_kg_m2" || parameter=="char_bed_emissivity" ||
+		parameter=="char_bed_convection_w_m2k";
+}
+
+bool FireSolverCanonicalPhase2Parameter(const std::string& parameter,const V& authored,V& canonical,bool& keep,
+	std::string& error)
+{
+	keep=false;
+	if (!FireSolverIsPhase2Parameter(parameter)) return Fail(error,"parameter "+parameter+" is not a Phase 2 fire parameter");
+	if (parameter=="wet_companion" || parameter=="char_bed" || parameter=="char_bed_isothermal_init") {
+		bool on=false;
+		if (authored.GetType()==V::Boolean) on=authored.GetBoolean();
+		else if (authored.GetType()==V::UnsignedInteger && authored.GetIntegerArgument()<=1) on=authored.GetIntegerArgument()==1;
+		else return Fail(error,"parameter "+parameter+" must be true or false");
+		keep=on;
+		if (on) canonical=V::Bool(true);
+		return true;
+	}
+	double value=0.0;
+	if (authored.GetType()==V::Text) {
+		if (authored.GetText().empty()) return true;
+		if (!ParseDouble(authored.GetText(),value)) return Fail(error,"parameter "+parameter+" must be a finite number");
+	} else if (authored.GetType()==V::Float64) {
+		value=authored.GetFloat();
+	} else if (authored.GetType()==V::UnsignedInteger) {
+		value=static_cast<double>(authored.GetIntegerArgument());
+	} else {
+		return Fail(error,"parameter "+parameter+" must be a finite number");
+	}
+	if (!std::isfinite(value)) return Fail(error,"parameter "+parameter+" must be a finite number");
+	keep=true;
+	canonical=V::String(ShortestText(value));
+	return true;
 }
 
 bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,

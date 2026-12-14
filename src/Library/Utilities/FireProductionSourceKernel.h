@@ -2039,12 +2039,30 @@ namespace RISE
 		// FDS EXTINCTION 2: retain all fuel but only the stoichiometric fraction
 		// of the local oxidizer/products. This is an extinction predicate, not a
 		// replacement for the whole-cell TrialAdiabaticTemperatureK query.
+		//! Phase 2 companion water thermochemistry for the CFT burden (Appendix A
+		//! §4.4 item 1), supplied by the wet companion from the SubstanceRecord water
+		//! record: L_v at the 300 K enthalpy reference, the liquid c_p and the boiling
+		//! point at the reference pressure.  Zero (invalid) on dry V1 runs.
+		struct CompanionWaterThermo
+		{
+			double latentHeatRefJPerKG=0.0;
+			double liquidCpJPerKGK=0.0;
+			double boilingTemperatureK=0.0;
+			bool Valid() const
+			{
+				return std::isfinite(latentHeatRefJPerKG)&&latentHeatRefJPerKG>0.0&&
+					std::isfinite(liquidCpJPerKGK)&&liquidCpJPerKGK>0.0&&
+					std::isfinite(boilingTemperatureK)&&boilingTemperatureK>300.0;
+			}
+		};
+
 		inline bool StoichiometricParcelPassesCFT(
 			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel,
 			const FireSimulationMethaneRecord& thermochemistry,const double criticalTemperatureK,
 			bool& passes,std::string* error=0,
 			const double companionWaterVaporKGPerM3=0.0,
-			const double companionWaterLiquidKGPerM3=0.0)
+			const double companionWaterLiquidKGPerM3=0.0,
+			const CompanionWaterThermo* companionWater=0)
 		{
 			passes=false;
 			if(!fuel.IsValid()||!thermochemistry.IsValid()||!ValidateCellState(state,error)||
@@ -2071,14 +2089,16 @@ namespace RISE
 				required+=(parcel+extent*fuel.PrimaryReactionDelta()[species])*criticalEnthalpy[species];
 			}
 			if(companionWaterVaporKGPerM3>0.0||companionWaterLiquidKGPerM3>0.0){
+				if(!companionWater||!companionWater->Valid())
+					return Fail(error,"fire solver parcel CFT companion water needs the water thermochemistry record");
 				const double qV=std::max(0.0,companionWaterVaporKGPerM3);
 				const double qL=std::max(0.0,companionWaterLiquidKGPerM3);
 				const double parcelV=qV*scale;
 				const double parcelL=qL*scale;
-				constexpr double kWaterRefLv=2438000.0;
-				constexpr double kWaterLiqCp=4180.0;
-				constexpr double kWaterBoilK=373.15;
-				constexpr double kWaterRefK=300.0;
+				const double kWaterRefLv=companionWater->latentHeatRefJPerKG;
+				const double kWaterLiqCp=companionWater->liquidCpJPerKGK;
+				const double kWaterBoilK=companionWater->boilingTemperatureK;
+				constexpr double kWaterRefK=300.0;   // the V1 sensible-enthalpy reference
 				double hLBegin=0.0;
 				if(state.temperatureK<=kWaterBoilK){
 					hLBegin=kWaterLiqCp*(state.temperatureK-kWaterRefK);
@@ -2105,6 +2125,7 @@ namespace RISE
 			//! Empty on all dry V1 runs (bit-identical behavior).
 			std::vector<double> companionWaterVaporKGPerM3;
 			std::vector<double> companionWaterLiquidKGPerM3;
+			CompanionWaterThermo companionWater;
 		};
 
 		//! 6-connected BFS from piloted/autoigniting seeds over cells whose
@@ -2144,7 +2165,7 @@ namespace RISE
 				const double qV=index<grid.companionWaterVaporKGPerM3.size()?grid.companionWaterVaporKGPerM3[index]:0.0;
 				const double qL=index<grid.companionWaterLiquidKGPerM3.size()?grid.companionWaterLiquidKGPerM3[index]:0.0;
 				if(!StoichiometricParcelPassesCFT(state,fuel,thermochemistry,
-					transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
+					transport.CriticalFlameTemperatureK(),passes,error,qV,qL,&grid.companionWater))return false;
 				vertex[index]=passes;
 				seed[index] = vertex[index] && (grid.pilotMask[index] ||
 					state.temperatureK > fuel.AutoignitionTemperatureK());
@@ -2167,7 +2188,7 @@ namespace RISE
 					const double qV=index<grid.companionWaterVaporKGPerM3.size()?grid.companionWaterVaporKGPerM3[index]:0.0;
 					const double qL=index<grid.companionWaterLiquidKGPerM3.size()?grid.companionWaterLiquidKGPerM3[index]:0.0;
 					if(!StoichiometricParcelPassesCFT(state,fuel,thermochemistry,
-						transport.CriticalFlameTemperatureK(),passes,error,qV,qL))return false;
+						transport.CriticalFlameTemperatureK(),passes,error,qV,qL,&grid.companionWater))return false;
 					vertex[index]=passes;
 				}
 			}

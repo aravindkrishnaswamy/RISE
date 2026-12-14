@@ -179,6 +179,20 @@ namespace RISE
 		FireProductionFrozenForceResult& result,
 		std::string* error=0 );
 
+	//! Phase 2 canonical MAC-face external momentum rate: the input with every
+	//! prescribed face (a wall face that is not a burner inlet, including the
+	//! vented-skirt walls) set to +0 and each periodic high face equal to its low
+	//! partner.  Both the CPU nonpressure RHS and the Metal owner add exactly this
+	//! vector after the V1 rate (buoyancy + stress + phase source), so the two
+	//! backends agree face for face.  Refuses a nonfinite rate or a wrong shape.
+	bool CanonicalFireProductionExternalMomentumRate(
+		const FireProductionProjectionShape& shape,
+		const std::array<FireProductionProjectionBoundary,6>& boundary,
+		const std::vector<unsigned char>& bottomFuelMask,
+		const std::array<std::vector<float>,3>& rate,
+		std::array<std::vector<float>,3>& canonical,
+		std::string* error=0 );
+
 	//! Instantaneous nonpressure momentum owner for one projected stage state.
 	//! The gas-phase source is a cell rate, not a step increment.  Every
 	//! published momentum quantity is consequently a rate and is independent of

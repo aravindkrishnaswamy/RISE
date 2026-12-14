@@ -12,6 +12,8 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Simulation/Fire/FireWetCompanion.h"
+#include "../src/Library/Simulation/Bed/CharBedColumn.h"
+#include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Parcels/ParcelSolver.h"
 #include "../src/Library/Simulation/SimulationGroup.h"
@@ -170,7 +172,102 @@ void TestCharBedStateCodecAndTentativeRollback()
 	      r1.bedWaterVaporRateKGPerM3S[4] > 0.0 &&
 	      r1.bedWaterVaporRateKGPerM3S == r2.bedWaterVaporRateKGPerM3S,
 	      "tentative char-bed substep never mutates input snapshot and boils water deterministically");
+
+	// Positive control with a closed form: a 373.15 K wet bed under an isothermal 900 K
+	// column (top boundary 900 K) sees q_in = sigma 900^4 exactly (the sweep preserves
+	// isothermal columns), holds its boiling plateau, and boils
+	//   m_dot = [eps (sigma 900^4 - sigma 373.15^4) + h (900 - 373.15)] / L_v(373.15)
+	// (gas headroom is far from binding: 0.5 * rho * dh * dz / dt >> h dT).
+	FireCharBedConfig boil = cfg;
+	boil.initialTemperatureK = 373.15;
+	FireCharBedState boilBed;
+	boilBed.Reset(3u, 3u, 0.05, boil);
+	FireCharBedSubstepResult rb;
+	Check(EvaluateCharBedSubstep({{3u, 3u, 2u}}, 0.05, 900.0, 300.0, 2300.0, 0.01,
+	                             core, fuel, nullptr, nullptr, nullptr, boilBed, rb, &err),
+	      "373.15 K wet bed under a 900 K column advances");
+	Parcels::SubstanceRecord water;
+	Check(Parcels::FindSubstance("water", water, err), "water record");
+	const double sigma = 5.670374419e-8;
+	const double qNet = 0.92 * sigma * (std::pow(900.0, 4.0) - std::pow(373.15, 4.0)) + 15.0 * (900.0 - 373.15);
+	const double expectedRate = qNet / water.LatentHeat(373.15);
+	const double gotRate = rb.bedWaterVaporRateKGPerM3S.empty() ? 0.0 : rb.bedWaterVaporRateKGPerM3S[4] * 0.05;
+	Check(std::fabs(gotRate - expectedRate) <= 1e-9 * expectedRate && rb.nextState.cells[4].temperatureK == 373.15 &&
+	      std::fabs((1.25 - rb.nextState.cells[4].waterMassKGPerM2) - expectedRate * 0.01) <= 1e-9 * expectedRate * 0.01,
+	      "wet bed under hot gas boils the closed-form rate (got " + std::to_string(gotRate) + ", expected " +
+	          std::to_string(expectedRate) + " kg/m2/s)");
 }
+
+// Solver-level positive control: a 373.15 K wet bed under 300 K ambient air (no
+// isothermal init) must COOL by a computable amount and must not boil (a bed
+// disconnected from the gas would sit at 373.15 K).  Far from the central inert
+// plume the floor gas is ~300 K and the column is transparent air, so the bed sees
+// q_in = sigma 300^4 and C(T) dT/dt = -eps sigma (T^4 - 300^4) - h (T - T_gas).
+// Reference: that ODE integrated with T_gas = 300 K and the records' enthalpies.
+// Tolerance: the floor gas warms by <= ~1 K in 0.0625 s from this very flux (15 K/s
+// = h dT / (rho c_p dz)), which lowers the convective share by <= 1 K / 73 K; 3%
+// of the drop plus one binary32 ulp at 373 K covers it.
+void TestWetBedCoolsInAmbientAir()
+{
+	std::string err;
+	auto fire = CreateSolver(Implementation::FireMethaneSolverId, err);
+	const V params = V::MapValue({
+		{"tier", V::Unsigned(4)}, {"backend", V::String("cpu")}, {"workers", V::Unsigned(8)},
+		{"inert_plume", V::Bool(true)}, {"char_bed", V::Bool(true)},
+		{"char_bed_temperature_k", V::String("373.15")}, {"char_bed_char_kg_m2", V::String("4")},
+		{"char_bed_water_kg_m2", V::String("2")}, {"char_bed_emissivity", V::String("0.92")},
+		{"char_bed_convection_w_m2k", V::String("15")},
+		{"frame_origin_s", V::Float(0.0)}, {"end_time_s", V::Float(0.0625)}});
+	SolverDescription desc;
+	const bool ok = fire && fire->Configure(params, EmptySceneInputs(), desc, err) && fire->Start(err);
+	Check(ok, "ambient wet-bed control configures and starts" + (ok ? "" : ": " + err));
+	if (!ok) return;
+	CaptureSink sink;
+	AdvanceRequest req;
+	req.mode = AdvanceRequest::Mode::MacroStep;
+	AdvanceResult res;
+	req.macroEnd = 0.0;
+	bool adv = fire->Advance(req, sink, nullptr, nullptr, res, err);
+	req.macroEnd = 0.0625;
+	adv = adv && fire->Advance(req, sink, nullptr, nullptr, res, err);
+	Check(adv, "ambient wet-bed control advances to 0.0625 s" + (adv ? "" : ": " + err));
+	auto bed1 = sink.Find(1, "bed");
+	GridFrame g;
+	if (!bed1 || !DecodeGrid(*bed1, SimulationGridCodecBudget(), g, err)) { Check(false, "ambient bed frame decodes"); return; }
+	// Corner face (0, 0): read temperature and water.
+	auto at00 = [&](const char* name) -> double {
+		for (const auto& ch : g.channels) {
+			if (ch.name != name) continue;
+			for (const auto& b : ch.blocks)
+				if (b.origin[0] == 0 && b.origin[1] == 0)
+					return double(UnpackF32(b.values[b.constant ? 0u : 0u]));
+		}
+		return -1.0;
+	};
+	const double tBed = at00("temperature"), wBed = at00("water_mass");
+	Simulation::CharBed::Materials m;
+	Check(Simulation::CharBed::DefaultMaterials(m, err), "bed materials");
+	Simulation::CharBed::CellState c;
+	c.charMassKGPerM2 = 4.0; c.waterMassKGPerM2 = 2.0; c.temperatureK = 373.15;
+	const double sigma = 5.670374419e-8;
+	double t = 373.15;
+	const int n = 20000;
+	const double dt = 0.0625 / n;
+	for (int i = 0; i < n; ++i) {
+		const double q = -0.92 * sigma * (std::pow(t, 4.0) - std::pow(300.0, 4.0)) - 15.0 * (t - 300.0);
+		c.temperatureK = t;
+		const double h0 = Simulation::CharBed::Enthalpy(m, c);
+		c.temperatureK = t - 1e-3;
+		const double cap = (h0 - Simulation::CharBed::Enthalpy(m, c)) / 1e-3;
+		t += dt * q / cap;
+	}
+	const double drop = 373.15 - t, got = 373.15 - tBed;
+	Check(drop > 0.005 && std::fabs(got - drop) <= 0.03 * drop + 3.1e-5,
+	      "wet bed in 300 K air cools by the closed-form amount (got " + std::to_string(got) + " K, expected " +
+	          std::to_string(drop) + " K)");
+	Check(wBed == 2.0, "a cooling wet bed below boiling keeps its water (no spurious evaporation)");
+}
+
 
 void TestIsothermalWetBedZeroDrift(double targetTempK, const std::string& tag)
 {
@@ -231,7 +328,7 @@ void TestIsothermalWetBedZeroDrift(double targetTempK, const std::string& tag)
 	Check(vol1 != nullptr && bed1 != nullptr, tag + ": frame 1 publishes both volume and bed");
 	if (!vol1 || !bed1) return;
 
-	if (saveOk && savedState && targetTempK > 350.0) {
+	if (saveOk && savedState) {
 		// Verify RestoreState -> replay to 0.0625 s reproduces both volume and bed bit-identically.
 		const bool restOk = fire->RestoreState(*savedState, err);
 		Check(restOk, tag + ": RestoreState loads char-bed v15 checkpoint" + (restOk ? "" : ": " + err));
@@ -380,6 +477,7 @@ int main()
 	TestCharBedStateCodecAndTentativeRollback();
 	TestIsothermalWetBedZeroDrift(300.0, "iso-300K");
 	TestIsothermalWetBedZeroDrift(373.15, "iso-373.15K");
+	TestWetBedCoolsInAmbientAir();
 	TestRainDousingHotCharBed();
 	std::cout << "FireCharBedCouplingTest: " << gPassed << " passed, " << gFailed << " failed\n";
 	return gFailed ? 1 : 0;

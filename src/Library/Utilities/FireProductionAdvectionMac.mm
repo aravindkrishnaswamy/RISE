@@ -10009,8 +10009,15 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			if(!request_.externalMomentumRateKGPerM2S2[0].empty()||
 				!request_.externalMomentumRateKGPerM2S2[1].empty()||
 				!request_.externalMomentumRateKGPerM2S2[2].empty()){
+				// The same canonical vector the CPU RHS adds (+0 on prescribed faces,
+				// periodic high faces = low), so the two backends agree face for face.
+				std::array<std::vector<float>,3> canonicalExt;
+				if(!CanonicalFireProductionExternalMomentumRate(shape_,flux.transport.boundary,
+					flux.bottomFuelMassFluxKGPerM2S.empty()?std::vector<unsigned char>():
+						flux.transport.fuelInletBoundaryFace[4],
+					request_.externalMomentumRateKGPerM2S2,canonicalExt,nullptr))return false;
 				std::vector<float> packedExt;packedExt.reserve(allFaces_);
-				for(const auto& axis:request_.externalMomentumRateKGPerM2S2)
+				for(const auto& axis:canonicalExt)
 					packedExt.insert(packedExt.end(),axis.begin(),axis.end());
 				if(packedExt.size()!=allFaces_)return false;
 				externalMomentumRate_=copyIn(packedExt.data(),allFaces_*sizeof(float));

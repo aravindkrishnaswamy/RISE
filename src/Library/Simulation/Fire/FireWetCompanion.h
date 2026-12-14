@@ -63,6 +63,11 @@ namespace RISE
 			double cumulativeOutflowVaporKG = 0.0;
 			double cumulativeOutflowLiquidKG = 0.0;
 			double cumulativeNetCondensedKG = 0.0;
+			//! Signed mass [kg] added by positivity clips of the transported
+			//! companion fields (round-off only once the CFL accounts for the
+			//! rho_face/rho_cell diffusion weighting; ledgered so the closed
+			//! inventory identity stays exact).
+			double cumulativePositivityClipKG = 0.0;
 
 			bool Active() const { return enabled && !vaporKGPerM3.empty(); }
 			std::size_t CellCount() const { return dimensions[0] * dimensions[1] * dimensions[2]; }
@@ -140,18 +145,13 @@ namespace RISE
 			double companionVaporKGPerM3,
 			double companionLiquidKGPerM3);
 
-		//! Computes the external companion water vapor & condensed mist enthalpy
-		//! burden for StoichiometricParcelPassesCFT (Appendix A §4.4 item 1).
-		bool CompanionExternalCFTBurden(
-			const MethaneCellState& coreState,
-			const FireSimulationMethaneRecord& fuel,
-			double criticalTemperatureK,
-			double companionVaporKGPerM3,
-			double companionLiquidKGPerM3,
-			double parcelScale,
-			double& availableDeltaJPerKGFuel,
-			double& requiredDeltaJPerKGFuel,
-			std::string* error = nullptr);
+		//! Liquid water specific heat at the 300 K reference [J/(kg*K)] (the
+		//! SubstanceRecord water record), supplied to the CFT companion burden in
+		//! StoichiometricParcelPassesCFT (Appendix A §4.4 item 1).
+		double WetCompanionLiquidCpRefJPerKGK();
+
+		//! Water boiling temperature at the reference pressure [K] (SubstanceRecord water).
+		double WetCompanionBoilingTemperatureK();
 
 		//! Result of one cell's implicit wet-bulb saturation solve.
 		struct WetSaturationCellResult
@@ -202,7 +202,13 @@ namespace RISE
 			std::array<std::vector<double>, 3> nextCarryMomentumKGPerM2S;
 			//! Adjoint MAC-face external momentum rate [kg/(m^2*s^2)] (x, y, z faces).
 			std::array<std::vector<float>, 3> externalMomentumRateKGPerM2S2;
-			//! True if any cell clipped interphase mass or thermal demand at alpha_sub.
+			//! Per-cell bed thermal enthalpy [J/m^3] the alpha_sub cone could not
+			//! admit into the gas (the bed's share of the thermal clip).  Banked in
+			//! the tentative bed state (Appendix A §4.4 item 2), never in the
+			//! interphase carry, and never a coupling veto.  Nonzero only at z = 0.
+			std::vector<double> bedUnappliedEnthalpyJPerM3;
+			//! True if any cell clipped Delta_interphase mass or interphase thermal
+			//! demand at alpha_sub (the only clips that raise HasCouplingVeto, §2.2.3).
 			bool couplingClipped = false;
 		};
 
@@ -245,7 +251,10 @@ namespace RISE
 			std::array<std::vector<float>, 3>& faceMomentumRateKGPerM2S2);
 
 		//! Per-step inputs for Zalesak FCT transport of (q_H2O,v, q_H2O,l)
-		//! after a fire substep is accepted.
+		//! after a fire substep is accepted.  The companion is carried as a mass
+		//! fraction Y = q / rho_g on the core's accepted (Heun-averaged, limited)
+		//! gas mass flux, so a uniform Y stays uniform exactly as the core's own
+		//! continuity evolves rho_g.
 		struct FireWetCompanionTransportInput
 		{
 			std::array<std::size_t, 3> dimensions = {{0u, 0u, 0u}};
@@ -255,15 +264,17 @@ namespace RISE
 				FireCondensableBoundaryPressureOpen, FireCondensableBoundaryPressureOpen,
 				FireCondensableBoundaryAdiabaticWall, FireCondensableBoundaryPressureOpen}};
 			std::size_t sideWallMinZ = 0u;
-			std::array<const std::vector<double>*, 3> faceVelocityMPerS = {{nullptr, nullptr, nullptr}};
+			//! Accepted core gas mass flux [kg/(m^2*s)] on x/y/z MAC faces (x-fast).
+			std::array<const std::vector<double>*, 3> faceMassFluxKGPerM2S = {{nullptr, nullptr, nullptr}};
 			const std::vector<double>* diffusivityM2PerS = nullptr;
+			//! Core gas density at the beginning of the step [kg/m^3].
 			const std::vector<double>* carrierGasDensityKGPerM3 = nullptr;
 			double dtS = 0.0;
 		};
 
 		//! Commits the accepted substep's companion deltas & carries and advances
 		//! (q_H2O,v, q_H2O,l) over dtS via positivity-preserving conservative
-		//! Zalesak FCT advection + mass-fraction diffusion.
+		//! Zalesak FCT mass-flux advection + mass-fraction diffusion.
 		bool CommitAndAdvanceWetCompanionFCT(
 			FireWetCompanionState& state,
 			const WetCompanionSubstepResult& acceptedSubstep,
@@ -380,6 +391,16 @@ namespace RISE
 		bool DecodeCharBedState(
 			const RISECBOR64::Value& value,
 			FireCharBedState& state,
+			std::string* error = nullptr);
+
+		//! Banks bed thermal enthalpy the gas could not admit (J/m^2, signed:
+		//! negative = gas cooling that did not happen) in a tentative bed cell:
+		//! the bed's enthalpy changes by `unappliedJPerM2` at fixed inventory and
+		//! negative amounts are owed to the bed in pendingCoolingJPerM2.
+		bool BankUnappliedBedEnthalpy(
+			Simulation::CharBed::CellState& cell,
+			double unappliedJPerM2,
+			double minimumTemperatureK,
 			std::string* error = nullptr);
 	}
 }

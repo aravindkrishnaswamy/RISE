@@ -1,4 +1,5 @@
 #include "ParcelPorts.h"
+#include "../../Utilities/RISECBOR64.h"
 namespace RISE {
 namespace Simulation {
 namespace Parcels {
@@ -40,7 +41,12 @@ PortDeclaration ContinuumSourcesPort(bool offers)
 	              {"spray_rad_net_rate", "radiation_rate", "W/m3", 1, true}};
 	return p;
 }
-PortDeclaration BedDepositionPort(bool offers)
+std::string BedDepositionSubstanceDomain(const std::string& substance)
+{
+	const std::string tag = "RISE bed_deposition substance v1:" + substance;
+	return RISECBOR64::SHA256Hex(RISECBOR64::Bytes(tag.begin(), tag.end()));
+}
+PortDeclaration BedDepositionPort(bool offers, const std::string& substance)
 {
 	PortDeclaration p;
 	p.name = "bed_deposition";
@@ -51,6 +57,7 @@ PortDeclaration BedDepositionPort(bool offers)
 	p.channels = {{"enthalpy_rate", "enthalpy_rate", "W/m2", 1, true},
 	              {"mass_rate", "mass_rate", "kg/(m2*s)", 1, true},
 	              {"momentum_rate", "momentum_rate", "kg/(m*s2)", 3, true}};
+	if (!substance.empty()) p.domain = BedDepositionSubstanceDomain(substance);
 	return p;
 }
 PortDeclaration SurfaceDepositionPort(bool offers)

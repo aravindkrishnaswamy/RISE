@@ -670,7 +670,17 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 			const double deltaDiv =
 			    increment.mass * molarFactor +
 			    (thermalDivDenom > 0 ? ((increment.enthalpy - increment.mass * hvGas) / thermalDivDenom) : 0.0);
-			cell.macroDivIntegral = std::clamp(cell.macroDivIntegral + deltaDiv, -MacroBudgetFraction, MacroBudgetFraction);
+			// The thermal pre-scale above already bounds the committed increment by the
+			// remaining two-sided budget (the commit is linear in the same per-parcel scale),
+			// so the cap is never a clamp: a violation beyond round-off is a broken budget
+			// and fails closed instead of being hidden.
+			const double integral = cell.macroDivIntegral + deltaDiv;
+			if (!std::isfinite(integral) || std::fabs(integral) > MacroBudgetFraction + 1e-9) {
+				error = "fire-coupled parcel macro divergence |dt_macro*S_div| = " + std::to_string(std::fabs(integral)) +
+				        " exceeds the 0.45 budget";
+				return false;
+			}
+			cell.macroDivIntegral = integral;
 		}
 		if (substance.hasVaporPhase) cell.vaporDensity += increment.mass;
 		cell.medium.density = newDensity;

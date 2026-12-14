@@ -603,7 +603,7 @@ bool ParcelSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 		    {channel.name, channel.units, channel.components == 3 ? "f32x3" : "f32"});
 	d.ports = {MediumStatePort(), source};
 	if (candidate.hasBedPlane) {
-		auto bed = BedDepositionPort(true);
+		auto bed = BedDepositionPort(true, candidate.substance.id);
 		for (unsigned a = 0; a < 3; ++a)
 			if (candidate.ambient.gravity[a] != 0)
 				bed.doseTransfers.push_back({"mass_rate", "momentum_rate", 0, static_cast<std::uint8_t>(a),

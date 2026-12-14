@@ -6,7 +6,11 @@ namespace Simulation {
 namespace Parcels {
 PortDeclaration MediumStatePort(bool offers = false);
 PortDeclaration ContinuumSourcesPort(bool offers = true);
-PortDeclaration BedDepositionPort(bool offers = true);
+// `substance`, when given, states the deposited liquid's SubstanceRecord id as the
+// port domain (BedDepositionSubstanceDomain): a bed_deposition offer of one
+// substance can then never bind an accept declared for another (fail closed).
+PortDeclaration BedDepositionPort(bool offers = true, const std::string& substance = std::string());
+std::string BedDepositionSubstanceDomain(const std::string& substance);
 PortDeclaration SurfaceDepositionPort(bool offers = true);
 // Qualification only; a surrogate route remains preview-only.
 bool SpeciesRouteIsPredictive(const std::string& vaporSpeciesId, const std::string& targetSpeciesId);

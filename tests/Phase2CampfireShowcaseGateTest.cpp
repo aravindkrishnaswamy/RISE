@@ -1,18 +1,27 @@
 //////////////////////////////////////////////////////////////////////
 //
 //  Phase2CampfireShowcaseGateTest.cpp - Phase 2 §7 showcase & coupling gates:
-//    1. Rainstorm dousing 50 kW wood campfire (`fuel wood`, `pool_diameter_m 0.40`,
-//       `heat_release_rate_kw 50`, `wet_companion TRUE`, `char_bed TRUE`) into
-//       white steam & cooling quenched char bed:
+//    1. Rain on a 480 K char bed beside a 50 kW wood burner (`fuel wood`,
+//       `pool_diameter_m 0.40`, `heat_release_rate_kw 50`, `wet_companion TRUE`,
+//       `char_bed TRUE`), run for 0.0625 s after ignition: the flame is NOT
+//       established in that window, so this gates rain quenching of a hot bed
+//       (an independent deposited-water enthalpy/latent-heat ledger against the
+//       bed's enthalpy change, steam bounded by the evaporated water, zero steam
+//       in the dry control), not a burning campfire:
 //       - Unbaked preview load -> coupled bake -> live SceneEditController
 //         rebind (`RefreshSimulationFrames`, pointer identity preserved) ->
 //         timeline scrub -> scrubbed production still render & CLI animation
 //         render with linear 32-bit EXR output
-//    2. Non-uniformly scaled & super-parcel (K_i > 1) motion-blurred embers +
-//       0 K-background char-bed Pel/Spectral/BDPT/VCM/SMS NEE + MIS parity
+//    2. Non-uniformly scaled motion-blurred embers + 0 K-background char-bed
+//       Pel/Spectral/BDPT/VCM/SMS NEE + MIS parity.  SimulatedPointsGeometry has
+//       no multiplicity attribute, so super-parcel K_i > 1 rendering is NOT
+//       covered here (each ember is one sphere of its physical radius).
 //    3. `heptane` & `propane` spray flare-up coupled to `FireSolver` via
-//       `species_source_router` (`preview_only` qualification + measurable
-//       fuel-vapor injection & temperature/thermal flare-up vs. no-spray control)
+//       `species_source_router` (extended tier only, RISE_TEST_EXTENDED=1): the
+//       reaction energy gained over an identical WATER spray must be at least 5% of
+//       the sprayed fuel's heating value and 5x the water control's own deviation
+//       (measured ~10-14% in 0.3125 s), with a >= 50 K per-cell rise over the water
+//       control.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -52,6 +61,8 @@
 #include "../src/Library/Simulation/BuiltinSolvers.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Fire/FireWetCompanion.h"
+#include "../src/Library/Simulation/Bed/CharBedColumn.h"
+#include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
 #include "../src/Library/Simulation/Parcels/ParcelSolver.h"
 #include "../src/Library/Simulation/SimulationCache.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
@@ -116,6 +127,37 @@ std::string TempPath( const std::string& tag, const std::string& ext )
 {
 	return RISE::TestSupport::ScratchBaseDir() + "/phase2_campfire_" + tag + "_" +
 		std::to_string( static_cast<int>( ::getpid() ) ) + ext;
+}
+
+bool ChannelValues( const GridFrame& frame, const std::string& name, std::vector<float>& vals,
+	double* cellWidth = nullptr )
+{
+	for( const auto& ch : frame.channels ) {
+		if( ch.name != name ) continue;
+		const std::size_t cells =
+			std::size_t( ch.dimensions[0] ) * ch.dimensions[1] * ch.dimensions[2];
+		const float bg = UnpackF32( ch.background[0] );
+		vals.assign( cells, bg );
+		for( const auto& b : ch.blocks ) {
+			for( std::uint32_t z = 0; z < b.dimensions[2]; ++z )
+				for( std::uint32_t y = 0; y < b.dimensions[1]; ++y )
+					for( std::uint32_t x = 0; x < b.dimensions[0]; ++x ) {
+						const std::size_t loc = x + std::size_t( b.dimensions[0] ) *
+							( y + std::size_t( b.dimensions[1] ) * z );
+						const bool act = b.constant
+							? ( b.active[0] != 0 )
+							: ( ( b.active[loc / 8] & ( 1u << ( loc % 8 ) ) ) != 0 );
+						const float v = act ? UnpackF32( b.values[b.constant ? 0u : loc] ) : bg;
+						const std::size_t gx = static_cast<std::size_t>( std::int64_t( b.origin[0] ) - ch.origin[0] ) + x;
+						const std::size_t gy = static_cast<std::size_t>( std::int64_t( b.origin[1] ) - ch.origin[1] ) + y;
+						const std::size_t gz = static_cast<std::size_t>( std::int64_t( b.origin[2] ) - ch.origin[2] ) + z;
+						vals[( gz * ch.dimensions[1] + gy ) * ch.dimensions[0] + gx] = v;
+					}
+		}
+		if( cellWidth ) *cellWidth = ch.indexToWorld[0];
+		return true;
+	}
+	return false;
 }
 
 bool ChannelStats(
@@ -351,9 +393,19 @@ void TestCampfireRainDousingAndLifecycle()
 			"unchanged unbaked source polling does not needlessly rebind" );
 	}
 
-	// Step B: Coupled bake of 50 kW wood campfire + rainstorm dousing (plus dry control)
-	auto runWoodCampfire = [&]( bool withRain, bool writeToCache,
-		double& outMinBedT, double& outMaxSteam ) -> bool
+	// Step B: coupled bake of rain on a 480 K char bed beside a 50 kW wood burner,
+	// 0.0625 s after ignition (the flame is not established in this window), plus
+	// the same run without rain as the control.
+	struct BedRun {
+		std::vector<float> t0, t1, char1, water1;
+		double cellWidth = 0.0, steamMax = 0.0, steamSumGPerM3 = 0.0, minBedT = 480.0;
+	};
+	// All 64 rain parcels are born at t = 0 (emission_rate 0) 0.03 m above the bed
+	// plane at -2.5 m/s, so they land within ~0.012 s; 300 K droplets of 0.2 mm in
+	// 300 K air lose < 0.1% of their mass in that flight (d(r^2)/dt ~ 2 D rho_sat /
+	// rho_l), so the deposited mass is the released mass.
+	const double rainMultiplicity = 2000.0, rainRadius = 2e-4;
+	auto runWoodCampfire = [&]( bool withRain, bool writeToCache, BedRun& out ) -> bool
 	{
 		std::string err;
 		SimulationGroup group;
@@ -389,8 +441,8 @@ void TestCampfireRainDousingAndLifecycle()
 				{ "frames", V::Unsigned( 3 ) },
 				{ "frame_rate", V::Float( 32.0 ) },
 				{ "parcel_count", V::Unsigned( 64 ) },
-				{ "multiplicity", V::Float( 2000.0 ) },
-				{ "radius", V::Float( 2e-4 ) },
+				{ "multiplicity", V::Float( rainMultiplicity ) },
+				{ "radius", V::Float( rainRadius ) },
 				{ "temperature", V::Float( 300.0 ) },
 				{ "position", V::ArrayValue({ V::Float( 0.80 ), V::Float( 1.40 ), V::Float( 0.05 ) }) },
 				{ "velocity", V::ArrayValue({ V::Float( 0.0 ), V::Float( 0.0 ), V::Float( -2.5 ) }) },
@@ -435,38 +487,83 @@ void TestCampfireRainDousingAndLifecycle()
 			}
 		}
 
-		std::shared_ptr<const Bytes> vol1, bed1;
+		std::shared_ptr<const Bytes> vol1, bed0, bed1;
 		if( snap->Read( 1, "volume", SimulationGridCodecBudget(), vol1, err ) != FrameStatus::Ready ||
+			snap->Read( 0, "bed", SimulationGridCodecBudget(), bed0, err ) != FrameStatus::Ready ||
 			snap->Read( 1, "bed", SimulationGridCodecBudget(), bed1, err ) != FrameStatus::Ready ||
-			!vol1 || !bed1 ) {
+			!vol1 || !bed0 || !bed1 ) {
 			return false;
 		}
-		GridFrame gVol, gBed;
+		GridFrame gVol, gBed0, gBed1;
 		if( !DecodeGrid( *vol1, SimulationGridCodecBudget(), gVol, err ) ||
-			!DecodeGrid( *bed1, SimulationGridCodecBudget(), gBed, err ) ) return false;
-
-		double bMin = 0, bMax = 0, bSum = 0;
-		double sMin = 0, sMax = 0, sSum = 0;
-		if( !ChannelStats( gBed, "temperature", bMin, bMax, bSum ) ||
-			!ChannelStats( gVol, "steam", sMin, sMax, sSum ) ) return false;
-		outMinBedT = bMin;
-		outMaxSteam = sMax;
+			!DecodeGrid( *bed0, SimulationGridCodecBudget(), gBed0, err ) ||
+			!DecodeGrid( *bed1, SimulationGridCodecBudget(), gBed1, err ) ) return false;
+		double sMin = 0;
+		if( !ChannelValues( gBed0, "temperature", out.t0 ) ||
+			!ChannelValues( gBed1, "temperature", out.t1, &out.cellWidth ) ||
+			!ChannelValues( gBed1, "char_mass", out.char1 ) ||
+			!ChannelValues( gBed1, "water_mass", out.water1 ) ||
+			!ChannelStats( gVol, "steam", sMin, out.steamMax, out.steamSumGPerM3 ) ) return false;
+		out.minBedT = *std::min_element( out.t1.begin(), out.t1.end() );
 		return true;
 	};
 
-	double dryMinBedT = 480.0, dryMaxSteam = 0.0;
-	double rainMinBedT = 480.0, rainMaxSteam = 0.0;
-	Check( runWoodCampfire( false, false, dryMinBedT, dryMaxSteam ),
-		"50 kW wood campfire dry control solve succeeds" );
-	Check( runWoodCampfire( true, true, rainMinBedT, rainMaxSteam ),
-		"50 kW wood campfire rainstorm-dousing coupled bake succeeds" );
-	std::cout << "  50 kW wood campfire: dryMinBedT=" << dryMinBedT
-	          << " K, rainMinBedT=" << rainMinBedT << " K, rainMaxSteam=" << rainMaxSteam
-	          << " g/m^3" << std::endl;
-	Check( rainMinBedT < 480.0 && rainMinBedT < dryMinBedT - 1.0,
-		"rainstorm cools quenched 50 kW wood campfire char bed below dry control" );
-	Check( rainMaxSteam > 0.0,
-		"rainstorm on 50 kW wood campfire produces visible white steam (steam > 0 g/m^3)" );
+	BedRun dry, rain;
+	Check( runWoodCampfire( false, false, dry ),
+		"rain-on-bed dry control (50 kW wood burner, 0.0625 s) solve succeeds" );
+	Check( runWoodCampfire( true, true, rain ),
+		"rain-on-bed coupled bake (50 kW wood burner, 0.0625 s) succeeds" );
+	std::cout << "  rain-on-bed: dryMinBedT=" << dry.minBedT << " K, rainMinBedT=" << rain.minBedT
+	          << " K, rainMaxSteam=" << rain.steamMax << " g/m^3, dryMaxSteam=" << dry.steamMax << std::endl;
+	Check( dry.steamMax == 0.0 && dry.steamSumGPerM3 == 0.0,
+		"dry control (no water anywhere) produces exactly zero steam" );
+	Check( rain.minBedT < dry.minBedT - 1.0,
+		"rain cools the char bed below the dry control" );
+
+	// Independent energy/latent-heat ledger on the bed (SubstanceRecord enthalpies; the
+	// bed solver is not consulted).  Rain minus dry control on the same faces removes
+	// the common radiation/convection/burner exchange.  Released water M_dep arrives at
+	// 300 K with h_l(300); the retained water M_ret is read from the bed; the rest,
+	// M_evap = M_dep - M_ret, left as vapor at the bed temperature (373.15 K on the
+	// boiling plateau, up to 480 K while the bed was still above boiling), so
+	//   dH_bed(rain) - dH_bed(dry) = M_dep h_l(300) - M_evap h_v(T_evap),
+	// T_evap in [373.15, 480].  Tolerance: 3% of M_evap h_v for the differential
+	// radiation/convection of the cooler rained-on faces (< 5 kW/m2 over 0.0625 s,
+	// ~0.3 kJ/m2, against ~MJ/kg latent burdens) and the < 0.1% in-flight loss.
+	if( rain.t1.size() == dry.t1.size() && !rain.t1.empty() && rain.cellWidth > 0.0 ) {
+		Simulation::CharBed::Materials mats;
+		std::string merr;
+		Check( Simulation::CharBed::DefaultMaterials( mats, merr ), "bed materials" );
+		const double area = rain.cellWidth * rain.cellWidth;
+		double dH = 0.0, mRet = 0.0;
+		for( std::size_t f = 0; f < rain.t1.size(); ++f ) {
+			Simulation::CharBed::CellState wet, dryCell;
+			wet.charMassKGPerM2 = rain.char1[f]; wet.waterMassKGPerM2 = rain.water1[f]; wet.temperatureK = rain.t1[f];
+			dryCell.charMassKGPerM2 = dry.char1[f]; dryCell.waterMassKGPerM2 = dry.water1[f]; dryCell.temperatureK = dry.t1[f];
+			dH += area * ( Simulation::CharBed::Enthalpy( mats, wet ) - Simulation::CharBed::Enthalpy( mats, dryCell ) );
+			mRet += area * rain.water1[f];
+		}
+		const double mDep = 64.0 * rainMultiplicity * mats.water.density * 4.0 / 3.0 * 3.14159265358979323846 *
+			rainRadius * rainRadius * rainRadius;
+		const double mEvap = mDep - mRet;
+		const double hl300 = mats.water.LiquidEnthalpy( 300.0 );
+		const double lo = mDep * hl300 - mEvap * mats.water.VaporEnthalpy( 480.0 );
+		const double hi = mDep * hl300 - mEvap * mats.water.VaporEnthalpy( 373.15 );
+		const double slack = 0.03 * mEvap * mats.water.VaporEnthalpy( 373.15 );
+		std::cout << "  rain-on-bed ledger: M_dep=" << mDep << " kg, M_ret=" << mRet << " kg, M_evap=" << mEvap
+		          << " kg, dH_bed(rain-dry)=" << dH << " J, expected [" << lo << ", " << hi << "] J" << std::endl;
+		Check( mEvap > 0.0 && mRet > 0.0 && mRet < mDep,
+			"rain-on-bed: part of the deposited water boils off and part is retained" );
+		Check( dH >= lo - slack && dH <= hi + slack,
+			"rain-on-bed: the bed's enthalpy change matches the deposited water's (c_p dT + L_v) burden" );
+		// Steam (re-condensed mist) can only come from the water the bed boiled off.
+		const double steamKG = rain.steamSumGPerM3 * 1e-3 * area * rain.cellWidth;
+		Check( rain.steamMax > 0.0 && steamKG <= mEvap,
+			"rain-on-bed: visible steam appears and never exceeds the evaporated water (" +
+			std::to_string( steamKG ) + " kg <= " + std::to_string( mEvap ) + " kg)" );
+	} else {
+		Check( false, "rain-on-bed: bed frames of both runs are comparable" );
+	}
 
 	// Step C: Live viewport rebind via SceneEditController::RefreshSimulationFrames
 	bool refreshed = false;
@@ -498,7 +595,8 @@ void TestCampfireRainDousingAndLifecycle()
 }
 
 //////////////////////////////////////////////////////////////////////
-// 2. Non-uniformly scaled & super-parcel K_i > 1 motion-blurred embers
+// 2. Non-uniformly scaled motion-blurred embers (K_i > 1 not covered:
+//    SimulatedPointsGeometry has no multiplicity attribute)
 //    + 0 K-background char-bed Pel/Spectral/BDPT/VCM/SMS NEE + MIS parity
 //////////////////////////////////////////////////////////////////////
 void TestEmbersAndZeroKBedIntegratorParity()
@@ -516,8 +614,10 @@ void TestEmbersAndZeroKBedIntegratorParity()
 
 	std::string err;
 
-	// Write a 2-frame points.v1 cache containing K_i = 4 super-parcel embers at 1400 K
-	// (r_eff = sqrt(4) * 0.03 = 0.06 m, moving upward at +0.2 m/s for motion blur)
+	// Write a 2-frame points.v1 cache of single embers at 1400 K (radius 0.06 m,
+	// moving upward at +0.2 m/s for motion blur).  The points codec and
+	// SimulatedPointsGeometry carry no multiplicity, so a K_i > 1 super-parcel cannot
+	// be rendered as such; this case does not claim super-parcel coverage.
 	// plus quenched 300 K particles below the 500 K area-light cutoff.
 	{
 		CacheDescription pd;
@@ -537,7 +637,7 @@ void TestEmbersAndZeroKBedIntegratorParity()
 		CacheWriter pw;
 		Check( pw.Begin( emberCache, pd, "", false, std::size_t( 32 ) << 20, err ),
 			"open ember points.v1 cache: " + err );
-		const float rEff = 2.0f * 0.03f; // sqrt(K_i = 4) * r_p
+		const float emberRadius = 0.06f;
 		for( int f = 0; f < 2; ++f ) {
 			const float dy = float( f ) * ( 1.0f / 24.0f ) * 0.2f;
 			PointsFrame pf;
@@ -562,7 +662,7 @@ void TestEmbersAndZeroKBedIntegratorParity()
 				pf.velocities.push_back( PackF32( 0.0f ) );
 				pf.velocities.push_back( PackF32( 0.2f ) );
 				pf.velocities.push_back( PackF32( 0.0f ) );
-				pf.radii.push_back( PackF32( rEff ) );
+				pf.radii.push_back( PackF32( emberRadius ) );
 				tAttr.values.push_back( PackF32( temps[i] ) );
 			}
 			pf.attributes.push_back( std::move( tAttr ) );
@@ -732,9 +832,11 @@ void TestFuelSprayFlareUps()
 	const char* kBackend = "cpu";
 #endif
 
+	struct FlareRun { double maxT = 0.0, reactionJ = 0.0; std::vector<float> finalT; std::string fidelity; };
+	// withRouter: the fuel vapor reaches the fire through species_source_router as CH4;
+	// without it the spray is water and its vapor joins the wet companion.
 	auto runCase = [&]( const std::string& substance, const std::string& sourceSpecies,
-		bool withSpray, double& outMaxTempK, double& outSumTempK, double& outSumReaction,
-		std::string& outRouterFidelity ) -> bool
+		bool withSpray, bool withRouter, FlareRun& out ) -> bool
 	{
 		std::string err;
 		SimulationGroup group;
@@ -760,11 +862,10 @@ void TestFuelSprayFlareUps()
 			auto spray = CreateSolver( ParcelSolverId, err );
 			if( !spray ) return false;
 			const float initT = ( substance == "propane" ) ? 225.0f : 310.0f;
-			// Place the fuel spray directly in the burning plume above the tier-4
-			// 0.30 m methane burner center (35*0.0612/2 ~= 1.07 m, z = 0.06 m).
-			const V sprayParams = V::MapValue({
+			// Place the spray directly in the plume above the tier-4 0.30 m methane
+			// burner center (35*0.0612/2 ~= 1.07 m, z = 0.06 m).
+			V::Members sp = {
 				{ "substance", V::String( substance ) },
-				{ "target_species", V::String( "CH4" ) },
 				{ "fire_coupled", V::Bool( true ) },
 				{ "frames", V::Unsigned( 6 ) },
 				{ "frame_rate", V::Float( 16.0 ) },
@@ -775,19 +876,25 @@ void TestFuelSprayFlareUps()
 				{ "position", V::ArrayValue({ V::Float( 1.07 ), V::Float( 1.07 ), V::Float( 0.06 ) }) },
 				{ "velocity", V::ArrayValue({ V::Float( 0.0 ), V::Float( 0.0 ), V::Float( 0.2 ) }) },
 				{ "substeps", V::Unsigned( 4 ) },
-				{ "workers", V::Unsigned( 8 ) }
-			});
-			if( !group.AddMember( "spray", std::move( spray ), sprayParams, err ) ) {
+				{ "workers", V::Unsigned( 8 ) } };
+			if( withRouter ) sp.emplace_back( "target_species", V::String( "CH4" ) );
+			if( !group.AddMember( "spray", std::move( spray ), V::MapValue( sp ), err ) ) {
 				std::cerr << "  flareup spray AddMember failed: " << err << std::endl;
 				return false;
 			}
-			const V routerParams = V::MapValue({
-				{ "source_species", V::String( sourceSpecies ) },
-				{ "target_species", V::String( "CH4" ) }
-			});
-			if( !group.Connect( { "fire", "medium_state", "spray", "medium_state", "", V::MapValue({}), {} }, err ) ||
-				!group.Connect( { "spray", "continuum_sources", "fire", "continuum_sources",
-					"species_source_router", routerParams, {} }, err ) ) {
+			bool connected = group.Connect( { "fire", "medium_state", "spray", "medium_state", "", V::MapValue({}), {} }, err );
+			if( withRouter ) {
+				const V routerParams = V::MapValue({
+					{ "source_species", V::String( sourceSpecies ) },
+					{ "target_species", V::String( "CH4" ) }
+				});
+				connected = connected && group.Connect( { "spray", "continuum_sources", "fire", "continuum_sources",
+					"species_source_router", routerParams, {} }, err );
+			} else {
+				connected = connected && group.Connect( { "spray", "continuum_sources", "fire", "continuum_sources",
+					"", V::MapValue({}), {} }, err );
+			}
+			if( !connected ) {
 				std::cerr << "  flareup Connect failed: " << err << std::endl;
 				return false;
 			}
@@ -816,59 +923,67 @@ void TestFuelSprayFlareUps()
 		}
 		auto snap = group.Snapshot( "fire" );
 		if( !snap ) return false;
-		if( withSpray ) {
-			outRouterFidelity = snap->Description().fidelity;
-		}
-
-		double peakMaxT = 0.0;
-		double endSumT = 0.0;
-		double totalReaction = 0.0;
+		out.fidelity = snap->Description().fidelity;
+		// Reaction energy: frames 1..5 sample the heat-release field every 1/16 s;
+		// rectangle rule E = sum_frames sum_cells qdot V dt_frame.
 		for( std::int64_t idx = 0; idx < 6; ++idx ) {
 			std::shared_ptr<const Bytes> vol;
 			if( snap->Read( idx, "volume", SimulationGridCodecBudget(), vol, err ) != FrameStatus::Ready || !vol )
-				continue;
+				return false;
 			GridFrame gf;
 			if( !DecodeGrid( *vol, SimulationGridCodecBudget(), gf, err ) ) return false;
-			double tMin = 0, tMax = 0, tSum = 0;
-			if( ChannelStats( gf, "temperature", tMin, tMax, tSum ) ) {
-				peakMaxT = std::max( peakMaxT, tMax );
-				endSumT = tSum;
-			}
-			double rMin = 0, rMax = 0, rSum = 0;
-			if( ChannelStats( gf, "reaction", rMin, rMax, rSum ) ) {
-				totalReaction += rSum;
-			}
+			std::vector<float> t, q;
+			double dx = 0.0;
+			if( !ChannelValues( gf, "temperature", t, &dx ) || !ChannelValues( gf, "reaction", q ) ) return false;
+			for( float v : t ) out.maxT = std::max( out.maxT, double( v ) );
+			if( idx > 0 ) for( float v : q ) out.reactionJ += double( v ) * dx * dx * dx * 0.0625;
+			if( idx == 5 ) out.finalT = std::move( t );
 		}
-		outMaxTempK = peakMaxT;
-		outSumTempK = endSumT;
-		outSumReaction = totalReaction;
-		return peakMaxT > 300.0;
+		return out.maxT > 300.0;
 	};
 
-	double baseMaxT = 0.0, baseSumT = 0.0, baseReaction = 0.0;
-	std::string unusedFidelity;
-	Check( runCase( "", "", false, baseMaxT, baseSumT, baseReaction, unusedFidelity ),
-		"no-spray methane fire baseline succeeds" );
+	FlareRun base;
+	Check( runCase( "", "", false, false, base ), "no-spray methane fire baseline succeeds" );
+	FlareRun water;
+	Check( runCase( "water", "", true, false, water ), "water-spray control (same parcels, no fuel) succeeds" );
 
+	const auto& methane = FireSimulationMethaneRecord::PhysicalV1();
 	const std::pair<std::string, std::string> fuels[2] = {
 		{ "heptane", "C7H16,n-heptane" },
 		{ "propane", "C3H8" }
 	};
 	for( const auto& f : fuels ) {
-		double sprayMaxT = 0.0, spraySumT = 0.0, sprayReaction = 0.0;
-		std::string fidelity;
-		Check( runCase( f.first, f.second, true, sprayMaxT, spraySumT, sprayReaction, fidelity ),
+		FlareRun spray;
+		Check( runCase( f.first, f.second, true, true, spray ),
 			f.first + ": coupled spray via species_source_router succeeds" );
-		std::cout << "  " << f.first << " flare-up: fidelity=" << fidelity
-		          << " base(maxT=" << baseMaxT << " K, dSumT=" << ( spraySumT - baseSumT )
-		          << " K, rxn=" << baseReaction << ") spray(maxT=" << sprayMaxT
-		          << " K, rxn=" << sprayReaction << ")" << std::endl;
-		Check( fidelity == "preview",
-			f.first + ": surrogate species_source_router constrains fire fidelity to preview" );
-		Check( ( spraySumT > baseSumT + 50.0 ) || ( sprayMaxT > baseMaxT + 5.0 ) ||
-			( sprayReaction > baseReaction + 1e3 ),
-			f.first + ": fuel vapor spray produces genuine thermal/reaction flare-up above baseline" );
+		Parcels::SubstanceRecord rec;
+		std::string rerr;
+		Check( Parcels::FindSubstance( f.first, rec, rerr ), f.first + ": substance record" );
+		// The router delivers the vapor as CH4, so it burns with methane's heating value.
+		const double fuelKG = 32.0 * 400.0 * rec.density * 4.0 / 3.0 * 3.14159265358979323846 * 8e-5 * 8e-5 * 8e-5;
+		const double fuelJ = fuelKG * methane.LowerHeatingValueJPerKG();
+		double maxCellRise = 0.0;
+		for( std::size_t c = 0; c < spray.finalT.size() && c < water.finalT.size(); ++c )
+			maxCellRise = std::max( maxCellRise, double( spray.finalT[c] ) - double( water.finalT[c] ) );
+		std::cout << "  " << f.first << " flare-up: fuel=" << fuelKG << " kg (" << fuelJ << " J), reaction E: base="
+		          << base.reactionJ << " water=" << water.reactionJ << " spray=" << spray.reactionJ
+		          << " J, max per-cell T(spray)-T(water)=" << maxCellRise << " K" << std::endl;
+		// FireSolver declares preview evidence for every configuration; this is a
+		// provenance check, not a property of the router.
+		Check( spray.fidelity == "preview", f.first + ": fire evidence stays preview" );
+		// Measured 2026-12-13 (tier 4, 5 frame samples of the heat-release field): the
+		// spray adds ~10% (heptane) / ~14% (propane) of its heating value over the water
+		// control inside 0.3125 s, while the water control moves the integral by ~0.2% of
+		// the baseline.  The gate asks for a twentieth of the heating value AND five times
+		// the water control's own deviation, so a spray whose fuel never burns fails it.
+		const double controlNoise = std::fabs( water.reactionJ - base.reactionJ );
+		Check( spray.reactionJ - water.reactionJ >= std::max( 0.05 * fuelJ, 5.0 * controlNoise ),
+			f.first + ": spray adds >= 5% of its heating value (and 5x the water control's deviation) in reaction energy" );
+		Check( maxCellRise >= 50.0,
+			f.first + ": some cell burns at least 50 K hotter than under the identical water spray" );
 	}
+	Check( water.reactionJ <= base.reactionJ + 0.05 * std::max( 1.0, base.reactionJ ),
+		"water-spray control adds no reaction energy over the no-spray baseline (the flare-up gate can fail)" );
 }
 
 } // namespace
@@ -880,12 +995,14 @@ int main()
 	Check( RegisterBuiltinSolvers( err ), "register builtin solvers" );
 	TestCampfireRainDousingAndLifecycle();
 	TestEmbersAndZeroKBedIntegratorParity();
+	// Same gate as FireSolverTest / ClothSuiteTest: the extended sweep runs only when
+	// RISE_TEST_EXTENDED is exactly "1" (run_all_tests.sh/.ps1 set it per tier).
 	const char* extEnv = std::getenv( "RISE_TEST_EXTENDED" );
-	const bool runExtended = ( extEnv == nullptr || std::string( extEnv ) != "0" );
+	const bool runExtended = ( extEnv != nullptr && std::string( extEnv ) == "1" );
 	if( runExtended ) {
 		TestFuelSprayFlareUps();
 	} else {
-		std::cout << "[3] Skipping 0.3125 s post-ignition heptane/propane flare-up sweep (RISE_TEST_EXTENDED=0)" << std::endl;
+		std::cout << "[3] Skipping 0.3125 s post-ignition heptane/propane flare-up sweep (RISE_TEST_EXTENDED != 1)" << std::endl;
 	}
 
 	std::cout << "\nPhase2CampfireShowcaseGateTest: " << gPassed << " passed, " << gFailed << " failed." << std::endl;

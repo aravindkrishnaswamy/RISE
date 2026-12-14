@@ -745,8 +745,12 @@ void TestFire(const fs::path& root)
 	if (!scene.J()) return;
 	Check(scene.job->GetMedium("flame") != nullptr, "the unbaked fire's medium exists (empty, with a warning)");
 	const auto specs = scene.J()->SimulationSpecs();
+	// The fire schema declares two outputs since Phase 2: `volume` (first, the default a
+	// medium binds) and the char bed's `bed` (published only with char_bed TRUE, declared
+	// so a scene may name `<fire>.bed`).
 	Check(specs.size() == 1 && specs[0].solverId == "fire.methane" && specs[0].keyword == "fire_simulation" &&
-		specs[0].outputs.size() == 1 && specs[0].outputs[0].first == "volume", "fire spec: solver, keyword, output");
+		specs[0].outputs.size() == 2 && specs[0].outputs[0].first == "volume" && specs[0].outputs[1].first == "bed",
+		"fire spec: solver, keyword, outputs");
 	if (specs.size() != 1) return;
 	const V& p = specs[0].parameters;
 	Check(p.GetMap().size() == 7 && p.Find("mode") && p.Find("mode")->GetText() == "fast" && p.Find("tier") &&

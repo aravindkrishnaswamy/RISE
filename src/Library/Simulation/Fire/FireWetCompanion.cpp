@@ -26,7 +26,6 @@ namespace RISE
 		namespace
 		{
 			constexpr double kReferenceTempK = 300.0;
-			constexpr double kBoilingTempK = 373.15;
 			constexpr double kReferencePressurePa = 101325.0;
 			constexpr double kUniversalGasConstant = 8314.46261815324;
 			constexpr double kTauSatMinS = 1.0e-3;
@@ -43,6 +42,17 @@ namespace RISE
 					return w;
 				}();
 				return record;
+			}
+
+			const Simulation::CharBed::Materials& BedMaterials()
+			{
+				static const Simulation::CharBed::Materials materials = []() {
+					Simulation::CharBed::Materials m;
+					std::string ignored;
+					Simulation::CharBed::DefaultMaterials(m, ignored);
+					return m;
+				}();
+				return materials;
 			}
 
 			inline std::size_t CellIndex(
@@ -163,15 +173,19 @@ namespace RISE
 				return std::isfinite(outT);
 			}
 
-			//! Conservative positivity-preserving Zalesak FCT advection + mass-fraction
-			//! central diffusion substep for one nonnegative scalar field phi [kg/m^3].
+			//! Conservative positivity-preserving Zalesak FCT substep for one nonnegative
+			//! companion field phi [kg/m^3] carried as a mass fraction Y = phi / rho on
+			//! the core's accepted gas mass flux F [kg/(m^2*s)], plus mass-fraction
+			//! central diffusion.  `rho` is the carrier gas density at the start of this
+			//! substep.  Positivity clips (round-off once the caller's CFL holds) are
+			//! accumulated in clipKG so the inventory ledger stays exact.
 			void AdvanceScalarZalesakFCTSubstep(
 				const std::array<std::size_t, 3>& dims,
 				const double dx,
 				const double subDt,
 				const std::array<FireCondensableBoundaryKind, 6>& boundary,
 				const std::size_t sideWallMinZ,
-				const std::array<const std::vector<double>*, 3>& vel,
+				const std::array<const std::vector<double>*, 3>& massFlux,
 				const std::vector<double>& rho,
 				const std::vector<double>& diff,
 				std::vector<double>& phi,
@@ -180,137 +194,104 @@ namespace RISE
 				std::vector<double>& antiX, std::vector<double>& antiY, std::vector<double>& antiZ,
 				std::vector<double>& pPlus, std::vector<double>& pMinus,
 				std::vector<double>& rPlus, std::vector<double>& rMinus,
-				double& outflowKG)
+				double& outflowKG,
+				double& clipKG)
 			{
 				const std::size_t nx = dims[0], ny = dims[1], nz = dims[2];
 				const std::size_t cells = nx * ny * nz;
 				const double invDx = 1.0 / dx;
 				const double dtOverDx = subDt * invDx;
 				const double faceArea = dx * dx;
-				const std::vector<double>& u = *vel[0];
-				const std::vector<double>& v = *vel[1];
-				const std::vector<double>& w = *vel[2];
+				const double cellVol = faceArea * dx;
+				const std::vector<double>& fxs = *massFlux[0];
+				const std::vector<double>& fys = *massFlux[1];
+				const std::vector<double>& fzs = *massFlux[2];
+				auto Y = [&](const std::size_t c) { return (rho[c] > 0.0) ? (phi[c] / rho[c]) : 0.0; };
+				// One interior face: upwind mass-fraction flux, centered high-order flux,
+				// and rho-weighted mass-fraction diffusion.
+				auto interiorFace = [&](const double f, const std::size_t cL, const std::size_t cR,
+					double& low, double& anti) {
+					const double yL = Y(cL), yR = Y(cR);
+					const double fUp = (f >= 0.0) ? (f * yL) : (f * yR);
+					const double fHigh = f * 0.5 * (yL + yR);
+					const double dFace = 0.5 * (diff[cL] + diff[cR]);
+					const double rhoFace = 0.5 * (rho[cL] + rho[cR]);
+					const double fDiff = -rhoFace * dFace * (yR - yL) * invDx;
+					low = fUp + fDiff;
+					anti = fHigh - fUp;
+				};
 
 				// 1. Low-order monotone upwind + diffusion fluxes and antidiffusive fluxes.
+				//    Open boundaries carry companion mass out only (inflowing air is dry).
 				for( std::size_t z = 0u; z < nz; ++z ) {
 					for( std::size_t y = 0u; y < ny; ++y ) {
-						// Left x boundary
+						const bool skirt = (sideWallMinZ > 0u && z >= sideWallMinZ);
 						{
 							const std::size_t fi = FaceIndexX(0u, y, z, nx, ny);
-							const std::size_t ci = CellIndex(0u, y, z, nx, ny);
-							const bool wall = boundary[0] == FireCondensableBoundaryAdiabaticWall ||
-								(sideWallMinZ > 0u && z >= sideWallMinZ);
-							lowX[fi] = (!wall && u[fi] < 0.0) ? (u[fi] * phi[ci]) : 0.0;
+							const bool wall = boundary[0] == FireCondensableBoundaryAdiabaticWall || skirt;
+							lowX[fi] = (!wall && fxs[fi] < 0.0) ? (fxs[fi] * Y(CellIndex(0u, y, z, nx, ny))) : 0.0;
 							antiX[fi] = 0.0;
 						}
-						// Interior x faces
 						for( std::size_t fx = 1u; fx < nx; ++fx ) {
 							const std::size_t fi = FaceIndexX(fx, y, z, nx, ny);
-							const std::size_t cL = CellIndex(fx - 1u, y, z, nx, ny);
-							const std::size_t cR = CellIndex(fx, y, z, nx, ny);
-							const double uf = u[fi];
-							const double fUp = (uf >= 0.0) ? (uf * phi[cL]) : (uf * phi[cR]);
-							const double fHigh = uf * 0.5 * (phi[cL] + phi[cR]);
-							const double dFace = 0.5 * (diff[cL] + diff[cR]);
-							const double rhoL = rho[cL], rhoR = rho[cR];
-							const double rhoFace = 0.5 * (rhoL + rhoR);
-							const double yL = (rhoL > 0.0) ? (phi[cL] / rhoL) : 0.0;
-							const double yR = (rhoR > 0.0) ? (phi[cR] / rhoR) : 0.0;
-							const double fDiff = -rhoFace * dFace * (yR - yL) * invDx;
-							lowX[fi] = fUp + fDiff;
-							antiX[fi] = fHigh - fUp;
+							interiorFace(fxs[fi], CellIndex(fx - 1u, y, z, nx, ny), CellIndex(fx, y, z, nx, ny),
+								lowX[fi], antiX[fi]);
 						}
-						// Right x boundary
 						{
 							const std::size_t fi = FaceIndexX(nx, y, z, nx, ny);
-							const std::size_t ci = CellIndex(nx - 1u, y, z, nx, ny);
-							const bool wall = boundary[1] == FireCondensableBoundaryAdiabaticWall ||
-								(sideWallMinZ > 0u && z >= sideWallMinZ);
-							lowX[fi] = (!wall && u[fi] > 0.0) ? (u[fi] * phi[ci]) : 0.0;
+							const bool wall = boundary[1] == FireCondensableBoundaryAdiabaticWall || skirt;
+							lowX[fi] = (!wall && fxs[fi] > 0.0) ? (fxs[fi] * Y(CellIndex(nx - 1u, y, z, nx, ny))) : 0.0;
 							antiX[fi] = 0.0;
 						}
 					}
 				}
-
 				for( std::size_t z = 0u; z < nz; ++z ) {
 					for( std::size_t x = 0u; x < nx; ++x ) {
-						// South y boundary
+						const bool skirt = (sideWallMinZ > 0u && z >= sideWallMinZ);
 						{
 							const std::size_t fi = FaceIndexY(x, 0u, z, nx, ny);
-							const std::size_t ci = CellIndex(x, 0u, z, nx, ny);
-							const bool wall = boundary[2] == FireCondensableBoundaryAdiabaticWall ||
-								(sideWallMinZ > 0u && z >= sideWallMinZ);
-							lowY[fi] = (!wall && v[fi] < 0.0) ? (v[fi] * phi[ci]) : 0.0;
+							const bool wall = boundary[2] == FireCondensableBoundaryAdiabaticWall || skirt;
+							lowY[fi] = (!wall && fys[fi] < 0.0) ? (fys[fi] * Y(CellIndex(x, 0u, z, nx, ny))) : 0.0;
 							antiY[fi] = 0.0;
 						}
-						// Interior y faces
 						for( std::size_t fy = 1u; fy < ny; ++fy ) {
 							const std::size_t fi = FaceIndexY(x, fy, z, nx, ny);
-							const std::size_t cL = CellIndex(x, fy - 1u, z, nx, ny);
-							const std::size_t cR = CellIndex(x, fy, z, nx, ny);
-							const double vf = v[fi];
-							const double fUp = (vf >= 0.0) ? (vf * phi[cL]) : (vf * phi[cR]);
-							const double fHigh = vf * 0.5 * (phi[cL] + phi[cR]);
-							const double dFace = 0.5 * (diff[cL] + diff[cR]);
-							const double rhoL = rho[cL], rhoR = rho[cR];
-							const double rhoFace = 0.5 * (rhoL + rhoR);
-							const double yL = (rhoL > 0.0) ? (phi[cL] / rhoL) : 0.0;
-							const double yR = (rhoR > 0.0) ? (phi[cR] / rhoR) : 0.0;
-							const double fDiff = -rhoFace * dFace * (yR - yL) * invDx;
-							lowY[fi] = fUp + fDiff;
-							antiY[fi] = fHigh - fUp;
+							interiorFace(fys[fi], CellIndex(x, fy - 1u, z, nx, ny), CellIndex(x, fy, z, nx, ny),
+								lowY[fi], antiY[fi]);
 						}
-						// North y boundary
 						{
 							const std::size_t fi = FaceIndexY(x, ny, z, nx, ny);
-							const std::size_t ci = CellIndex(x, ny - 1u, z, nx, ny);
-							const bool wall = boundary[3] == FireCondensableBoundaryAdiabaticWall ||
-								(sideWallMinZ > 0u && z >= sideWallMinZ);
-							lowY[fi] = (!wall && v[fi] > 0.0) ? (v[fi] * phi[ci]) : 0.0;
+							const bool wall = boundary[3] == FireCondensableBoundaryAdiabaticWall || skirt;
+							lowY[fi] = (!wall && fys[fi] > 0.0) ? (fys[fi] * Y(CellIndex(x, ny - 1u, z, nx, ny))) : 0.0;
 							antiY[fi] = 0.0;
 						}
 					}
 				}
-
 				for( std::size_t y = 0u; y < ny; ++y ) {
 					for( std::size_t x = 0u; x < nx; ++x ) {
-						// Bottom z boundary
 						{
 							const std::size_t fi = FaceIndexZ(x, y, 0u, nx, ny);
-							const std::size_t ci = CellIndex(x, y, 0u, nx, ny);
 							const bool wall = boundary[4] == FireCondensableBoundaryAdiabaticWall;
-							lowZ[fi] = (!wall && w[fi] < 0.0) ? (w[fi] * phi[ci]) : 0.0;
+							lowZ[fi] = (!wall && fzs[fi] < 0.0) ? (fzs[fi] * Y(CellIndex(x, y, 0u, nx, ny))) : 0.0;
 							antiZ[fi] = 0.0;
 						}
-						// Interior z faces
 						for( std::size_t fz = 1u; fz < nz; ++fz ) {
 							const std::size_t fi = FaceIndexZ(x, y, fz, nx, ny);
-							const std::size_t cL = CellIndex(x, y, fz - 1u, nx, ny);
-							const std::size_t cR = CellIndex(x, y, fz, nx, ny);
-							const double wf = w[fi];
-							const double fUp = (wf >= 0.0) ? (wf * phi[cL]) : (wf * phi[cR]);
-							const double fHigh = wf * 0.5 * (phi[cL] + phi[cR]);
-							const double dFace = 0.5 * (diff[cL] + diff[cR]);
-							const double rhoL = rho[cL], rhoR = rho[cR];
-							const double rhoFace = 0.5 * (rhoL + rhoR);
-							const double yL = (rhoL > 0.0) ? (phi[cL] / rhoL) : 0.0;
-							const double yR = (rhoR > 0.0) ? (phi[cR] / rhoR) : 0.0;
-							const double fDiff = -rhoFace * dFace * (yR - yL) * invDx;
-							lowZ[fi] = fUp + fDiff;
-							antiZ[fi] = fHigh - fUp;
+							interiorFace(fzs[fi], CellIndex(x, y, fz - 1u, nx, ny), CellIndex(x, y, fz, nx, ny),
+								lowZ[fi], antiZ[fi]);
 						}
-						// Top z boundary
 						{
 							const std::size_t fi = FaceIndexZ(x, y, nz, nx, ny);
-							const std::size_t ci = CellIndex(x, y, nz - 1u, nx, ny);
 							const bool wall = boundary[5] == FireCondensableBoundaryAdiabaticWall;
-							lowZ[fi] = (!wall && w[fi] > 0.0) ? (w[fi] * phi[ci]) : 0.0;
+							lowZ[fi] = (!wall && fzs[fi] > 0.0) ? (fzs[fi] * Y(CellIndex(x, y, nz - 1u, nx, ny))) : 0.0;
 							antiZ[fi] = 0.0;
 						}
 					}
 				}
 
-				// 2. Low-order transported & diffused predictor (guaranteed >= 0 under CFL <= 0.4).
+				// 2. Low-order predictor.  Nonnegative whenever subDt * (outflow mass flux / rho_i
+				//    + sum_f D_f rho_f / rho_i / dx) / dx <= 1 (CommitAndAdvanceWetCompanionFCT keeps
+				//    it <= 0.40); any residual round-off clip is ledgered.
 				for( std::size_t z = 0u; z < nz; ++z ) {
 					for( std::size_t y = 0u; y < ny; ++y ) {
 						for( std::size_t x = 0u; x < nx; ++x ) {
@@ -319,7 +300,9 @@ namespace RISE
 								(lowX[FaceIndexX(x + 1u, y, z, nx, ny)] - lowX[FaceIndexX(x, y, z, nx, ny)]) +
 								(lowY[FaceIndexY(x, y + 1u, z, nx, ny)] - lowY[FaceIndexY(x, y, z, nx, ny)]) +
 								(lowZ[FaceIndexZ(x, y, z + 1u, nx, ny)] - lowZ[FaceIndexZ(x, y, z, nx, ny)]);
-							lowPhi[ci] = std::max(0.0, phi[ci] - dtOverDx * div);
+							const double raw = phi[ci] - dtOverDx * div;
+							if( raw < 0.0 ) clipKG += -raw * cellVol;
+							lowPhi[ci] = std::max(0.0, raw);
 						}
 					}
 				}
@@ -433,9 +416,13 @@ namespace RISE
 						}
 					}
 				}
+				// Zalesak keeps phi >= loVal >= 0 up to round-off; ledger any clip.
 				for( double& vCell : phi ) {
-					if( vCell < 0.0 && vCell > -1.0e-15 ) vCell = 0.0;
-					vCell = CanonicalDouble(std::max(0.0, vCell));
+					if( vCell < 0.0 ) {
+						clipKG += -vCell * cellVol;
+						vCell = 0.0;
+					}
+					vCell = CanonicalDouble(vCell);
 				}
 
 				// 6. Boundary outflow ledger [kg].
@@ -506,6 +493,7 @@ namespace RISE
 			cumulativeOutflowVaporKG = 0.0;
 			cumulativeOutflowLiquidKG = 0.0;
 			cumulativeNetCondensedKG = 0.0;
+			cumulativePositivityClipKG = 0.0;
 		}
 
 		void FireWetCompanionState::Clear()
@@ -523,6 +511,7 @@ namespace RISE
 			cumulativeOutflowVaporKG = 0.0;
 			cumulativeOutflowLiquidKG = 0.0;
 			cumulativeNetCondensedKG = 0.0;
+			cumulativePositivityClipKG = 0.0;
 		}
 
 		double FireWetCompanionState::TotalVaporMassKG() const
@@ -551,7 +540,7 @@ namespace RISE
 			const FireSimulationMethaneRecord& fuel)
 		{
 			const double cpLiq = WaterRecord().liquidCp;
-			if( temperatureK <= kBoilingTempK ) return cpLiq;
+			if( temperatureK <= WaterRecord().boilingTemperature ) return cpLiq;
 			const double tEval = std::clamp(temperatureK, fuel.TemperatureMinK(), fuel.TemperatureMaxK());
 			std::array<double, MethaneSpeciesCount> cp;
 			if( fuel.CpBySpeciesOrderJPerKGK(tEval, cp.data(), cp.size(), nullptr) && cp[MethaneH2O] > 0.0 ) {
@@ -565,13 +554,14 @@ namespace RISE
 			const FireSimulationMethaneRecord& fuel)
 		{
 			const double cpLiq = WaterRecord().liquidCp;
-			if( temperatureK <= kBoilingTempK ) {
+			const double boilingK = WaterRecord().boilingTemperature;
+			if( temperatureK <= boilingK ) {
 				return cpLiq * (temperatureK - kReferenceTempK);
 			}
-			const double hBoilLiq = cpLiq * (kBoilingTempK - kReferenceTempK);
+			const double hBoilLiq = cpLiq * (boilingK - kReferenceTempK);
 			double hBoilVap = 0.0, hTVap = 0.0;
 			const double tEval = std::clamp(temperatureK, fuel.TemperatureMinK(), fuel.TemperatureMaxK());
-			if( fuel.SensibleEnthalpyBySpeciesOrderJPerKG(MethaneH2O, kBoilingTempK, hBoilVap, nullptr) &&
+			if( fuel.SensibleEnthalpyBySpeciesOrderJPerKG(MethaneH2O, boilingK, hBoilVap, nullptr) &&
 				fuel.SensibleEnthalpyBySpeciesOrderJPerKG(MethaneH2O, tEval, hTVap, nullptr) ) {
 				return hBoilLiq + (hTVap - hBoilVap);
 			}
@@ -601,39 +591,14 @@ namespace RISE
 			return (std::isfinite(ratio) && ratio >= 1.0) ? ratio : 1.0;
 		}
 
-		bool CompanionExternalCFTBurden(
-			const MethaneCellState& coreState,
-			const FireSimulationMethaneRecord& fuel,
-			const double criticalTemperatureK,
-			const double companionVaporKGPerM3,
-			const double companionLiquidKGPerM3,
-			const double parcelScale,
-			double& availableDeltaJPerKGFuel,
-			double& requiredDeltaJPerKGFuel,
-			std::string* error)
+		double WetCompanionLiquidCpRefJPerKGK()
 		{
-			availableDeltaJPerKGFuel = 0.0;
-			requiredDeltaJPerKGFuel = 0.0;
-			const double qV = std::max(0.0, companionVaporKGPerM3);
-			const double qL = std::max(0.0, companionLiquidKGPerM3);
-			if( (qV == 0.0 && qL == 0.0) || !(parcelScale > 0.0) ) return true;
-			double hVStart = 0.0, hVCrit = 0.0;
-			const double tStart = std::clamp(coreState.temperatureK, fuel.TemperatureMinK(), fuel.TemperatureMaxK());
-			const double tCrit = std::clamp(criticalTemperatureK, fuel.TemperatureMinK(), fuel.TemperatureMaxK());
-			if( !fuel.SensibleEnthalpyBySpeciesOrderJPerKG(MethaneH2O, tStart, hVStart, error) ||
-				!fuel.SensibleEnthalpyBySpeciesOrderJPerKG(MethaneH2O, tCrit, hVCrit, error) ) {
-				return false;
-			}
-			const double parcelV = qV * parcelScale;
-			const double parcelL = qL * parcelScale;
-			const double hLStart = WetCompanionLiquidSensibleEnthalpyJPerKG(tStart, fuel);
-			const double lvRef = WetCompanionLatentHeatRefJPerKG();
-			availableDeltaJPerKGFuel = parcelV * hVStart + parcelL * hLStart;
-			requiredDeltaJPerKGFuel = parcelV * hVCrit + parcelL * (lvRef + hVCrit);
-			if( !std::isfinite(availableDeltaJPerKGFuel) || !std::isfinite(requiredDeltaJPerKGFuel) ) {
-				return Fail(error, "wet companion CFT enthalpy burden is nonfinite");
-			}
-			return true;
+			return WaterRecord().liquidCp;
+		}
+
+		double WetCompanionBoilingTemperatureK()
+		{
+			return WaterRecord().boilingTemperature;
 		}
 
 		bool SolveWetCompanionSaturationCell(
@@ -929,6 +894,7 @@ namespace RISE
 			result.deltaVaporKGPerM3.assign(cells, 0.0);
 			result.deltaLiquidKGPerM3.assign(cells, 0.0);
 			result.companionScaledDivDelta.assign(cells, 0.0);
+			result.bedUnappliedEnthalpyJPerM3.assign(cells, 0.0);
 			result.nextCarryFuelMassKGPerM3 = state.carryFuelMassKGPerM3.size() == cells
 				? state.carryFuelMassKGPerM3 : std::vector<double>(cells, 0.0);
 			result.nextCarryH2OMassKGPerM3 = state.carryH2OMassKGPerM3.size() == cells
@@ -1003,7 +969,6 @@ namespace RISE
 				if( effFuelInterphase + reqFuelBed < minFuelDelta ) {
 					effFuelInterphase = minFuelDelta - reqFuelBed;
 					clipFuel = effFuelInterphase - reqFuelInterphase; // >= 0
-					result.couplingClipped = true;
 				}
 				const double totalFuelDelta = effFuelInterphase + reqFuelBed;
 
@@ -1014,9 +979,9 @@ namespace RISE
 				if( effH2OInterphase + reqH2OBed < minH2ODelta ) {
 					effH2OInterphase = minH2ODelta - reqH2OBed;
 					clipH2O = effH2OInterphase - reqH2OInterphase; // >= 0
-					result.couplingClipped = true;
 				}
 				const double totalH2OInterphaseDelta = effH2OInterphase + reqH2OBed;
+				if( clipFuel != 0.0 || clipH2O != 0.0 ) result.couplingClipped = true;
 
 				// 2. Interphase + bed enthalpy (isothermal mass-carried + pure thermal excess).
 				double reqEnthalpyInterphase = (hasInterphase ? interphase->enthalpyRateWPerM3[c] * dtS : 0.0)
@@ -1026,12 +991,18 @@ namespace RISE
 				const double bedEnthalpyTotal =
 					(hasBedHeat ? (*bedFloorHeatingWPerM3)[c] * dtS : 0.0) +
 					(hasBedVapH ? (*bedVaporEnthalpyWPerM3)[c] * dtS : 0.0);
-				const double totalEnthalpyReq = reqEnthalpyInterphase + bedEnthalpyTotal;
 
-				// Separate isothermal mass-carried enthalpy from pure thermal excess.
+				// Separate isothermal mass-carried enthalpy from pure thermal excess, per
+				// source class: Delta_interphase and the Phase 2 volumetric bed share the
+				// single alpha_sub cone below, but a clip of the bed's share is banked in
+				// the tentative bed (§4.4 item 2) while only an interphase clip is carried
+				// and raises the coupling veto (§2.2.3 item 1).
 				const double isoFuelEnthalpy = totalFuelDelta * hChem[MethaneCH4];
-				const double isoH2OEnthalpy = totalH2OInterphaseDelta * hChem[MethaneH2O];
-				const double thermalExcessReq = totalEnthalpyReq - (isoFuelEnthalpy + isoH2OEnthalpy);
+				const double interphaseThermalReq = reqEnthalpyInterphase -
+					(effFuelInterphase * hChem[MethaneCH4] + effH2OInterphase * hChem[MethaneH2O]);
+				const double bedThermalReq = bedEnthalpyTotal -
+					(reqFuelBed * hChem[MethaneCH4] + reqH2OBed * hChem[MethaneH2O]);
+				const double thermalExcessReq = interphaseThermalReq + bedThermalReq;
 
 				// Scale pure thermal excess into core Q[8] by PreviewWetHeatCapacityRatio^-1
 				// so V1 core EOS recovers the wet mixture's dT.
@@ -1055,37 +1026,50 @@ namespace RISE
 					const double availCool = std::max(0.0, coneBaseEnergy - coneHMin);
 					if( -coreThermalExcessReq > availCool ) {
 						lambdaThermal = availCool / (-coreThermalExcessReq);
-						result.couplingClipped = true;
 					}
 				} else if( coreThermalExcessReq > 0.0 ) {
 					const double availHeat = std::max(0.0, safeUpperEnergy - coneBaseEnergy);
 					if( coreThermalExcessReq > availHeat ) {
 						lambdaThermal = availHeat / coreThermalExcessReq;
-						result.couplingClipped = true;
 					}
 				}
 				const double effCoreThermalExcess = lambdaThermal * coreThermalExcessReq;
-				const double clipEnthalpyWet = (1.0 - lambdaThermal) * thermalExcessReq;
+				const double clipInterphaseThermal = (1.0 - lambdaThermal) * interphaseThermalReq;
+				const double clipBedThermal = (1.0 - lambdaThermal) * bedThermalReq;
+				// The interphase share is a veto only when it pushes the same way as the breach.
+				if( lambdaThermal < 1.0 && interphaseThermalReq != 0.0 &&
+					((interphaseThermalReq < 0.0) == (coreThermalExcessReq < 0.0)) ) {
+					result.couplingClipped = true;
+				}
+				if( clipBedThermal != 0.0 ) result.bedUnappliedEnthalpyJPerM3[c] = CanonicalDouble(clipBedThermal);
 
-				// Update staggered carries (or clear when drained below 1e-30).
+				// Update staggered carries (or clear when drained below 1e-30).  The enthalpy
+				// carry pairs with the mass carry (§2.2.3): the clipped vapor's enthalpy was
+				// refunded above at h_s(T_chem), so the deferred withdrawal must take it back
+				// when the carry is repaid; otherwise the repaid mass leaves with no enthalpy.
 				if( staggeredPolicy ) {
 					const double nextFuelCarry = -clipFuel;
 					const double nextH2OCarry = -clipH2O;
-					const double nextHCarry = clipEnthalpyWet;
+					const double nextHCarry = clipInterphaseThermal -
+						clipFuel * hChem[MethaneCH4] - clipH2O * hChem[MethaneH2O];
 					result.nextCarryFuelMassKGPerM3[c] = (std::fabs(nextFuelCarry) <= kCarryFlushTol) ? 0.0 : nextFuelCarry;
 					result.nextCarryH2OMassKGPerM3[c] = (std::fabs(nextH2OCarry) <= kCarryFlushTol) ? 0.0 : nextH2OCarry;
 					result.nextCarryEnthalpyJPerM3[c] = (std::fabs(nextHCarry) <= kCarryFlushTol) ? 0.0 : nextHCarry;
 				}
 
-				// Galilean-invariant momentum rate + clip refunds.
-				const double totalClipMass = clipFuel + clipH2O;
+				// Galilean-invariant momentum rate + clip refunds.  Interphase H2O vapor joins
+				// the external companion, not the V1 core's rho_g, so it enters the core at
+				// the local gas velocity: subtract m_dot_H2O * u_g from the parcel impulse
+				// (uniform flow with u_p = u_g then receives exactly zero).  Only fuel mass
+				// enters the core continuity, so only clipped fuel is refunded and carried.
 				for( unsigned int a = 0u; a < 3u; ++a ) {
-					const double reqMom = (hasInterphase ? interphase->momentumRateKGPerM2S2[a][c] : 0.0) +
+					const double reqMom = (hasInterphase ? (interphase->momentumRateKGPerM2S2[a][c] -
+							interphase->massRateH2OKGPerM3S[c] * cellVelocityMPerS[c][a]) : 0.0) +
 						(staggeredPolicy ? result.nextCarryMomentumKGPerM2S[a][c] / dtS : 0.0);
-					const double refund = (totalClipMass / dtS) * cellVelocityMPerS[c][a];
+					const double refund = (clipFuel / dtS) * cellVelocityMPerS[c][a];
 					cellMomentumRate[a][c] = CanonicalDouble(reqMom + refund);
 					if( staggeredPolicy ) {
-						const double nextMomCarry = -totalClipMass * cellVelocityMPerS[c][a];
+						const double nextMomCarry = -clipFuel * cellVelocityMPerS[c][a];
 						result.nextCarryMomentumKGPerM2S[a][c] =
 							(std::fabs(nextMomCarry) <= kCarryFlushTol) ? 0.0 : nextMomCarry;
 					}
@@ -1170,6 +1154,10 @@ namespace RISE
 				// Core DivergenceFromDiscreteIncrement already includes core Q[8] thermal
 				// expansion and core fuel molar expansion; add external companion vapor
 				// molar expansion (delta q_H2O,v / rho_g,tot) * (W_bar,tot / W_H2O).
+				// Known limit (owner): the V1 core refers its divergence to its own p0
+				// manifold, (V_core - 1) / dt, so on later steps it undoes most of this
+				// expansion; referring the companion's whole volume instead collapses the
+				// V1 step (see the 2026-12-13 report), which needs V1 envelope changes.
 				if( netCompanionVaporDelta != 0.0 ) {
 					double nCore = 0.0, rhoCoreGas = 0.0;
 					for( std::size_t s = 0u; s < MethaneCarbon; ++s ) {
@@ -1206,12 +1194,12 @@ namespace RISE
 			if( cells == 0u || state.dimensions != transport.dimensions ||
 				acceptedSubstep.deltaVaporKGPerM3.size() != cells ||
 				acceptedSubstep.deltaLiquidKGPerM3.size() != cells ||
-				!transport.faceVelocityMPerS[0] || !transport.faceVelocityMPerS[1] ||
-				!transport.faceVelocityMPerS[2] || !transport.diffusivityM2PerS ||
+				!transport.faceMassFluxKGPerM2S[0] || !transport.faceMassFluxKGPerM2S[1] ||
+				!transport.faceMassFluxKGPerM2S[2] || !transport.diffusivityM2PerS ||
 				!transport.carrierGasDensityKGPerM3 ||
-				transport.faceVelocityMPerS[0]->size() != (nx + 1u) * ny * nz ||
-				transport.faceVelocityMPerS[1]->size() != nx * (ny + 1u) * nz ||
-				transport.faceVelocityMPerS[2]->size() != nx * ny * (nz + 1u) ||
+				transport.faceMassFluxKGPerM2S[0]->size() != (nx + 1u) * ny * nz ||
+				transport.faceMassFluxKGPerM2S[1]->size() != nx * (ny + 1u) * nz ||
+				transport.faceMassFluxKGPerM2S[2]->size() != nx * ny * (nz + 1u) ||
 				transport.diffusivityM2PerS->size() != cells ||
 				transport.carrierGasDensityKGPerM3->size() != cells ||
 				!(transport.cellWidthM > 0.0) || !(transport.dtS >= 0.0) ) {
@@ -1223,8 +1211,12 @@ namespace RISE
 			for( std::size_t c = 0u; c < cells; ++c ) {
 				const double dv = acceptedSubstep.deltaVaporKGPerM3[c];
 				const double dl = acceptedSubstep.deltaLiquidKGPerM3[c];
-				state.vaporKGPerM3[c] = CanonicalDouble(std::max(0.0, state.vaporKGPerM3[c] + dv));
-				state.liquidKGPerM3[c] = CanonicalDouble(std::max(0.0, state.liquidKGPerM3[c] + dl));
+				const double v = state.vaporKGPerM3[c] + dv;
+				const double l = state.liquidKGPerM3[c] + dl;
+				if( v < 0.0 ) state.cumulativePositivityClipKG += -v * cellVol;
+				if( l < 0.0 ) state.cumulativePositivityClipKG += -l * cellVol;
+				state.vaporKGPerM3[c] = CanonicalDouble(std::max(0.0, v));
+				state.liquidKGPerM3[c] = CanonicalDouble(std::max(0.0, l));
 				state.cumulativeInjectedVaporKG += (dv + dl) * cellVol;
 				state.cumulativeNetCondensedKG += dl * cellVol;
 			}
@@ -1235,32 +1227,76 @@ namespace RISE
 
 			if( transport.dtS == 0.0 ) return true;
 
-			// 2. Compute safe FCT subcycling count for advection + diffusion (CFL <= 0.40).
 			const double dx = transport.cellWidthM;
 			const double invDx = 1.0 / dx;
-			const double invDx2 = invDx * invDx;
-			const std::vector<double>& u = *transport.faceVelocityMPerS[0];
-			const std::vector<double>& v = *transport.faceVelocityMPerS[1];
-			const std::vector<double>& w = *transport.faceVelocityMPerS[2];
+			const std::vector<double>& fx = *transport.faceMassFluxKGPerM2S[0];
+			const std::vector<double>& fy = *transport.faceMassFluxKGPerM2S[1];
+			const std::vector<double>& fz = *transport.faceMassFluxKGPerM2S[2];
 			const std::vector<double>& diff = *transport.diffusivityM2PerS;
+			const std::vector<double>& rho0 = *transport.carrierGasDensityKGPerM3;
+			auto netOut = [&](const std::size_t x, const std::size_t y, const std::size_t z) {
+				return (fx[FaceIndexX(x + 1u, y, z, nx, ny)] - fx[FaceIndexX(x, y, z, nx, ny)]) +
+					(fy[FaceIndexY(x, y + 1u, z, nx, ny)] - fy[FaceIndexY(x, y, z, nx, ny)]) +
+					(fz[FaceIndexZ(x, y, z + 1u, nx, ny)] - fz[FaceIndexZ(x, y, z, nx, ny)]);
+			};
+
+			// 2. The carrier density follows the core's own flux-form continuity,
+			//    rho^{k+1} = rho^k - (subDt/dx) div F, linear in the substep index (F is
+			//    the step's accepted flux), so its extremes over the step are its ends.
+			std::vector<double> rhoEnd(cells, 0.0), rhoMin(cells, 0.0), rhoMax(cells, 0.0);
+			for( std::size_t f = 0u; f < fx.size(); ++f ) if( !std::isfinite(fx[f]) )
+				return Fail(error, "wet companion carrier mass flux is nonfinite");
+			for( std::size_t f = 0u; f < fy.size(); ++f ) if( !std::isfinite(fy[f]) )
+				return Fail(error, "wet companion carrier mass flux is nonfinite");
+			for( std::size_t f = 0u; f < fz.size(); ++f ) if( !std::isfinite(fz[f]) )
+				return Fail(error, "wet companion carrier mass flux is nonfinite");
+			for( std::size_t z = 0u; z < nz; ++z )
+				for( std::size_t y = 0u; y < ny; ++y )
+					for( std::size_t x = 0u; x < nx; ++x ) {
+						const std::size_t ci = CellIndex(x, y, z, nx, ny);
+						rhoEnd[ci] = rho0[ci] - transport.dtS * invDx * netOut(x, y, z);
+						if( !(rho0[ci] > 0.0) || !(rhoEnd[ci] > 0.0) || !std::isfinite(rhoEnd[ci]) ||
+							!std::isfinite(diff[ci]) || diff[ci] < 0.0 ) {
+							return Fail(error, "wet companion carrier density leaves (0, inf) over the step");
+						}
+						rhoMin[ci] = std::min(rho0[ci], rhoEnd[ci]);
+						rhoMax[ci] = std::max(rho0[ci], rhoEnd[ci]);
+					}
+
+			// 3. Positivity CFL (<= 0.40) for the low-order predictor of Y = q / rho:
+			//    q_i' >= q_i (1 - dt [sum_out F_f / rho_i + sum_f D_f rho_f / (rho_i dx)] / dx).
+			//    The diffusion term carries the rho_face / rho_cell weighting: a hot (light)
+			//    cell beside cold (dense) cells diffuses out rho_f/rho_i times faster.
 			double maxRate = 0.0;
 			for( std::size_t z = 0u; z < nz; ++z ) {
 				for( std::size_t y = 0u; y < ny; ++y ) {
 					for( std::size_t x = 0u; x < nx; ++x ) {
 						const std::size_t ci = CellIndex(x, y, z, nx, ny);
-						const double advOut =
-							(std::max(0.0, -u[FaceIndexX(x, y, z, nx, ny)]) +
-							 std::max(0.0, u[FaceIndexX(x + 1u, y, z, nx, ny)]) +
-							 std::max(0.0, -v[FaceIndexY(x, y, z, nx, ny)]) +
-							 std::max(0.0, v[FaceIndexY(x, y + 1u, z, nx, ny)]) +
-							 std::max(0.0, -w[FaceIndexZ(x, y, z, nx, ny)]) +
-							 std::max(0.0, w[FaceIndexZ(x, y, z + 1u, nx, ny)])) * invDx;
-						const double diffOut = 6.0 * std::max(0.0, diff[ci]) * invDx2;
-						maxRate = std::max(maxRate, advOut + diffOut);
+						const double out =
+							std::max(0.0, -fx[FaceIndexX(x, y, z, nx, ny)]) +
+							std::max(0.0, fx[FaceIndexX(x + 1u, y, z, nx, ny)]) +
+							std::max(0.0, -fy[FaceIndexY(x, y, z, nx, ny)]) +
+							std::max(0.0, fy[FaceIndexY(x, y + 1u, z, nx, ny)]) +
+							std::max(0.0, -fz[FaceIndexZ(x, y, z, nx, ny)]) +
+							std::max(0.0, fz[FaceIndexZ(x, y, z + 1u, nx, ny)]);
+						double diffOut = 0.0;
+						auto face = [&](const std::size_t nb) {
+							diffOut += 0.5 * (diff[ci] + diff[nb]) * 0.5 * (rhoMax[ci] + rhoMax[nb]);
+						};
+						if( x > 0u ) face(CellIndex(x - 1u, y, z, nx, ny));
+						if( x + 1u < nx ) face(CellIndex(x + 1u, y, z, nx, ny));
+						if( y > 0u ) face(CellIndex(x, y - 1u, z, nx, ny));
+						if( y + 1u < ny ) face(CellIndex(x, y + 1u, z, nx, ny));
+						if( z > 0u ) face(CellIndex(x, y, z - 1u, nx, ny));
+						if( z + 1u < nz ) face(CellIndex(x, y, z + 1u, nx, ny));
+						const double rate = (out + diffOut * invDx) * invDx / rhoMin[ci];
+						maxRate = std::max(maxRate, rate);
 					}
 				}
 			}
 			const double totalCFL = maxRate * transport.dtS;
+			if( !std::isfinite(totalCFL) ) return Fail(error, "wet companion transport CFL is nonfinite");
+			if( totalCFL > 0.40 * 65536.0 ) return Fail(error, "wet companion transport needs more than 65536 subcycles");
 			const unsigned int substeps = (totalCFL > 0.40)
 				? static_cast<unsigned int>(std::ceil(totalCFL / 0.40)) : 1u;
 			const double subDt = transport.dtS / static_cast<double>(substeps);
@@ -1270,18 +1306,27 @@ namespace RISE
 			std::vector<double> lowY(nx * (ny + 1u) * nz, 0.0), antiY(nx * (ny + 1u) * nz, 0.0);
 			std::vector<double> lowZ(nx * ny * (nz + 1u), 0.0), antiZ(nx * ny * (nz + 1u), 0.0);
 			std::vector<double> pPlus(cells, 0.0), pMinus(cells, 0.0), rPlus(cells, 0.0), rMinus(cells, 0.0);
+			std::vector<double> rho = rho0;
 
 			for( unsigned int s = 0u; s < substeps; ++s ) {
 				AdvanceScalarZalesakFCTSubstep(
 					transport.dimensions, dx, subDt, transport.boundary, transport.sideWallMinZ,
-					transport.faceVelocityMPerS, *transport.carrierGasDensityKGPerM3, diff,
+					transport.faceMassFluxKGPerM2S, rho, diff,
 					state.vaporKGPerM3, lowPhi, lowX, lowY, lowZ, antiX, antiY, antiZ,
-					pPlus, pMinus, rPlus, rMinus, state.cumulativeOutflowVaporKG);
+					pPlus, pMinus, rPlus, rMinus, state.cumulativeOutflowVaporKG,
+					state.cumulativePositivityClipKG);
 				AdvanceScalarZalesakFCTSubstep(
 					transport.dimensions, dx, subDt, transport.boundary, transport.sideWallMinZ,
-					transport.faceVelocityMPerS, *transport.carrierGasDensityKGPerM3, diff,
+					transport.faceMassFluxKGPerM2S, rho, diff,
 					state.liquidKGPerM3, lowPhi, lowX, lowY, lowZ, antiX, antiY, antiZ,
-					pPlus, pMinus, rPlus, rMinus, state.cumulativeOutflowLiquidKG);
+					pPlus, pMinus, rPlus, rMinus, state.cumulativeOutflowLiquidKG,
+					state.cumulativePositivityClipKG);
+				for( std::size_t z = 0u; z < nz; ++z )
+					for( std::size_t y = 0u; y < ny; ++y )
+						for( std::size_t x = 0u; x < nx; ++x ) {
+							const std::size_t ci = CellIndex(x, y, z, nx, ny);
+							rho[ci] = (s + 1u == substeps) ? rhoEnd[ci] : (rho[ci] - subDt * invDx * netOut(x, y, z));
+						}
 			}
 			return true;
 		}
@@ -1315,6 +1360,7 @@ namespace RISE
 				{"carry_mom_z", V::BytesValue(PackDoubleVector(state.carryMomentumKGPerM2S[2]))},
 				{"cell_width_m", V::Float(state.cellWidthM)},
 				{"cum_injected_kg", V::Float(state.cumulativeInjectedVaporKG)},
+				{"cum_clip_kg", V::Float(state.cumulativePositivityClipKG)},
 				{"cum_net_cond_kg", V::Float(state.cumulativeNetCondensedKG)},
 				{"cum_out_liq_kg", V::Float(state.cumulativeOutflowLiquidKG)},
 				{"cum_out_vap_kg", V::Float(state.cumulativeOutflowVaporKG)},
@@ -1356,6 +1402,10 @@ namespace RISE
 				}
 				d[a] = static_cast<std::size_t>(dims->GetArray()[a].GetIntegerArgument());
 			}
+			if( d[0] == 0u || d[1] == 0u || d[2] == 0u ||
+				d[0] > (std::size_t(1u) << 16u) || d[1] > (std::size_t(1u) << 16u) || d[2] > (std::size_t(1u) << 16u) ) {
+				return Fail(error, "wet companion checkpoint dimensions are invalid");
+			}
 			const std::size_t cells = d[0] * d[1] * d[2];
 			auto readDouble = [&](const char* key, double& dest) -> bool {
 				const V* v = value.Find(key);
@@ -1385,9 +1435,18 @@ namespace RISE
 				!readDouble("cum_injected_kg", state.cumulativeInjectedVaporKG) ||
 				!readDouble("cum_out_vap_kg", state.cumulativeOutflowVaporKG) ||
 				!readDouble("cum_out_liq_kg", state.cumulativeOutflowLiquidKG) ||
-				!readDouble("cum_net_cond_kg", state.cumulativeNetCondensedKG) ) {
+				!readDouble("cum_net_cond_kg", state.cumulativeNetCondensedKG) ||
+				!readDouble("cum_clip_kg", state.cumulativePositivityClipKG) ) {
 				state.Clear();
 				return Fail(error, "wet companion checkpoint payload is malformed");
+			}
+			// The transported fields are nonnegative by construction (positivity clips
+			// are ledgered); a negative density is a corrupt or foreign checkpoint.
+			for( std::size_t c = 0u; c < cells; ++c ) {
+				if( state.vaporKGPerM3[c] < 0.0 || state.liquidKGPerM3[c] < 0.0 ) {
+					state.Clear();
+					return Fail(error, "wet companion checkpoint holds a negative vapor or liquid density");
+				}
 			}
 			return true;
 		}
@@ -1481,12 +1540,7 @@ namespace RISE
 				return Fail(error, "char-bed substep input dimensions or state are invalid");
 			}
 
-			static const Simulation::CharBed::Materials materials = []() {
-				Simulation::CharBed::Materials m;
-				std::string ignored;
-				Simulation::CharBed::DefaultMaterials(m, ignored);
-				return m;
-			}();
+			const Simulation::CharBed::Materials& materials = BedMaterials();
 
 			const FireSimulationGasOpacityRecord& opacity = FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1();
 			const FireThermochemistrySpecies* co2Species = fuel.FindSpecies("CO2");
@@ -1611,6 +1665,39 @@ namespace RISE
 			return true;
 		}
 
+		bool BankUnappliedBedEnthalpy(
+			Simulation::CharBed::CellState& cell,
+			const double unappliedJPerM2,
+			const double minimumTemperatureK,
+			std::string* error)
+		{
+			if( unappliedJPerM2 == 0.0 ) return true;
+			if( !std::isfinite(unappliedJPerM2) ) return Fail(error, "unapplied bed enthalpy is nonfinite");
+			const Simulation::CharBed::Materials& m = BedMaterials();
+			const double target = Simulation::CharBed::Enthalpy(m, cell) + unappliedJPerM2;
+			// Retained liquid pins the upper bound at its boiling point.
+			double hiT = 5000.0;
+			if( cell.waterMassKGPerM2 > 0.0 ) hiT = std::min(hiT, m.water.boilingTemperature);
+			if( cell.fuelMassKGPerM2 > 0.0 ) hiT = std::min(hiT, m.fuel.boilingTemperature);
+			double loT = std::min(minimumTemperatureK, cell.temperatureK);
+			hiT = std::max(hiT, cell.temperatureK);
+			Simulation::CharBed::CellState probe = cell;
+			auto h = [&](const double t) { probe.temperatureK = t; return Simulation::CharBed::Enthalpy(m, probe); };
+			if( target < h(loT) || target > h(hiT) ) {
+				return Fail(error, "unapplied bed enthalpy has no admissible bed temperature at fixed inventory");
+			}
+			for( unsigned int it = 0u; it < 200u; ++it ) {
+				const double mid = 0.5 * (loT + hiT);
+				if( mid == loT || mid == hiT ) break;
+				if( h(mid) < target ) loT = mid;
+				else hiT = mid;
+			}
+			cell.temperatureK = std::fabs(h(loT) - target) <= std::fabs(h(hiT) - target) ? loT : hiT;
+			// Gas cooling that did not happen is owed to the bed (repaid by later steps).
+			if( unappliedJPerM2 < 0.0 ) cell.pendingCoolingJPerM2 += -unappliedJPerM2;
+			return true;
+		}
+
 		bool EncodeCharBedState(
 			const FireCharBedState& state,
 			RISECBOR64::Value& out,
@@ -1691,6 +1778,15 @@ namespace RISE
 				!readVec("fuel_mass", fu) || !readVec("temperature", te) ||
 				!readVec("pending_cooling", pc) ) {
 				return Fail(error, "char-bed checkpoint payload is malformed");
+			}
+			if( faces == 0u || !(eps >= 0.0 && eps <= 1.0) || !(conv >= 0.0) ) {
+				return Fail(error, "char-bed checkpoint dimensions or surface coefficients are invalid");
+			}
+			for( std::size_t i = 0u; i < faces; ++i ) {
+				if( ch[i] < 0.0 || wa[i] < 0.0 || fu[i] < 0.0 || pc[i] < 0.0 ||
+					!(ch[i] + wa[i] + fu[i] > 0.0) || !(te[i] >= 0.0 && te[i] <= 5000.0) ) {
+					return Fail(error, "char-bed checkpoint holds a negative inventory or invalid temperature");
+				}
 			}
 			state.nx = nx;
 			state.ny = ny;

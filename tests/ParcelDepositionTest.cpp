@@ -377,7 +377,53 @@ void SubBoilingBurnoutPsychrometricCap() {
 }
 
 }
+
+// Fire-coupled |dt_macro * S_div| <= 0.45 is a pre-scaled budget, not a clamp.
+// Radiation-driven evaporation (G of a 3000 K field into 1400 K gas) cools the
+// gas very little, so the thermal budget does not bind and only the divergence
+// budget can.  The reference integral is evaluated from the committed ledger with
+// the spec's low-Mach formula (§2.3) on the starting medium, independently of
+// CellShadow::macroDivIntegral:
+//   dt S_div = M W_g / (rho W_v) + (H - M h_v(T_g)) / (rho c_p T_g).
+void FireCoupledDivergenceBudget() {
+ std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"water substance: "+e);
+ auto run=[&](bool coupled,double& reference,double& committed,bool& ok,std::string& why){
+  GridDomain d;d.dimensions={{1,1,1}};d.cellWidth=0.05;
+  std::vector<CellShadow> cells(1);
+  auto& m=cells[0].medium;m.temperature=1400;m.density=0.25;m.molarMass=28.97;m.carrierMolarMass=28.97;
+  m.cp=1150;m.viscosity=4.5e-5;m.conductivity=0.085;m.radiationG=4*5.670374419e-8*std::pow(3000.0,4.0);
+  const MediumSample start=m;
+  ok=InitializeCellShadows(water,cells,300,why,coupled);
+  ParcelState st;Parcel p;p.position={{0.025,0.025,0.025}};p.mass=1e-6;p.multiplicity=1e4;
+  p.specificEnthalpy=water.CondensedEnthalpy(373.15,1.0);ok=ok&&st.Append(p,why);
+  std::vector<CellLedger> ledger(1);
+  ok=ok&&AdvanceDepositedParcels(water,d,st,cells,0.01,0.01,ledger,1u,why,{},coupled);
+  const double hv=water.VaporEnthalpy(start.temperature);
+  reference=ledger[0].mass*start.molarMass/(start.density*water.molarMass)+
+   (ledger[0].enthalpy-ledger[0].mass*hv)/(start.density*start.cp*start.temperature);
+  committed=cells[0].macroDivIntegral;
+ };
+ double refFree=0,unusedFree=0,refCapped=0,committedCapped=0;bool okFree=false,okCapped=false;std::string whyFree,whyCapped;
+ run(false,refFree,unusedFree,okFree,whyFree);
+ run(true,refCapped,committedCapped,okCapped,whyCapped);
+ Check(okFree&&refFree>0.45,"uncoupled control exceeds the budget: dt*S_div = "+std::to_string(refFree)+" "+whyFree);
+ Check(okCapped&&std::fabs(refCapped-0.45)<=1e-6,"fire-coupled pre-scaling lands on the 0.45 budget: "+std::to_string(refCapped)+" "+whyCapped);
+ Check(okCapped&&std::fabs(committedCapped-refCapped)<=1e-9,"committed macro integral equals the ledger reference (no clamp): "+
+  std::to_string(committedCapped));
+ // [16, 45] kg/kmol carrier bound on both sides for fire-coupled media.
+ for(double w:{15.9,45.1}){
+  std::vector<CellShadow> cells(1);auto& m=cells[0].medium;m.temperature=600;m.density=0.6;m.molarMass=w;m.carrierMolarMass=w;
+  m.cp=1100;m.viscosity=3e-5;m.conductivity=0.05;m.radiationG=4*5.670374419e-8*std::pow(600.0,4.0);
+  std::string why;
+  Check(!InitializeCellShadows(water,cells,300,why,true)&&why.find("[16, 45]")!=std::string::npos,
+   "fire-coupled medium molar mass "+std::to_string(w)+" kg/kmol is refused");
+  std::vector<CellShadow> free=cells;free[0].medium.molarMass=w;
+  Check(InitializeCellShadows(water,free,300,why,false),"uncoupled medium accepts "+std::to_string(w)+" kg/kmol");
+ }
+}
+
 int main(){
  DenseLoading();
+ FireCoupledDivergenceBudget();
  ExistingVaporCapacity();
  CondensingSettlingLimit();SubBoilingBurnoutPsychrometricCap();CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}

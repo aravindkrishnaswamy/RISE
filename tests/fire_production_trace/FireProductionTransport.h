@@ -511,6 +511,11 @@ namespace RISEFireProductionTrace
 		//! [kg/m^3] for CFT extinction burden (null/empty on dry V1 runs).
 		const std::vector<double>* externalWaterVaporKGPerM3=nullptr;
 		const std::vector<double>* externalWaterLiquidKGPerM3=nullptr;
+		//! The companion's water record (L_v at 300 K, liquid c_p, boiling point) for
+		//! that CFT burden; required whenever the companion fields are given.
+		double externalWaterLatentHeatRefJPerKG=0.0;
+		double externalWaterLiquidCpJPerKGK=0.0;
+		double externalWaterBoilingTemperatureK=0.0;
 		//! Optional Phase 2 post-reaction augmentation hook (interphase + wet companion
 		//! + char-bed volumetric sources). Null on all dry V1 runs.
 		std::function<bool(

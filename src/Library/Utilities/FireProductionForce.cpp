@@ -1377,6 +1377,53 @@ namespace RISE
 
 	// Evaluates stage nonpressure momentum RHS (buoyancy + div(tau) + u_face *
 	// I_face(S_gas_phase)) as pure rates (dt = 1) matching the Metal 5-kernel pass.
+	bool CanonicalFireProductionExternalMomentumRate(
+		const FireProductionProjectionShape& shape,
+		const std::array<FireProductionProjectionBoundary,6>& boundary,
+		const std::vector<unsigned char>& bottomFuelMask,
+		const std::array<std::vector<float>,3>& rate,
+		std::array<std::vector<float>,3>& canonical,
+		std::string* error )
+	{
+		if(!bottomFuelMask.empty()&&bottomFuelMask.size()!=shape.nx*shape.ny)
+			return Fail(error,"external momentum rate burner mask shape is invalid");
+		for( unsigned int axis=0u;axis<3u;++axis ) {
+			const std::size_t faces=FireProductionProjectionFaceCount(shape,axis);
+			if( rate[axis].size()!=faces ) return Fail(error,"external momentum rate face shape is invalid");
+			canonical[axis]=rate[axis];
+			const std::size_t extent=AxisExtent(shape,axis);
+			const unsigned int firstAxis=(axis+1u)%3u;
+			const unsigned int secondAxis=(axis+2u)%3u;
+			const std::size_t firstExtent=AxisExtent(shape,firstAxis);
+			const std::size_t secondExtent=AxisExtent(shape,secondAxis);
+			const bool periodic=boundary[2u*axis]==FireProductionProjectionPeriodic;
+			for( std::size_t second=0u;second<secondExtent;++second )
+				for( std::size_t first=0u;first<firstExtent;++first )
+					for( std::size_t normal=0u;normal<=extent;++normal ) {
+						std::size_t xyz[]={0u,0u,0u};xyz[axis]=normal;
+						xyz[firstAxis]=first;xyz[secondAxis]=second;
+						const std::size_t face=FaceIndex(shape,axis,xyz[0],xyz[1],xyz[2]);
+						float& value=canonical[axis][face];
+						if( !std::isfinite(value) ) return Fail(error,"external momentum rate is nonfinite");
+						if( value==0.0f ) value=0.0f;
+						if( periodic ) {
+							if( normal==extent ) {
+								std::size_t lowXYZ[]={xyz[0],xyz[1],xyz[2]};lowXYZ[axis]=0u;
+								value=canonical[axis][FaceIndex(shape,axis,lowXYZ[0],lowXYZ[1],lowXYZ[2])];
+							}
+							continue;
+						}
+						const bool inlet=axis==2u&&normal==0u&&!bottomFuelMask.empty()&&
+							bottomFuelMask[xyz[1]*shape.nx+xyz[0]]!=0u;
+						const bool prescribedWall=!inlet&&((normal==0u&&EffectiveFireBoundary(boundary,2u*axis,xyz[2],
+							shape.sideWallMinZ)==FireProductionProjectionWall)||(normal==extent&&
+							EffectiveFireBoundary(boundary,2u*axis+1u,xyz[2],shape.sideWallMinZ)==FireProductionProjectionWall));
+						if( prescribedWall ) value=0.0f;
+					}
+		}
+		return true;
+	}
+
 	bool EvaluateFireProductionNonpressureMomentumRHSCPU(
 		const FireProductionNonpressureMomentumRHSRequest& request,
 		FireProductionNonpressureMomentumRHSResult& result,
@@ -1429,6 +1476,12 @@ namespace RISE
 			computed.buoyancyMomentumRateKGPerM2S2=std::move(
 				fields.gravityMomentumRateKGPerM2S2);
 
+			const bool hasExternal=!request.externalMomentumRateKGPerM2S2[0].empty()||
+				!request.externalMomentumRateKGPerM2S2[1].empty()||
+				!request.externalMomentumRateKGPerM2S2[2].empty();
+			std::array<std::vector<float>,3> external;
+			if( hasExternal&&!CanonicalFireProductionExternalMomentumRate(shape,request.force.boundary,
+				request.bottomFuelMask,request.externalMomentumRateKGPerM2S2,external,error) ) return false;
 			for( unsigned int axis=0u;axis<3u;++axis ) {
 				const std::size_t faces=FireProductionProjectionFaceCount(shape,axis);
 				computed.phaseSourceMomentumRateKGPerM2S2[axis].assign(faces,0.0f);
@@ -1476,11 +1529,13 @@ namespace RISE
 								request.force.beginningMomentumKGPerM2S[axis][face]/
 								request.force.faceDensityKGPerM3[axis][face];
 							const float phaseRate=velocity*restrictedSource;
-							const float extRate=(!prescribedWall&&
-								face<request.externalMomentumRateKGPerM2S2[axis].size())?
-								request.externalMomentumRateKGPerM2S2[axis][face]:0.0f;
-							const float combined=computed.buoyancyMomentumRateKGPerM2S2[axis][face]+
-								computed.stressMomentumRateKGPerM2S2[axis][face]+phaseRate+extRate;
+							float combined=computed.buoyancyMomentumRateKGPerM2S2[axis][face]+
+								computed.stressMomentumRateKGPerM2S2[axis][face]+phaseRate;
+							// Phase 2: added only when present (a V1 run never executes x + 0.0f),
+							// after the V1 sum and on every face, exactly as the Metal owner's
+							// add_external_momentum_rate pass does with the same canonical vector
+							// (+0 on prescribed faces).
+							if( hasExternal ) combined+=external[axis][face];
 							if( !std::isfinite(phaseRate)||!std::isfinite(combined) ) return Fail(error,
 								"production nonpressure momentum rate overflowed");
 							computed.phaseSourceMomentumRateKGPerM2S2[axis][face]=phaseRate;

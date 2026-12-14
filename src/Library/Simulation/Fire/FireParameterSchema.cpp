@@ -70,11 +70,15 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 				if (txt.empty() || txt == "off" || (end && *end == '\0' && sv == 0.0)) continue;
 			}
 		}
-		if (member.first == "wet_companion" || member.first == "char_bed" ||
-			member.first == "char_bed_isothermal_init") {
-			if ((member.second.GetType() == V::Boolean && !member.second.GetBoolean()) ||
-				(member.second.GetType() == V::UnsignedInteger && member.second.GetIntegerArgument() == 0))
-				continue;
+		// Phase 2 parameters take exactly the form FireSolver::Configure keys them in
+		// (Bool(true) flags, shortest round-trip number text), so the predicted cache key
+		// equals the configured one ("300.0" -> "300", Unsigned 1 -> Bool(true)).
+		if (FireSolverIsPhase2Parameter(member.first)) {
+			V canonical;
+			bool keep = false;
+			if (!FireSolverCanonicalPhase2Parameter(member.first, member.second, canonical, keep, error)) return false;
+			if (keep) m.emplace_back(member.first, canonical);
+			continue;
 		}
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
@@ -355,7 +359,9 @@ ParameterSchema Build()
 			p.validText = o.valid;
 		}
 	}
-	s.outputs = {{"volume", "grid.v1", "The fire's sparse grid: carbon, temperature, the chemistry channels, velocity"}};
+	s.outputs = {{"volume", "grid.v1", "The fire's sparse grid: carbon, temperature, the chemistry channels, velocity"},
+		{"bed", "grid.v1", "The 2D floor char bed (char_mass, fuel_mass, temperature, water_mass); published only when "
+			"char_bed is TRUE"}};
 	// Called after the schema exists (the scene keys and bakes use it).
 	s.completeParameters = [](const V& authored, V& completed, std::string& error) {
 		return Complete(FireParameterSchema(), authored, completed, error);
