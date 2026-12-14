@@ -19,6 +19,7 @@
 #include "pch.h"
 #include "FireProductionForce.h"
 #include "FireCase.h"
+#include "FireManifoldDescriptor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -3997,5 +3998,234 @@ namespace RISE
 			result.r0.acceptedCandidateIdentity==0u||
 			result.r1.acceptedCandidateIdentity==0u)return false;
 		return OwnerResultIdentity(result)==result.ownerIdentity_;
+	}
+
+	// =====================================================================
+	// Phase 3a (Lane C): the V2 (11-component) CPU projected-Heun step.
+	// =====================================================================
+
+	bool EvaluateFireProductionCompatibleHeunMomentumV2CPU(
+		const FireProductionScalarHeunFluxStageV2& stage,
+		const FireProductionScalarFCTResult& solve,
+		const std::array<std::vector<float>,3>& frozenVelocityMPerS,
+		const std::vector<float>* centeredCellTotalDensityKGPerM3,
+		FireProductionCompatibleFCTMomentumResult& result,std::string* error )
+	{
+		result=FireProductionCompatibleFCTMomentumResult();
+		try {
+			// §2.2.3: the carrier of the V2 MAC momentum is the total mixture
+			// (components 2..9), never the gas-only J_g of V1.
+			FireProductionCompatibleFCTMomentumRequest request;
+			request.shape=stage.compositeFluxPair.shape;
+			request.boundary=stage.compositeFluxPair.boundary;
+			request.lowGasFluxKGPerM2S=stage.advectiveTotalLowFluxKGPerM2S;
+			request.highGasFluxKGPerM2S=stage.advectiveTotalFluxDeltaKGPerM2S;
+			request.physicalGasFluxKGPerM2S=stage.physicalTotalMassFluxKGPerM2S;
+			request.sharedFaceAlpha=solve.sharedFaceAlpha;
+			request.frozenVelocityMPerS=frozenVelocityMPerS;
+			if(centeredCellTotalDensityKGPerM3)
+				request.centeredCellGasDensityKGPerM3=*centeredCellTotalDensityKGPerM3;
+			return EvaluateFireProductionCompatibleFCTMomentumDeltaCPU(request,result,error);
+		} catch(const std::bad_alloc&){result=FireProductionCompatibleFCTMomentumResult();
+			return Fail(error,"V2 compatible momentum allocation failed");}
+	}
+
+	bool AdvanceFireProductionProjectedHeunV2CPU(
+		const FireProductionProjectedHeunV2Request& request,
+		const FireProductionV2TemperatureInversion& inversion,
+		FireProductionProjectedHeunV2Result& result,std::string* error )
+	{
+		result=FireProductionProjectedHeunV2Result();
+		try {
+			const FireProductionScalarFCTV2Request& contract=request.scalarContract;
+			const FireProductionProjectionShape& shape=contract.shape;
+			const std::size_t cells=shape.CellCount();
+			const std::size_t components=RISE::FireManifoldV2::ComponentCount;
+			const float dt=contract.timeStepS;
+			if(!inversion)return Fail(error,"V2 step has no accepted-state temperature inversion");
+			if(cells==0u||request.beginningConservativeValues.size()!=components*cells||
+				request.beginningTemperatureK.size()!=cells||
+				request.sourceDelta.size()!=components*cells||
+				request.divergenceTargetPerS.size()!=cells||!(dt>0.0f)||!std::isfinite(dt))
+				return Fail(error,"V2 step cell inputs are malformed");
+			const FireProductionBottomBedV2& bed=contract.bottomBed;
+			bool bedInlet=false;
+			for(const unsigned char value:bed.inletMask)bedInlet=bedInlet||value!=0u;
+			if(bedInlet!=!request.bottomInjectionDensityKGPerM3.empty())
+				return Fail(error,"V2 step bed injection density does not match its inlet mask");
+
+			auto projectionRequest=[&](const std::vector<float>& state,
+				const std::array<std::vector<float>,3>& provisional,
+				FireProductionProjectionRequest& projection)->bool{
+				projection=FireProductionProjectionRequest();
+				projection.shape=shape;projection.timeStepS=dt;
+				projection.ambientDensityKGPerM3=request.forceContract.ambientDensityKGPerM3;
+				projection.boundary=contract.boundary;
+				if(bedInlet){
+					// §4.4.2: the masked faces impose j_f + m_w at rho_inj (BurnerFace).
+					projection.bottomFuelMask=bed.inletMask;
+					projection.bottomFuelMassFluxKGPerM2S=bed.fuelMassFluxKGPerM2S;
+					projection.bottomWaterMassFluxKGPerM2S=bed.waterMassFluxKGPerM2S;
+					projection.bottomInjectionDensityKGPerM3=request.bottomInjectionDensityKGPerM3;
+				}
+				// §2.2.3: the MAC inertia is the total mixture rho_tot.
+				if(!ComputeFireProductionTotalMixtureDensityV2CPU(shape,state,projection.gasDensityKGPerM3))
+					return Fail(error,"V2 step total-mixture density is not positive");
+				projection.provisionalMomentumKGPerM2S=provisional;
+				projection.divergenceTargetPerS=request.divergenceTargetPerS;
+				projection.cpuResidentSchedule=true;
+				projection.residentPhysicalOpenVCycleCount=19u;
+				projection.fastAdaptiveVCycles=request.fastAdaptiveVCycles;
+				// §4.3: every V2 projection escalates in place (19 -> 38 -> 64).
+				projection.multiphaseEscalation=true;
+				projection.projectionTolerancePerS=request.projectionTolerancePerS;
+				return true;
+			};
+			auto project=[&](const std::vector<float>& state,
+				const std::array<std::vector<float>,3>& provisional,
+				FireProductionProjectionResult& projection,std::uint32_t& cycles)->bool{
+				FireProductionProjectionRequest projectionInput;
+				if(!projectionRequest(state,provisional,projectionInput))return false;
+				if(!ProjectFireProductionCPU(projectionInput,projection,error))return false;
+				cycles=projection.executedVCycleCount;
+				if(!projection.validationPassed)return Fail(error,
+					"V2 step projection missed its residual band after 64 V-cycles");
+				return true;
+			};
+			struct Stage
+			{
+				FireProductionProjectionResult projection;
+				FireProductionMolecularTransportV2Result transport;
+				FireProductionScalarFCTV2Request scalar;
+				FireProductionScalarHeunFluxStageV2 flux;
+				FireProductionScalarFCTV2Result solve;
+				FireProductionNonpressureMomentumRHSResult nonpressure;
+				std::vector<float> totalDensity;
+			};
+			auto buildStage=[&](const FireProductionScalarHeunFluxRole role,
+				const std::vector<float>& state,const std::vector<float>& temperature,
+				const std::array<std::vector<float>,3>& provisional,Stage& stage,
+				std::uint32_t& cycles)->bool{
+				if(!project(state,provisional,stage.projection,cycles))return false;
+				FireProductionMolecularTransportV2Request transport;
+				transport.shape=shape;transport.boundary=contract.boundary;
+				transport.conservativeValues=state;transport.temperatureK=temperature;
+				transport.velocityMPerS=stage.projection.velocityMPerS;
+				transport.fuelRecordId=request.fuelRecordId;
+				if(!EvaluateFireProductionMolecularTransportV2CPU(transport,stage.transport,error))
+					return false;
+				stage.scalar=contract;stage.scalar.beginning=state;
+				stage.scalar.sourceDelta=request.sourceDelta;
+				stage.scalar.frozenVelocityMPerS=stage.projection.velocityMPerS;
+				stage.scalar.pressureOpenInflow=stage.projection.pressureOpenInflow;
+				FireProductionScalarPhysicalFluxPrerequisiteV2Request physical;
+				physical.shape=shape;physical.boundary=contract.boundary;
+				physical.conservativeValues=state;physical.temperatureK=temperature;
+				physical.diffusivityM2PerS=stage.transport.diffusivityM2PerS;
+				physical.conductivityWPerMK=stage.transport.conductivityWPerMK;
+				physical.frozenVelocityMPerS=stage.projection.velocityMPerS;
+				physical.ambient=contract.ambient;physical.ambientTemperatureK=request.ambientTemperatureK;
+				physical.pressureOpenInflow=stage.projection.pressureOpenInflow;
+				physical.bottomBed=bed;physical.fuelRecordId=request.fuelRecordId;
+				if(!ComposeFireProductionScalarHeunFluxStageV2CPU(role,stage.scalar,physical,
+					stage.flux,error))return false;
+				if(!SolveFireProductionScalarHeunFluxStageV2CPU(stage.scalar,stage.flux,stage.solve,error))
+					return false;
+				if(!ComputeFireProductionTotalMixtureDensityV2CPU(shape,state,stage.totalDensity))
+					return Fail(error,"V2 step stage total-mixture density is not positive");
+				FireProductionNonpressureMomentumRHSRequest force;
+				force.force=request.forceContract;
+				force.force.shape=shape;force.force.timeStepS=dt;force.force.boundary=contract.boundary;
+				// §2.2.3: buoyancy (rho_tot,f - rho_amb) g and inertia on rho_tot; the
+				// V2 chemistry and saturation conserve the total mixture, so the
+				// mixture phase-source rate is identically zero.
+				force.force.cellGasDensityKGPerM3=stage.totalDensity;
+				force.force.molecularKinematicViscosityM2PerS=stage.transport.molecularKinematicViscosityM2PerS;
+				force.force.faceDensityKGPerM3=stage.projection.faceDensityKGPerM3;
+				force.force.beginningMomentumKGPerM2S=stage.projection.momentumKGPerM2S;
+				if(bedInlet)force.bottomFuelMask=bed.inletMask;
+				force.cellGasPhaseSourceRateKGPerM3S.assign(cells,0.0f);
+				force.externalMomentumRateKGPerM2S2=request.externalMomentumRateKGPerM2S2;
+				return EvaluateFireProductionNonpressureMomentumRHSCPU(force,stage.nonpressure,error);
+			};
+			auto momentumUpdate=[&](const std::vector<const std::array<std::vector<float>,3>*>& plus,
+				const std::vector<const std::array<std::vector<float>,3>*>& minus,const float factor,
+				std::array<std::vector<float>,3>& output)->bool{
+				for(unsigned int axis=0u;axis<3u;++axis){
+					output[axis].resize(request.beginningMomentumKGPerM2S[axis].size());
+					for(std::size_t face=0u;face<output[axis].size();++face){
+						float rate=0.0f;
+						for(const auto* term:plus)rate+=(*term)[axis][face];
+						for(const auto* term:minus)rate-=(*term)[axis][face];
+						const float value=request.beginningMomentumKGPerM2S[axis][face]+factor*rate;
+						if(!std::isfinite(value))return Fail(error,"V2 step momentum overflowed");
+						output[axis][face]=value;
+					}
+				}
+				return true;
+			};
+
+			// R0 at Q^n.
+			Stage r0;
+			if(!buildStage(FireProductionScalarHeunFluxRole::R0,request.beginningConservativeValues,
+				request.beginningTemperatureK,request.beginningMomentumKGPerM2S,r0,
+				result.projectionVCycles[0]))return false;
+			std::vector<float> predictorTemperature;
+			if(!inversion(r0.solve.accepted,predictorTemperature,error))return false;
+			if(predictorTemperature.size()!=cells)return Fail(error,"V2 step predictor inversion is malformed");
+			FireProductionCompatibleFCTMomentumResult advection0;
+			if(!EvaluateFireProductionCompatibleHeunMomentumV2CPU(r0.flux,r0.solve,
+				r0.projection.velocityMPerS,request.centeredMomentumCarrier?&r0.totalDensity:0,
+				advection0,error))return false;
+			std::array<std::vector<float>,3> predictorMomentum;
+			if(!momentumUpdate({&r0.nonpressure.combinedMomentumRateKGPerM2S2},
+				{&advection0.advectionRateKGPerM2S2},dt,predictorMomentum))return false;
+
+			// R1 at the predictor, then one fresh 13-row limiter on the Heun average
+			// from Q^n (R0's velocity and open class, as the V1 owner).
+			Stage r1;std::uint32_t r1Cycles=0u;
+			if(!buildStage(FireProductionScalarHeunFluxRole::R1,r0.solve.accepted,predictorTemperature,
+				predictorMomentum,r1,r1Cycles))return false;
+			result.projectionVCycles[1]=r1Cycles;
+			FireProductionScalarHeunFluxStageV2 averaged;
+			if(!AverageFireProductionScalarHeunFluxStagesV2CPU(r0.flux,r1.flux,averaged,error))return false;
+			FireProductionScalarFCTV2Result heun;
+			if(!SolveFireProductionScalarHeunFluxStageV2CPU(r0.scalar,averaged,heun,error))return false;
+			std::vector<float> committedTemperature;
+			if(!inversion(heun.accepted,committedTemperature,error))return false;
+			if(committedTemperature.size()!=cells)return Fail(error,"V2 step committed inversion is malformed");
+			FireProductionCompatibleFCTMomentumResult heunAdvection0,heunAdvection1;
+			if(!EvaluateFireProductionCompatibleHeunMomentumV2CPU(r0.flux,heun,r0.projection.velocityMPerS,
+				request.centeredMomentumCarrier?&r0.totalDensity:0,heunAdvection0,error)||
+				!EvaluateFireProductionCompatibleHeunMomentumV2CPU(r1.flux,heun,r1.projection.velocityMPerS,
+					request.centeredMomentumCarrier?&r1.totalDensity:0,heunAdvection1,error))return false;
+			std::array<std::vector<float>,3> heunMomentum;
+			if(!momentumUpdate({&r0.nonpressure.combinedMomentumRateKGPerM2S2,
+				&r1.nonpressure.combinedMomentumRateKGPerM2S2},
+				{&heunAdvection0.advectionRateKGPerM2S2,&heunAdvection1.advectionRateKGPerM2S2},
+				0.5f*dt,heunMomentum))return false;
+
+			// R2: the endpoint projection of the Heun momentum on rho_tot(Q^{n+1}).
+			FireProductionProjectionResult endpoint;
+			if(!project(heun.accepted,heunMomentum,endpoint,result.projectionVCycles[2]))return false;
+			const float unit=0x1p-24f;
+			const float gamma128=(128.0f*unit)/(1.0f-128.0f*unit);
+			result.commutingIdentityBoundKGPerM3=gamma128*heun.commutingIdentityScaleKGPerM3;
+			result.commutingIdentityPassed=heun.commutingIdentityAvailable&&
+				heun.maximumCommutingResidualKGPerM3<=result.commutingIdentityBoundKGPerM3;
+			if(!result.commutingIdentityPassed)return Fail(error,
+				"V2 step commuting identity exceeds its gamma_128 bound");
+			result.acceptedConservativeValues=heun.accepted;
+			result.acceptedTemperatureK=std::move(committedTemperature);
+			result.acceptedMomentumKGPerM2S=endpoint.momentumKGPerM2S;
+			result.acceptedVelocityMPerS=endpoint.velocityMPerS;
+			result.faceTotalDensityKGPerM3=endpoint.faceDensityKGPerM3;
+			result.pressurePa=endpoint.pressurePa;
+			result.pressureOpenInflow=endpoint.pressureOpenInflow;
+			result.scalar=std::move(heun);
+			result.accepted=true;
+			if(error)error->clear();return true;
+		} catch(const std::bad_alloc&){result=FireProductionProjectedHeunV2Result();
+			return Fail(error,"V2 step allocation failed");}
 	}
 }

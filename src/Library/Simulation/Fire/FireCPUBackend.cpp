@@ -478,6 +478,76 @@ namespace RISE
 				reason=out.str();return false;}
 			reason.clear();return true;
 		}
+
+		bool FireCPUBackendWorkingSetBytesV2(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,std::uint64_t& bytes)
+		{
+			bytes=0u;
+			if(!manifold.IsV2()||!manifold.Matches<FireManifoldV2>()||shape.CellCount()==0u)return false;
+			const std::uint64_t cells=shape.CellCount(),bedFaces=static_cast<std::uint64_t>(shape.nx)*shape.ny;
+			const std::uint64_t faces=FireProductionProjectionFaceCount(shape,0u)+
+				FireProductionProjectionFaceCount(shape,1u)+FireProductionProjectionFaceCount(shape,2u);
+			const std::uint64_t d=manifold.CellStateWords(),m=manifold.massStateDimension,
+				rows=manifold.inequalityRows;
+			// Binary32 words live at the step's peak (the Heun solve, with both stage
+			// records and the averaged stage retained):
+			//  request    Q^n, source, T, S_div, rho_inj, bed, momentum, external rate;
+			//  per stage  (R0, R1, average) composite pair 2D, f_N M + energy, the gas
+			//             and total carriers (6), projection (density, velocity,
+			//             momentum: 9 face fields; pressure, class), transport (3 cell
+			//             fields + 2 binary64), scalar request copy (2D cells), its
+			//             solve (low/accepted 2D, 13 ratios, 6D corrections, alpha and
+			//             carriers 7 face fields), nonpressure (12 face fields), rho_tot;
+			//  result     Q^{n+1}, T, endpoint projection.
+			const std::uint64_t requestWords=(2u*d+3u)*cells+3u*faces+bedFaces*(1u+manifold.bottomBedWordsPerFace);
+			const std::uint64_t stageWords=(2u*d+m+1u+6u)*faces+9u*faces+2u*cells+3u*cells+4u*cells+
+				2u*d*cells+(2u*d+rows+6u*d)*cells+7u*faces+12u*faces+cells;
+			const std::uint64_t resultWords=(d+2u)*cells+9u*faces;
+			if(stageWords>UINT64_MAX/(3u*sizeof(float)))return false;
+			const std::uint64_t words=requestWords+3u*stageWords+resultWords;
+			if(words>UINT64_MAX/sizeof(float))return false;
+			std::uint64_t projection=0u;
+			if(!FireProductionProjectionWorkingSetBytes(shape,projection,true))return false;
+			bytes=words*sizeof(float)+projection;
+			return true;
+		}
+
+		bool FireCPUBackendAdmitsV2(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,std::string& reason)
+		{
+			std::uint64_t bytes=0u;
+			if(!FireCPUBackendWorkingSetBytesV2(shape,manifold,bytes)){reason="the V2 CPU fire step working set "
+				"cannot be computed for this grid and manifold";return false;}
+			const std::uint64_t ceiling=FireCPUBackendHostCeilingBytes();
+			if(ceiling==0u){reason="the CPU fire backend needs the host memory size, unknown here";return false;}
+			if(bytes>ceiling||ceiling-bytes<(UINT64_C(2)<<30u)){std::ostringstream out;
+				out<<std::setprecision(3)<<"the V2 CPU fire step needs "<<static_cast<double>(bytes)/1073741824.0
+					<<" GiB plus 2 GiB of scratch, above this host's "<<static_cast<double>(ceiling)/1073741824.0
+					<<" GiB ceiling (half of physical memory, at most 32 GiB)";
+				reason=out.str();return false;}
+			reason.clear();return true;
+		}
+
+		bool AttemptFireProductionProjectedHeunV2StepCPU(
+			const FireProductionProjectedHeunV2Request& request,
+			const FireManifoldDescriptor& manifold,
+			const FireProductionV2TemperatureInversion& inversion,
+			FireProductionProjectedHeunV2Result& result,
+			const unsigned int workers,std::string* error)
+		{
+			result=FireProductionProjectedHeunV2Result();
+			const FireSimulationMethaneRecord* fuel=request.fuelRecordId.empty()?
+				&FireSimulationMethaneRecord::PhysicalMethaneV2():
+				FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(request.fuelRecordId);
+			if(!fuel||!manifold.IsV2()||manifold.fuelRecordId!=fuel->RecordId())
+				return Fail(error,"the V2 CPU fire step needs the V2 manifold descriptor of its fuel record");
+			if(request.scalarContract.nuH2OMass!=static_cast<float>(manifold.nuH2OMass))
+				return Fail(error,"the V2 CPU fire step's nuH2OMass is not the descriptor's");
+			std::string reason;
+			if(!FireCPUBackendAdmitsV2(request.scalarContract.shape,manifold,reason))return Fail(error,reason);
+			FireProductionCPUParallelScope parallel(workers==0u?1u:workers);
+			return AdvanceFireProductionProjectedHeunV2CPU(request,inversion,result,error);
+		}
 	}
 
 	bool AttemptFireProductionProjectedHeunResidentStepCPU(

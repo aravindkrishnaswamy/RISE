@@ -100,6 +100,8 @@ def transform(text: str, name: str, suffix: str) -> str:
     text = re.sub(r"(?<!:)\bRISECBOR64::", "RISE::RISECBOR64::", text)
     text = text.replace('#include "FireSimulationRecords.h"',
                         '#include "../../src/Library/Utilities/FireSimulationRecords.h"')
+    text = text.replace('#include "FireManifoldDescriptor.h"',
+                        '#include "../../src/Library/Utilities/FireManifoldDescriptor.h"')
     text = text.replace('#include "FireCase.h"',
                         '#include "../../src/Library/Utilities/FireCase.h"')
     text = text.replace("FireStateProducerPrecision", "RISE::FireStateProducerPrecision")

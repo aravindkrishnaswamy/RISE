@@ -1469,6 +1469,91 @@ namespace RISEFireProductionFP64
 	//! Thread-local observed Metal commits, exposed only to bind fail-before-work
 	//! owner gates. Unsupported builds return zero.
 	std::uint64_t FireProductionResidentStepMetalCommandCommitCount();
+
+	// =====================================================================
+	// Phase 3a (Lane C): the V2 (11-component) CPU projected-Heun step
+	// (Appendix A §2.2.3, §4.3, §4.4.2).  Separate from the V1 owner above,
+	// which is untouched.  MAC momentum is the total-mixture momentum
+	// m_f = rho_tot,f u_f (rho_tot = components 2..9); the EOS, S_div and
+	// medium_state.rho_g stay on the gas density (components 2..7).
+	// =====================================================================
+
+	//! The V2 total-mixture compatible momentum advection of one stage: the
+	//! stage's advective and physical total-mixture carriers (S = 8) under the
+	//! solve's shared alpha; centred interior carrier 0.5 (rho_tot,L + rho_tot,R) u
+	//! when a cell rho_tot is given (the r264 carrier).
+	bool EvaluateFireProductionCompatibleHeunMomentumV2CPU(
+		const FireProductionScalarHeunFluxStageV2& stage,
+		const FireProductionScalarFCTResult& solve,
+		const std::array<std::vector<double>,3>& frozenVelocityMPerS,
+		const std::vector<double>* centeredCellTotalDensityKGPerM3,
+		FireProductionCompatibleFCTMomentumResult& result, std::string* error=0 );
+
+	//! The accepted-state temperature of a V2 tuple field (component-major
+	//! [11][cells]): Lane A's InvertAcceptedConservativeStateV2 over the case
+	//! bracket in production; tests may inject an independent inversion.
+	typedef std::function<bool(const std::vector<double>& conservativeValues,
+		std::vector<double>& temperatureK,std::string* error)> FireProductionV2TemperatureInversion;
+
+	//! One V2 CPU step's inputs.  scalarContract carries the invariant FCT
+	//! contract (shape, dt, boundary, ambient, bottom bed, A_3s nullspace,
+	//! enthalpy bounds, nuH2OMass, envelope factors); its state, source,
+	//! velocity and inflow arrays are filled by the step.
+	struct FireProductionProjectedHeunV2Request
+	{
+		FireProductionScalarFCTV2Request scalarContract;
+		std::vector<double> beginningConservativeValues;   // [11][cells]
+		std::vector<double> beginningTemperatureK;
+		//! The V2 source authority's sealed increment ([11][cells]) and its
+		//! symmetric S_div target (1/s) (Lane A, BuildCanonicalSourceAuthorityV2).
+		std::vector<double> sourceDelta;
+		std::vector<double> divergenceTargetPerS;
+		std::array<std::vector<double>,3> beginningMomentumKGPerM2S;   // total-mixture m_f
+		//! Optional MAC-face external momentum rate (interphase refunds); empty: none.
+		std::array<std::vector<double>,3> externalMomentumRateKGPerM2S2;
+		//! §4.4.2 per-face injection density rho_inj of the masked bed faces
+		//! (nx*ny; zero on unmasked faces); empty when the bed has no inlet.
+		std::vector<double> bottomInjectionDensityKGPerM3;
+		//! Gravity, Vreman coefficient and the ambient total-mixture density.
+		FireProductionFrozenForceRequest forceContract;
+		double ambientTemperatureK=300.0;
+		//! §4.3 band floor; the step always uses multiphaseEscalation.
+		double projectionTolerancePerS=0.0;
+		bool fastAdaptiveVCycles=false;
+		//! r264 centred interior momentum carrier on rho_tot (the production default).
+		bool centeredMomentumCarrier=true;
+		//! The V2 fuel record id (empty: methane V2).
+		std::string fuelRecordId;
+	};
+
+	struct FireProductionProjectedHeunV2Result
+	{
+		std::vector<double> acceptedConservativeValues;    // Q^{n+1}, [11][cells]
+		std::vector<double> acceptedTemperatureK;
+		std::array<std::vector<double>,3> acceptedMomentumKGPerM2S;
+		std::array<std::vector<double>,3> acceptedVelocityMPerS;
+		std::array<std::vector<double>,3> faceTotalDensityKGPerM3;
+		std::vector<double> pressurePa;
+		std::array<std::vector<unsigned char>,6> pressureOpenInflow;
+		//! The Heun scalar solve (alpha, accepted gas and total-mixture fluxes,
+		//! commuting witness) and the three projections' V-cycle counts.
+		FireProductionScalarFCTV2Result scalar;
+		std::array<std::uint32_t,3> projectionVCycles={{0u,0u,0u}};
+		double commutingIdentityBoundKGPerM3=0.0;
+		bool commutingIdentityPassed=false;
+		bool accepted=false;
+	};
+
+	//! R0 (projection, V2 transport, flux stage, solve, force) -> Q*, T*;
+	//! R1 at Q*; Heun average with one fresh 13-row limiter -> Q^{n+1};
+	//! total-mixture Heun momentum and the R2 endpoint projection.  Every
+	//! projection runs the §4.3 in-place multiphase escalation; the bed's
+	//! masked faces impose F_imposed and j_f + m_w at rho_inj.  Accepted when
+	//! every stage succeeds and the gamma_128 commuting identity holds.
+	bool AdvanceFireProductionProjectedHeunV2CPU(
+		const FireProductionProjectedHeunV2Request& request,
+		const FireProductionV2TemperatureInversion& inversion,
+		FireProductionProjectedHeunV2Result& result, std::string* error=0 );
 }
 
 #endif

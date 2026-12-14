@@ -555,7 +555,7 @@ STRICT_FP_TESTS = CharBedColumnTest FireWetCompanionTest FireCharBedCouplingTest
 	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
 	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \
 	FireParcelIgnitionTest FireProductionAcceptedFuelBudgetTest FireProductionProjectionTest \
-	FireSimulationRecordsTest FireSolverTest FireWindowMetadataTest FireManifoldDescriptorTest
+	FireSimulationRecordsTest FireSolverTest FireWindowMetadataTest FireManifoldDescriptorTest FireProductionTransportV2Test
 STRICT_FP_LIBRARY_FLAG_TESTS = FireProductionCalibrationTest FireSequenceTest
 STRICT_FP_TEST_CPPFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CPPFLAGS),$(call TEST_CPPFLAGS_FOR,$(1)))
 STRICT_FP_TEST_CXXFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CXXFLAGS),$(call TEST_CXXFLAGS_FOR,$(1)))
