@@ -1026,6 +1026,30 @@ namespace
 			Check(history.size() >= 3u && MonotoneHistory(history, where),
 				name + ": e^(k) >= e^(k-1) in binary64 over " + std::to_string(history.size() - 1u) + " sweeps " + where);
 		}
+		// An isothermal 64-cell nearly transparent reflective column: the seed
+		// starts at the exact answer, so only the margin keeps e^(1) >= e^(0)
+		// against the column's accumulated transport round-off.
+		for( int variant = 0; variant < 3; ++variant ) {
+			Case k;
+			k.Resize(64u, 1u, 1u);
+			Lcg rng;
+			for( std::size_t c = 0u; c < k.N(); ++c ) {
+				k.tStar[c] = 1234.5;
+				k.kE[c] = (variant == 0 ? 1e-4 : variant == 1 ? 0.03 : 3.0) * (0.5 + rng.Next());
+			}
+			AllSides(k, FireSixFluxBoundaryV2::Wall, 0.0, 1234.5);
+			k.input.boundary[0] = k.input.boundary[1] = FireSixFluxBoundaryV2::Wall;
+			k.input.wallEmissivity[1] = 0.7;
+			k.input.timeStepS = 10.0;
+			k.Finish();
+			std::vector<std::vector<double>> history;
+			k.input.sweepObserver = [&history]( unsigned int, const std::vector<double>& e ) { history.push_back(e); };
+			FireSixFluxRadiationV2Result r;
+			if( !Solve(k, r, "isothermal 64-cell column") ) continue;
+			std::string where;
+			Check(history.size() >= 2u && MonotoneHistory(history, where),
+				"isothermal 64-cell column (variant " + std::to_string(variant) + "): e^(1) >= e^(0) in binary64 " + where);
+		}
 		Case stiff = NonIsothermalOpenBox(1.0);
 		stiff.Finish();
 		std::vector<std::vector<double>> history;
@@ -1246,6 +1270,26 @@ namespace
 			"wet bed start state below 273.15 K fails closed (not retryable)");
 	}
 
+	// Review item 5: the bed's water thermo is the V2 record's (independent
+	// evaluation from the record: h_l = h_s,H2O(l) - L_v(T_ref), h_v = h_s,H2O).
+	void BedWaterThermoIsV2()
+	{
+		const FireSimulationMethaneRecord& rec = FireSimulationMethaneRecord::PhysicalMethaneV2();
+		double worst = 0.0;
+		for( const double t : {273.15, 300.0, 330.0, 373.15} ) {
+			Simulation::CharBed::CellState c;
+			c.charMassKGPerM2 = 0.0; c.waterMassKGPerM2 = 1.7; c.fuelMassKGPerM2 = 0.0; c.temperatureK = t;
+			double hl = 0.0, hv = 0.0;
+			if( !rec.SensibleEnthalpyJPerKG("H2O(l)", t, hl) || !rec.SensibleEnthalpyJPerKG("H2O", t, hv) ) { Check(false, "record"); return; }
+			worst = std::max(worst, Rel(FireCharBedV2EnthalpyJPerM2(c, rec), 1.7 * (hl - rec.LiquidWaterLatentHeatReferenceJPerKG())));
+			worst = std::max(worst, Rel(FireCharBedV2VapourEnthalpyJPerKG(true, t, rec), hv));
+			double lv = 0.0;
+			rec.LatentHeatOfVaporizationJPerKG(t, lv);
+			worst = std::max(worst, Rel(FireCharBedV2VapourEnthalpyJPerKG(true, t, rec) - FireCharBedV2EnthalpyJPerM2(c, rec) / 1.7, lv));
+		}
+		Check(worst < 1e-14, "bed water thermo is the V2 record's (h_l, h_v, L_v): " + Num(worst));
+	}
+
 	// Review item 3 and nits: invalid input fails closed, never as a rejection.
 	void BedAndRadiationInvalidInputs()
 	{
@@ -1432,6 +1476,7 @@ int main()
 	IsothermalLowSeed();
 	WetBedFreezing();
 	BedAndRadiationInvalidInputs();
+	BedWaterThermoIsV2();
 	SyncRespectsCone();
 	WorkerBitIdentityLarge();
 	if( failures ) {
