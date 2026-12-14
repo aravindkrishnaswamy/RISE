@@ -139,6 +139,7 @@ $FireSimulationData = Join-Path $RepoRoot 'docs\data\source_pulls\fire_sim_open_
 $FireSimulationMethaneConstants = Join-Path $RepoRoot 'docs\data\fire_fuel_methane_v1.draft.json'
 $FireSimulationEmbedded = Join-Path $RepoRoot 'src\Library\Utilities\FireSimulationRecordData.inc'
 $FireSimulationGeneratorTest = Join-Path $RepoRoot 'tests\test_fire_simulation_record_generator.py'
+$FireSimulationV2GeneratorTest = Join-Path $RepoRoot 'tests\test_fire_simulation_record_generator_v2.py'
 $FireGasOpacityGenerator = Join-Path $RepoRoot 'tools\generate_fire_gas_opacity_record.py'
 $FireGasOpacityManifest = Join-Path $RepoRoot 'tests\fixtures\fire_gas_opacity\synthetic_manifest.json'
 $FireGasOpacityTable = Join-Path $RepoRoot 'docs\data\fire_gas_opacity_synthetic_v1.json'
@@ -179,6 +180,13 @@ if ($runFireRecordGates) {
     Write-Host 'pass'
     Write-Host -NoNewline 'Testing physical methane record arithmetic ... '
     & $python $FireSimulationGeneratorTest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Testing V2 thermochemistry and frozen V1 parity ... '
+    & $python $FireSimulationV2GeneratorTest
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'FAILED' -ForegroundColor Red
         exit $LASTEXITCODE
