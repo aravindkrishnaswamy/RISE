@@ -638,6 +638,8 @@ namespace
 			const FireStateV2 air = Humid(0.5,0.0);
 			a.Fill(air);
 			a.inputs.interphaseDelta.assign(11*a.cells,0.0);
+			// Caller zeros may be -0.0: the publication must still be +0.0 (seal.Matches / Metal 2048u).
+			for( std::size_t c=0; c<a.cells; ++c ) a.inputs.interphaseDelta[c] = -0.0;
 			const double rv = air[2+FireSpeciesV2H2O];
 			const double withdraw = 0.9*rv;
 			const double hv = HRef(FireSpeciesV2H2O,300.0);

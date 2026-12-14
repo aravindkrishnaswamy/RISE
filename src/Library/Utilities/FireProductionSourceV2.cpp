@@ -1376,7 +1376,8 @@ namespace RISE
 				combined[kH]+=radiation[cell];
 				std::size_t row=0u;
 				if(!ConeAdmissible(fuel,combined,binary32,row))
-					return retry("radiation breaches the combined alpha_sub cone at row "+std::to_string(row)+
+					return retry("the combined (chem + interphase + saturation + radiation) state leaves the "
+						"alpha_sub cone at row "+std::to_string(row)+
 						" (cell "+std::to_string(cell)+")");
 				MethaneSourcePacketV2& packet=packets[cell];
 				packet.sensibleEnergyDeltaJPerM3+=radiation[cell];
