@@ -586,7 +586,7 @@ by name):
 | A Thermochemistry | §4.1: productWitness, Z̃_f soot, 13-row EOS validation, CFT flash, saturation adjustment and ledger; §2.2.3 cone and S_div | `FireProductionSourceKernel.h`, `FireProductionSource.cpp`, the source-authority part of `FireProductionTransport.h` |
 | B Radiation and bed | §4.2.2 6-flux, §4.4 `V2` bed | new radiation and bed files, `FireWetCompanion.*` (V1 numbers frozen) |
 | C CPU transport | 13-row FCT, D=11 transport/force/projection, §4.3 escalation, mirrors | `FireProductionTransport.cpp`, `FireProductionForce.*`, `FireProductionProjection.*`, `FireProductionAdvection.*`, `FireCPUBackend.*` |
-| E Integration | `V2` path in the driver, humid ambient, checkpoint codec 14, steam frame from Q9, evidence; integration gates | `FireRunDriver.*`, `FireRun.cpp`, `FireRunCheckpoint.*`, `FireRunFrames.cpp`, `FireSolver.*`, `FireCase.*` |
+| E Integration | `V2` path in the driver, humid ambient, checkpoint codec 16 (14 and 15 are taken), steam frame from Q9, evidence; integration gates | `FireRunDriver.*`, `FireRun.cpp`, `FireRunCheckpoint.*`, `FireRunFrames.cpp`, `FireSolver.*`, `FireCase.*` |
 | F Coupling, schema, optics, points | implicit-coupling veto semantics and carries, schema-3 `V2` validation, water-mist optics generator, K_i multiplicity | `SimulationGroup.*`, `FireSequence*.cpp`, `FireOptics.*`, `Job.cpp` (fire medium binding), `SimulatedPoints*` |
 
 Order: Lane 0 with F in parallel; then A, B, C and E's V1-neutral work; then E
