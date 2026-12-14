@@ -1287,7 +1287,7 @@ namespace RISE
 			std::vector<MethaneSourcePacketV2> packets(cells);
 			std::vector<double> chemT(cells,0.0),plusT(cells,0.0);
 			std::vector<FireStateV2> interphase(cells),cone(cells),plus(cells);
-			std::vector<double> massClip(cells,0.0),enthalpyClip(cells,0.0);
+			std::vector<double> massClip(cells,0.0),enthalpyClip(cells,0.0),thermalAdmitted(cells,0.0);
 			std::array<std::vector<double>,3> cellMomentum;
 			for(std::vector<double>& axis:cellMomentum)axis.assign(cells,0.0);
 			std::vector<unsigned char> retryCell(cells,0u);
@@ -1362,6 +1362,7 @@ namespace RISE
 					else if(thermal<0.0)lambda=std::min(1.0,std::max(0.0,-below)/(-thermal));
 					const double admitted=lambda==1.0?thermal:lambda*thermal;
 					enthalpyClip[cell]=CanonicalDouble(thermal-admitted);
+					thermalAdmitted[cell]=CanonicalDouble(admitted);
 					effective[kH]=isothermal+admitted;
 				}
 				interphase[cell]=effective;
@@ -1407,6 +1408,7 @@ namespace RISE
 			// 6. 6-flux Delta_rad third (§2.2.3 step 3), then the full combined cone.
 			std::vector<double> radiation(cells,0.0);
 			bool radiationVeto=false;
+			FireSixFluxRadiationV2Result swept;
 			if(inputs.radiation){
 				FireSixFluxRadiationV2Input sweep=*inputs.radiation;
 				std::vector<double> kappa(cells,0.0),startT(cells,0.0),startH(cells,0.0);
@@ -1426,12 +1428,12 @@ namespace RISE
 				sweep.cellEnthalpy=[&](const std::size_t cell,const double temperature,double& enthalpy){
 					return cell<cells&&SignedEnergy(fuel,plus[cell].data(),temperature,enthalpy,0);
 				};
-				FireSixFluxRadiationV2Result swept;
 				const bool solved=inputs.radiationSolver?inputs.radiationSolver(sweep,swept,&stageError):
 					SolveFireSixFluxRadiationV2(sweep,swept,&stageError);
 				if(!solved)
 					return refuse("V2 6-flux radiation failed: "+stageError);
-				if(swept.retryableRejection)return retry("the 6-flux radiation asks for a smaller substep");
+				if(swept.retryableRejection)return retry("the 6-flux radiation asks for a smaller substep"+
+					(swept.rejectionReason.empty()?std::string():": "+swept.rejectionReason));
 				if(swept.radiationEnthalpyDeltaJPerM3.size()!=cells)
 					return refuse("V2 6-flux radiation result is malformed");
 				radiation=swept.radiationEnthalpyDeltaJPerM3;
@@ -1461,6 +1463,14 @@ namespace RISE
 			published.condensedWaterPhaseDeltaKGPerM3.assign(cells,0.0);
 			published.interphaseMassClipKGPerM3=massClip;
 			published.interphaseEnthalpyClipJPerM3=enthalpyClip;
+			// Lane E: the bed columns at T_bed^{m+1}, the radiation sync carry and G of the sweep,
+			// and the admitted interphase thermal excess (the host bed-cooling clamp's input).
+			if(inputs.radiation){
+				published.bedColumns=std::move(swept.bedColumns);
+				published.radSyncCarryJPerM3=std::move(swept.radSyncCarryJPerM3);
+				published.incidentRadiationWPerM2=std::move(swept.incidentRadiationWPerM2);
+			}
+			if(hasInterphase)published.interphaseThermalExcessJPerM3=thermalAdmitted;
 			// Lane E: the admitted Delta_interphase (requested - admitted is the driver's carry).
 			if(hasInterphase){
 				published.interphaseAppliedDelta.assign(kD*cells,0.0);

@@ -47,6 +47,8 @@ namespace RISE
 	}
 	namespace FireRun
 	{
+	struct FireRunV2CheckpointState;
+	struct FireRunV2SubstepResult;
 	//! Test-only fault injection and fixture recording.  Production passes
 	//! none (FireRunPersistenceOptions::testHooks is null) and every flag
 	//! reads false.
@@ -71,6 +73,9 @@ namespace RISE
 		//! path past an unintegrated radiation lane.  Never a source dose in production.
 		std::function<bool(const FireSim::FireSixFluxRadiationV2Input&,FireSim::FireSixFluxRadiationV2Result&,
 			std::string*)> v2RadiationSolverForTest;
+		//! Phase 3 V2 only: observes every accepted substep (the beginning state and the
+		//! substep's publication: authority, inlet, transport); observation only.
+		std::function<void(const FireRunV2CheckpointState&,const FireRunV2SubstepResult&)> v2SubstepObserver;
 		//! True when only V2 hooks are set (the V2 driver refuses every V1 hook).
 		bool OnlyV2Hooks() const
 		{
@@ -130,6 +135,11 @@ namespace RISE
 		FireSim::FireBedDepositionInput bedDeposition;
 		bool couplingVeto=false;
 		FireMediumStateSnapshot mediumState;
+		//! Phase 3 V2: the staggered carries in flight after the last accepted step,
+		//! integrated over the domain (SI, signed; ISimulationSolver::CouplingCarry).
+		bool carriesValid=false;
+		double carryMassKG=0.0,carryEnthalpyJ=0.0,carryRadiationJ=0.0;
+		std::array<double,3> carryMomentumKGMPerS={{0.0,0.0,0.0}};
 	};
 
 	//! One accepted step (or the time-zero frame) seen by FireRunPersistenceOptions::acceptedStepRendezvous

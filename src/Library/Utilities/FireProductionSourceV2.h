@@ -35,6 +35,7 @@
 #include "FireSimulationRecords.h"
 #include "FireProductionTransport.h"
 #include "../Simulation/Fire/FireCondensableStream.h"
+#include "../Simulation/Fire/FireCharBedV2.h"
 
 #include <algorithm>
 #include <array>
@@ -361,6 +362,14 @@ namespace RISE
 			//! The admitted Delta_interphase [11][cells] (binary64; empty without one):
 			//! the driver carries requested - admitted into the next substep (Lane E).
 			std::vector<double> interphaseAppliedDelta;
+			//! The admitted interphase thermal excess (H_s beyond the isothermal vapour
+			//! enthalpy) per cell (empty without interphase): the bed clamp's input (Lane E).
+			std::vector<double> interphaseThermalExcessJPerM3;
+			//! The 6-flux sweep's bed columns at T_bed^{m+1} (empty without a bed), its
+			//! staggered radiation sync carry and its incident radiation G (Lane E).
+			std::vector<FireCharBedV2ColumnResult> bedColumns;
+			std::vector<double> radSyncCarryJPerM3;
+			std::vector<double> incidentRadiationWPerM2;
 			std::vector<double> reactedFuelKGPerM3, gasHeatReleaseWPerM3, sootHeatReleaseWPerM3;
 			std::vector<double> radiationEnthalpyDeltaJPerM3;
 			std::vector<MethaneSourcePacketV2> packets;          // per cell, binary64

@@ -113,19 +113,24 @@ namespace RISE
 	//! The run's identity-bearing case options (FireRunConfig.h), applied to the
 	//! authored production case; false: a malformed or contradictory setting.
 	//! Shared case derivation for driver and metadata planning.
+	//! manifoldV2: the case stays fire-case-v1 on `fuel` (the V1 record) and references the
+	//! records a V2 cache embeds (Phase 3a manifest shape): the V2 fuel record, its V2 gas
+	//! thermochemistry and transport, and the aerosol record with the water_mist_phase.
 	bool BuildProductionCase(const FireRunConfig& config, const FireSimulationMethaneRecord& fuel,
 		double poolDiameterM, double heatReleaseRateKW, double durationS, double resolutionTier,
 		double framesPerS, bool lateralDouble, bool topDouble, bool prescribedBurner,
-		FireCase::AuthoredV1& authored, FireCase::RecordV1& record, std::string& error);
+		FireCase::AuthoredV1& authored, FireCase::RecordV1& record, std::string& error,
+		bool manifoldV2 = false);
 
 	bool ApplyFloorEmissivityOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyPilotDurationOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplySootClosureOptions(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyCondensableYieldOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyEnclosureSkirtOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	//! waterMistPhase: the schema-3 "water_mist_phase" (H2O(l) aerosol_liquid of a V2 fuel).
 	RISECBOR64::Bytes AerosolRecord(
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1(),
-		double condensableYieldKGPerKGFuel=0.0);
+		double condensableYieldKGPerKGFuel=0.0, bool waterMistPhase=false);
 	RISECBOR64::Bytes SyntheticChemRecord();
 	RISECBOR64::Bytes ManifestBytes( const std::string& firstDigest,
 		const std::string& secondDigest, const char* endPolicy="hold",
@@ -144,7 +149,7 @@ namespace RISE
 		const bool prescribedProductionBurner=false,const bool r244LateralDouble=false,
 		const bool r246TopDouble=false,const std::string& fuelId="methane",
 		const FireRunConfig& config=FireRunConfig::Default(),
-		const bool includeSteam=false );
+		const bool includeSteam=false, const bool manifoldV2=false );
 	bool PartialTemporalManifestEnabled(const FireRunConfig& config);
 	//! The observer keeps its own copy of `config`.
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(

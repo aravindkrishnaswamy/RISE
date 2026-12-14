@@ -88,7 +88,7 @@ namespace RISE
 	bool BuildProductionCase(const FireRunConfig& config,const FireSimulationMethaneRecord& fuel,
 		double poolDiameterM,double heatReleaseRateKW,double durationS,double resolutionTier,
 		double framesPerS,bool lateralDouble,bool topDouble,bool prescribedBurner,
-		FireCase::AuthoredV1& authored,FireCase::RecordV1& record,std::string& error)
+		FireCase::AuthoredV1& authored,FireCase::RecordV1& record,std::string& error,const bool manifoldV2)
 	{
 		authored=FireCase::AuthoredV1();
 		authored.fuelRecordId=fuel.RecordId();authored.poolDiameterM=poolDiameterM;
@@ -103,6 +103,21 @@ namespace RISE
 		if(!ApplySootClosureOptions(config,authored)){error="soot closure options are invalid";return false;}
 		if(!ApplyCondensableYieldOption(config,authored)){error="condensable yield option is invalid";return false;}
 		if(!ApplyEnclosureSkirtOption(config,authored)){error="enclosure skirt option is invalid";return false;}
+		if(manifoldV2){
+			const FireSimulationMethaneRecord* v2=FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuel.FuelId());
+			if(!v2||fuel.SchemaVersion()!=1u){error="the V2 case needs the fuel's V1 record and its V2 counterpart";return false;}
+			const RISECBOR64::Bytes aerosolV2=AerosolRecord(*v2,
+				authored.hasCondensableYield?authored.condensableYield:0.0,true);
+			std::vector<std::string> references={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
+				RISECBOR64::SHA256Hex(v2->RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationPhaseThermochemistryRecordV2::GasV2(v2->FuelId()).RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationTransportRecord::ForFuel(*v2).RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
+				RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosolV2),
+				RISECBOR64::SHA256Hex(SyntheticChemRecord())};
+			if(prescribedBurner)references.push_back(ProductionBurnerPolicyId());
+			return FireCase::BuildMethaneV1(authored,fuel,references,record,error);
+		}
 		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
 			authored.hasCondensableYield?authored.condensableYield:0.0);
 		const RISECBOR64::Bytes chem=SyntheticChemRecord();
@@ -204,7 +219,7 @@ namespace RISE
 	// preview_only levoglucosan condensable organics stream for fuel wood).
 	RISECBOR64::Bytes AerosolRecord(
 		const FireSimulationMethaneRecord& fuel,
-		const double condensableYieldKGPerKGFuel)
+		const double condensableYieldKGPerKGFuel,const bool waterMistPhase)
 	{
 		RISECBOR64::Bytes bytes; std::string error;
 		const bool hasWoodCondensable = (fuel.FuelId() == "wood") && (condensableYieldKGPerKGFuel > 0.0);
@@ -231,7 +246,7 @@ namespace RISE
 				{"kind",RISECBOR64::Value::String("none")},
 				{"reason",RISECBOR64::Value::String(reason)}
 			});
-		Check(RISECBOR64::Encode(RISECBOR64::Value::MapValue({
+		RISECBOR64::Value::Members members={
 			{"carbon_phase",RISECBOR64::Value::MapValue({
 				{"common_T_ref_K",RISECBOR64::Value::Float(fuel.ReferenceTemperatureK())},
 				{"interpolation",RISECBOR64::Value::String("nasa9_piecewise_cp_hs")},
@@ -245,8 +260,15 @@ namespace RISE
 			{"status",RISECBOR64::Value::String(status)},
 			{"temperature_domain_K",RISECBOR64::Value::ArrayValue({
 				RISECBOR64::Value::Float(fuel.TemperatureMinK()),
-				RISECBOR64::Value::Float(fuel.TemperatureMaxK())})}
-		}),bytes,&error),"aerosol record encodes");
+				RISECBOR64::Value::Float(fuel.TemperatureMaxK())})}};
+		// Schema 3 (V2): the Eulerian re-condensed water H2O(l), described like the carbon phase.
+		if(waterMistPhase)members.push_back({"water_mist_phase",RISECBOR64::Value::MapValue({
+			{"common_T_ref_K",RISECBOR64::Value::Float(fuel.ReferenceTemperatureK())},
+			{"interpolation",RISECBOR64::Value::String("nasa9_piecewise_cp_hs")},
+			{"phase",RISECBOR64::Value::String("aerosol_liquid")},
+			{"source_fuel_record_id",RISECBOR64::Value::String(fuel.RecordId())},
+			{"species_id",RISECBOR64::Value::String("H2O(l)")}})});
+		Check(RISECBOR64::Encode(RISECBOR64::Value::MapValue(members),bytes,&error),"aerosol record encodes");
 		return bytes;
 	}
 
@@ -340,7 +362,7 @@ namespace RISE
 		const double authoredCaseDurationS,const double authoredCaseFramesPerS,
 		const bool prescribedProductionBurner,const bool r244LateralDouble,
 		const bool r246TopDouble,const std::string& fuelId,const FireRunConfig& config,
-		const bool includeSteam)
+		const bool includeSteam,const bool manifoldV2)
 	{
 		using RISECBOR64::Value;
 		std::string error;
@@ -350,14 +372,21 @@ namespace RISE
 			: FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId);
 		if(!pFuelRecord)return {};
 		const FireSimulationMethaneRecord& fuelRecord = *pFuelRecord;
+		// Phase 3a V2 manifest shape: "fuel_record" stays the V1 record (the case is validated
+		// against it) and "fuel_record_v2" adds its V2 counterpart, whose gas thermochemistry,
+		// transport and aerosol (with the water_mist_phase) records are embedded.
+		const FireSimulationMethaneRecord* pFuelV2 = manifoldV2 ?
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelRecord.FuelId()) : nullptr;
+		if(manifoldV2&&(!pFuelV2||!includeSteam))return {};
 		RISECBOR64::Bytes build; std::string buildId;
 		Check(CurrentRendererBuildIdentity(build,buildId),
 			"sequence producer embeds the current executable build identity");
 		const RISECBOR64::Bytes optics = FireOpticsPreset::PredictiveV1().RecordBytes();
-		const RISECBOR64::Bytes thermo =
+		const RISECBOR64::Bytes thermo = pFuelV2 ?
+			FireSimulationPhaseThermochemistryRecordV2::GasV2(pFuelV2->FuelId()).RecordBytes() :
 			FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes();
 		const RISECBOR64::Bytes transport =
-			FireSimulationTransportRecord::ForFuel(fuelRecord).RecordBytes();
+			FireSimulationTransportRecord::ForFuel(pFuelV2 ? *pFuelV2 : fuelRecord).RecordBytes();
 		const RISECBOR64::Bytes opacity =
 			FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes();
 		const RISECBOR64::Bytes chem = syntheticChem ? SyntheticChemRecord() : ChemNoneRecord();
@@ -389,12 +418,13 @@ namespace RISE
 		const bool hasCondensable=caseAuthored.hasCondensableYield&&caseAuthored.condensableYield>0.0;
 		const bool hasEnclosure=caseAuthored.hasEnclosureSkirtM&&caseAuthored.enclosureSkirtM>0.0;
 		const RISECBOR64::Bytes aerosol = AerosolRecord(
-			fuelRecord,hasCondensable?caseAuthored.condensableYield:0.0);
+			pFuelV2 ? *pFuelV2 : fuelRecord,hasCondensable?caseAuthored.condensableYield:0.0,pFuelV2!=nullptr);
 		FireCase::RecordV1 caseRecord;
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(thermo),RISECBOR64::SHA256Hex(transport),
 			 RISECBOR64::SHA256Hex(opacity),RISECBOR64::SHA256Hex(optics),
 			 RISECBOR64::SHA256Hex(aerosol),RISECBOR64::SHA256Hex(chem),
 			 RISECBOR64::SHA256Hex(fuel)};
+		if(pFuelV2)caseReferences.push_back(RISECBOR64::SHA256Hex(pFuelV2->RecordBytes()));
 		if(prescribedProductionBurner)caseReferences.push_back(ProductionBurnerPolicyId());
 		const bool caseBuilt=FireCase::BuildMethaneV1(caseAuthored,
 			fuelRecord,caseReferences,caseRecord,error);
@@ -471,8 +501,10 @@ namespace RISE
 			{"schema_version",Value::Unsigned(includeSteam?3u:1u)},
 			{"source_kind",Value::String("rise_simulation")},
 			{"source_qualification",Value::String(preview ? "preview_only" : "predictive_qualified")},
-			{"temperature_domain_K",Value::ArrayValue({Value::Float(includeSteam?fuelRecord.TemperatureMinK():300.0),
-				Value::Float(includeSteam?std::min(fuelRecord.TemperatureMaxK(),5000.0):2500.0)})},
+			{"temperature_domain_K",Value::ArrayValue({Value::Float(includeSteam?std::max((pFuelV2?*pFuelV2:fuelRecord).
+				TemperatureMinK(),pFuelV2?FireSimulationPhaseThermochemistryRecordV2::GasV2(pFuelV2->FuelId()).TemperatureMinK():0.0):300.0),
+				Value::Float(includeSteam?std::min({(pFuelV2?*pFuelV2:fuelRecord).TemperatureMaxK(),5000.0,
+				pFuelV2?FireSimulationPhaseThermochemistryRecordV2::GasV2(pFuelV2->FuelId()).TemperatureMaxK():5000.0}):2500.0)})},
 			{"time_map",Value::MapValue({
 				{"alpha",Value::Float(sceneToSimulationScale)},
 				{"delta_t_frame",Value::Float(frameStepSeconds)},
@@ -484,6 +516,12 @@ namespace RISE
 			{"transport_closure_record_id",Value::String(RISECBOR64::SHA256Hex(transport))},
 			{"velocity_halo_width_m",Value::Float(voxelSize)}
 		});
+		if(pFuelV2){
+			auto members=payload.GetMap();
+			members.push_back({"fuel_record_v2",Value::BytesValue(pFuelV2->RecordBytes())});
+			members.push_back({"fuel_record_v2_id",Value::String(RISECBOR64::SHA256Hex(pFuelV2->RecordBytes()))});
+			payload=Value::MapValue(members);
+		}
 		if(prescribedProductionBurner){
 			auto members=payload.GetMap();
 			members.push_back({"producer_numerical_policy",Value::BytesValue(ProductionBurnerPolicyBytes())});

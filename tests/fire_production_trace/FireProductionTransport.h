@@ -2222,6 +2222,7 @@ namespace RISEFireProductionTrace
 		std::vector<FireProductionRoundoffTrace::TraceFloat> conductivityWPerMK;                // k + (sum rho_s c_p,s) nu_t/Pr_t
 		std::vector<FireProductionRoundoffTrace::TraceFloat> molecularKinematicViscosityM2PerS; // mu / rho_tot
 		std::vector<double> molecularViscosityPaS;            // mu (gas mixture)
+		std::vector<double> eddyViscosityM2PerS;              // nu_t (Vreman; 0 with dns)
 		std::vector<double> totalDensityKGPerM3;              // rho_tot
 	};
 

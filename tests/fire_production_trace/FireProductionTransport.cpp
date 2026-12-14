@@ -3745,7 +3745,7 @@ namespace RISEFireProductionTrace
 			// M8b: r264 centred interior carrier, the same expression and summation
 			// order as the Metal owner's fct_centered_momentum_carrier.
 			if( !request.centeredCellGasDensityKGPerM3.empty() ) {
-				if( allPeriodic||request.centeredCellGasDensityKGPerM3.size()!=shape.CellCount() )
+				if( request.centeredCellGasDensityKGPerM3.size()!=shape.CellCount() )
 					return Fail(error,"compatible FCT momentum centred carrier operand is invalid");
 				for( unsigned int axis=0u;axis<3u;++axis ) {
 					const std::size_t extent=AxisCoordinateExtent(shape,axis);
@@ -3754,8 +3754,11 @@ namespace RISEFireProductionTrace
 					for( std::size_t z=0u;z<zEnd;++z ) for( std::size_t y=0u;y<yEnd;++y )
 						for( std::size_t x=0u;x<xEnd;++x ) {
 							const std::size_t normal=AxisCoordinate(axis,x,y,z);
-							if( normal==0u||normal==extent ) continue;
-							std::size_t lx=x,ly=y,lz=z;SetAxisCoordinate(axis,normal-1u,lx,ly,lz);
+							// Domain faces keep the accepted flux; in an all-periodic box the seam
+							// face 0 is interior (its left cell wraps) and face `extent` copies it.
+							if( normal==extent||(normal==0u&&!allPeriodic) ) continue;
+							std::size_t lx=x,ly=y,lz=z;
+							SetAxisCoordinate(axis,normal==0u?extent-1u:normal-1u,lx,ly,lz);
 							const std::size_t face=FaceIndex(shape,axis,x,y,z);
 							const FireProductionRoundoffTrace::TraceFloat rhoL=request.centeredCellGasDensityKGPerM3[CellIndex(shape,lx,ly,lz)];
 							const FireProductionRoundoffTrace::TraceFloat rhoR=request.centeredCellGasDensityKGPerM3[CellIndex(shape,x,y,z)];
@@ -3765,6 +3768,10 @@ namespace RISEFireProductionTrace
 							if( !std::isfinite(centered) ) return Fail(error,
 								"compatible FCT momentum centred carrier is nonfinite");
 							computed.acceptedGasFluxKGPerM2S[axis][face]=centered;
+							if( allPeriodic&&normal==0u ) {
+								std::size_t hx=x,hy=y,hz=z;SetAxisCoordinate(axis,extent,hx,hy,hz);
+								computed.acceptedGasFluxKGPerM2S[axis][FaceIndex(shape,axis,hx,hy,hz)]=centered;
+							}
 						}
 				}
 			}
@@ -5874,6 +5881,7 @@ namespace RISEFireProductionTrace
 			result.conductivityWPerMK.assign(cells,0.0f);
 			result.molecularKinematicViscosityM2PerS.assign(cells,0.0f);
 			result.molecularViscosityPaS.assign(cells,0.0);
+			result.eddyViscosityM2PerS.assign(cells,0.0);
 			result.totalDensityKGPerM3.assign(cells,0.0);
 			// Cell-centred velocity and its central-difference gradient (walls and
 			// inlets reflect the face velocity; open sides copy the cell value), as
@@ -5975,6 +5983,7 @@ namespace RISEFireProductionTrace
 				result.conductivityWPerMK[cell]=static_cast<FireProductionRoundoffTrace::TraceFloat>(effectiveConductivity);
 				result.molecularKinematicViscosityM2PerS[cell]=static_cast<FireProductionRoundoffTrace::TraceFloat>(viscosity/total);
 				result.molecularViscosityPaS[cell]=viscosity;
+				result.eddyViscosityM2PerS[cell]=activeEddy;
 				result.totalDensityKGPerM3[cell]=total;
 				if(!std::isfinite(result.diffusivityM2PerS[cell])||
 					!std::isfinite(result.conductivityWPerMK[cell])||

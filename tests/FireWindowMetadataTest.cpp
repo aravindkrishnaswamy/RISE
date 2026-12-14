@@ -467,9 +467,10 @@ int main(int argc, char** argv)
 			o.ambientRelativeHumidity = 0.5;
 			ExpectPlan(Compare(name + " ambient_rh 0.5", o, cpu, tally, &humidId), name + " ambient_rh 0.5: plans");
 			if (tier == 4.0 || PlansOnThisHost())
-				Check(!v1Id.empty() && v2Id == v1Id && humidId == v2Id,
-					name + ": the V2 case is V1's fire-case-v1 case (Phase 3a case binding) and the humid ambient "
-					"is not a case input (it is bound in the run's checkpoints and its key)",
+				Check(!v1Id.empty() && !v2Id.empty() && v2Id != v1Id && humidId == v2Id,
+					name + ": the V2 case is fire-case-v1 on the V1 record referencing the V2 records the cache "
+					"embeds (so its own id), and the humid ambient is not a case input (it is bound in the run's "
+					"checkpoints and its key)",
 					v1Id + " / " + v2Id + " / " + humidId);
 		}
 	}
