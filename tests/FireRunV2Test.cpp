@@ -528,20 +528,15 @@ namespace
 			probeUnnamed.succeeded&&probeUnnamed.caseRecordId==probe.caseRecordId,
 			"the V2 probe derives V1's fire-case-v1 case (and an empty fuel id is methane): "+
 			probe.structuredError+probeV1.structuredError+probeUnnamed.structuredError);
-		// One step: Lane A's authority runs and calls the 6-flux, which is Lane B's skeleton here.
-		const SolverFrameValues stepped=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,p);
-		Check(!stepped.succeeded&&stepped.structuredError.rfind("v2_source_authority_refused:",0)==0&&
-			stepped.structuredError.find("SolveFireSixFluxRadiationV2 is not implemented yet")!=std::string::npos,
-			"a V2 step refuses cleanly at the unintegrated 6-flux: "+stepped.structuredError);
-		// With a zero-exchange radiation stub, Lane A accepts the driver's request and the step
-		// stops at the Lane C transport seam (dry and humid).
+		// Steps end to end: Lane A's authority with Lane B's 6-flux, Lane C's transport.
 		for(const double rh:{0.0,0.5,1.0}){
-			RadiationStub stub;const FireRunTestHooks hooks=stub.Hooks();
-			FireRunPersistenceOptions q=p;q.ambientRelativeHumidity=rh;q.testHooks=&hooks;
-			const SolverFrameValues r=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q);
-			Check(r.structuredError.rfind("v2_transport_refused:",0)==0&&
-				r.structuredError.find("not integrated yet (Phase 3a, Lane C)")!=std::string::npos&&stub.calls==1u,
-				"Lane A's authority accepts the V2 driver's request (rh "+std::to_string(rh)+"): "+r.structuredError);
+			FireRunPersistenceOptions q=p;q.ambientRelativeHumidity=rh;
+			const SolverFrameValues r=RunFireMethaneDriver(2u,3u,0.0,1.0,1.0,tier,pool,hrr,q);
+			std::printf("V2 3 steps rh %.2f: %s dt %.6g t %.6g Tmax %.3f\n",rh,r.succeeded?"ok":r.structuredError.c_str(),
+				r.acceptedTimeStepS,r.simulatedTimeS,r.maximumTemperatureK);
+			Check(r.succeeded&&r.acceptedTimeStepHistoryS.size()==3u&&r.steam.size()==
+				probe.dimensions[0]*probe.dimensions[1]*probe.dimensions[2],
+				"a V2 run takes three steps end to end (rh "+std::to_string(rh)+"): "+r.structuredError);
 		}
 		// Retryable rejections halve trialStep (17 attempts, then a refusal with a reason).
 		{
@@ -573,16 +568,19 @@ namespace
 		FireRunPersistenceOptions diagnostic=p;diagnostic.projectedHeunCostDiagnostic=true;
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,diagnostic).structuredError=="manifold_v2_scope_conflict",
 			"historical diagnostics are refused with V2");
-		// char_bed with v2 takes the V2 bed path, which fails closed until the authority publishes
-		// bed columns, headroom and thermal excess (never zeros).
+		// char_bed with v2 takes the V2 bed path (Lane B's bed co-iterated in the 6-flux); with
+		// the burner on it is refused until bed and burner inlets merge.
 		{
-			RadiationStub stub;const FireRunTestHooks hooks=stub.Hooks();
 			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
-			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;charBed.testHooks=&hooks;
-			const SolverFrameValues bedStep=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,charBed);
-			Check(bedStep.structuredError.rfind("v2_bed_failure:",0)==0&&
-				bedStep.structuredError.find("headroom")!=std::string::npos,
-				"char_bed with v2 runs the V2 bed path and fails closed: "+bedStep.structuredError);
+			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;
+			const SolverFrameValues burner=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,charBed);
+			Check(burner.structuredError.rfind("manifold_v2_bed_with_burner:",0)==0,
+				"a V2 bed beside the burner is refused: "+burner.structuredError);
+			bed.charBedConfig.isothermalInit=true;bed.charBedConfig.initialTemperatureK=330.0;
+			const SolverFrameValues bedStep=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
+			std::printf("V2 wet bed 2 steps: %s\n",bedStep.succeeded?"ok":bedStep.structuredError.c_str());
+			Check(bedStep.succeeded&&bedStep.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1],
+				"char_bed with v2 runs the V2 bed path: "+bedStep.structuredError);
 		}
 
 		// General resume from a version-16 checkpoint: the run binding (ambient_rh, ambient T,
@@ -630,8 +628,7 @@ namespace
 				return RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,q).structuredError;
 			};
 			const std::string good=resume(c,0.5);
-			Check(good.rfind("v2_source_authority_refused:",0)==0,
-				"a matching V2 checkpoint resumes (the next step reaches the authority): "+good);
+			Check(good.empty(),"a matching V2 checkpoint resumes and steps on: "+good);
 			const std::string dry=resume(c,0.0);
 			Check(dry.find("run binding")!=std::string::npos,"an rh 0.5 checkpoint does not resume as rh 0: "+dry);
 			FireRunV2Checkpoint bad=c;bad.binding.ambientTemperatureK=310.0;

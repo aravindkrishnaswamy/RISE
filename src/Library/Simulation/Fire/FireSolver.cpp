@@ -772,6 +772,8 @@ public:
 	bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error) override;
 	bool RestoreState(const SolverStateToken& token,std::string& error) override;
 	bool HasCouplingVeto() const override;
+	void SetCouplingContext(const CouplingContext& context) override;
+	bool CouplingCarry(CouplingCarries& carries) const override;
 	SolverPosition Position() const override;
 	void RequestStop() override { stop_.store(true); }
 
@@ -819,6 +821,10 @@ private:
 	// Phase 3: the 11-component V2 manifold (FireRunV2.h) and its ambient relative humidity.
 	bool manifoldV2_=false;
 	double ambientRelativeHumidity_=0.0;
+	// The group's coupling resolution (SetCouplingContext, before Configure; kept across it).
+	CouplingContext couplingContext_;
+	// A V2 run in an implicit group vetoes clipped iterates; every other run banks them.
+	bool V2Implicit() const { return manifoldV2_ && couplingContext_.grouped && couplingContext_.implicit; }
 	// The Phase 2 V1 wet companion bridge (never with the V2 manifold, which carries its water).
 	bool CompanionEnabled() const { return (wetCompanion_ || charBedConfig_.enabled) && !manifoldV2_; }
 	std::string metalDetail_;
@@ -1023,6 +1029,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
+	// V1 keeps the staggered (banking) policy in every group; V2 follows the group's.
+	coupling_.staggeredPolicy=!V2Implicit();
 	// Result-affecting options: explicit > v5/library default.  (The process
 	// environment no longer supplies defaults: it never changes a scene's fire.)
 	V::Members options;
@@ -1296,9 +1304,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	// fire transactional (SimulationGroup) for nothing.
 	out.capabilities.rollback=true;
 	// Phase 3: a V2 run's coupling ports carry clipped interphase withdrawal and spray-sync
-	// rates (Appendix A §2.2.3, §4.2.2); under a group's implicit policy those raise a veto
-	// (HasCouplingVeto), so only V2 declares the capability.
-	out.capabilities.couplingVeto=manifoldV2_;
+	// rates (Appendix A §2.2.3, §4.2.2); under a group's implicit policy (SetCouplingContext)
+	// those raise a veto (HasCouplingVeto), so only V2 in an implicit group declares it.
+	out.capabilities.couplingVeto=V2Implicit();
 	out.capabilities.threadCountInvariant=cpu_ || !fast_;
 	out.capabilities.modes={"certified","fast"};
 	out.capabilities.backend=cpu_ ? "cpu" : "metal";   // M4: the backend this configuration runs on (not keyed)
@@ -1381,7 +1389,7 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
 	coupling_.charBedConfig=charBedConfig_;
 	coupling_.wetCompanionEnabled=CompanionEnabled();
-	p.coupling=(wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
+	p.coupling=(wetCompanion_ || charBedConfig_.enabled || manifoldV2_) ? &coupling_ : nullptr;
 	runner_->Bind(p);
 	std::error_code ec;
 	// The runner's private directory starts empty for a restore too: it holds only
@@ -1737,7 +1745,7 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 	}
 
 	if (phase_==Phase::Ready) {
-		launch_.persistence.coupling=(macro || wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
+		launch_.persistence.coupling=(macro || wetCompanion_ || charBedConfig_.enabled || manifoldV2_) ? &coupling_ : nullptr;
 		phase_=Phase::Running;
 		lock.unlock();
 		std::string why;
@@ -1964,6 +1972,24 @@ bool FireSolver::RestoreState(const SolverStateToken& token,std::string& error)
 		}
 	}
 	return Restore(saved->checkpoint,error);
+}
+
+void FireSolver::SetCouplingContext(const CouplingContext& context)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	couplingContext_=context;
+}
+
+bool FireSolver::CouplingCarry(CouplingCarries& carries) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!manifoldV2_ || !coupling_.carriesValid) return false;
+	carries=CouplingCarries();
+	carries.massKG=coupling_.carryMassKG;
+	carries.enthalpyJ=coupling_.carryEnthalpyJ;
+	carries.radiationJ=coupling_.carryRadiationJ;
+	for (int axis=0;axis<3;++axis) carries.momentumKGMPerS[axis]=coupling_.carryMomentumKGMPerS[static_cast<std::size_t>(axis)];
+	return true;
 }
 
 bool FireSolver::HasCouplingVeto() const

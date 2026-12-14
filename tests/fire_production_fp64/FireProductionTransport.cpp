@@ -5866,6 +5866,7 @@ namespace RISEFireProductionFP64
 			result.conductivityWPerMK.assign(cells,0.0);
 			result.molecularKinematicViscosityM2PerS.assign(cells,0.0);
 			result.molecularViscosityPaS.assign(cells,0.0);
+			result.eddyViscosityM2PerS.assign(cells,0.0);
 			result.totalDensityKGPerM3.assign(cells,0.0);
 			// Cell-centred velocity and its central-difference gradient (walls and
 			// inlets reflect the face velocity; open sides copy the cell value), as
@@ -5967,6 +5968,7 @@ namespace RISEFireProductionFP64
 				result.conductivityWPerMK[cell]=static_cast<double>(effectiveConductivity);
 				result.molecularKinematicViscosityM2PerS[cell]=static_cast<double>(viscosity/total);
 				result.molecularViscosityPaS[cell]=viscosity;
+				result.eddyViscosityM2PerS[cell]=activeEddy;
 				result.totalDensityKGPerM3[cell]=total;
 				if(!std::isfinite(result.diffusivityM2PerS[cell])||
 					!std::isfinite(result.conductivityWPerMK[cell])||

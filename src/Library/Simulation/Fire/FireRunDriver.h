@@ -130,6 +130,11 @@ namespace RISE
 		FireSim::FireBedDepositionInput bedDeposition;
 		bool couplingVeto=false;
 		FireMediumStateSnapshot mediumState;
+		//! Phase 3 V2: the staggered carries in flight after the last accepted step,
+		//! integrated over the domain (SI, signed; ISimulationSolver::CouplingCarry).
+		bool carriesValid=false;
+		double carryMassKG=0.0,carryEnthalpyJ=0.0,carryRadiationJ=0.0;
+		std::array<double,3> carryMomentumKGMPerS={{0.0,0.0,0.0}};
 	};
 
 	//! One accepted step (or the time-zero frame) seen by FireRunPersistenceOptions::acceptedStepRendezvous

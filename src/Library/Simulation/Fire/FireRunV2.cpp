@@ -682,57 +682,119 @@ namespace RISE
 
 		// ------------------------------------------------------------------ Lane C seam		// ------------------------------------------------------------------ Lane C seam
 
+		bool FillFireRunV2ScalarContract(const FireSimulationMethaneRecord& fuel,
+			FireProductionScalarFCTV2Request& contract,std::string* error)
+		{
+			if(!fuel.IsValid()||fuel.SchemaVersion()!=2u)return Fail(error,"the V2 FCT contract needs a V2 record");
+			const FireCertifiedNullspace& basis=fuel.ConservativeReconstruction();
+			if(basis.nullity==0u||basis.orthonormalBasis.size()!=FireManifoldV2::MassStateDimension*basis.nullity)
+				return Fail(error,"the V2 record's A_3s nullspace is invalid");
+			contract.nullity=basis.nullity;
+			contract.nullspaceBasis.clear();
+			for(const double v:basis.orthonormalBasis)contract.nullspaceBasis.push_back(static_cast<float>(v));
+			contract.coordinateProjector.assign(contract.nullity*contract.nullity,0.0f);
+			for(std::size_t i=0u;i<contract.nullity;++i)contract.coordinateProjector[i*contract.nullity+i]=1.0f;
+			std::array<double,V2Species> lower{},upper{};
+			if(!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(fuel.TemperatureMinK(),lower.data(),V2Species,error)||
+				!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(fuel.TemperatureMaxK(),upper.data(),V2Species,error))
+				return false;
+			for(std::size_t species=0u;species<V2Species;++species){
+				contract.enthalpyBoundsJPerKG[species]=static_cast<float>(lower[species]);
+				contract.enthalpyBoundsJPerKG[V2Species+species]=static_cast<float>(upper[species]);
+			}
+			contract.nuH2OMass=static_cast<float>(fuel.WaterProductMassPerFuelMass());
+			// Owner-pending: the V2 records carry no feasibility envelope; the binary32
+			// producer factors are the V1 record's (Phase 3a integrator decision).
+			const FireAcceptedStateFeasibilityEnvelope& envelope=
+				FireSimulationMethaneRecord::PhysicalV1().AcceptedStateFeasibilityEnvelope();
+			contract.feasibilityFactor=static_cast<float>(envelope.kappaEpsilon32*
+				static_cast<double>(std::numeric_limits<float>::epsilon()));
+			contract.assemblyReserveFactor=static_cast<float>(envelope.remapFactorEpsilon32*
+				static_cast<double>(std::numeric_limits<float>::epsilon()));
+			return true;
+		}
+
 		bool FireRunV2TransportStep(const FireRunV2TransportStepRequest& request,
 			FireRunV2TransportStepResult& result,std::string* error)
 		{
 			result=FireRunV2TransportStepResult();
-			if(!request.manifold||!request.manifold->IsV2())
-				return Fail(error,"the V2 transport step needs the V2 manifold descriptor");
-			// Phase 3a integration: replaced by Lane C's CPU V2 projected-Heun owner.
-			return Fail(error,"the CPU V2 transport step is not integrated yet (Phase 3a, Lane C)");
+			if(!request.manifold||!request.manifold->IsV2()||!request.fuel||
+				request.fuel->RecordId()!=request.manifold->fuelRecordId)
+				return Fail(error,"the V2 transport step needs the V2 manifold descriptor and its record");
+			FireProductionProjectedHeunV2Request step;
+			FireProductionScalarFCTV2Request& contract=step.scalarContract;
+			contract.shape=request.shape;contract.timeStepS=request.timeStepS;contract.boundary=request.boundary;
+			for(std::size_t component=0u;component<V2Components;++component){
+				const float value=static_cast<float>(request.ambientState[component]);
+				contract.ambient[component]=value==0.0f?0.0f:value;
+			}
+			contract.bottomBed=request.bottomBed;
+			if(!FillFireRunV2ScalarContract(*request.fuel,contract,error))return false;
+			step.beginningConservativeValues=request.beginningConservativeValues;
+			step.beginningTemperatureK=request.beginningTemperatureK;
+			step.sourceDelta=request.sourceDelta;
+			step.divergenceTargetPerS=request.divergenceTargetPerS;
+			step.beginningMomentumKGPerM2S=request.beginningMomentumKGPerM2S;
+			step.externalMomentumRateKGPerM2S2=request.externalMomentumRateKGPerM2S2;
+			step.bottomInjectionDensityKGPerM3=request.bottomInjectionDensityKGPerM3;
+			step.forceContract.ambientDensityKGPerM3=request.forceAmbientDensityKGPerM3;
+			step.forceContract.vremanCoefficient=0.07f;
+			step.forceContract.gravityMPerS2={{0.0f,0.0f,-9.80665f}};
+			step.ambientTemperatureK=request.ambientTemperatureK;
+			step.projectionTolerancePerS=request.projectionTolerancePerS;
+			step.fuelRecordId=request.fuel->RecordId();
+			// Binds Lane A's increment, its target and the bed operands to this step.
+			step.sourceIdentity=FireProductionV2SourceIdentity(step);
+			// The production EOS (Lane C over Lane A's predicate), instrumented: a refused stage
+			// candidate is a physical, retryable rejection.
+			const FireProductionV2TemperatureInversion production=MakeFireProductionV2AcceptedStateEOS(
+				*request.manifold,request.acceptedTemperatureMinK,request.acceptedTemperatureMaxK);
+			bool eosRefused=false;
+			const FireProductionV2TemperatureInversion eos=[&](const std::vector<float>& q,
+				std::vector<float>& t,std::vector<float>& p,std::string* eosError)->bool{
+				const bool ok=production(q,t,p,eosError);
+				if(!ok)eosRefused=true;
+				return ok;
+			};
+			std::string stepError;
+			const bool ok=AttemptFireProductionProjectedHeunV2StepCPU(step,*request.manifold,eos,result.step,
+				request.workerCount,&stepError);
+			if(ok&&result.step.accepted){
+				result.accepted=true;
+				result.conservativeValues=result.step.acceptedConservativeValues;
+				result.temperatureK=result.step.acceptedTemperatureK;
+				result.pressureRatio=result.step.acceptedPressureRatio;
+				result.momentumKGPerM2S=result.step.acceptedMomentumKGPerM2S;
+				result.velocityMPerS=result.step.acceptedVelocityMPerS;
+				return true;
+			}
+			if(!ok&&(eosRefused||stepError.find("missed its residual band")!=std::string::npos)){
+				result.retryable=true;
+				if(error)*error="retryable V2 transport rejection: "+stepError;
+				return true;
+			}
+			return Fail(error,stepError.empty()?std::string("the V2 transport step did not accept"):stepError);
 		}
 
 		// ------------------------------------------------------------------ the V2 driver
 
 		namespace
 		{
-			// Lane A/B seam: the V2 authority's bed columns at T_bed^{m+1} (§4.2.2
-			// co-iteration) with, per floor face, the cell's CFL-aware 250 K headroom and its
-			// interphase thermal excess for the §4.4.2 host clamp.  FireSourceAuthorityV2Result
-			// publishes none of them yet, so a bed run fails closed (never zeros).
-			bool AuthorityBedColumns(const FireSim::FireSourceAuthorityV2Result&,std::size_t faces,
-				std::vector<FireSim::FireCharBedV2ColumnResult>& columns,std::vector<double>& headroomJPerM3,
-				std::vector<double>& thermalExcessJPerM3,std::string& error)
-			{
-				columns.clear();headroomJPerM3.clear();thermalExcessJPerM3.clear();
-				if(faces==0u)return true;
-				error="the V2 source authority does not publish bed columns, cell headroom and interphase "
-					"thermal excess yet (Phase 3a integration: FireSourceAuthorityV2Result, Lanes A and B)";
-				return false;
-			}
-
-			// Lane B seam: the spray-sync clip delta q - delta q^eff of the 6-flux sweep, banked
-			// as radSyncCarry.  The authority does not publish it yet, so a run whose coupling
-			// offers spray radiation fails closed; without spray radiation the carry is zero.
-			bool AuthorityRadSyncCarry(const FireSim::FireSourceAuthorityV2Result&,const bool sprayRadiation,
-				std::vector<double>& carry,std::string& error)
-			{
-				carry.clear();
-				if(!sprayRadiation)return true;
-				error="the V2 source authority does not publish the spray-sync clip yet "
-					"(Phase 3a integration: radSyncCarry from FireSixFluxRadiationV2Result, Lane B)";
-				return false;
-			}
-
 			// The V2 cell mixing time: the design's section 3.3 form of ComputeMixingTimeS
-			// (diffusive dx^2/D, buoyant sqrt(2 dx/g'), the record's chemical time floor) on
-			// the molecular diffusivity.  The SGS term joins with Lane C's V2 transport
-			// evaluation (eddy viscosity).
+			// (diffusive dx^2/D_eff, SGS turnover, buoyant sqrt(2 dx/g'), the record's chemical
+			// time floor) on Lane C's V2 transport (D_eff and the Vreman nu_t).
 			bool V2MixingTimeS(const FireSimulationTransportRecord& transport,const double dx,
-				const double diffusivity,const double gasDensity,const double ambientGasDensity,double& result)
+				const double diffusivity,const double eddyViscosity,const double gasDensity,
+				const double ambientGasDensity,double& result)
 			{
-				if(!(dx>0.0)||!(diffusivity>0.0)||!(gasDensity>0.0)||!(ambientGasDensity>0.0))return false;
+				if(!(dx>0.0)||!(diffusivity>0.0)||!(gasDensity>0.0)||!(ambientGasDensity>0.0)||
+					!(eddyViscosity>=0.0))return false;
 				double fastest=dx*dx/diffusivity;
+				// The SGS turnover dx/sqrt(2 k_sgs), k_sgs = (nu_t/(C_nu dx))^2 (Lane C's Vreman nu_t).
+				if(eddyViscosity>0.0){
+					const double kSgs=std::pow(eddyViscosity/(transport.VremanCnu()*dx),2.0);
+					fastest=std::min(fastest,dx/std::sqrt(2.0*kSgs));
+				}
 				const double reducedGravity=std::max(0.0,9.80665*(ambientGasDensity-gasDensity)/gasDensity);
 				if(reducedGravity>0.0)fastest=std::min(fastest,std::sqrt(2.0*dx/reducedGravity));
 				result=std::max(transport.ChemicalTimeS(),fastest);
@@ -838,7 +900,7 @@ namespace RISE
 				FireProductionProjectionShape cpuShape;
 				cpuShape.nx=shape.nx;cpuShape.ny=shape.ny;cpuShape.nz=shape.nz;
 				cpuShape.cellWidthM=static_cast<float>(shape.cellWidthM);
-				if(!FireCPUBackendAdmits(cpuShape,reason)){
+				if(!FireCPUBackendAdmitsV2(cpuShape,manifold,reason)){
 					values.structuredError="host_memory_preflight_refused:"+reason;return values;}
 			}
 			// The runtime ambient (§4.1.1): the case's ambient temperature (the record's
@@ -913,6 +975,40 @@ namespace RISE
 			values.projectionTolerancePerS=projectionTolerancePerS;
 			values.velocityToleranceMPerS=openBoundary.velocityToleranceMPerS;
 			values.pressureTolerancePa=openBoundary.pressureTolerancePa;
+			FireProductionProjectionShape projectionShape;
+			projectionShape.nx=shape.nx;projectionShape.ny=shape.ny;projectionShape.nz=shape.nz;
+			projectionShape.cellWidthM=static_cast<float>(shape.cellWidthM);
+			projectionShape.sideWallMinZ=openBoundary.sideWallMinZ;
+			std::array<FireProductionProjectionBoundary,6> projectionBoundary{};
+			for(unsigned int side=0u;side<6u;++side)
+				projectionBoundary[side]=openBoundary.kind[side]==AdiabaticWallBoundary3D?
+					FireProductionProjectionWall:FireProductionProjectionPressureOpen;
+			// The burner as a V2 PrescribedInlet (§4.4.2): j_f on the source pattern at the
+			// injected temperature, rho_inj the injected stream's gas density.
+			FireProductionBottomBedV2 burnerInlet;
+			std::vector<float> burnerInjectionDensity;
+			const bool burnerActive=std::any_of(sourcePattern.begin(),sourcePattern.end(),
+				[](const double v){return v!=0.0;});
+			if(burnerActive){
+				double fuelEnthalpy=0.0;
+				if(!fuel.SensibleEnthalpyBySpeciesOrderJPerKG(0u,fuel.InjectedTemperatureK(),fuelEnthalpy,&error)){
+					values.structuredError="manifold_v2_ambient_failure:"+error;return values;}
+				const std::size_t faces=shape.nx*shape.ny;
+				burnerInlet.inletMask.assign(faces,0u);burnerInlet.fuelMassFluxKGPerM2S.assign(faces,0.0f);
+				burnerInlet.waterMassFluxKGPerM2S.assign(faces,0.0f);burnerInlet.thermalFluxWPerM2.assign(faces,0.0f);
+				burnerInjectionDensity.assign(faces,0.0f);
+				for(std::size_t face=0u;face<faces&&face<sourcePattern.size();++face){
+					const float flux=static_cast<float>(derived.nominalFuelFluxKGPerM2S*sourcePattern[face]);
+					if(!(flux>0.0f))continue;
+					burnerInlet.inletMask[face]=1u;burnerInlet.fuelMassFluxKGPerM2S[face]=flux;
+					const float heat=static_cast<float>(static_cast<double>(flux)*fuelEnthalpy);
+					burnerInlet.thermalFluxWPerM2[face]=heat==0.0f?0.0f:heat;
+					burnerInjectionDensity[face]=static_cast<float>(injected.gasDensityKGPerM3);
+				}
+			}
+			if(charBedEnabled&&burnerActive){
+				values.structuredError="manifold_v2_bed_with_burner:the V2 bed runs with the burner off "
+					"(char_bed_isothermal_init) until bed and burner inlets are merged";return values;}
 			values.maximumTemperatureK=ambientRepresentedT;
 
 			// ---------------------------------------------------------- state
@@ -1120,6 +1216,26 @@ namespace RISE
 				}
 			}
 
+			// The staggered carries in flight, integrated over the domain, for the group ledger
+			// (ISimulationSolver::CouplingCarry): constituent mass, H_s and the radiation sync.
+			auto publishCarries=[&](){
+				if(!persistence.coupling)return;
+				const double volume=shape.cellWidthM*shape.cellWidthM*shape.cellWidthM;
+				double mass=0.0,enthalpy=0.0,radiation=0.0;
+				if(!v2.interphaseCarry.empty())for(std::size_t cell=0u;cell<cells;++cell){
+					for(std::size_t component=V2SpeciesBegin;component<V2SpeciesBegin+V2Species;++component)
+						mass+=v2.interphaseCarry[component*cells+cell];
+					enthalpy+=v2.interphaseCarry[FireManifoldV2::EnergyComponent*cells+cell];
+				}
+				for(const double carry:v2.radSyncCarryJPerM3)radiation+=carry;
+				persistence.coupling->carriesValid=true;
+				persistence.coupling->carryMassKG=mass*volume;
+				persistence.coupling->carryEnthalpyJ=enthalpy*volume;
+				persistence.coupling->carryRadiationJ=radiation*volume;
+				persistence.coupling->carryMomentumKGMPerS={{0.0,0.0,0.0}};
+			};
+			publishCarries();
+
 			// ---------------------------------------------------------- the step loop
 			bool cooperativeStop=false;
 			std::vector<double> macroGasDensity;double macroEndRecordedS=0.0;
@@ -1132,6 +1248,21 @@ namespace RISE
 					for(const double face:velocity.component[axis])maximumSpeed=std::max(maximumSpeed,std::fabs(face));
 				double maximumReducedGravity=0.0,maximumDiffusivity=0.0,activeCap=std::numeric_limits<double>::infinity();
 				std::vector<double> mixingTimeS(cells,0.0),cellGasDensity(cells,0.0);
+				// Lane C's V2 transport (§2.2.3): mu, k, D_eff = mu/(rho_tot Sc) + nu_t/Sc_t and the
+				// Vreman nu_t on the accepted velocity, for the diffusion bound and the mixing time.
+				FireProductionMolecularTransportV2Result molecular;
+				{
+					FireProductionMolecularTransportV2Request transportRequest;
+					transportRequest.shape=projectionShape;transportRequest.boundary=projectionBoundary;
+					transportRequest.conservativeValues.assign(v2.conservativeV2.begin(),v2.conservativeV2.end());
+					transportRequest.temperatureK.assign(v2.temperatureK.begin(),v2.temperatureK.end());
+					for(unsigned int axis=0u;axis<3u;++axis)
+						transportRequest.velocityMPerS[axis].assign(velocity.component[axis].begin(),
+							velocity.component[axis].end());
+					transportRequest.fuelRecordId=fuel.RecordId();transportRequest.workers=workerCount;
+					if(!EvaluateFireProductionMolecularTransportV2CPU(transportRequest,molecular,&error)){
+						values.structuredError="solver_failure:V2 transport: "+error;return values;}
+				}
 				for(std::size_t cell=0u;cell<cells;++cell){
 					const V2Cell densities=CellDensities(v2.conservativeV2,cells,cell);
 					if(!(densities.gasDensity>0.0)||!(densities.totalDensity>0.0)){
@@ -1143,18 +1274,22 @@ namespace RISE
 						fractions[species]=std::max(0.0,v2.conservativeV2[(V2SpeciesBegin+species)*cells+cell])/
 							densities.gasDensity;
 					const double t=v2.temperatureK[cell];
-					double mu=0.0,k=0.0,cpMixture=0.0;
-					if(!transportRecord.MixturePropertiesBySpeciesOrder(fractions.data(),
-						FireManifoldV2::GasEnd-FireManifoldV2::GasBegin,fuel,t,mu,k,&error)||
-						!fuel.CpBySpeciesOrderJPerKGK(t,cp.data(),cp.size(),&error)){
-						values.structuredError="solver_failure:V2 transport in cell "+std::to_string(cell)+": "+error;
+					double cpMixture=0.0,volumetricCp=0.0;
+					if(!fuel.CpBySpeciesOrderJPerKGK(t,cp.data(),cp.size(),&error)){
+						values.structuredError="solver_failure:V2 heat capacity in cell "+std::to_string(cell)+": "+error;
 						return values;}
-					for(std::size_t species=0u;species<V2Species;++species)cpMixture+=fractions[species]*cp[species];
-					const double diffusivity=std::max(mu/densities.gasDensity,
-						cpMixture>0.0?k/(densities.gasDensity*cpMixture):0.0);
+					for(std::size_t species=0u;species<V2Species;++species){
+						cpMixture+=fractions[species]*cp[species];
+						volumetricCp+=std::max(0.0,v2.conservativeV2[(V2SpeciesBegin+species)*cells+cell])*cp[species];
+					}
+					const double eddy=molecular.eddyViscosityM2PerS[cell];
+					const double totalD=static_cast<double>(molecular.diffusivityM2PerS[cell]);
+					const double diffusivity=std::max({totalD,
+						static_cast<double>(molecular.molecularKinematicViscosityM2PerS[cell])+eddy,
+						volumetricCp>0.0?static_cast<double>(molecular.conductivityWPerMK[cell])/volumetricCp:0.0});
 					maximumDiffusivity=std::max(maximumDiffusivity,diffusivity);
 					cellGasDensity[cell]=densities.gasDensity;
-					if(!V2MixingTimeS(transportRecord,shape.cellWidthM,diffusivity,densities.gasDensity,
+					if(!V2MixingTimeS(transportRecord,shape.cellWidthM,totalD,eddy,densities.gasDensity,
 						ambient.gasDensityKGPerM3,mixingTimeS[cell])){
 						values.structuredError="solver_failure:V2 mixing time in cell "+std::to_string(cell);return values;}
 					// Saturation-, interphase- or bed-active cells bound the substep (§2.2.3).
@@ -1224,6 +1359,24 @@ namespace RISE
 					radiation.wallEmissivity[side]=wall&&side==4u?derived.floorEmissivity:0.0;
 					radiation.wallTemperatureK[side]=ambientTemperatureK;
 				}
+				radiation.staggeredPolicy=!persistence.coupling||persistence.coupling->staggeredPolicy;
+				if(!v2.radSyncCarryJPerM3.empty())radiation.radSyncCarryInJPerM3=&v2.radSyncCarryJPerM3;
+				// The -z bed co-iterated with the 6-flux at one T_bed (§4.2.2/§4.4.2).
+				FireSim::FireCharBedV2StepInput bedInput;
+				std::vector<double> floorGasTemperature,floorGasDensity;
+				if(v2.bedState.Active()){
+					floorGasTemperature.assign(floorFaces,0.0);floorGasDensity.assign(floorFaces,0.0);
+					for(std::size_t face=0u;face<floorFaces;++face){
+						floorGasTemperature[face]=v2.temperatureK[face];floorGasDensity[face]=cellGasDensity[face];}
+					bedInput.state=&v2.bedState;
+					if(persistence.coupling&&persistence.coupling->bedDeposition.HasData(floorFaces))
+						bedInput.deposition=&persistence.coupling->bedDeposition;
+					bedInput.gasTemperatureK=&floorGasTemperature;bedInput.gasDensityKGPerM3=&floorGasDensity;
+					bedInput.acceptedTemperatureMinK=acceptedMinK;bedInput.acceptedTemperatureMaxK=acceptedMaxK;
+					bedInput.pressurePa=fuel.ThermodynamicPressurePa();bedInput.record=&fuel;
+					radiation.bed=&bedInput;
+					radiation.boundary[4]=FireSim::FireSixFluxBoundaryV2::Wall;
+				}
 				if(ports&&ports->sprayKappaAbsPerM.size()==cells)radiation.sprayAbsorptionPerM=&ports->sprayKappaAbsPerM;
 				if(ports&&ports->sprayRadEmitWPerM3.size()==cells)radiation.sprayRadEmitWPerM3=&ports->sprayRadEmitWPerM3;
 				if(sprayRadiation)radiation.sprayRadNetRateWPerM3=&ports->sprayRadNetRateWPerM3;
@@ -1248,6 +1401,7 @@ namespace RISE
 					sourceRequest.shape.cellWidthM=static_cast<float>(shape.cellWidthM);
 					sourceRequest.shape.sideWallMinZ=openBoundary.sideWallMinZ;
 					sourceRequest.timeStepS=static_cast<float>(trialStep);
+					bedInput.timeStepS=static_cast<double>(static_cast<float>(trialStep));
 					sourceRequest.beginningTimeS=simulationTimeS;
 					sourceRequest.caseRecordEnvelope=caseRecord.envelopeBytes;
 					sourceRequest.pilotCommandMask.resize(cells);sourceRequest.sourceBoundaryContactMask.resize(cells);
@@ -1294,27 +1448,73 @@ namespace RISE
 						trialStep=static_cast<double>(static_cast<float>(0.5*trialStep));continue;}
 					if(!built||authority.outcome!=FireSim::FireSourceAuthorityV2Outcome::Accepted)
 						return failStep("v2_source_authority_refused",error);
-					std::vector<double> headroom,excess;
-					if(!AuthorityBedColumns(authority,v2.bedState.Active()?floorFaces:0u,bedColumns,headroom,excess,error))
-						return failStep("v2_bed_failure",error);
-					std::vector<FireCharBedV2Face> bedFaces;
+					// The bed (Lane B through the authority's 6-flux): its columns at T_bed^{m+1}, the
+					// §4.4.2 host clamp against each floor cell's alpha_sub 250 K headroom and the
+					// admitted interphase thermal excess, then the inlet faces.
+					bedColumns.clear();
+					FireProductionBottomBedV2 inlet=burnerInlet;
+					std::vector<float> injectionDensity=burnerInjectionDensity;
 					if(v2.bedState.Active()){
-						if(bedColumns.size()!=floorFaces||v2.bedState.cells.size()!=floorFaces||
-							headroom.size()!=floorFaces||excess.size()!=floorFaces)
-							return failStep("v2_bed_failure","the bed columns do not cover the floor");
-						// §4.4.2 host clamp before the transport owner's Prepare, then the face pack.
-						std::vector<double> banked;
-						if(!FireSim::ClampFireCharBedV2HostCooling(headroom,excess,trialStep,shape.cellWidthM,
-							bedColumns,banked,&error)||!FireSim::PackFireCharBedV2Faces(bedColumns,bedFaces,&error))
+						bedColumns=authority.bedColumns;
+						if(bedColumns.size()!=floorFaces||v2.bedState.cells.size()!=floorFaces)
+							return failStep("v2_bed_failure","the authority's bed columns do not cover the floor");
+						std::vector<double> headroom(floorFaces,0.0),excess(floorFaces,0.0),banked,scale;
+						for(std::size_t face=0u;face<floorFaces;++face){
+							std::array<double,V2Components> tuple{};
+							for(std::size_t component=0u;component<V2Components;++component)
+								tuple[component]=v2.conservativeV2[component*cells+face];
+							FireSim::FireStateV2 q{};std::copy(tuple.begin(),tuple.end(),q.begin());
+							double floorEnergy=0.0;
+							if(!FireSim::SignedSensibleEnergyV2(fuel,q,acceptedMinK,floorEnergy,&error))
+								return failStep("v2_bed_failure",error);
+							headroom[face]=std::max(0.0,0.5*(tuple[FireManifoldV2::EnergyComponent]-floorEnergy));
+							if(authority.interphaseThermalExcessJPerM3.size()==cells)
+								excess[face]=authority.interphaseThermalExcessJPerM3[face];
+						}
+						bool retryable=false;
+						if(!FireSim::ClampFireCharBedV2HostCooling(headroom,excess,trialStep,shape.cellWidthM,fuel,
+							bedColumns,banked,scale,&error,&retryable)){
+							if(retryable){trialStep=static_cast<double>(static_cast<float>(0.5*trialStep));continue;}
 							return failStep("v2_bed_failure",error);
+						}
+						// The interphase cooling that the clamp would throttle is already in the
+						// authority's sealed source: halve instead of re-sealing it.
+						bool throttledInterphase=false;
+						for(std::size_t face=0u;face<floorFaces;++face)
+							throttledInterphase=throttledInterphase||(scale[face]<1.0&&excess[face]<0.0);
+						if(throttledInterphase){trialStep=static_cast<double>(static_cast<float>(0.5*trialStep));continue;}
+						std::vector<FireCharBedV2Face> faces;std::vector<FireCharBedV2InletFace> inletFaces;
+						if(!FireSim::PackFireCharBedV2Faces(bedColumns,faces,&error)||
+							!FireSim::PackFireCharBedV2InletFaces(bedColumns,inletFaces,&error)||
+							faces.size()!=floorFaces||inletFaces.size()!=floorFaces)
+							return failStep("v2_bed_failure",error);
+						inlet=FireProductionBottomBedV2();
+						inlet.inletMask.assign(floorFaces,0u);inlet.fuelMassFluxKGPerM2S.assign(floorFaces,0.0f);
+						inlet.waterMassFluxKGPerM2S.assign(floorFaces,0.0f);inlet.thermalFluxWPerM2.assign(floorFaces,0.0f);
+						injectionDensity.assign(floorFaces,0.0f);
+						for(std::size_t face=0u;face<floorFaces;++face){
+							inlet.inletMask[face]=faces[face].bottomInletMask!=0.0f?1u:0u;
+							inlet.fuelMassFluxKGPerM2S[face]=faces[face].fuelMassFluxKGPerM2S;
+							inlet.waterMassFluxKGPerM2S[face]=faces[face].waterMassFluxKGPerM2S;
+							inlet.thermalFluxWPerM2[face]=faces[face].wallThermalFluxWPerM2;
+							injectionDensity[face]=inletFaces[face].bottomInletMask!=0.0f?
+								inletFaces[face].injectionDensityKGPerM3:0.0f;
+						}
+						const bool anyInlet=std::any_of(inlet.inletMask.begin(),inlet.inletMask.end(),
+							[](const unsigned char m){return m!=0u;});
+						if(!anyInlet&&std::all_of(inlet.thermalFluxWPerM2.begin(),inlet.thermalFluxWPerM2.end(),
+							[](const float q){return q==0.0f;})){inlet=FireProductionBottomBedV2();injectionDensity.clear();}
 					}
+					// rho_inj exactly when a face injects mass (Lane C's step contract).
+					if(!std::any_of(inlet.inletMask.begin(),inlet.inletMask.end(),
+						[](const unsigned char m){return m!=0u;}))injectionDensity.clear();
 					FireRunV2TransportStepRequest step;
-					step.manifold=&manifold;
-					step.shape.nx=shape.nx;step.shape.ny=shape.ny;step.shape.nz=shape.nz;
-					step.shape.cellWidthM=static_cast<float>(shape.cellWidthM);
-					step.shape.sideWallMinZ=openBoundary.sideWallMinZ;
+					step.manifold=&manifold;step.fuel=&fuel;
+					step.shape=projectionShape;step.boundary=projectionBoundary;
 					step.timeStepS=static_cast<float>(trialStep);
+					step.acceptedTemperatureMinK=acceptedMinK;step.acceptedTemperatureMaxK=acceptedMaxK;
 					step.beginningConservativeValues=inputs.beginningConservativeValues;
+					step.beginningTemperatureK=authority.beginningTemperatureK;
 					step.sourceDelta=authority.sourceDelta;step.divergenceTargetPerS=authority.divergenceTargetPerS;
 					for(unsigned int axis=0u;axis<3u;++axis){
 						step.beginningMomentumKGPerM2S[axis].resize(momentum.component[axis].size());
@@ -1332,15 +1532,13 @@ namespace RISE
 							step.externalMomentumRateKGPerM2S2[axis]=rate[axis];
 						}
 					}
-					step.openBoundary=&openBoundary;
 					step.ambientState=ambientRepresented;
-					for(std::size_t component=0u;component<V2Components;++component)
-						step.injectedState[component]=static_cast<double>(static_cast<float>(injected.state[component]));
+					step.ambientTemperatureK=static_cast<float>(ambientTemperatureK);
 					step.forceAmbientDensityKGPerM3=static_cast<float>(ambientTotalDensity);
-					step.bottomBedFaces=std::move(bedFaces);
+					step.bottomBed=std::move(inlet);
+					step.bottomInjectionDensityKGPerM3=std::move(injectionDensity);
 					step.projectionTolerancePerS=static_cast<float>(projectionTolerancePerS);
-					step.endpointVelocityToleranceMPerS=static_cast<float>(openBoundary.velocityToleranceMPerS);
-					step.workerCount=workerCount;step.runConfig=&runConfig;
+					step.workerCount=workerCount;
 					transport=FireRunV2TransportStepResult();
 					const bool stepped=FireRunV2TransportStep(step,transport,&error);
 					if(!stepped)return failStep("v2_transport_refused",error);
@@ -1371,8 +1569,11 @@ namespace RISE
 				std::vector<double> nextCarry,nextRadSync;
 				if(!NextFireRunV2InterphaseCarry(requestedInterphase,authority.interphaseAppliedDelta,cells,nextCarry,&error))
 					return failStep("interphase_failure",error);
-				if(!AuthorityRadSyncCarry(authority,sprayRadiation,nextRadSync,error))
-					return failStep("v2_radiation_failure",error);
+				// The staggered radiation sync carry of the accepted sweep (Lane B; zeros when implicit).
+				nextRadSync=authority.radSyncCarryJPerM3;
+				if(!nextRadSync.empty()&&nextRadSync.size()!=cells)
+					return failStep("v2_radiation_failure","the radiation sync carry does not match the cells");
+				if(std::all_of(nextRadSync.begin(),nextRadSync.end(),[](const double v){return v==0.0;}))nextRadSync.clear();
 				for(unsigned int axis=0u;axis<3u;++axis)
 					if(transport.momentumKGPerM2S[axis].size()!=momentum.component[axis].size()||
 						transport.velocityMPerS[axis].size()!=velocity.component[axis].size())
@@ -1387,6 +1588,7 @@ namespace RISE
 				for(std::size_t face=0u;face<bedColumns.size();++face)v2.bedState.cells[face]=bedColumns[face].next;
 				v2.interphaseCarry=std::move(nextCarry);
 				v2.radSyncCarryJPerM3=std::move(nextRadSync);
+				publishCarries();
 				if(persistence.coupling&&authority.couplingVeto)persistence.coupling->couplingVeto=true;
 				simulationTimeS+=trialStep;previousStepS=trialStep;lastAcceptedStepS=trialStep;++acceptedSteps;
 				values.acceptedTimeStepHistoryS.push_back(trialStep);

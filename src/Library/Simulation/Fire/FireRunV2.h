@@ -223,26 +223,33 @@ namespace RISE
 			const std::vector<double>& elementMatrix,FastModeConservationClosure& closure,
 			std::string& error);
 
-		//! Lane C seam (CPU V2 transport): one projected-Heun CPU step of the
-		//! 11-component tuple.  Fails closed until the CPU V2 owner is integrated.
+		//! One projected-Heun CPU step of the 11-component tuple on Lane C's
+		//! AttemptFireProductionProjectedHeunV2StepCPU, with Lane A's sealed source
+		//! (sourceDelta, S_div, clip refunds) and the bottom bed / burner inlet.
 		struct FireRunV2TransportStepRequest
 		{
 			const FireManifoldDescriptor* manifold=nullptr;
+			const FireSimulationMethaneRecord* fuel=nullptr;     // the V2 record of the manifold
 			FireProductionProjectionShape shape;
+			std::array<FireProductionProjectionBoundary,6> boundary{{FireProductionProjectionPressureOpen,
+				FireProductionProjectionPressureOpen,FireProductionProjectionPressureOpen,
+				FireProductionProjectionPressureOpen,FireProductionProjectionWall,FireProductionProjectionPressureOpen}};
 			float timeStepS=0.0f;
+			double acceptedTemperatureMinK=0.0,acceptedTemperatureMaxK=0.0;
 			std::vector<float> beginningConservativeValues;      // [11][cells]
+			std::vector<float> beginningTemperatureK;            // per cell
 			std::vector<float> sourceDelta;                      // [11][cells] from the V2 authority
 			std::vector<float> divergenceTargetPerS;             // per cell
 			std::array<std::vector<float>,3> beginningMomentumKGPerM2S;
 			std::array<std::vector<float>,3> externalMomentumRateKGPerM2S2;
-			const OpenBoundaryConfig3D* openBoundary=nullptr;    // V1 geometry; the V2 tuples below
 			std::array<double,FireManifoldV2::ComponentCount> ambientState{};
-			std::array<double,FireManifoldV2::ComponentCount> injectedState{};
+			float ambientTemperatureK=300.0f;
 			float forceAmbientDensityKGPerM3=0.0f;               // rho_amb,tot (§2.2.3 total-mixture force)
-			std::vector<FireCharBedV2Face> bottomBedFaces;       // empty without a bed (hasBottomBed)
-			float projectionTolerancePerS=0.0f,endpointVelocityToleranceMPerS=0.0f;
+			//! The -z inlet: the bed's packed faces or the burner (empty: a plain wall floor).
+			FireProductionBottomBedV2 bottomBed;
+			std::vector<float> bottomInjectionDensityKGPerM3;    // rho_inj per masked face
+			float projectionTolerancePerS=0.0f;
 			unsigned int workerCount=1u;
-			const FireRunConfig* runConfig=nullptr;
 		};
 		struct FireRunV2TransportStepResult
 		{
@@ -250,13 +257,21 @@ namespace RISE
 			bool retryable=false;                                // a retryable rejection: halve trialStep
 			std::vector<float> conservativeValues;               // [11][cells]
 			std::vector<float> temperatureK;                     // per cell
+			std::vector<float> pressureRatio;                    // represented p/p0
 			std::array<std::vector<float>,3> momentumKGPerM2S;
 			std::array<std::vector<float>,3> velocityMPerS;
+			FireProductionProjectedHeunV2Result step;            // Lane C's full publication (ledgers, gates)
 		};
 		//! Contract: true with exactly one of result.accepted / result.retryable set (a
-		//! retryable rejection halves trialStep); false is a hard refusal with `error`.
+		//! retryable rejection -- the accepted-state EOS refusing a stage candidate, or
+		//! a projection missing its residual band -- halves trialStep); false is a hard
+		//! refusal with `error`.
 		bool FireRunV2TransportStep(const FireRunV2TransportStepRequest& request,
 			FireRunV2TransportStepResult& result,std::string* error=nullptr);
+		//! The FCT contract's invariant record fields of the V2 manifold: the A_3s
+		//! nullspace, the enthalpy bounds, nu_H2O and the (V1, owner-pending) envelope factors.
+		bool FillFireRunV2ScalarContract(const FireSimulationMethaneRecord& fuel,
+			FireProductionScalarFCTV2Request& contract,std::string* error=nullptr);
 
 		//! The V2 production driver (same arguments and options as RunFireMethaneDriver,
 		//! which dispatches here for manifold v2).  Admits only the plain CPU production
