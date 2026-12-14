@@ -40,6 +40,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,7 @@ namespace RISE
 	namespace FireSim
 	{
 		struct FireSixFluxRadiationV2Input;
+		struct FireSixFluxRadiationV2Result;
 
 		//! One V2 conservative tuple (FireManifoldV2 component order).
 		typedef std::array<double,FireManifoldV2::ComponentCount> FireStateV2;
@@ -250,14 +252,14 @@ namespace RISE
 
 		//! Lane A (§4.1.3): one cell's saturation-adjustment inputs.  `state` is the
 		//! post-(chem + interphase) tuple Q^+; `coneState` is alpha_sub Q^m + dQ_chem +
-		//! dQ_interphase^eff, whose remaining headroom bounds the adjustment (§2.2.3).
+		//! dQ_interphase^eff, whose remaining headroom (alpha_sub already applied, not
+		//! again) bounds the adjustment (§2.2.3 step 2).
 		struct FireSaturationAdjustmentInputV2
 		{
 			std::array<double,FireManifoldV2::ComponentCount> state{};
 			std::array<double,FireManifoldV2::ComponentCount> coneState{};
 			double temperatureK=0.0;                  // T0 = T(0), already inverted
-			double beginningGasDensityKGPerM3=0.0;    // rho_g^n
-			double alphaSub=0.5;
+			double beginningGasDensityKGPerM3=0.0;    // rho_g^n (the macro step's)
 			double timeStepS=0.0;
 			double saturationTimeScaleS=0.0;          // tau_sat = max(tau_sat,min, 2 dt_acoustic) > 0
 			double acceptedTemperatureMinK=0.0, acceptedTemperatureMaxK=0.0;
@@ -316,12 +318,20 @@ namespace RISE
 				FireCondensableBoundaryPressureOpen,FireCondensableBoundaryPressureOpen,
 				FireCondensableBoundaryAdiabaticWall,FireCondensableBoundaryPressureOpen}};
 			std::size_t sideWallMinZ=0u;
+			//! rho_g^n of the macro step (not the substep's Q^m), [cells]; the
+			//! saturation carrier floor max(0.5 rho_g^n, 1e-6) (§4.1.3).
+			std::vector<double> macroStepGasDensityKGPerM3;
+			//! alpha_sub: Appendix A fixes 0.5 (> beta_macro = 0.45); any other value is refused.
 			double alphaSub=0.5;
 			//! tau_sat = max(tau_sat,min, 2 dt_acoustic) (s), > 0.
 			double saturationTimeScaleS=0.0;
 			//! The 6-flux configuration (boundaries, walls, spray fields, bed); the
 			//! authority fills the cell fields.  Null: no radiation this substep.
 			const FireSixFluxRadiationV2Input* radiation=nullptr;
+			//! The 6-flux solver; empty: SolveFireSixFluxRadiationV2 (Lane B).  A seam
+			//! for tests and for the driver's own instrumentation, never a source dose.
+			std::function<bool(const FireSixFluxRadiationV2Input&,FireSixFluxRadiationV2Result&,
+				std::string*)> radiationSolver;
 		};
 
 		//! Lane A (§2.2.3): Accepted, a retryable substep rejection (the driver

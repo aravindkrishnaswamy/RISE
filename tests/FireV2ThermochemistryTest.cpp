@@ -30,10 +30,13 @@
 #include "../src/Library/Utilities/FireManifoldDescriptor.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "../src/Library/Utilities/FireCase.h"
+#include "../src/Library/Utilities/FireProductionSourceKernel.h"
+#include "../src/Library/Simulation/Fire/FireSixFluxRadiationV2.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -241,15 +244,15 @@ namespace
 		const double p0 = Fuel().ThermodynamicPressurePa();
 		const double ww = Weight(FireSpeciesV2H2O);
 		const double lref = Fuel().LiquidWaterLatentHeatReferenceJPerKG();
-		for( const CVCase& c : cases ) {
-			const double nTotal = p0/(kRu*c.t0);
-			const double nVapour = c.vapourMoleFraction*nTotal;
-			const double airMass = (nTotal-nVapour)/AirMolarDensityPerKG();
-			const double vapour = nVapour*ww;
-			const FireStateV2 q = Mixture(airMass,vapour,c.liquidKGPerM3,0.0,c.t0);
-			// Independent equilibrium: R(T) = E_air(T) + rho_v(T) h_v + rho_l(T)(h_l - L_ref) - H.
-			const double water = vapour+c.liquidKGPerM3;
-			const double enthalpy = q[10]-lref*c.liquidKGPerM3;
+		// Independent equilibrium of an isobaric adiabatic CV holding air, vapour and
+		// liquid: R(T) = E_air(T) + rho_v(T) h_v + rho_l(T)(h_l - L_ref) - H = 0.
+		struct Reference { double t, y, volume; };
+		auto reference = [&]( const FireStateV2& q, const double t0 ) {
+			const double airMass = q[2+FireSpeciesV2O2]+q[2+FireSpeciesV2N2]+q[2+FireSpeciesV2CO2]+
+				q[2+FireSpeciesV2CO]+q[2+FireSpeciesV2Fuel];
+			const double vapour = q[2+FireSpeciesV2H2O], liquid = q[2+FireSpeciesV2Liquid];
+			const double water = vapour+liquid;
+			const double enthalpy = q[10]-lref*liquid;
 			const double nAir = airMass*AirMolarDensityPerKG();
 			auto vapourAt = [&]( const double t ) {
 				const double x = PSatRef(t)/p0; return nAir*x/(1.0-x)*ww; };
@@ -261,13 +264,24 @@ namespace
 				return e-enthalpy; };
 			double a = 250.0, b = 373.0;
 			for( int i=0; i<60; ++i ) { const double m = 0.5*(a+b); if( residual(m) < 0.0 ) a = m; else b = m; }
-			const double tEq = 0.5*(a+b);
-			const double rvEq = vapourAt(tEq);
-			const double yEq = rvEq/(airMass+rvEq);
-			const double volumeEq = (nAir+rvEq/ww)*tEq/((nAir+nVapour)*c.t0);
+			Reference r;
+			r.t = 0.5*(a+b);
+			const double rvEq = vapourAt(r.t);
+			r.y = rvEq/(airMass+rvEq);
+			r.volume = (nAir+rvEq/ww)*r.t/((nAir+vapour/ww)*t0);
+			return r;
+		};
+		for( const CVCase& c : cases ) {
+			const double nTotal = p0/(kRu*c.t0);
+			const double nVapour = c.vapourMoleFraction*nTotal;
+			const double airMass = (nTotal-nVapour)/AirMolarDensityPerKG();
+			const double vapour = nVapour*ww;
+			const FireStateV2 q = Mixture(airMass,vapour,c.liquidKGPerM3,0.0,c.t0);
+			const Reference ref = reference(q,c.t0);
+			const double tEq = ref.t, yEq = ref.y, volumeEq = ref.volume;
 			// The code: one relaxed-to-equilibrium adjustment with the whole state as headroom.
 			FireSaturationAdjustmentInputV2 in;
-			in.state = q; in.coneState = q; in.alphaSub = 1.0;
+			in.state = q; in.coneState = q;
 			in.timeStepS = 1.0; in.saturationTimeScaleS = 1.0e-9;
 			in.acceptedTemperatureMinK = 250.0; in.acceptedTemperatureMaxK = 5000.0;
 			in.beginningGasDensityKGPerM3 = airMass+vapour;
@@ -288,6 +302,31 @@ namespace
 				std::fabs(y-yEq) <= 1.0e-6*yEq && std::fabs(volume-volumeEq) <= 1.0e-9,
 				std::string(buffer)+" "+error);
 		}
+		// alpha_sub = 0.5 with cone != state: the bracket is the REMAINING cone headroom,
+		// so alpha is not applied twice.  Mist 25 g/m3 in dry 300 K air needs ~37 % of
+		// it evaporated: inside the cone's 50 % (C = 0.5 Q^m), outside an alpha^2 = 25 % bracket.
+		{
+			const double n = p0/(kRu*300.0);
+			const FireStateV2 q = Mixture(n/AirMolarDensityPerKG(),0.0,0.025,0.0,300.0);
+			FireStateV2 cone = q;
+			for( double& v : cone ) v *= 0.5;
+			const Reference ref = reference(q,300.0);
+			FireSaturationAdjustmentInputV2 in;
+			in.state = q; in.coneState = cone; in.timeStepS = 1.0; in.saturationTimeScaleS = 1.0e-9;
+			in.acceptedTemperatureMinK = 250.0; in.acceptedTemperatureMaxK = 5000.0;
+			in.beginningGasDensityKGPerM3 = q[2+FireSpeciesV2O2]+q[2+FireSpeciesV2N2]+q[2+FireSpeciesV2CO2];
+			double ratio = 0.0; std::string error;
+			InvertAcceptedConservativeStateV2(Fuel(),q.data(),11,250.0,5000.0,
+				FireStateProducerPrecision::Binary64,in.temperatureK,ratio,&error);
+			FireSaturationAdjustmentResultV2 out;
+			const bool ok = SaturationAdjustmentV2(Fuel(),in,out,&error);
+			const double evaporated = -out.condensedWaterPhaseDeltaKGPerM3;
+			Check(ok && !out.bracketClamped && evaporated > 0.25*0.025 && evaporated <= 0.5*0.025 &&
+				std::fabs(out.temperatureK-ref.t) <= 1.0e-6,
+				"alpha_sub = 0.5, cone = 0.5 Q: the equilibrium lies in the remaining headroom (evaporated "+
+				std::to_string(evaporated)+" kg/m3, T "+std::to_string(out.temperatureK)+" vs "+
+				std::to_string(ref.t)+") "+error);
+		}
 		// Undersaturated with no liquid: the O(1) exit (no adjustment, no inversion).
 		const FireStateV2 dry = Mixture(1.1,0.005,0.0,0.0,320.0);
 		FireSaturationAdjustmentInputV2 in;
@@ -299,10 +338,10 @@ namespace
 			out.condensedWaterPhaseDeltaKGPerM3 == 0.0 && !std::signbit(out.condensedWaterPhaseDeltaKGPerM3),
 			"undersaturated humid air exits in O(1) with +0: "+error);
 		// The closed-form curve against the quadrature reference.
-		for( const double t : {250.0, 273.15, 300.0, 340.0, 373.15, 450.0, 1500.0} ) {
+		for( const double t : {250.0, 273.15, 300.0, 340.0, 373.15, 450.0} ) {
 			double p = 0.0;
 			LiquidWaterSaturationPressurePaV2(Fuel(),t,p);
-			const double ref = t <= 600.0 ? PSatRef(t) : p;
+			const double ref = PSatRef(t);
 			Check(std::fabs(p-ref) <= 1.0e-11*ref, "p_sat,l("+std::to_string(t)+" K) = "+
 				std::to_string(p)+" Pa matches quadrature "+std::to_string(ref));
 		}
@@ -344,91 +383,31 @@ namespace
 		MethaneSourcePacketV2 mixture = wet; mixture.waterMixtureFractionDeltaKGPerM3 = 1.0e-9;
 		Check(!ValidateFrozenMethaneSourcePacketLedgerV2(Fuel(),q.data(),11,1400.0,step,mixture,
 			FireStateProducerPrecision::Binary64,0), "chemistry/saturation never move rho Z_w");
-		// energyScale: a pure saturation packet on a 300 K cell (H_s = 0 exactly), whose
-		// rounded energy delta is d L_ref; closure must hold over many magnitudes.
-		bool allClose = true;
-		for( int k=0; k<40; ++k ) {
-			const double d = std::ldexp(1.0,-k)*0.37;
+		// energyScale: a saturation packet on a cell with H_s = 0 (300 K).  Its energy
+		// delta is d L + eps; the scale is |H0| + |H0 + dE| + |d L| = 2 d L + eps.  An
+		// error eps = 1.5 f d L (f = 128 eps64) therefore closes ONLY because of the
+		// |d L_v(T_ref)| term (without it the scale is d L + eps < eps/f), and 2.5 f d L
+		// must fail even with it.
+		{
+			const double d = 0.01;
 			FireStateV2 cell = Mixture(1.0,0.03,0.02,0.0,300.0);
 			cell[10] = 0.0;
-			MethaneSourcePacketV2 sat;
 			FireReactionStepV2 quiet = step; quiet.primaryEligible = false;
-			sat.condensedWaterPhaseDeltaKGPerM3 = d;
-			sat.constituentDelta[FireSpeciesV2H2O] = -d; sat.constituentDelta[FireSpeciesV2Liquid] = d;
-			sat.sensibleEnergyDeltaJPerM3 = (cell[10]+d*lref)-cell[10];
-			if( !ValidateFrozenMethaneSourcePacketLedgerV2(Fuel(),cell.data(),11,300.0,quiet,sat,
-				FireStateProducerPrecision::Binary64,&error) ) { allClose = false; break; }
+			const double f = 128.0*std::numeric_limits<double>::epsilon();
+			auto packetWith = [&]( const double eps ) {
+				MethaneSourcePacketV2 sat;
+				sat.condensedWaterPhaseDeltaKGPerM3 = d;
+				sat.constituentDelta[FireSpeciesV2H2O] = -d; sat.constituentDelta[FireSpeciesV2Liquid] = d;
+				sat.sensibleEnergyDeltaJPerM3 = d*lref+eps;
+				return sat;
+			};
+			Check(ValidateFrozenMethaneSourcePacketLedgerV2(Fuel(),cell.data(),11,300.0,quiet,
+				packetWith(1.5*f*d*lref),FireStateProducerPrecision::Binary64,&error),
+				"energyScale += |d L_v(T_ref)| admits a 1.5 f d L error: "+error);
+			Check(!ValidateFrozenMethaneSourcePacketLedgerV2(Fuel(),cell.data(),11,300.0,quiet,
+				packetWith(2.5*f*d*lref),FireStateProducerPrecision::Binary64,0),
+				"the ledger still refuses a 2.5 f d L energy error");
 		}
-		Check(allClose, "saturation packets close with energyScale += |d L_v(T_ref)| at H_s = 0: "+error);
-	}
-
-	// ------------------------------------------------------------------
-	// 5. Condense / re-evaporate cycle up to 5000 K
-	// ------------------------------------------------------------------
-
-	void CondenseReevaporateCycle()
-	{
-		const double lref = Fuel().LiquidWaterLatentHeatReferenceJPerKG();
-		FireStateV2 q = Mixture(1.0,0.012,0.02,0.0,300.0);
-		const double water0 = q[2+FireSpeciesV2H2O]+q[2+FireSpeciesV2Liquid];
-		auto total = [&]( const FireStateV2& s ) { return s[10]-lref*s[2+FireSpeciesV2Liquid]; };
-		const double e0 = total(q);
-		double external = 0.0, magnitude = std::fabs(e0), maxT = 0.0, minT = 1.0e9;
-		int condensations = 0, evaporations = 0;
-		std::string error; bool ok = true;
-		auto adjust = [&]() {
-			FireSaturationAdjustmentInputV2 in;
-			in.state = q; in.coneState = q; in.alphaSub = 0.5; in.timeStepS = 1.0;
-			in.saturationTimeScaleS = 1.0e-9; in.acceptedTemperatureMinK = 250.0;
-			in.acceptedTemperatureMaxK = 5000.0;
-			double gas = 0.0; for( int s=0; s<6; ++s ) gas += q[2+s];
-			in.beginningGasDensityKGPerM3 = gas;
-			double ratio = 0.0;
-			if( !InvertAcceptedConservativeStateV2(Fuel(),q.data(),11,250.0,5000.0,
-				FireStateProducerPrecision::Binary64,in.temperatureK,ratio,&error) ) return false;
-			maxT = std::max(maxT,in.temperatureK); minT = std::min(minT,in.temperatureK);
-			FireSaturationAdjustmentResultV2 out;
-			if( !SaturationAdjustmentV2(Fuel(),in,out,&error) ) return false;
-			const double d = out.condensedWaterPhaseDeltaKGPerM3;
-			if( d > 0.0 ) ++condensations; if( d < 0.0 ) ++evaporations;
-			q[2+FireSpeciesV2H2O] -= d; q[2+FireSpeciesV2Liquid] += d; q[10] += d*lref;
-			magnitude += std::fabs(d*lref);
-			// The adjustment's T(d) is the inversion of the conserving update Q - d(H2O) +
-			// d(H2O(l)) + d L_v(T_ref) e_Hs (its direction, not a re-derived one).
-			double after = 0.0;
-			if( !InvertAcceptedConservativeStateV2(Fuel(),q.data(),11,250.0,5000.0,
-				FireStateProducerPrecision::Binary64,after,ratio,&error) ) return false;
-			if( !(std::fabs(after-out.temperatureK) <= 1.0e-6) ) {
-				error = "T(d) "+std::to_string(out.temperatureK)+" differs from the updated state's "+
-					std::to_string(after);
-				return false;
-			}
-			return true;
-		};
-		auto heat = [&]( const double de ) { q[10] += de; external += de; magnitude += std::fabs(de); };
-		// Two full cycles: 300 K -> ~4990 K -> ~252 K -> 300 K.
-		for( int cycle=0; cycle<2 && ok; ++cycle ) {
-			for( int k=0; k<40 && ok; ++k ) { ok = adjust(); if( ok ) heat(1.5e5); }
-			double high = 0.0; SignedSensibleEnergyV2(Fuel(),q,4990.0,high);
-			if( ok ) heat(high-q[10]);
-			for( int k=0; k<60 && ok; ++k ) { ok = adjust();
-				double low = 0.0; SignedSensibleEnergyV2(Fuel(),q,252.0,low);
-				if( ok ) heat(std::max(low-q[10],-1.2e5)); }
-			for( int k=0; k<20 && ok; ++k ) { ok = adjust(); if( ok ) heat(4.0e3); }
-		}
-		const double drift = total(q)-e0-external;
-		const double water = q[2+FireSpeciesV2H2O]+q[2+FireSpeciesV2Liquid];
-		std::printf("Cycle: T in [%.3f, %.3f] K, %d condensations, %d evaporations, |dE| = %.3e J/m3, "
-			"ledger magnitude %.6e J/m3, relative %.3e\n",minT,maxT,condensations,evaporations,
-			std::fabs(drift),magnitude,std::fabs(drift)/magnitude);
-		Check(ok, "the cycle runs: "+error);
-		Check(maxT >= 4989.0 && minT <= 253.0 && condensations > 0 && evaporations > 0,
-			"the cycle reaches 4990 K and 252 K and both condenses and re-evaporates");
-		// The bound is relative to the binary64 ledger magnitude
-		// M = |E_0| + sum |external dE| + sum |d L_v(T_ref)| (J/m^3).
-		Check(std::fabs(drift) < 1.0e-12*magnitude,
-			"First Law: |E_end - E_0 - sum dE_ext| < 1e-12 M across condense/re-evaporate to 5000 K");
-		Check(std::fabs(water-water0) <= 1.0e-15*8.0*water0, "total water rho_v + rho_l is conserved");
 	}
 
 	// ------------------------------------------------------------------
@@ -477,6 +456,34 @@ namespace
 			critical,vapour,mist);
 		Check(std::fabs(vapour-0.32) <= 0.03, "cup-burner X_H2O,ext = 0.32 +- 0.03 (vapour)");
 		Check(mist < vapour, "a misted parcel extinguishes at a lower water fraction (latent heat once)");
+		// Independent extinction dilution: the stoichiometric parcel's energy balance with
+		// the quadrature enthalpies HRef, the liquid paying L_ref + h_v(T_c) - h_l(T0) once.
+		auto referenceExtinction = [&]( const bool isMist ) {
+			const double lref = Fuel().LiquidWaterLatentHeatReferenceJPerKG();
+			const std::vector<double>& primary = Fuel().PrimaryReactionDelta();
+			double hc[8], h0[8];
+			for( std::size_t k=0; k<8; ++k ) { hc[k] = HRef(k,critical); h0[k] = HRef(k,300.0); }
+			auto margin = [&]( const double x ) {
+				const FireStateV2 parcel = CupParcel(x,isMist,300.0);
+				const double perFuel = 1.0/parcel[2+FireSpeciesV2Fuel];
+				double available = Fuel().LowerHeatingValueJPerKG(), required = 0.0;
+				for( std::size_t k=0; k<8; ++k ) {
+					const double m = parcel[2+k]*perFuel;
+					available += m*h0[k];
+					if( k == FireSpeciesV2Liquid ) required += m*(lref+hc[FireSpeciesV2H2O]);
+					else required += (m+primary[k])*hc[k];
+				}
+				return available-required; };
+			double a = 0.0, b = 0.8;
+			for( int i=0; i<60; ++i ) { const double m = 0.5*(a+b); if( margin(m) >= 0.0 ) a = m; else b = m; }
+			return 0.5*(a+b); };
+		const double vapourRef = referenceExtinction(false), mistRef = referenceExtinction(true);
+		std::printf("Cup burner reference (quadrature enthalpies): vapour %.7f, mist %.7f\n",vapourRef,mistRef);
+		Check(std::fabs(vapour-vapourRef) <= 1.0e-6 && std::fabs(mist-mistRef) <= 1.0e-6,
+			"the CFT extinction dilutions match the independent energy balance to 1e-6");
+		// Hand value for mist (298 K JANAF): each mole of liquid also pays
+		// L(298 K) = 44.0 kJ/mol, so w = 259.3/(57.8 + 44.0) = 2.55 and X = 2.55/12.07 = 0.211.
+		Check(std::fabs(mist-0.211) <= 0.015, "mist X_ext matches the hand value 0.211 +- 0.015");
 		// The whole-cell trial adiabatic temperature of the stoichiometric cell at the
 		// extinction dilution is the CFT itself (same energy balance, independently coded).
 		for( const bool m : {false, true} ) {
@@ -524,29 +531,38 @@ namespace
 			authored.poolDiameterM=0.03; authored.heatReleaseRateKW=0.10;
 			authored.envelope={{0.0,0.0},{0.5,1.0},{1.0,1.0}};
 			authored.durationS=1.0; authored.quality="draft"; authored.seed=1234;
-			authored.outputFramesPerS=4.0; authored.fuelRecordId=Fuel().RecordId();
+			// The case is fire-case-v1 on the fuel's V1 record (FireCase refuses a V2
+			// fuel); the V2 record of the same fuel id comes in through the manifold.
+			const FireSimulationMethaneRecord& caseFuel = FireSimulationMethaneRecord::PhysicalV1();
+			authored.outputFramesPerS=4.0; authored.fuelRecordId=caseFuel.RecordId();
 			std::string error;
-			FireCase::BuildMethaneV1(authored,Fuel(),{Fuel().RecordId()},record,error);
+			FireCase::BuildMethaneV1(authored,caseFuel,{caseFuel.RecordId()},record,error);
 			manifold = Manifold();
 			request.shape.nx = request.shape.ny = request.shape.nz = 4; request.shape.cellWidthM = 0.01f;
 			request.timeStepS = 1.0e-4f; request.beginningTimeS = 0.0; request.attemptIdentity = 7u;
 			request.caseRecordEnvelope = record.envelopeBytes;
 			request.pilotCommandMask.assign(cells,0u);
 			request.mixingTimeS.assign(cells,1.0e-3);
-			request.pilotEstablished = false; request.workerCount = 1u;
+			request.pilotEstablished = false;
+			request.workerCount = std::max(1u,std::min(8u,FireWorkerCapacity()));
 			inputs.manifold = &manifold; inputs.saturationTimeScaleS = 1.0e-2;
 		}
 		void Fill( const FireStateV2& q )
 		{
 			inputs.beginningConservativeValues.assign(11*cells,0.0f);
+			inputs.macroStepGasDensityKGPerM3.assign(cells,0.0);
 			for( std::size_t c=0; c<cells; ++c ) Set(c,q);
 		}
+		//! The cell's float state; rho_g^n is its gas density (one substep per macro step).
 		void Set( const std::size_t cell, const FireStateV2& q )
 		{
+			double gas = 0.0;
 			for( std::size_t k=0; k<11; ++k ) {
 				const float v = static_cast<float>(q[k]);
 				inputs.beginningConservativeValues[k*cells+cell] = v == 0.0f ? 0.0f : v;
+				if( k >= 2 && k < 8 ) gas += std::max(0.0,static_cast<double>(v));
 			}
+			inputs.macroStepGasDensityKGPerM3[cell] = gas;
 		}
 		bool Run( FireSourceAuthorityV2Result& result, std::string& error )
 		{
@@ -562,7 +578,16 @@ namespace
 			f(r.externalMomentumRateKGPerM2S2[0]) && f(r.externalMomentumRateKGPerM2S2[1]) &&
 			f(r.externalMomentumRateKGPerM2S2[2]) && d(r.condensedWaterPhaseDeltaKGPerM3) &&
 			d(r.interphaseMassClipKGPerM3) && d(r.interphaseEnthalpyClipJPerM3) &&
-			d(r.reactedFuelKGPerM3) && d(r.gasHeatReleaseWPerM3) && d(r.radiationEnthalpyDeltaJPerM3);
+			d(r.reactedFuelKGPerM3) && d(r.gasHeatReleaseWPerM3) && d(r.radiationEnthalpyDeltaJPerM3) &&
+			std::all_of(r.packets.begin(),r.packets.end(),[&](const MethaneSourcePacketV2& p){
+				std::vector<double> v(p.constituentDelta.begin(),p.constituentDelta.end());
+				const double fields[] = {p.fuelMixtureFractionDeltaKGPerM3,p.waterMixtureFractionDeltaKGPerM3,
+					p.sensibleEnergyDeltaJPerM3,p.reactedFuelKGPerM3,p.oxidizedCarbonKGPerM3,
+					p.grossCarbonFormedKGPerM3,p.gasHeatReleaseWPerM3,p.sootHeatReleaseWPerM3,
+					p.pilotEnergyDeltaJPerM3,p.pilotExpansionIntegral,p.radiativeCoolingWPerM3,
+					p.condensedWaterPhaseDeltaKGPerM3};
+				v.insert(v.end(),std::begin(fields),std::end(fields));
+				return d(v); });
 	}
 
 	//! Humid air at 300 K with relative humidity rh, plus fuel mass `fuel`.
@@ -665,36 +690,110 @@ namespace
 				r.externalMomentumRateKGPerM2S2[1][0] == 0.0f && PositiveZeroOnly(r),
 				"the clip refund is restricted to the MAC faces by R_{c->f}");
 		}
-		// Symmetric |dt S_div| <= 0.5: a large isothermal withdrawal plus cooling (alpha 1).
+		// Symmetric |dt S_div| <= 0.5 (referred to the p0 manifold, as in V1).  Under
+		// alpha_sub = 0.5 the cone keeps sources from halving a cell's moles, so the
+		// negative side is reached by a cell off the p0 manifold: a source-free dry cell
+		// of density s times p0's has dt S_div = s - 1.
 		{
 			Authority a;
-			// Half steam, half dry air at 600 K and p0 (volume ratio one).
-			const double n = Fuel().ThermodynamicPressurePa()/(kRu*600.0);
-			const FireStateV2 steamy = Mixture(0.5*n/AirMolarDensityPerKG(),0.5*n*Weight(FireSpeciesV2H2O),
-				0.0,0.0,600.0);
-			a.Fill(steamy);
-			a.inputs.alphaSub = 1.0;
-			a.inputs.interphaseDelta.assign(11*a.cells,0.0);
-			for( int axis=0; axis<3; ++axis ) a.inputs.cellVelocityMPerS[axis].assign(a.cells,0.0f);
-			auto drive = [&]( const double fraction, const double coolTo ) {
-				const double rv = static_cast<double>(static_cast<float>(steamy[2+FireSpeciesV2H2O]));
-				FireStateV2 after = steamy; after[2+FireSpeciesV2H2O] -= fraction*rv;
-				double hot = 0.0, cold = 0.0;
-				SignedSensibleEnergyV2(Fuel(),after,600.0,hot); SignedSensibleEnergyV2(Fuel(),after,coolTo,cold);
-				a.inputs.interphaseDelta[(2+FireSpeciesV2H2O)*a.cells+contact] = -fraction*rv;
-				a.inputs.interphaseDelta[1*a.cells+contact] = -fraction*rv;
-				a.inputs.interphaseDelta[10*a.cells+contact] = -fraction*rv*HRef(FireSpeciesV2H2O,600.0)+(cold-hot);
-			};
+			const double n = Fuel().ThermodynamicPressurePa()/(kRu*300.0);
+			const double air = n/AirMolarDensityPerKG();
+			a.Fill(Mixture(air,0.0,0.0,0.0,300.0));
+			a.Set(contact,Mixture(0.8*air,0.0,0.0,0.0,300.0));
 			FireSourceAuthorityV2Result r; std::string error;
-			drive(0.3,560.0);
 			const bool mild = a.Run(r,error);
-			Check(mild && r.divergenceTargetPerS[contact] < 0.0f && r.maximumAbsScaledDivergence < 0.5,
-				"a modest withdrawal publishes a negative divergence target: "+error);
-			drive(0.8,380.0);
+			Check(mild && r.divergenceTargetPerS[contact] < 0.0f &&
+				std::fabs(r.maximumAbsScaledDivergence-0.2) <= 1.0e-5,
+				"a source-free cell at 0.8 p0 publishes dt S_div = -0.2: "+error);
+			a.Set(contact,Mixture(0.45*air,0.0,0.0,0.0,300.0));
 			const bool steep = a.Run(r,error);
 			Check(!steep && r.outcome == FireSourceAuthorityV2Outcome::RetryableSubstepRejection &&
 				error.find("symmetric") != std::string::npos,
-				"dt S_div < -0.5 is rejected (symmetric bound), retryably: "+error);
+				"dt S_div = -0.55 is rejected by the symmetric bound, retryably: "+error);
+			a.Set(contact,Mixture(1.6*air,0.0,0.0,0.0,300.0));
+			const bool dense = a.Run(r,error);
+			Check(!dense && r.outcome == FireSourceAuthorityV2Outcome::RetryableSubstepRejection &&
+				error.find("symmetric") != std::string::npos,
+				"dt S_div = +0.6 is rejected too: "+error);
+		}
+		// The authority's stages: saturation inside the authority (condensation and
+		// evaporation booked in the ledger), the lambda shrink of a thermal interphase
+		// excess, and the 6-flux radiation step through a stub solver.
+		{
+			Authority a;
+			const double p0 = Fuel().ThermodynamicPressurePa();
+			auto atP0 = [&]( const double t, const double x, const double liquid ) {
+				const double n = p0/(kRu*t);
+				return Mixture((1.0-x)*n/AirMolarDensityPerKG(),x*n*Weight(FireSpeciesV2H2O),liquid,0.0,t); };
+			const std::size_t supersaturated = 5, misty = 10, hot = 42;
+			a.Fill(Humid(0.5,0.0));
+			a.Set(supersaturated,atP0(290.0,0.03,0.0));
+			a.Set(misty,atP0(400.0,0.0,0.01));
+			a.Set(hot,atP0(4900.0,0.0,0.0));
+			a.inputs.saturationTimeScaleS = 1.0e-9;
+			a.inputs.interphaseDelta.assign(11*a.cells,0.0);
+			for( int axis=0; axis<3; ++axis ) a.inputs.cellVelocityMPerS[axis].assign(a.cells,0.0f);
+			// Heat the 4900 K cell toward 5000 K: the cone C = 0.5 Q^m + dH admits only half.
+			const FireStateV2 hotState = atP0(4900.0,0.0,0.0);
+			double e4900 = 0.0, e5000 = 0.0;
+			SignedSensibleEnergyV2(Fuel(),hotState,4900.0,e4900);
+			SignedSensibleEnergyV2(Fuel(),hotState,5000.0,e5000);
+			const double heat = e5000-e4900;
+			a.inputs.interphaseDelta[10*a.cells+hot] = heat;
+			FireSourceAuthorityV2Result r; std::string error;
+			const bool ok = a.Run(r,error);
+			Check(ok && r.packets[supersaturated].condensedWaterPhaseDeltaKGPerM3 > 0.0 &&
+				r.sourceDelta[(2+FireSpeciesV2Liquid)*a.cells+supersaturated] > 0.0f,
+				"a supersaturated 290 K cell condenses inside the authority (ledger-validated): "+error);
+			Check(ok && r.packets[misty].condensedWaterPhaseDeltaKGPerM3 < 0.0 &&
+				r.packets[misty].condensedWaterPhaseDeltaKGPerM3 >= -0.5*0.01,
+				"superheated 400 K mist evaporates, at most the cone's half");
+			Check(ok && r.interphaseEnthalpyClipJPerM3[hot] > 0.4*heat && r.interphaseEnthalpyClipJPerM3[hot] < 0.6*heat &&
+				r.interphaseMassClipKGPerM3[hot] == 0.0 && r.couplingVeto,
+				"a thermal excess beyond the cone is shrunk by lambda (enthalpyClip ~ dH/2) and vetoes");
+			// Liquid water is not an interphase species (§2.2.3: v in {FUEL, H2O}).
+			a.inputs.interphaseDelta[10*a.cells+hot] = 0.0;
+			a.inputs.interphaseDelta[(2+FireSpeciesV2Liquid)*a.cells+misty] = 1.0e-4;
+			Check(!a.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
+				"an interphase H2O(l) increment is refused: "+error);
+			a.inputs.interphaseDelta.clear();
+			// Radiation through a stub solver: a small cooling, a cone-breaking cooling,
+			// the solver's own retryable rejection and its coupling veto.
+			FireSixFluxRadiationV2Input sweep;
+			a.inputs.radiation = &sweep;
+			double cooling = -1.0; bool askRetry = false, veto = false;
+			a.inputs.radiationSolver = [&]( const FireSixFluxRadiationV2Input& in,
+				FireSixFluxRadiationV2Result& out, std::string* ) {
+				const std::size_t n = in.dims[0]*in.dims[1]*in.dims[2];
+				const bool filled = in.eulerAbsorptionPerM && in.eulerAbsorptionPerM->size() == n &&
+					in.startTemperatureK && in.startTemperatureK->size() == n && in.cellEnthalpy;
+				out = FireSixFluxRadiationV2Result();
+				out.radiationEnthalpyDeltaJPerM3.assign(n,cooling);
+				out.retryableRejection = askRetry; out.couplingVeto = veto;
+				return filled;
+			};
+			const bool cooled = a.Run(r,error);
+			Check(cooled && r.packets[0].radiativeCoolingWPerM3 == 1.0/static_cast<double>(a.request.timeStepS) &&
+				r.radiationEnthalpyDeltaJPerM3[0] == -1.0 && !r.couplingVeto && PositiveZeroOnly(r),
+				"a radiation increment enters the packet (ledger: -dt q_rad) and the publication: "+error);
+			cooling = -1.0e9;
+			Check(!a.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::RetryableSubstepRejection &&
+				error.find("combined") != std::string::npos,
+				"radiative cooling beyond the alpha_sub cone is a retryable rejection: "+error);
+			cooling = -1.0; askRetry = true;
+			Check(!a.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::RetryableSubstepRejection,
+				"the 6-flux solver's stiffness rejection is retryable: "+error);
+			askRetry = false; veto = true;
+			Check(a.Run(r,error) && r.couplingVeto, "a clipped spray-sync rate raises the coupling veto: "+error);
+		}
+		// alpha_sub is fixed at 0.5 by Appendix A.
+		{
+			Authority a;
+			a.Fill(Humid(0.5,0.0));
+			a.inputs.alphaSub = 0.6;
+			FireSourceAuthorityV2Result r; std::string error;
+			Check(!a.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
+				"alpha_sub != 0.5 is refused");
 		}
 		// Refusals.
 		{
@@ -708,21 +807,113 @@ namespace
 			a.inputs.beginningConservativeValues.pop_back();
 			Check(!a.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
 				"a malformed request is refused");
-			Authority v1;
+			// The run's manifold must describe the case fuel's V2 record.
+			Authority other;
+			other.Fill(Humid(0.5,0.0));
+			FireManifoldDescriptor propane;
+			FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalPropaneV2(),
+				FireSimulationTransportRecord::ForFuel(FireSimulationMethaneRecord::PhysicalPropaneV2()),propane,&error);
+			other.inputs.manifold = &propane;
+			Check(!other.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
+				"a propane V2 manifold on a methane case is refused: "+error);
+			// fire-case-v1 names a V1 fuel record; a case naming the V2 record is refused
+			// (built here only because this base's FireCase still admits one).
+			Authority v2case;
 			FireCase::AuthoredV1 authored;
 			authored.poolDiameterM=0.03; authored.heatReleaseRateKW=0.10;
 			authored.envelope={{0.0,0.0},{0.5,1.0},{1.0,1.0}};
 			authored.durationS=1.0; authored.quality="draft"; authored.seed=1234;
-			authored.outputFramesPerS=4.0;
-			const FireSimulationMethaneRecord& old = FireSimulationMethaneRecord::PhysicalV1();
-			authored.fuelRecordId = old.RecordId();
+			authored.outputFramesPerS=4.0; authored.fuelRecordId = Fuel().RecordId();
 			FireCase::RecordV1 record;
-			FireCase::BuildMethaneV1(authored,old,{old.RecordId()},record,error);
-			v1.request.caseRecordEnvelope = record.envelopeBytes;
-			v1.Fill(Humid(0.5,0.0));
-			Check(!v1.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
-				"a V1 case is refused by the V2 authority: "+error);
+			if( FireCase::BuildMethaneV1(authored,Fuel(),{Fuel().RecordId()},record,error) ) {
+				v2case.request.caseRecordEnvelope = record.envelopeBytes;
+				v2case.Fill(Humid(0.5,0.0));
+				Check(!v2case.Run(r,error) && r.outcome == FireSourceAuthorityV2Outcome::Refused,
+					"a case naming the V2 fuel record is refused: "+error);
+			}
 		}
+	}
+
+	// ------------------------------------------------------------------
+	// 5. Condense / re-evaporate cycle up to 5000 K, through the authority
+	// ------------------------------------------------------------------
+
+	void CondenseReevaporateCycle()
+	{
+		// An isobaric 0D control volume (every cell of the 4^3 grid identical) heated and
+		// cooled by a thermal interphase increment, its water condensing and
+		// re-evaporating in the authority.  After each accepted substep the published
+		// binary32 increment is applied and the state is re-expanded to p0 (the control
+		// volume V scales by the volume ratio).  The First-Law ledger is the binary64
+		// packets': per substep, the saturation part of the packet must move
+		// H_s - L_v(T_ref) rho_l by nothing, i.e. sum_k V_k (dH_s,k - L_ref d rho_l,k) = 0
+		// within 1e-12 of M = sum_k V_k (|dH_s,k| + L_ref |d rho_l,k|), the binary64 ledger
+		// magnitude (J for the unit initial volume).
+		const double lref = Fuel().LiquidWaterLatentHeatReferenceJPerKG();
+		const double p0 = Fuel().ThermodynamicPressurePa();
+		const double n = p0/(kRu*300.0);
+		const double xv = PSatRef(300.0)/p0;
+		FireStateV2 q = Mixture((1.0-xv)*n/AirMolarDensityPerKG(),xv*n*Weight(FireSpeciesV2H2O),0.02,0.0,300.0);
+		Authority a;
+		a.inputs.saturationTimeScaleS = 1.0e-9;
+		a.request.timeStepS = 1.0e-3f;
+		a.inputs.interphaseDelta.assign(11*a.cells,0.0);
+		for( int axis=0; axis<3; ++axis ) a.inputs.cellVelocityMPerS[axis].assign(a.cells,0.0f);
+		double volume = 1.0, residual = 0.0, magnitude = 0.0, maxT = 0.0, minT = 1.0e9;
+		int condensations = 0, evaporations = 0, steps = 0;
+		std::string error; bool ok = true;
+		auto temperature = [&]( const FireStateV2& s, double& t ) {
+			double ratio = 0.0;
+			return InvertAcceptedConservativeStateV2(Fuel(),s.data(),11,250.0,5000.0,
+				FireStateProducerPrecision::Binary32,t,ratio,&error);
+		};
+		auto stepTo = [&]( const double target ) {
+			double t = 0.0;
+			if( !temperature(q,t) ) return false;
+			double goal = 0.0;
+			SignedSensibleEnergyV2(Fuel(),q,target,goal);
+			double heat = goal-q[10];
+			for( int attempt=0; attempt<30; ++attempt ) {
+				a.Fill(q);
+				for( std::size_t c=0; c<a.cells; ++c ) a.inputs.interphaseDelta[10*a.cells+c] = heat;
+				FireSourceAuthorityV2Result r;
+				if( a.Run(r,error) ) {
+					const MethaneSourcePacketV2& packet = r.packets[0];
+					const double d = packet.condensedWaterPhaseDeltaKGPerM3;
+					if( packet.constituentDelta[FireSpeciesV2Liquid] != d ) { error = "packet liquid != d"; return false; }
+					residual += volume*(packet.sensibleEnergyDeltaJPerM3-lref*packet.constituentDelta[FireSpeciesV2Liquid]);
+					magnitude += volume*(std::fabs(packet.sensibleEnergyDeltaJPerM3)+
+						lref*std::fabs(packet.constituentDelta[FireSpeciesV2Liquid]));
+					if( d > 0.0 ) ++condensations;
+					if( d < 0.0 ) ++evaporations;
+					for( std::size_t k=0; k<11; ++k )
+						q[k] = static_cast<double>(static_cast<float>(q[k])+r.sourceDelta[k*a.cells]);
+					double ratio = 0.0;
+					if( !temperature(q,t) || !VolumeRatioV2(Fuel(),q,t,ratio,&error) ) return false;
+					for( double& v : q ) v /= ratio;
+					volume *= ratio;
+					maxT = std::max(maxT,t); minT = std::min(minT,t);
+					++steps;
+					return true;
+				}
+				if( r.outcome != FireSourceAuthorityV2Outcome::RetryableSubstepRejection ) return false;
+				heat *= 0.5;
+			}
+			error = "no accepted substep: "+error;
+			return false;
+		};
+		double t = 300.0;
+		for( int k=0; k<60 && ok && t < 4980.0; ++k ) { ok = stepTo(std::min(4990.0,1.4*t)); if( ok ) temperature(q,t); }
+		for( int k=0; k<80 && ok && t > 253.0; ++k ) { ok = stepTo(std::max(252.0,0.8*t)); if( ok ) temperature(q,t); }
+		for( int k=0; k<20 && ok && t < 299.0; ++k ) { ok = stepTo(std::min(300.0,t+10.0)); if( ok ) temperature(q,t); }
+		std::printf("Cycle: %d substeps, T in [%.3f, %.3f] K, %d condensations, %d evaporations, "
+			"|residual| = %.3e of M = %.6e (relative %.3e)\n",steps,minT,maxT,condensations,evaporations,
+			std::fabs(residual),magnitude,magnitude>0.0?std::fabs(residual)/magnitude:0.0);
+		Check(ok, "the authority cycle runs: "+error);
+		Check(maxT >= 4900.0 && minT <= 253.0 && condensations > 0 && evaporations > 0,
+			"the cycle reaches ~5000 K and 252 K and both condenses and re-evaporates in the authority");
+		Check(magnitude > 0.0 && std::fabs(residual) < 1.0e-12*magnitude,
+			"First Law: the authority's saturation packets move H_s - L_ref rho_l by < 1e-12 M");
 	}
 
 	void OpacityClamp()
@@ -750,9 +941,9 @@ int main()
 	ThirteenRows();
 	ControlVolumeEquilibrium();
 	Ledger();
-	CondenseReevaporateCycle();
 	CupBurner();
 	AuthorityGates();
+	CondenseReevaporateCycle();
 	OpacityClamp();
 	if( failures ) {
 		std::printf("FireV2ThermochemistryTest: %d failure(s)\n",failures);

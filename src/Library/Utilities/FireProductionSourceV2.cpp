@@ -250,14 +250,25 @@ namespace RISE
 					Fail(error,"V2 inversion tolerance is invalid");
 			}
 
+			//! Validated temperature inversion on [lower, upper] (no pressure ratio).
+			bool InvertTemperature(const FireSimulationMethaneRecord& fuel,const double* state,
+				const double lowerK,const double upperK,const FireStateProducerPrecision precision,
+				double& temperatureK,std::string* error)
+			{
+				if(!ValidateCore(fuel,state,kD,precision,error,0))return false;
+				if(!(CertifiedHeatCapacityLower(fuel,state,lowerK,upperK)>0.0))
+					return Fail(error,"V2 accepted inversion lacks a positive certified heat capacity");
+				double tolerance=0.0;
+				return InversionTolerance(fuel,state,lowerK,upperK,precision,tolerance,error)&&
+					InvertEnergy(fuel,state,lowerK,upperK,tolerance,temperatureK,error);
+			}
+
 			//! Validated inversion on [lower, upper] at the state's precision class.
 			bool InvertState(const FireSimulationMethaneRecord& fuel,const FireStateV2& state,
 				const double lowerK,const double upperK,const FireStateProducerPrecision precision,
 				double& temperatureK,std::string* error)
 			{
-				double pressureRatio=0.0;
-				return InvertAcceptedConservativeStateV2(fuel,state.data(),state.size(),lowerK,upperK,
-					precision,temperatureK,pressureRatio,error);
+				return InvertTemperature(fuel,state.data(),lowerK,upperK,precision,temperatureK,error);
 			}
 
 			//! G(a, T) = integral of F(T)/T^2 dT, F the NASA-9 cp/R antiderivative.
@@ -277,21 +288,102 @@ namespace RISE
 				return 0;
 			}
 
-			//! The interphase species that carry Z_f/Z_w (vapour fuel, H2O, H2O(l)).
+			//! §2.2.3 step 1: Delta_interphase carries vapour only, v in {FUEL, H2O}
+			//! (with its Z_f / Z_w stream); H2O(l) is produced inside the manifold by the
+			//! saturation adjustment, never injected by the coupling ports.
 			inline bool InterphaseSpecies(const std::size_t species)
 			{
-				return species==FireSpeciesV2Fuel||species==FireSpeciesV2H2O||
-					species==FireSpeciesV2Liquid;
+				return species==FireSpeciesV2Fuel||species==FireSpeciesV2H2O;
 			}
 
-			//! Rows 0..12 with the shared scales (the cone K); the affine rows are
-			//! not a cone constraint (alpha Q^m is off the A_3s manifold by design).
+			//! The cone K: the full predicate (rows 0..12 and A_3s).  alpha Q^m satisfies
+			//! the homogeneous A_3s Q = 0, and so does every V2 source direction (the
+			//! reaction, soot, saturation and Z_f / Z_w stream vectors), so a cone state
+			//! off A_3s beyond roundoff is itself a defect worth rejecting.
 			bool ConeAdmissible(const FireSimulationMethaneRecord& fuel,const FireStateV2& state,
 				const FireStateProducerPrecision precision,std::size_t& violatedRow)
 			{
 				std::string ignored;
-				return ValidateCore(fuel,state.data(),state.size(),precision,&ignored,&violatedRow)||
-					violatedRow==kFireV2AffineRowViolation;
+				return ValidateCore(fuel,state.data(),state.size(),precision,&ignored,&violatedRow);
+			}
+
+			//! Per-call record data: molecular weights and the water curve's segments
+			//! (no string lookups or allocation in the per-cell loops).
+			struct RecordCache
+			{
+				double weight[kS]={};
+				const FireThermochemistrySpecies* vapour=0;
+				const FireThermochemistrySpecies* liquid=0;
+				double edges[32]={};
+				std::size_t edgeCount=0u;
+				double latentReference=0.0, pressure=0.0;
+				bool Load(const FireSimulationMethaneRecord& fuel,std::string* error)
+				{
+					if(!IsV2Record(fuel))return Fail(error,"V2 record cache needs a V2 record");
+					for(std::size_t species=0u;species<kS;++species){
+						weight[species]=MolecularWeight(fuel,species);
+						if(!(weight[species]>0.0))return Fail(error,"V2 record lacks a molecular weight");
+					}
+					vapour=fuel.FindSpecies("H2O");liquid=fuel.FindSpecies("H2O(l)");
+					if(!vapour||!liquid)return Fail(error,"V2 record lacks H2O/H2O(l)");
+					edgeCount=0u;
+					const FireThermochemistrySpecies* both[2]={vapour,liquid};
+					for(const FireThermochemistrySpecies* species:both)
+						for(const FireThermochemistrySegment& segment:species->segments){
+							const double ends[2]={segment.temperatureMinK,segment.temperatureMaxK};
+							for(const double end:ends){
+								if(std::find(edges,edges+edgeCount,end)!=edges+edgeCount)continue;
+								if(edgeCount==32u)return Fail(error,"V2 water curve has too many segments");
+								edges[edgeCount++]=end;
+							}
+						}
+					std::sort(edges,edges+edgeCount);
+					latentReference=fuel.LiquidWaterLatentHeatReferenceJPerKG();
+					pressure=fuel.ThermodynamicPressurePa();
+					return true;
+				}
+			};
+
+			bool VolumeRatio(const RecordCache& cache,const FireStateV2& state,const double temperatureK,
+				double& result,std::string* error)
+			{
+				double molar=0.0;
+				for(std::size_t species=0u;species<kGasSpecies;++species)
+					molar+=std::max(0.0,state[Comp(species)])/cache.weight[species];
+				result=molar*kR*temperatureK/cache.pressure;
+				return (std::isfinite(result)&&result>0.0)||
+					Fail(error,"V2 volume ratio has no positive gas");
+			}
+
+			// ln(p/p0) = integral_{373.15}^{T} L_v(T')/(R_v T'^2) dT' with
+			// L_v W/R = L_ref W/R + (F_v + o_v W/R) - (F_l + o_l W/R), integrated in
+			// closed form over the union of the H2O and H2O(l) segment breakpoints.
+			bool SaturationPressure(const RecordCache& cache,const double temperatureK,
+				double& result,std::string* error)
+			{
+				const double anchor=kFireV2SaturationTemperatureK;
+				const double lo=std::min(anchor,temperatureK),hi=std::max(anchor,temperatureK);
+				const double weight=cache.vapour->molecularWeightKGPerKMol;
+				double integral=0.0,a=lo;
+				for(std::size_t index=0u;index<=cache.edgeCount;++index){
+					const double b=index<cache.edgeCount?std::min(hi,cache.edges[index]):hi;
+					if(!(b>a))continue;
+					const double midpoint=0.5*(a+b);
+					const FireThermochemistrySegment* v=SegmentContaining(*cache.vapour,midpoint);
+					const FireThermochemistrySegment* l=SegmentContaining(*cache.liquid,midpoint);
+					if(!v||!l)return Fail(error,"V2 saturation pressure segment lookup failed");
+					const double constant=(cache.latentReference+
+						v->sensibleEnthalpyOffsetJPerKG-l->sensibleEnthalpyOffsetJPerKG)*weight/kR;
+					integral+=constant*(1.0/a-1.0/b)+
+						(CpAntiderivativeOverT2(v->coefficients,b)-CpAntiderivativeOverT2(v->coefficients,a))-
+						(CpAntiderivativeOverT2(l->coefficients,b)-CpAntiderivativeOverT2(l->coefficients,a));
+					a=b;
+					if(a>=hi)break;
+				}
+				if(temperatureK<anchor)integral=-integral;
+				result=cache.pressure*std::exp(integral);
+				return (std::isfinite(result)&&result>0.0)||
+					Fail(error,"V2 saturation pressure is non-finite");
 			}
 
 			//! The parcel burden shared by the CFT and soot-sheet predicates.
@@ -415,17 +507,13 @@ namespace RISE
 				!std::isfinite(upperTemperatureK)||lowerTemperatureK<fuel.TemperatureMinK()||
 				upperTemperatureK>fuel.TemperatureMaxK()||lowerTemperatureK>=upperTemperatureK)
 				return Fail(error,"V2 accepted inversion input is invalid");
-			if(!ValidateCore(fuel,state,count,producerPrecision,error,0))return false;
-			if(!(CertifiedHeatCapacityLower(fuel,state,lowerTemperatureK,upperTemperatureK)>0.0))
-				return Fail(error,"V2 accepted inversion lacks a positive certified heat capacity");
-			double tolerance=0.0,candidate=0.0;
-			if(!InversionTolerance(fuel,state,lowerTemperatureK,upperTemperatureK,producerPrecision,
-				tolerance,error)||!InvertEnergy(fuel,state,lowerTemperatureK,upperTemperatureK,
-				tolerance,candidate,error))return false;
+			double candidate=0.0,ratio=0.0;
+			RecordCache cache;
 			FireStateV2 tuple;
 			std::copy(state,state+kD,tuple.begin());
-			double ratio=0.0;
-			if(!VolumeRatioV2(fuel,tuple,candidate,ratio,error))return false;
+			if(!InvertTemperature(fuel,state,lowerTemperatureK,upperTemperatureK,producerPrecision,
+				candidate,error)||!cache.Load(fuel,error)||
+				!VolumeRatio(cache,tuple,candidate,ratio,error))return false;
 			temperatureK=candidate;pressureRatio=ratio;return true;
 		}
 
@@ -440,14 +528,10 @@ namespace RISE
 			const double temperatureK,double& result,std::string* error)
 		{
 			result=0.0;
-			if(!IsV2Record(fuel)||!std::isfinite(temperatureK)||temperatureK<=0.0)
+			RecordCache cache;
+			if(!std::isfinite(temperatureK)||temperatureK<=0.0)
 				return Fail(error,"V2 volume ratio input is invalid");
-			double molar=0.0;
-			for(std::size_t species=0u;species<kGasSpecies;++species)
-				molar+=std::max(0.0,state[Comp(species)])/MolecularWeight(fuel,species);
-			result=molar*kR*temperatureK/fuel.ThermodynamicPressurePa();
-			return (std::isfinite(result)&&result>0.0)||
-				Fail(error,"V2 volume ratio has no positive gas");
+			return cache.Load(fuel,error)&&VolumeRatio(cache,state,temperatureK,result,error);
 		}
 
 		// ------------------------------------------------------------------
@@ -458,46 +542,12 @@ namespace RISE
 			const double temperatureK,double& result,std::string* error)
 		{
 			result=0.0;
-			if(!IsV2Record(fuel)||!std::isfinite(temperatureK)||temperatureK<fuel.TemperatureMinK()||
+			RecordCache cache;
+			if(!cache.Load(fuel,error))return false;
+			if(!std::isfinite(temperatureK)||temperatureK<fuel.TemperatureMinK()||
 				temperatureK>fuel.TemperatureMaxK())
 				return Fail(error,"V2 saturation pressure input is invalid");
-			const FireThermochemistrySpecies* vapour=fuel.FindSpecies("H2O");
-			const FireThermochemistrySpecies* liquid=fuel.FindSpecies("H2O(l)");
-			if(!vapour||!liquid)return Fail(error,"V2 saturation pressure lacks H2O/H2O(l)");
-			const double weight=vapour->molecularWeightKGPerKMol;
-			const double anchor=kFireV2SaturationTemperatureK;
-			// ln(p/p0) = integral_{anchor}^{T} L_v(T')/(R_v T'^2) dT' with
-			// L_v W/R = L_ref W/R + (F_v + o_v W/R) - (F_l + o_l W/R), integrated in
-			// closed form over the union of the H2O and H2O(l) segment breakpoints.
-			std::vector<double> breaks;
-			breaks.push_back(std::min(anchor,temperatureK));
-			breaks.push_back(std::max(anchor,temperatureK));
-			const FireThermochemistrySpecies* both[2]={vapour,liquid};
-			for(const FireThermochemistrySpecies* species:both)
-				for(const FireThermochemistrySegment& segment:species->segments){
-					const double edges[2]={segment.temperatureMinK,segment.temperatureMaxK};
-					for(const double edge:edges)
-						if(edge>breaks[0]&&edge<breaks[1])breaks.push_back(edge);
-				}
-			std::sort(breaks.begin(),breaks.end());
-			double integral=0.0;
-			for(std::size_t piece=0u;piece+1u<breaks.size();++piece){
-				const double a=breaks[piece],b=breaks[piece+1u];
-				if(!(b>a))continue;
-				const double midpoint=0.5*(a+b);
-				const FireThermochemistrySegment* v=SegmentContaining(*vapour,midpoint);
-				const FireThermochemistrySegment* l=SegmentContaining(*liquid,midpoint);
-				if(!v||!l)return Fail(error,"V2 saturation pressure segment lookup failed");
-				const double constant=(fuel.LiquidWaterLatentHeatReferenceJPerKG()+
-					v->sensibleEnthalpyOffsetJPerKG-l->sensibleEnthalpyOffsetJPerKG)*weight/kR;
-				integral+=constant*(1.0/a-1.0/b)+
-					(CpAntiderivativeOverT2(v->coefficients,b)-CpAntiderivativeOverT2(v->coefficients,a))-
-					(CpAntiderivativeOverT2(l->coefficients,b)-CpAntiderivativeOverT2(l->coefficients,a));
-			}
-			if(temperatureK<anchor)integral=-integral;
-			result=fuel.ThermodynamicPressurePa()*std::exp(integral);
-			return (std::isfinite(result)&&result>0.0)||
-				Fail(error,"V2 saturation pressure is non-finite");
+			return SaturationPressure(cache,temperatureK,result,error);
 		}
 
 		// ------------------------------------------------------------------
@@ -824,10 +874,11 @@ namespace RISE
 			result.temperatureK=input.temperatureK;
 			const double tMin=input.acceptedTemperatureMinK,tMax=input.acceptedTemperatureMaxK;
 			const FireStateProducerPrecision precision=input.producerPrecision;
-			if(!IsV2Record(fuel)||!(tMin>=fuel.TemperatureMinK())||!(tMax<=fuel.TemperatureMaxK())||
+			RecordCache cache;
+			if(!cache.Load(fuel,error))return false;
+			if(!(tMin>=fuel.TemperatureMinK())||!(tMax<=fuel.TemperatureMaxK())||
 				!(tMin<tMax)||!std::isfinite(input.temperatureK)||input.temperatureK<tMin||
-				input.temperatureK>tMax||!(input.alphaSub>0.0)||input.alphaSub>1.0||
-				!(input.timeStepS>0.0)||!std::isfinite(input.timeStepS)||
+				input.temperatureK>tMax||!(input.timeStepS>0.0)||!std::isfinite(input.timeStepS)||
 				!(input.saturationTimeScaleS>0.0)||!std::isfinite(input.saturationTimeScaleS)||
 				!(input.beginningGasDensityKGPerM3>0.0)||!std::isfinite(input.beginningGasDensityKGPerM3)||
 				!(RoundoffFactor(precision)>0.0))
@@ -835,12 +886,12 @@ namespace RISE
 			for(std::size_t component=0u;component<kD;++component)
 				if(!std::isfinite(input.state[component])||!std::isfinite(input.coneState[component]))
 					return Fail(error,"V2 saturation adjustment state is non-finite");
-			const double latentReference=fuel.LiquidWaterLatentHeatReferenceJPerKG();
-			const double waterWeight=MolecularWeight(fuel,FireSpeciesV2H2O);
+			const double latentReference=cache.latentReference;
+			const double waterWeight=cache.weight[FireSpeciesV2H2O];
 			const std::size_t vapourComponent=Comp(FireSpeciesV2H2O),liquidComponent=Comp(FireSpeciesV2Liquid);
 			double carrierMoles=0.0;   // n_non-H2O
 			for(std::size_t species=0u;species<kGasSpecies;++species)if(species!=FireSpeciesV2H2O)
-				carrierMoles+=std::max(0.0,input.state[Comp(species)])/MolecularWeight(fuel,species);
+				carrierMoles+=std::max(0.0,input.state[Comp(species)])/cache.weight[species];
 			const double vapour=input.state[vapourComponent];
 			auto shifted=[&](const double delta){
 				FireStateV2 next=input.state;
@@ -858,9 +909,9 @@ namespace RISE
 			// f~(d) = (rho_v - d)/W (1 - chi) - n_non chi, chi = min(2, p_sat(T(d))/p0).
 			auto residual=[&](const double delta,double& value,std::string* e){
 				double temperature=0.0,saturation=0.0;
-				if(!temperatureAt(delta,temperature,e)||
-					!LiquidWaterSaturationPressurePaV2(fuel,temperature,saturation,e))return false;
-				const double chi=std::min(2.0,saturation/fuel.ThermodynamicPressurePa());
+				if(!temperatureAt(delta,temperature,e)||!SaturationPressure(cache,temperature,saturation,e))
+					return false;
+				const double chi=std::min(2.0,saturation/cache.pressure);
 				value=(vapour-delta)/waterWeight*(1.0-chi)-carrierMoles*chi;
 				return std::isfinite(value)||Fail(e,"V2 saturation residual is non-finite");
 			};
@@ -869,24 +920,27 @@ namespace RISE
 			const double liquidPlus=std::max(0.0,input.state[liquidComponent]);
 			// Undersaturated (every T0 >= 373.15 K) with no liquid: O(1), no inversion.
 			if(f0<=0.0&&liquidPlus==0.0){result.fastExit=true;return true;}
-			// Headroom of the cone state alpha Q^m + dQ_chem + dQ_interphase^eff.
+			// The bracket is the REMAINING headroom of the cone state
+			// C = alpha_sub Q^m + dQ_chem + dQ_interphase^eff along this direction (§2.2.3
+			// step 2 and the §4.1.3 parenthesis).  alpha_sub is already inside C: applying it
+			// again (the §4.1.3 formula's alpha rho^+) would scale Q^m by alpha^2, and on
+			// Q^+ it is not cone-safe when the earlier sources are negative.
 			const FireStateV2& cone=input.coneState;
 			double coneLowerEnergy=0.0,coneUpperEnergy=0.0,latentMin=0.0,latentMax=0.0;
 			if(!SignedEnergy(fuel,cone.data(),tMin,coneLowerEnergy,error)||
 				!SignedEnergy(fuel,cone.data(),tMax,coneUpperEnergy,error)||
 				!fuel.LatentHeatOfVaporizationJPerKG(tMin,latentMin,error)||
 				!fuel.LatentHeatOfVaporizationJPerKG(tMax,latentMax,error))return false;
-			const double alpha=input.alphaSub;
 			double lower=0.0,upper=0.0;
 			if(f0<=0.0){
-				lower=-std::min(alpha*std::max(0.0,cone[liquidComponent]),
-					alpha*std::max(0.0,cone[kH]-coneLowerEnergy)/latentMin);
+				lower=-std::min(std::max(0.0,cone[liquidComponent]),
+					std::max(0.0,cone[kH]-coneLowerEnergy)/latentMin);
 			} else {
 				double gas=0.0;
 				for(std::size_t species=0u;species<kGasSpecies;++species)gas+=input.state[Comp(species)];
-				upper=std::max(0.0,std::min(std::min(alpha*std::max(0.0,cone[vapourComponent]),
+				upper=std::max(0.0,std::min(std::min(std::max(0.0,cone[vapourComponent]),
 					gas-std::max(0.5*input.beginningGasDensityKGPerM3,1.0e-6)),
-					alpha*std::max(0.0,coneUpperEnergy-cone[kH])/latentMax));
+					std::max(0.0,coneUpperEnergy-cone[kH])/latentMax));
 			}
 			double equilibrium=0.0;
 			const double end=f0<=0.0?lower:upper;
@@ -912,10 +966,10 @@ namespace RISE
 			// O(dt) relaxation over tau_sat.
 			const double relaxed=-std::expm1(-input.timeStepS/input.saturationTimeScaleS)*equilibrium;
 			double volume0=0.0;
-			if(!VolumeRatioV2(fuel,input.state,input.temperatureK,volume0,error))return false;
+			if(!VolumeRatio(cache,input.state,input.temperatureK,volume0,error))return false;
 			auto volumeDelta=[&](const double delta,double& value,double& temperature,std::string* e){
 				double volume=0.0;
-				if(!temperatureAt(delta,temperature,e)||!VolumeRatioV2(fuel,shifted(delta),temperature,volume,e))
+				if(!temperatureAt(delta,temperature,e)||!VolumeRatio(cache,shifted(delta),temperature,volume,e))
 					return false;
 				value=volume-volume0;return true;
 			};
@@ -1077,33 +1131,39 @@ namespace RISE
 				(!request.sourceBoundaryContactMask.empty()&&request.sourceBoundaryContactMask.size()!=cells)||
 				!request.floorAbsorbingFaceMask.empty()||!request.floorTangentialSpeedMPerS.empty()||
 				request.postReactionAugment||request.externalWaterVaporKGPerM3||
-				request.externalWaterLiquidKGPerM3||!(inputs.alphaSub>0.0)||inputs.alphaSub>1.0||
+				request.externalWaterLiquidKGPerM3||inputs.alphaSub!=0.5||
+				inputs.macroStepGasDensityKGPerM3.size()!=cells||
 				!(inputs.saturationTimeScaleS>0.0)||!std::isfinite(inputs.saturationTimeScaleS)||
 				(hasInterphase&&(inputs.interphaseDelta.size()!=kD*cells||
 					inputs.cellVelocityMPerS[0].size()!=cells||inputs.cellVelocityMPerS[1].size()!=cells||
 					inputs.cellVelocityMPerS[2].size()!=cells)))
 				return refuse("V2 canonical source request is malformed");
+			// The case stays fire-case-v1 (its geometry, pilot and identity), validated
+			// against its own V1 (schema 1) fuel record: FireCase refuses a V2 fuel.  The
+			// V2 record of the same fuel id carries the thermochemistry, selected by the
+			// run's manifold descriptor (the keyed `manifold v2` parameter).
 			FireCase::RecordV1 structural,fireCase;std::string caseError;
 			if(!FireCase::ValidateEnvelopeV1(request.caseRecordEnvelope,structural,caseError))
 				return refuse("V2 canonical source case envelope is invalid: "+caseError);
+			const FireSimulationMethaneRecord* pCaseFuel=
+				FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(structural.authored.fuelRecordId);
+			if(!pCaseFuel||!pCaseFuel->IsValid()||pCaseFuel->SchemaVersion()!=1u)
+				return refuse("V2 canonical source case does not name a V1 fuel record");
 			const FireSimulationMethaneRecord* pFuel=
-				FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(structural.authored.fuelRecordId);
-			if(!pFuel||!IsV2Record(*pFuel))return refuse("V2 canonical source fuel record is not a V2 record");
+				FireSimulationMethaneRecord::FindPhysicalFuelV2ById(pCaseFuel->FuelId());
+			if(!pFuel||!IsV2Record(*pFuel))return refuse("V2 canonical source has no V2 record for the case's fuel");
 			const FireSimulationMethaneRecord& fuel=*pFuel;
 			const FireSimulationTransportRecord& transport=FireSimulationTransportRecord::ForFuel(fuel);
 			const FireSimulationGasOpacityRecord& opacity=FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1();
 			if(!transport.IsValid()||!opacity.IsValid()||
-				!FireCase::ValidateMethaneEnvelopeV1(request.caseRecordEnvelope,fuel,fireCase,caseError))
+				!FireCase::ValidateMethaneEnvelopeV1(request.caseRecordEnvelope,*pCaseFuel,fireCase,caseError))
 				return refuse("V2 canonical source records are invalid: "+caseError);
-			if(std::find(fireCase.referencedRecordIds.begin(),fireCase.referencedRecordIds.end(),
-				fuel.RecordId())==fireCase.referencedRecordIds.end())
-				return refuse("V2 canonical source case omits its fuel record");
 			if(!inputs.manifold||!inputs.manifold->Matches<FireManifoldV2>()||
 				inputs.manifold->fuelRecordId!=fuel.RecordId())
-				return refuse("V2 canonical source manifold does not describe the case's V2 fuel");
-			const double tMin=fireCase.derived.acceptedTemperatureMinK,tMax=fireCase.derived.acceptedTemperatureMaxK;
-			if(tMin!=fuel.TemperatureMinK()||tMax!=fuel.TemperatureMaxK())
-				return refuse("V2 canonical source case lacks the V2 accepted bracket");
+				return refuse("V2 canonical source manifold does not describe the case fuel's V2 record");
+			// §2.1 V2 accepted bracket: the record domain [250, 5000] K
+			// (FireCase::AcceptedTemperatureBracket for a schema-2 record).
+			const double tMin=fuel.TemperatureMinK(),tMax=fuel.TemperatureMaxK();
 			// Settings the V2 path does not carry: the r271 inert plume, the r270 floor
 			// (the 6-flux bed replaces it), soot self-absorption, the radiative cap and the
 			// sheet gate (the 6-flux transport replaces the escape factor they act on).
@@ -1112,12 +1172,15 @@ namespace RISE
 				MethaneSootSheetOxidationSetting(config)!=0)
 				return refuse("V2 canonical source refuses a V1-only setting (inert plume, floor, "
 					"soot self-absorption, radiative cap, sheet oxidation)");
+			std::string stageError0;
 			FireSootClosureV2 closure;
 			closure.lspPrefactorM3PerKGS=MethaneSootLspPrefactorSetting(config);
 			closure.ltbMixingCap=MethaneSootLtbMixingCapSetting(config);
 			closure.ltbDiameterNM=MethaneSootLtbDiameterNMSetting(config);
 			closure.yieldOverrideKGPerKGFuel=MethaneGrossSootYieldOverrideKGPerKGFuel(config);
 			const double alpha=inputs.alphaSub;
+			RecordCache cache;
+			if(!cache.Load(fuel,&stageError0))return refuse(stageError0);
 
 			// 1. Beginning states: canonical binary32, the V2 predicate, T^m on [Tmin, Tmax].
 			std::vector<FireStateV2> beginning(cells);
@@ -1222,7 +1285,7 @@ namespace RISE
 					fireCase.derived.pilotExpansionVolumeRatioCap:0.0;
 			}
 			std::vector<MethaneSourcePacketV2> packets(cells);
-			std::vector<double> chemT(cells,0.0);
+			std::vector<double> chemT(cells,0.0),plusT(cells,0.0);
 			std::vector<FireStateV2> interphase(cells),cone(cells),plus(cells);
 			std::vector<double> massClip(cells,0.0),enthalpyClip(cells,0.0);
 			std::array<std::vector<double>,3> cellMomentum;
@@ -1314,16 +1377,18 @@ namespace RISE
 				// 5. Internal Delta_sat second, inside the remaining headroom (§2.2.3 step 2).
 				FireSaturationAdjustmentInputV2 saturation;
 				saturation.state=p;saturation.coneState=c;saturation.producerPrecision=binary32;
-				if(!InvertState(fuel,p,tMin,tMax,binary32,saturation.temperatureK,cellError))return false;
-				double gas=0.0;
-				for(std::size_t species=0u;species<kGasSpecies;++species)gas+=std::max(0.0,qm[Comp(species)]);
-				saturation.beginningGasDensityKGPerM3=gas;
-				saturation.alphaSub=alpha;saturation.timeStepS=dt;
+				// Q^+ = Q^m + dQ_chem when no interphase: its temperature is the chemistry endpoint.
+				if(hasInterphase){
+					if(!InvertState(fuel,p,tMin,tMax,binary32,saturation.temperatureK,cellError))return false;
+				} else saturation.temperatureK=chemT[cell];
+				saturation.beginningGasDensityKGPerM3=inputs.macroStepGasDensityKGPerM3[cell];
+				saturation.timeStepS=dt;
 				saturation.saturationTimeScaleS=inputs.saturationTimeScaleS;
 				saturation.acceptedTemperatureMinK=tMin;saturation.acceptedTemperatureMaxK=tMax;
 				FireSaturationAdjustmentResultV2 adjusted;
 				if(!SaturationAdjustmentV2(fuel,saturation,adjusted,cellError))return false;
 				const double condensed=adjusted.condensedWaterPhaseDeltaKGPerM3;
+				plusT[cell]=adjusted.temperatureK;   // T(Q^+ after saturation)
 				const double latent=condensed*fuel.LiquidWaterLatentHeatReferenceJPerKG();
 				packet.condensedWaterPhaseDeltaKGPerM3=condensed;
 				packet.constituentDelta[FireSpeciesV2H2O]-=condensed;
@@ -1346,7 +1411,7 @@ namespace RISE
 				FireSixFluxRadiationV2Input sweep=*inputs.radiation;
 				std::vector<double> kappa(cells,0.0),startT(cells,0.0),startH(cells,0.0);
 				auto radiationCell=[&](const std::size_t cell,std::string* cellError)->bool{
-					if(!InvertState(fuel,plus[cell],tMin,tMax,binary32,startT[cell],cellError))return false;
+					startT[cell]=plusT[cell];
 					startH[cell]=plus[cell][kH];
 					return EulerianAbsorptionPerMV2(fuel,opacity,plus[cell],startT[cell],kappa[cell],cellError);
 				};
@@ -1362,7 +1427,9 @@ namespace RISE
 					return cell<cells&&SignedEnergy(fuel,plus[cell].data(),temperature,enthalpy,0);
 				};
 				FireSixFluxRadiationV2Result swept;
-				if(!SolveFireSixFluxRadiationV2(sweep,swept,&stageError))
+				const bool solved=inputs.radiationSolver?inputs.radiationSolver(sweep,swept,&stageError):
+					SolveFireSixFluxRadiationV2(sweep,swept,&stageError);
+				if(!solved)
 					return refuse("V2 6-flux radiation failed: "+stageError);
 				if(swept.retryableRejection)return retry("the 6-flux radiation asks for a smaller substep");
 				if(swept.radiationEnthalpyDeltaJPerM3.size()!=cells)
@@ -1400,25 +1467,49 @@ namespace RISE
 			published.radiationEnthalpyDeltaJPerM3.assign(cells,0.0);
 			std::vector<double> scaled(cells,0.0);
 			std::vector<unsigned char> expansionRetry(cells,0u);
+			std::vector<std::string> expansionMessage(cells);
 			auto publishCell=[&](const std::size_t cell,std::string* cellError)->bool{
-				const MethaneSourcePacketV2& packet=packets[cell];
+				MethaneSourcePacketV2& packet=packets[cell];
 				if(!ValidateFrozenMethaneSourcePacketLedgerV2(fuel,beginning[cell].data(),kD,beginningT[cell],
 					steps[cell],packet,binary32,cellError))return false;
+				// +0.0 canonical diagnostics (reacted*primary with reacted = 0 is -0.0).
+				for(double& value:packet.constituentDelta)value=CanonicalDouble(value);
+				double* fields[]={&packet.fuelMixtureFractionDeltaKGPerM3,&packet.waterMixtureFractionDeltaKGPerM3,
+					&packet.sensibleEnergyDeltaJPerM3,&packet.reactedFuelKGPerM3,&packet.oxidizedCarbonKGPerM3,
+					&packet.grossCarbonFormedKGPerM3,&packet.gasHeatReleaseWPerM3,&packet.sootHeatReleaseWPerM3,
+					&packet.pilotEnergyDeltaJPerM3,&packet.pilotExpansionIntegral,&packet.radiativeCoolingWPerM3,
+					&packet.condensedWaterPhaseDeltaKGPerM3};
+				for(double* field:fields)*field=CanonicalDouble(*field);
 				FireStateV2 delta=interphase[cell];
 				for(std::size_t species=0u;species<kS;++species)delta[Comp(species)]+=packet.constituentDelta[species];
 				delta[kH]+=packet.sensibleEnergyDeltaJPerM3;
 				FireStateV2 expansion=beginning[cell];
 				for(std::size_t component=0u;component<kD;++component)expansion[component]+=delta[component];
 				expansion[kH]-=packet.pilotEnergyDeltaJPerM3;
-				double temperature=0.0,volume=0.0;
-				if(!InvertState(fuel,expansion,tMin,tMax,binary32,temperature,cellError)||
-					!VolumeRatioV2(fuel,expansion,temperature,volume,cellError))return false;
+				// Every increment is O(dt) inside the alpha_sub cone, so a halved substep
+				// moves the endpoint toward the admissible Q^m: retryable, not refused.
+				auto retryCellWith=[&](const std::string& why){
+					expansionRetry[cell]=1u;expansionMessage[cell]=why+" (cell "+std::to_string(cell)+")";
+					return true;
+				};
+				double temperature=plusT[cell],volume=0.0;
+				std::string inversionError;
+				if(packet.pilotEnergyDeltaJPerM3!=0.0||radiation[cell]!=0.0){
+					// Otherwise the expansion state is Q^+ after saturation: reuse its T.
+					if(!InvertState(fuel,expansion,tMin,tMax,binary32,temperature,&inversionError))
+						return retryCellWith("the source endpoint does not invert: "+inversionError);
+				}
+				if(!VolumeRatio(cache,expansion,temperature,volume,cellError))return false;
 				// Referred to the p0 manifold as V1 does; the water is in the tuple, so the
 				// volume ratio already counts every phase change (no companion cancellation).
 				const double value=(volume-1.0)+packet.pilotExpansionIntegral;
 				if(!std::isfinite(value))return Fail(cellError,"V2 scaled divergence is non-finite");
 				scaled[cell]=value;
-				if(std::fabs(value)>kFireV2ScaledDivergenceCap){expansionRetry[cell]=1u;return true;}
+				if(std::fabs(value)>kFireV2ScaledDivergenceCap){
+					std::ostringstream message;message.precision(17);
+					message<<"dt*S_div="<<value<<" exceeds the symmetric bound 0.5";
+					return retryCellWith(message.str());
+				}
 				double gasRate=0.0;
 				for(std::size_t species=0u;species<kGasSpecies;++species)gasRate+=packet.constituentDelta[species];
 				FireStateV2 represented;
@@ -1428,7 +1519,8 @@ namespace RISE
 					represented[component]=static_cast<double>(static_cast<float>(beginning[cell][component])+d);
 				}
 				// The represented binary32 endpoint must itself be admissible.
-				if(!ValidateCore(fuel,represented.data(),kD,binary32,cellError,0))return false;
+				if(!ValidateCore(fuel,represented.data(),kD,binary32,&inversionError,0))
+					return retryCellWith("the represented binary32 endpoint is inadmissible: "+inversionError);
 				published.divergenceTargetPerS[cell]=CanonicalFloat(value/dt);
 				published.chemGasSourceRateKGPerM3S[cell]=CanonicalFloat(gasRate/dt);
 				published.condensedWaterPhaseDeltaKGPerM3[cell]=CanonicalDouble(packet.condensedWaterPhaseDeltaKGPerM3);
@@ -1440,11 +1532,7 @@ namespace RISE
 					Fail(cellError,"V2 divergence target is non-finite");
 			};
 			if(!ParallelCells(cells,request.workerCount,publishCell,&stageError))return refuse(stageError);
-			for(std::size_t cell=0u;cell<cells;++cell)if(expansionRetry[cell]){
-				std::ostringstream message;message.precision(17);
-				message<<"dt*S_div="<<scaled[cell]<<" exceeds the symmetric bound 0.5 (cell "<<cell<<")";
-				return retry(message.str());
-			}
+			for(std::size_t cell=0u;cell<cells;++cell)if(expansionRetry[cell])return retry(expansionMessage[cell]);
 			double maximum=0.0;
 			for(std::size_t cell=0u;cell<cells;++cell)maximum=std::max(maximum,std::fabs(scaled[cell]));
 			published.maximumAbsScaledDivergence=maximum;
