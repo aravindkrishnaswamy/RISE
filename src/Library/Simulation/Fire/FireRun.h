@@ -60,6 +60,10 @@ namespace RISE
 		double frameCadenceS=0.0625;
 		std::filesystem::path outputDirectory;
 		std::string fuelId="methane";
+		//! Phase 3: the 11-component V2 manifold and its ambient relative humidity
+		//! (FireRunPersistenceOptions::manifoldV2 / ambientRelativeHumidity).
+		bool manifoldV2=false;
+		double ambientRelativeHumidity=0.0;
 		double poolDiameterM=CapstonePoolDiameterM;
 		double heatReleaseRateKW=CapstoneHeatReleaseRateKW;
 		bool r244LateralDouble=false,r245AcceptedBudget=false,r246TopDouble=false;

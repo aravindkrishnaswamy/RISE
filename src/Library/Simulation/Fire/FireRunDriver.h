@@ -40,6 +40,11 @@
 
 namespace RISE
 {
+	namespace FireSim
+	{
+		struct FireSixFluxRadiationV2Input;
+		struct FireSixFluxRadiationV2Result;
+	}
 	namespace FireRun
 	{
 	//! Test-only fault injection and fixture recording.  Production passes
@@ -61,6 +66,20 @@ namespace RISE
 		bool hostMemoryResumeStopRED=false;
 		// Synthetic retention is admitted only by the isolated 24-step RSS RED.
 		bool hostMemoryRetentionRED=false;
+		//! Phase 3 V2 only: replaces the 6-flux solver the V2 source authority calls
+		//! (FireSourceAuthorityV2Inputs::radiationSolver), so a test can drive the V2
+		//! path past an unintegrated radiation lane.  Never a source dose in production.
+		std::function<bool(const FireSim::FireSixFluxRadiationV2Input&,FireSim::FireSixFluxRadiationV2Result&,
+			std::string*)> v2RadiationSolverForTest;
+		//! True when only V2 hooks are set (the V2 driver refuses every V1 hook).
+		bool OnlyV2Hooks() const
+		{
+			return !killAfterFirstCheckpoint&&!killProcess&&!injectSolverFailure&&
+				!forceActiveSetIdentityCheckForTest&&!injectActiveSetIdentityMismatchForTest&&
+				!forceZeroSourceForTest&&!burnerLauncherFixture&&!burnerLauncherRejectFirstCandidate&&
+				!r246MemoryAdmissionRED&&!r246DeviceAdmissionRED&&!r245ObservationFixture&&
+				!hostMemoryResumeStopRED&&!hostMemoryRetentionRED;
+		}
 	};
 
 	//! Mutable state of one fire run that the library once kept in process
@@ -282,6 +301,12 @@ namespace RISE
 		std::function<bool(SolverFrameValues&,std::string&)> restoreValues;
 		//! Phase 2 coupling bridge (null on all uncoupled dry V1 runs).
 		FireCouplingBridge* coupling=nullptr;
+		//! Phase 3: run the 11-component (Z_f, Z_w) manifold (RunFireMethaneDriver
+		//! dispatches to RunFireMethaneDriverV2, FireRunV2.h) with the ambient
+		//! relative humidity in [0, 1] that only it can carry.  Neutral (V1) at the
+		//! defaults.
+		bool manifoldV2=false;
+		double ambientRelativeHumidity=0.0;
 		//! Test-only hooks; null in production.
 		const FireRunTestHooks* testHooks=nullptr;
 		const FireRunTestHooks& Test() const

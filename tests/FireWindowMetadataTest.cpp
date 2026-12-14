@@ -356,11 +356,14 @@ int main(int argc, char** argv)
 	// optics records, built on first use) once, so the allocation accounting below sees the
 	// planner's own allocations only.
 	for (const FuelCase& f : fuelCases)
-		for (const bool cpu : {false, true}) {
-			ProductionTemporalWindowMetadata warm;
-			PlanProductionTemporalWindowMetadata(With(Options(f, 4.0),
-				cpu ? Settings{{"RISE_FIRE_BACKEND", "cpu"}} : Settings{}), warm);
-		}
+		for (const bool cpu : {false, true})
+			for (const bool v2 : {false, true}) {
+				// The V2 (schema-2) records are process-wide tables too (Phase 3 manifold v2).
+				ProductionTemporalWindowMetadata warm;
+				FireCapstoneOptions o = With(Options(f, 4.0), cpu ? Settings{{"RISE_FIRE_BACKEND", "cpu"}} : Settings{});
+				o.manifoldV2 = v2;
+				PlanProductionTemporalWindowMetadata(o, warm);
+			}
 	const double tiers[] = {4.0, 6.0, 8.0, 10.0};
 
 	// The schema's fuels, pools and tiers on both backends, with no option, with Configure's
@@ -447,6 +450,28 @@ int main(int argc, char** argv)
 		Check(Compare("r244 with another pool", o, {}, tally) == 93, "the r244 study refuses another pool (93)");
 		SetFireRunCheckHandler(nullptr);
 		Check(driverFailures == 4, "all four case derivation failures reach the check handler");
+	}
+
+	// Phase 3 manifold v2 (Lane E): the metadata planner derives the V2 case (fire-case-v1 on
+	// the fuel's V1 record) exactly as the launch plan's V2 driver does, at tiers 4 and 6
+	// on the CPU backend, with and without a humid ambient; the V2 case differs from V1's.
+	for (const FuelCase& f : {fuelCases[0], fuelCases[1], fuelCases[5]}) {
+		for (const double tier : {4.0, 6.0}) {
+			const std::string name = std::string(f.fuel) + " tier " + Text(tier) + " cpu manifold v2";
+			FireCapstoneOptions o = Options(f, tier);
+			std::string v1Id, v2Id, humidId;
+			const Settings cpu = {{"RISE_FIRE_BACKEND", "cpu"}};
+			ExpectPlan(Compare(name + " (V1 reference)", o, cpu, tally, &v1Id), name + ": V1 reference plans");
+			o.manifoldV2 = true;
+			ExpectPlan(Compare(name, o, cpu, tally, &v2Id), name + ": plans");
+			o.ambientRelativeHumidity = 0.5;
+			ExpectPlan(Compare(name + " ambient_rh 0.5", o, cpu, tally, &humidId), name + " ambient_rh 0.5: plans");
+			if (tier == 4.0 || PlansOnThisHost())
+				Check(!v1Id.empty() && v2Id == v1Id && humidId == v2Id,
+					name + ": the V2 case is V1's fire-case-v1 case (Phase 3a case binding) and the humid ambient "
+					"is not a case input (it is bound in the run's checkpoints and its key)",
+					v1Id + " / " + v2Id + " / " + humidId);
+		}
 	}
 
 	// The historical r244 and r244+r245 domain studies (tier 6).

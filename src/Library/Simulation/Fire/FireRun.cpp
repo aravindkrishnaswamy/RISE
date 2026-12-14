@@ -12,6 +12,7 @@
 
 #include "pch.h"
 #include "FireRun.h"
+#include "FireRunV2.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireFastMode.h"
 #include "../../Utilities/FireOptics.h"
@@ -151,6 +152,8 @@ namespace RISE
 		geometryOptions.productionMetal=r246TopDouble;
 		geometryOptions.portedProductionTransport=r246TopDouble;
 		geometryOptions.fuelId=options.fuelId;
+		geometryOptions.manifoldV2=options.manifoldV2;
+		geometryOptions.ambientRelativeHumidity=options.ambientRelativeHumidity;
 		const double poolDiameterM=options.poolDiameterM;
 		const double heatReleaseRateKW=options.heatReleaseRateKW;
 		const SolverFrameValues beginning=RunFireMethaneDriver(1u,0u,0.0,
@@ -168,6 +171,8 @@ namespace RISE
 		// M8b: RISE_FIRE_BACKEND=cpu (the solver's backend parameter) selects the CPU step.
 		persistence.cpuBackend=FireCPUBackendRequested(config);
 		persistence.fuelId=options.fuelId;
+		persistence.manifoldV2=options.manifoldV2;
+		persistence.ambientRelativeHumidity=options.ambientRelativeHumidity;
 		persistence.r244LateralDouble=r244LateralDouble;
 		persistence.r246TopDouble=r246TopDouble;
 		launch.launchCase=RunFireMethaneDriver(1u,0u,0.0,targetTimeS,1.0/frameCadenceS,
@@ -286,9 +291,9 @@ namespace RISE
 			if(r244LateralDouble&&(resolutionTier!=6.0||options.poolDiameterM!=CapstonePoolDiameterM||
 				options.heatReleaseRateKW!=CapstoneHeatReleaseRateKW)){
 				structuredError="r244_domain_study_scope_conflict";return false;}
-			const FireSimulationMethaneRecord* pFuel=options.fuelId.empty()?
-				&FireSimulationMethaneRecord::PhysicalV1():
-				FireSimulationMethaneRecord::FindPhysicalFuelById(options.fuelId);
+			// The case is fire-case-v1 on the fuel's V1 record for both manifolds (Phase 3a
+			// case binding), exactly as RunFireMethaneDriverV2 derives it.
+			const FireSimulationMethaneRecord* pFuel=FireRunFuelRecord(options.fuelId,false);
 			if(!pFuel){structuredError="unknown_fuel_id:"+options.fuelId;return false;}
 			const FireSimulationMethaneRecord& fuel=*pFuel;
 			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
@@ -435,6 +440,8 @@ namespace RISE
 		// M8b: the CPU backend's step is not byte-identical to Metal's; the receipt says which ran.
 		if(persistence.cpuBackend)receipt<<"backend cpu-m8-v1\n";
 		if(!options.fuelId.empty()&&options.fuelId!="methane")receipt<<"fuel "<<options.fuelId<<"\n";
+		if(options.manifoldV2)receipt<<"manifold v2\nambient_rh "<<std::setprecision(17)<<
+			options.ambientRelativeHumidity<<"\n";
 		// r271 A/B: the opt-in compact viscous stencil does not change the case, and both
 		// settings share one kernel source text, so the receipt records the selection.
 		// v2 adds the compact-diagonal nu_t for heat, species and the combustion mixing
@@ -471,6 +478,10 @@ namespace RISE
 		const std::filesystem::path& outputDirectory=options.outputDirectory;
 		// The capstone publishes legacy OpenVDB frames and their sealed manifest.
 		if(!LegacyFrameExportAvailable()||!ProductionTemporalOptionsAccepted(options))return 91;
+		// The standalone capstone publishes legacy OpenVDB frames, their .time records and the
+		// partial manifest; the V2 manifold publishes none of them yet (its frames go through
+		// the solver adapter's rendezvous), so it is refused here.
+		if(options.manifoldV2)return 91;
 		if(!ProductionTemporalEnvironmentAccepted(options.config)||std::filesystem::exists(outputDirectory)||
 			std::filesystem::is_symlink(outputDirectory))return 91;
 		std::error_code directoryError;
@@ -647,6 +658,8 @@ namespace RISE
 			while(receipt>>key>>value){
 				if(key=="domain_study")return 91;
 				if(key=="fuel"&&value!="methane")return 91;
+				// A V2 run publishes no legacy frames to rebuild a manifest from.
+				if(key=="manifold"||key=="ambient_rh")return 91;
 				if(key=="case_record_id")receiptCaseId=value;
 				// A superseded stencil (v1, momentum only) cannot be rebuilt by this build.
 				if(key=="viscous_stencil"){if(value!="r271-compact-mac-v2")return 91;receiptCompact=true;}

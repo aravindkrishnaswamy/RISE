@@ -126,6 +126,12 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			if (std::string(name) == "manifold") manifoldV2 = true;
 			else ambientRelativeHumidity = canonical.GetFloat();
 		}
+		bool wetCompanion = false;
+		if (const V* v = authored.Find("wet_companion")) {
+			V canonical;
+			if (!FireSolverCanonicalPhase2Parameter("wet_companion", *v, canonical, wetCompanion, error)) return false;
+		}
+		if (!FireSolverAdmitManifoldCompanion(manifoldV2, wetCompanion, error)) return false;
 		const V* backend = authored.Find("backend");
 		const bool cpu = backend && backend->GetType() == V::Text && backend->GetText() == "cpu";
 		if (!FireSolverAdmitManifold(manifoldV2, cpu, ambientRelativeHumidity, error)) return false;

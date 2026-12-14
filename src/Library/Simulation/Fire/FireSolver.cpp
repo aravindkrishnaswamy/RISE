@@ -791,7 +791,8 @@ private:
 	//! empties the private one; a host directory is never emptied here).
 	bool RunDirectory(fs::path& directory,std::string& error,bool reset=false);
 	//! The legacy OpenVDB export runs only into a host side-output directory.
-	bool LegacyExport() const { return !side_.empty() && !wetCompanion_ && !charBedConfig_.enabled && FireRun::LegacyFrameExportAvailable(); }
+	bool LegacyExport() const { return !side_.empty() && !wetCompanion_ && !charBedConfig_.enabled && !manifoldV2_ &&
+		FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
 	void JoinThread();
 	void WaitForDriverThread();
@@ -815,6 +816,11 @@ private:
 	std::uint64_t configRevision_=0;
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
 	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false, wetCompanion_=false;
+	// Phase 3: the 11-component V2 manifold (FireRunV2.h) and its ambient relative humidity.
+	bool manifoldV2_=false;
+	double ambientRelativeHumidity_=0.0;
+	// The Phase 2 V1 wet companion bridge (never with the V2 manifold, which carries its water).
+	bool CompanionEnabled() const { return (wetCompanion_ || charBedConfig_.enabled) && !manifoldV2_; }
 	std::string metalDetail_;
 	std::uint64_t frames_=0;
 	fs::path side_;
@@ -901,6 +907,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	coupling_=FireRun::FireCouplingBridge();
 	charBedConfig_=FireSim::FireCharBedConfig();
 	wetCompanion_=false;
+	manifoldV2_=false;
+	ambientRelativeHumidity_=0.0;
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
@@ -1009,7 +1017,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		else ambientRelativeHumidity=canonical.GetFloat();
 		phase3Keyed.emplace_back(name,canonical);
 	}
+	// The V2 manifold carries water vapour and H2O(l) in its own state, so the Phase 2 wet
+	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed.
+	if (!FireSolverAdmitManifoldCompanion(manifoldV2,wetCompanion_,error)) return false;
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
+	manifoldV2_=manifoldV2;
+	ambientRelativeHumidity_=ambientRelativeHumidity;
 	// Result-affecting options: explicit > v5/library default.  (The process
 	// environment no longer supplies defaults: it never changes a scene's fire.)
 	V::Members options;
@@ -1165,6 +1178,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	capstone_.frameCadenceS=cadence;
 	capstone_.outputDirectory=fs::path("unbound-side-output");
 	capstone_.fuelId=fuelId;
+	capstone_.manifoldV2=manifoldV2_;
+	capstone_.ambientRelativeHumidity=ambientRelativeHumidity_;
 	capstone_.poolDiameterM=diameter;
 	capstone_.heatReleaseRateKW=hrr;
 	// Phase 0 slice 1f: the case and window come from FireCase alone, with no driver
@@ -1214,7 +1229,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (!(FireSolverOptionKeyedOnlyWhenSet(m.first) && m.second.GetText().empty())) members.push_back(m);
 	effective_=V::MapValue(members);
 
-	const bool includeSteam=wetCompanion_ || charBedConfig_.enabled;
+	// The V2 manifold always carries H2O(l) (Q9), published as the steam channel (§2.2.3).
+	const bool includeSteam=wetCompanion_ || charBedConfig_.enabled || manifoldV2_;
 	Bytes envelope;
 	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,includeSteam,envelope,error)) return false;
 	if (!template_.LoadFrameTemplate(envelope,error)) return Fail(error,"fire sequence record refused: "+error);
@@ -1279,13 +1295,22 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	// configuration can raise one, and declaring it would make every group holding a
 	// fire transactional (SimulationGroup) for nothing.
 	out.capabilities.rollback=true;
-	out.capabilities.couplingVeto=false;
+	// Phase 3: a V2 run's coupling ports carry clipped interphase withdrawal and spray-sync
+	// rates (Appendix A §2.2.3, §4.2.2); under a group's implicit policy those raise a veto
+	// (HasCouplingVeto), so only V2 declares the capability.
+	out.capabilities.couplingVeto=manifoldV2_;
 	out.capabilities.threadCountInvariant=cpu_ || !fast_;
 	out.capabilities.modes={"certified","fast"};
 	out.capabilities.backend=cpu_ ? "cpu" : "metal";   // M4: the backend this configuration runs on (not keyed)
 	FireEstimateCapabilities(tier_,fast_,launch_.launchCase.dimensions,out.capabilities,cpu_);   // M5c: not keyed
 	out.capabilities.earnableFidelity={"preview"};
-	out.capabilities.fidelityLimit="no computed, digest-bound validation case exists for a fire configuration yet";
+	out.capabilities.fidelityLimit=manifoldV2_ ?
+		"manifold v2 is preview: which computed, digest-bound evidence cases qualify a V2 run as predictive "
+		"is an owner decision still pending (Phase 3), so predictive stays refused" :
+		"no computed, digest-bound validation case exists for a fire configuration yet";
+	if (manifoldV2_) notes.push_back("manifold v2: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on "
+		"[250, 5000] K (CPU backend, Phase 3a)"+std::string(ambientRelativeHumidity_>0.0 ?
+		"; humid ambient along Z_w" : ""));
 	// The sealed fire sequences are preview_only; no computed, digest-bound
 	// validation case exists for a fire configuration yet.
 	out.evidence.fidelity="preview";
@@ -1355,7 +1380,7 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	p.legacyFrameExport=LegacyExport();
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
 	coupling_.charBedConfig=charBedConfig_;
-	coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
+	coupling_.wetCompanionEnabled=CompanionEnabled();
 	p.coupling=(wetCompanion_ || charBedConfig_.enabled) ? &coupling_ : nullptr;
 	runner_->Bind(p);
 	std::error_code ec;
@@ -1659,7 +1684,7 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 			result.position=PositionLocked();
 			return true;
 		}
-		coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
+		coupling_.wetCompanionEnabled=CompanionEnabled();
 		coupling_.charBedConfig=charBedConfig_;
 		coupling_.couplingVeto=false;
 		coupling_.macroControl=true;
@@ -1702,7 +1727,7 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 			coupling_.bedDeposition=std::move(acceptedBed);
 		}
 	} else {
-		coupling_.wetCompanionEnabled=wetCompanion_ || charBedConfig_.enabled;
+		coupling_.wetCompanionEnabled=CompanionEnabled();
 		coupling_.charBedConfig=charBedConfig_;
 		coupling_.macroControl=false;
 		coupling_.macroEndTimeS=0.0;
@@ -2017,6 +2042,14 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 bool FireSolverManifoldV2Available()
 {
 	return false;
+}
+
+bool FireSolverAdmitManifoldCompanion(const bool manifoldV2,const bool wetCompanion,std::string& error)
+{
+	if (manifoldV2 && wetCompanion)
+		return Fail(error,"parameter manifold v2 cannot be combined with wet_companion (the V2 manifold carries "
+			"its water in the state; the wet companion is V1 only)");
+	return true;
 }
 
 bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,std::string& error)

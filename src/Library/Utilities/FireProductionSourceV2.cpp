@@ -1461,6 +1461,14 @@ namespace RISE
 			published.condensedWaterPhaseDeltaKGPerM3.assign(cells,0.0);
 			published.interphaseMassClipKGPerM3=massClip;
 			published.interphaseEnthalpyClipJPerM3=enthalpyClip;
+			// Lane E: the admitted Delta_interphase (requested - admitted is the driver's carry).
+			if(hasInterphase){
+				published.interphaseAppliedDelta.assign(kD*cells,0.0);
+				for(std::size_t cell=0u;cell<cells;++cell)
+					for(std::size_t component=0u;component<kD;++component)
+						published.interphaseAppliedDelta[component*cells+cell]=
+							CanonicalDouble(interphase[cell][component]);
+			}
 			published.reactedFuelKGPerM3.assign(cells,0.0);
 			published.gasHeatReleaseWPerM3.assign(cells,0.0);
 			published.sootHeatReleaseWPerM3.assign(cells,0.0);

@@ -94,6 +94,10 @@ bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelat
 	std::string& error);
 //! False until Lane E wires the V2 CPU path (Phase 3a integration).
 bool FireSolverManifoldV2Available();
+//! Refuses manifold v2 with the Phase 2 wet companion (V1 only; the V2 manifold carries its
+//! water in the state), shared by Configure and the schema completion, before the
+//! availability refusal so the reason is the conflict.
+bool FireSolverAdmitManifoldCompanion(bool manifoldV2,bool wetCompanion,std::string& error);
 
 //! Canonical v5 soot-closure default resolution shared by FireSolver::Configure and
 //! FireParameterSchema::Complete so scene key prediction and solver configuration

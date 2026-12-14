@@ -344,6 +344,7 @@ namespace RISE
 	{
 		using RISECBOR64::Value;
 		std::string error;
+		// A V2 run's case stays fire-case-v1 on the fuel's V1 record (Phase 3a case binding).
 		const FireSimulationMethaneRecord* pFuelRecord = fuelId.empty()
 			? &FireSimulationMethaneRecord::PhysicalV1()
 			: FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId);
