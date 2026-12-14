@@ -7,6 +7,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/Utilities/FireCase.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -27,6 +28,11 @@ namespace
 			std::printf("FAIL: %s\n",message);
 			++failures;
 		}
+	}
+
+	void Check( const bool condition, const std::string& message )
+	{
+		Check(condition,message.c_str());
 	}
 
 	bool NearRelative( const double actual, const double expected, const double relative )
@@ -199,10 +205,172 @@ namespace
 			!record.LoadCanonicalRecord(bytes,&error) && !error.empty();
 	}
 
+	// Replaces the value at `path` (map keys, or "#n" for array element n).
+	RISECBOR64::Value SetPath(
+		const RISECBOR64::Value& value,
+		const std::vector<std::string>& path,
+		const RISECBOR64::Value& replacement,
+		const std::size_t depth = 0 )
+	{
+		if( depth == path.size() ) return replacement;
+		const std::string& step = path[depth];
+		if( step[0] == '#' ) {
+			RISECBOR64::Value::Values items = value.GetArray();
+			const std::size_t index = static_cast<std::size_t>(std::stoul(step.substr(1)));
+			items[index] = SetPath(items[index],path,replacement,depth+1);
+			return RISECBOR64::Value::ArrayValue(items);
+		}
+		return ReplaceMember(value,step.c_str(),SetPath(*value.Find(step.c_str()),path,replacement,depth+1));
+	}
+
+	const RISECBOR64::Value& GetPath( const RISECBOR64::Value& value, const std::vector<std::string>& path )
+	{
+		const RISECBOR64::Value* current = &value;
+		for( const std::string& step : path ) current = step[0] == '#' ?
+			&current->GetArray()[static_cast<std::size_t>(std::stoul(step.substr(1)))] :
+			current->Find(step.c_str());
+		return *current;
+	}
+
+	RISECBOR64::Value AddMember( const RISECBOR64::Value& map, const char* key, const RISECBOR64::Value& value )
+	{
+		RISECBOR64::Value::Members members = map.GetMap();
+		members.emplace_back(key,value);
+		return RISECBOR64::Value::MapValue(members);
+	}
+
+	RISECBOR64::Value Rational( const char* numerator, const char* denominator )
+	{
+		return RISECBOR64::Value::MapValue({
+			{"denominator",RISECBOR64::Value::String(denominator)},
+			{"numerator",RISECBOR64::Value::String(numerator)}});
+	}
+
+	// The V2 fuel and phase records are SHA-pinned, so a mutated byte never reaches
+	// their semantic checks through LoadCanonicalRecord.  The test hooks run the same
+	// semantic validation on decoded values: each mutation below must be refused by
+	// the check that owns it, with that check's text.
+	void TestV2SemanticMutations()
+	{
+		const FireSimulationMethaneRecord& methane = FireSimulationMethaneRecord::PhysicalMethaneV2();
+		RISECBOR64::Value record;
+		std::string error;
+		Check(RISECBOR64::DecodeCanonical(methane.RecordBytes(),record,&error),"V2 methane record decodes");
+		Check(FireSimulationMethaneRecord::ValidateSemanticRecordForTest(record,FireRecordSchema::V2,&error),
+			"V2 semantic hook accepts the unmodified methane record: "+error);
+		error.clear();
+		Check(!FireSimulationMethaneRecord::ValidateSemanticRecordForTest(record,FireRecordSchema::V1,&error) &&
+			error == "fire-simulation fuel record schema is not the requested one",
+			"V2 semantic hook refuses the V2 record on the V1 path: "+error);
+		auto nudged = [&]( const std::vector<std::string>& path ) {
+			const double value = GetPath(record,path).GetFloat();
+			return RISECBOR64::Value::Float(std::nextafter(value,std::numeric_limits<double>::max()));
+		};
+		const double certified = GetPath(record,{"species","#0","cp_hs_model","segments","#0",
+			"certified_cp_lower_J_per_kg_K"}).GetFloat();
+		struct Mutation { const char* what; RISECBOR64::Value value; const char* expected; };
+		const std::vector<Mutation> mutations = {
+			{"row-1 fuel coefficient",
+				SetPath(record,{"admissibility_bounds_v2","rows","#1","coefficients","#0"},Rational("-1","1")),
+				"V2 admissibility mass row is not the §4.1.1 row"},
+			{"enthalpy_lower H2O(l) bound by one ulp",
+				SetPath(record,{"admissibility_bounds_v2","rows","#11","coefficients_binary64","#9"},
+					nudged({"admissibility_bounds_v2","rows","#11","coefficients_binary64","#9"})),
+				"V2 admissibility enthalpy bound does not match h_k(T)"},
+			{"enthalpy_upper fuel bound by one ulp",
+				SetPath(record,{"admissibility_bounds_v2","rows","#12","coefficients_binary64","#2"},
+					nudged({"admissibility_bounds_v2","rows","#12","coefficients_binary64","#2"})),
+				"V2 admissibility enthalpy bound does not match h_k(T)"},
+			{"mass-block fuel scale by one ulp",
+				SetPath(record,{"admissibility_bounds_v2","mass_block_fuel_scale"},
+					nudged({"admissibility_bounds_v2","mass_block_fuel_scale"})),
+				"V2 mass-block fuel scale is not max(1, nu_H2O,mass)"},
+			{"H2O(l) element column",
+				SetPath(record,{"element_mass_fraction_matrix","entries","#0","#7"},Rational("1","2")),
+				"V2 H2O(l) element column is not H2O's"},
+			{"H2O(l) bridge quartic term",
+				SetPath(record,{"species","#7","cp_hs_model","segments","#1","coefficients","#6"},
+					RISECBOR64::Value::Float(1.0e-20)),
+				"V2 H2O(l) bridge is not a cubic in T"},
+			{"H2O(l) latent heat reference",
+				SetPath(record,{"species","#7","latent_heat_reference_J_per_kg"},RISECBOR64::Value::Float(2438001.0)),
+				"V2 H2O(l) aerosol-liquid record is malformed"},
+			{"fuel certified cp lower bound raised past the replay",
+				SetPath(record,{"species","#0","cp_hs_model","segments","#0","certified_cp_lower_J_per_kg_K"},
+					RISECBOR64::Value::Float(certified+1.0)),
+				"methane cp lower-bound certificate is false"},
+			{"water_minus_ambient_stream Z_w column",
+				SetPath(record,{"physical_kernel_consistency","physical_directions","#3","state_delta","#1"},
+					Rational("2","1")),
+				"fire-simulation physical direction is not record-derived"},
+			{"water_condensation direction",
+				SetPath(record,{"physical_kernel_consistency","physical_directions","#4","state_delta","#9"},
+					Rational("2","1")),
+				"fire-simulation physical direction is not record-derived"},
+			{"transport lookup subdomain",
+				SetPath(record,{"lookup_subdomains","transport_K","#1"},RISECBOR64::Value::Float(3500.0)),
+				"V2 fuel record lookup subdomains are not [250, 3000] K / [300, 2500] K"},
+			{"C(gr) continuation claimed as a source fit",
+				SetPath(record,{"species","#6","v2_continuation","source_fit_below_300K"},RISECBOR64::Value::Bool(true)),
+				"V2 low-temperature continuation metadata is invalid"},
+			{"C(gr) continuation made nonlinear",
+				SetPath(record,{"species","#6","cp_hs_model","segments","#0","coefficients","#4"},
+					RISECBOR64::Value::Float(1.0e-30)),
+				"V2 low-temperature continuation is not linear in T"},
+			{"V1 feasibility envelope added",
+				AddMember(record,"accepted_state_feasibility_envelope",RISECBOR64::Value::MapValue(RISECBOR64::Value::Members())),
+				"V2 fuel record carries the V1 accepted-state feasibility envelope"},
+		};
+		for( const Mutation& mutation : mutations ) {
+			std::string why;
+			const bool accepted = FireSimulationMethaneRecord::ValidateSemanticRecordForTest(
+				mutation.value,FireRecordSchema::V2,&why);
+			Check(!accepted && why == mutation.expected,
+				std::string("V2 fuel semantic check refuses ")+mutation.what+" with '"+mutation.expected+
+				"' (got '"+(accepted ? std::string("accepted") : why)+"')");
+		}
+		// Phase records.
+		RISECBOR64::Value gas, aerosol;
+		const FireSimulationPhaseThermochemistryRecordV2& gasRecord =
+			FireSimulationPhaseThermochemistryRecordV2::GasV2("methane");
+		const FireSimulationPhaseThermochemistryRecordV2& aerosolRecord =
+			FireSimulationPhaseThermochemistryRecordV2::AerosolV2("methane");
+		Check(RISECBOR64::DecodeCanonical(gasRecord.RecordBytes(),gas,&error) &&
+			RISECBOR64::DecodeCanonical(aerosolRecord.RecordBytes(),aerosol,&error) &&
+			FireSimulationPhaseThermochemistryRecordV2::ValidateSemanticRecordForTest(gas,&error) &&
+			FireSimulationPhaseThermochemistryRecordV2::ValidateSemanticRecordForTest(aerosol,&error),
+			"V2 phase semantic hook accepts the unmodified gas and aerosol records: "+error);
+		RISECBOR64::Value::Values gasSpecies = gas.Find("species")->GetArray();
+		gasSpecies.push_back(aerosol.Find("species")->GetArray()[1]);
+		const std::vector<Mutation> phaseMutations = {
+			{"H2O(l) in the gas record",
+				ReplaceMember(gas,"species",RISECBOR64::Value::ArrayValue(gasSpecies)),
+				"V2 phase thermochemistry species is duplicated or in the wrong phase"},
+			{"H2O(l) declared gas",
+				SetPath(aerosol,{"species","#1","phase"},RISECBOR64::Value::String("gas")),
+				"methane thermochemistry species metadata is invalid"},
+			{"aerosol domain",
+				SetPath(aerosol,{"common_temperature_domain_K","#0"},RISECBOR64::Value::Float(300.0)),
+				"V2 phase thermochemistry record header is invalid"},
+			{"gas certified cp raised",
+				SetPath(gas,{"species","#0","cp_hs_model","segments","#0","certified_cp_lower_J_per_kg_K"},
+					RISECBOR64::Value::Float(certified+1.0)),
+				"methane cp lower-bound certificate is false"},
+		};
+		for( const Mutation& mutation : phaseMutations ) {
+			std::string why;
+			const bool accepted = FireSimulationPhaseThermochemistryRecordV2::ValidateSemanticRecordForTest(
+				mutation.value,&why);
+			Check(!accepted && why == mutation.expected,
+				std::string("V2 phase semantic check refuses ")+mutation.what+" with '"+mutation.expected+
+				"' (got '"+(accepted ? std::string("accepted") : why)+"')");
+		}
+	}
+
 	// Phase 3 V2 substance records (Appendix A §2.1, §4.1.1, §4.2.1).  The
 	// references are independent of the loader: formula molar masses from the
 	// IUPAC/CEA atomic weights, published water properties, dense sampling of
-	// cp against the 1/64 K certificate, and the §4.1.1 row semantics on
+	// cp against the replayed cp lower bounds, and the §4.1.1 row semantics on
 	// hand-built states.
 	void TestV2Records(
 		const FireSimulationMethaneRecord& methaneV1,
@@ -241,10 +409,40 @@ namespace
 			Check(v1[fuel]->SchemaVersion() == 1u && v1[fuel]->TemperatureMinK() == 300.0 &&
 				v1[fuel]->SpeciesOrder().size() == 7u && v1[fuel]->AdmissibilityBoundsV2().rowNames.empty(),
 				(label+": the V1 record is still schema 1 on [300, 5000] K with 7 species").c_str());
-			FireSimulationMethaneRecord reloaded;
-			Check(reloaded.LoadCanonicalRecord(record.RecordBytes()) &&
+			FireSimulationMethaneRecord reloaded, v1Reader, v2Reader;
+			Check(reloaded.LoadCanonicalRecord(record.RecordBytes(),nullptr,FireRecordSchema::V2) &&
 				reloaded.RecordId() == record.RecordId() && reloaded.SchemaVersion() == 2u,
-				(label+" record round-trips through LoadCanonicalRecord").c_str());
+				(label+" record round-trips through the V2 LoadCanonicalRecord").c_str());
+			// The V1 readers (the default schema) refuse the V2 record, and the V2
+			// reader refuses the V1 record; FireCase v1 refuses a V2 fuel.
+			std::string v1Error, v2Error, caseError;
+			Check(!v1Reader.LoadCanonicalRecord(record.RecordBytes(),&v1Error) && !v1Reader.IsValid() &&
+				v1Error.find("Phase 3 V2 record; this reader admits V1 only") != std::string::npos &&
+				!v2Reader.LoadCanonicalRecord(v1[fuel]->RecordBytes(),&v2Error,FireRecordSchema::V2) &&
+				v2Error.find("V1 record; this reader admits V2 only") != std::string::npos &&
+				reloaded.LoadCanonicalRecord(record.RecordBytes(),nullptr,FireRecordSchema::Any) &&
+				reloaded.LoadCanonicalRecord(v1[fuel]->RecordBytes(),nullptr,FireRecordSchema::Any),
+				(label+": the V1 reader refuses it, the V2 reader refuses V1, Any admits both: "+
+					v1Error+" | "+v2Error).c_str());
+			FireCase::AuthoredV1 authored;
+			authored.fuelRecordId=record.RecordId(); authored.poolDiameterM=0.03;
+			authored.heatReleaseRateKW=0.10; authored.envelope={{0.0,0.0},{0.5,1.0},{1.0,1.0}};
+			authored.durationS=1.0; authored.quality="draft"; authored.seed=1234;
+			authored.outputFramesPerS=4.0;
+			FireCase::RecordV1 caseRecord, validated;
+			authored.fuelRecordId=v1[fuel]->RecordId();
+			const bool v1Case = FireCase::BuildMethaneV1(authored,*v1[fuel],{v1[fuel]->RecordId()},
+				caseRecord,caseError);
+			std::string envelopeError;
+			Check(v1Case && !FireCase::ValidateMethaneEnvelopeV1(caseRecord.envelopeBytes,record,validated,
+					envelopeError) && envelopeError.find("not a Phase 3 V2 record") != std::string::npos &&
+				FireCase::ValidateMethaneEnvelopeV1(caseRecord.envelopeBytes,*v1[fuel],validated,caseError),
+				(label+": ValidateMethaneEnvelopeV1 refuses a V2 fuel (a V1 case stays valid): "+envelopeError).c_str());
+			authored.fuelRecordId=record.RecordId();
+			caseError.clear();
+			Check(!FireCase::BuildMethaneV1(authored,record,{record.RecordId()},caseRecord,caseError) &&
+				caseError.find("not a Phase 3 V2 record") != std::string::npos,
+				(label+": BuildMethaneV1 refuses a V2 fuel: "+caseError).c_str());
 			// Domain endpoints [250, 5000] K: every species evaluates at both
 			// ends and rejects outside; V1 still rejects 250 K.
 			Check(record.TemperatureMinK() == 250.0 && record.TemperatureMaxK() == 5000.0 &&
@@ -265,6 +463,16 @@ namespace
 			// nu_H2O,mass from the formula: (H/2) W_H2O / W_fuel.
 			const double fuelMolarMass = fuels[fuel].c*atomicC+fuels[fuel].h*atomicH+fuels[fuel].o*atomicO;
 			const double nu = 0.5*fuels[fuel].h*waterMolarMass/fuelMolarMass;
+			// The record's exact nu is an integer ratio (kg/kmol x 1e5 scaled); one IEEE
+			// division of the two exactly representable integers is the correctly rounded
+			// binary64 the loader must hold, bit for bit (and -nu in row 1).
+			const double exactRatio[3][2] = {{1801528.0,802123.0},{3603056.0,2204781.0},
+				{23419864.0,36833299.0}};
+			const double rounded = exactRatio[fuel][0]/exactRatio[fuel][1];
+			Check(record.WaterProductMassPerFuelMass() == rounded &&
+				record.AdmissibilityBoundsV2().coefficients.size() == 143u &&
+				record.AdmissibilityBoundsV2().coefficients[11] == -rounded,
+				label+": nuH2OMass is the correctly rounded exact ratio, and row 1 holds -nu bitwise");
 			Check(NearRelative(record.WaterProductMassPerFuelMass(),nu,1.0e-14) &&
 				record.WaterProductMassPerFuelMass() == v1[fuel]->WaterProductMassPerFuelMass() &&
 				record.AdmissibilityBoundsV2().massBlockFuelScale == std::max(1.0,
@@ -327,7 +535,7 @@ namespace
 			Check(!record.AdmissibilityRowValuesV2(humid.data(),9u,values.data(),13u) &&
 				!v1[fuel]->AdmissibilityRowValuesV2(humid.data(),11u,values.data(),13u),
 				(label+": row evaluation refuses a 9-component tuple and V1 records").c_str());
-			// The 1/64 K cp certificate is a true lower bound: dense sampling at
+			// The replayed cp lower bounds are true lower bounds: dense sampling at
 			// 0.01 K never falls below a segment's certified lower.
 			bool certified = true;
 			for( const std::string& name : record.SpeciesOrder() ) {
@@ -433,20 +641,42 @@ namespace
 		std::string error;
 		Check(RISECBOR64::DecodeCanonical(methaneTransport.RecordBytes(),transportValue,&error),
 			"V2 transport record decodes");
-		FireSimulationTransportRecord reloadedTransport;
-		Check(reloadedTransport.LoadCanonicalRecord(methaneTransport.RecordBytes()) &&
-			reloadedTransport.SchemaVersion() == 2u,"V2 transport record round-trips");
-		Check(Rejects<FireSimulationTransportRecord>(ReplaceFirstTransportPolicy(transportValue,"reject")),
-			"V2 transport refuses a curve without the clamp policy");
-		Check(Rejects<FireSimulationTransportRecord>(TwoKnotFirstTransportCurve(transportValue)),
-			"V2 transport refuses a curve without its 111 knots");
-		Check(Rejects<FireSimulationTransportRecord>(ReplaceMember(transportValue,
-			"lookup_temperature_policy",RISECBOR64::Value::String("reject"))),
-			"V2 transport refuses a record without the clamp lookup policy");
-		Check(Rejects<FireSimulationTransportRecord>(ReplaceMember(transportValue,
+		FireSimulationTransportRecord reloadedTransport, v1TransportReader;
+		std::string transportV1Error;
+		Check(reloadedTransport.LoadCanonicalRecord(methaneTransport.RecordBytes(),nullptr,FireRecordSchema::V2) &&
+			reloadedTransport.SchemaVersion() == 2u,"V2 transport record round-trips through the V2 reader");
+		Check(!v1TransportReader.LoadCanonicalRecord(methaneTransport.RecordBytes(),&transportV1Error) &&
+			transportV1Error.find("Phase 3 V2 record; this reader admits V1 only") != std::string::npos &&
+			!v1TransportReader.LoadCanonicalRecord(transportV1.RecordBytes(),nullptr,FireRecordSchema::V2),
+			"the V1 transport reader (default) refuses a V2 record, the V2 reader a V1 record: "+transportV1Error);
+		auto transportRefusal = [&]( const RISECBOR64::Value& mutated ) {
+			RISECBOR64::Bytes bytes;
+			std::string why;
+			FireSimulationTransportRecord candidate;
+			if( !RISECBOR64::Encode(mutated,bytes,&why) ) return std::string("encode failed");
+			if( candidate.LoadCanonicalRecord(bytes,&why,FireRecordSchema::V2) ) return std::string("accepted");
+			return why;
+		};
+		const std::string policyError = transportRefusal(ReplaceFirstTransportPolicy(transportValue,"reject"));
+		Check(policyError == "fire-simulation transport species is invalid",
+			"V2 transport refuses a curve without the clamp policy: "+policyError);
+		const std::string knotError = transportRefusal(TwoKnotFirstTransportCurve(transportValue));
+		Check(knotError == "fire-simulation transport species is invalid",
+			"V2 transport refuses a curve without its 111 knots: "+knotError);
+		const std::string lookupError = transportRefusal(ReplaceMember(transportValue,
+			"lookup_temperature_policy",RISECBOR64::Value::String("reject")));
+		Check(lookupError == "V2 transport domains or clamp policy are invalid",
+			"V2 transport refuses a record without the clamp lookup policy: "+lookupError);
+		const std::string domainError = transportRefusal(ReplaceMember(transportValue,
 			"state_temperature_domain_K",RISECBOR64::Value::ArrayValue({
-				RISECBOR64::Value::Float(250.0),RISECBOR64::Value::Float(3000.0)}))),
-			"V2 transport refuses a state domain other than [250, 5000] K");
+				RISECBOR64::Value::Float(250.0),RISECBOR64::Value::Float(3000.0)})));
+		Check(domainError == "V2 transport domains or clamp policy are invalid",
+			"V2 transport refuses a state domain other than [250, 5000] K: "+domainError);
+		const std::string sidecarError = transportRefusal(ReplaceMember(transportValue,
+			"low_temperature_sidecar_sha256",RISECBOR64::Value::String(std::string(64,'a'))));
+		Check(sidecarError == "V2 transport low-temperature sidecar is not the committed sidecar",
+			"V2 transport refuses a sidecar digest other than the committed sidecar's: "+sidecarError);
+		TestV2SemanticMutations();
 	}
 
 	template<class Record>

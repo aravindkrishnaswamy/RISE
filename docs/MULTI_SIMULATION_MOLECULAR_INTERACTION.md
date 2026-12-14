@@ -577,6 +577,25 @@ the owner (predictive stays fail-closed until then). Water-mist optics (owner,
 refractive index over lognormal droplets (effective radius 5 µm, σ_g 1.5),
 digest-pinned and used by `PredictiveWithWaterMistV2`.
 
+Integrator decisions during Phase 3a (2026-12-14; the owner may override):
+
+- **6-flux stop rule.** §4.2.2's 1e-3 sweep criterion is necessary but not
+  sufficient: sweeps continue while the change still contracts at least 4× per
+  sweep, down to 1e-14 or M_max, and acceptance is judged on the published
+  iterate. Stopping at 1e-3 leaves about 1e-3 spurious radiant exchange at
+  Second-Law equilibrium.
+- **One saturation curve.** The humid ambient and the saturation adjustment both
+  use the record-derived curve (`LiquidWaterSaturationPressurePaV2`), so
+  `ambient_rh = 1` starts exactly at equilibrium; it is tested against IAPWS
+  values.
+- **V2 bed thermochemistry.** The V2 bed takes water (vapour and liquid) from the
+  V2 records; the bed's liquid-fuel proxy stays, with its record-mismatch term
+  published separately and kept out of the cooling clamp.
+- **Case binding.** A V2 run keeps the fire-case-v1 envelope on the fuel's V1
+  record; the `manifold` parameter selects the matching V2 record.
+- **V2 feasibility envelope.** Until the V2 records carry one, V2 uses the V1
+  kappa values (4096 binary64, 1024 binary32) as named constants (owner-pending).
+
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
 
@@ -586,7 +605,7 @@ by name):
 | A Thermochemistry | §4.1: productWitness, Z̃_f soot, 13-row EOS validation, CFT flash, saturation adjustment and ledger; §2.2.3 cone and S_div | `FireProductionSourceKernel.h`, `FireProductionSource.cpp`, the source-authority part of `FireProductionTransport.h` |
 | B Radiation and bed | §4.2.2 6-flux, §4.4 `V2` bed | new radiation and bed files, `FireWetCompanion.*` (V1 numbers frozen) |
 | C CPU transport | 13-row FCT, D=11 transport/force/projection, §4.3 escalation, mirrors | `FireProductionTransport.cpp`, `FireProductionForce.*`, `FireProductionProjection.*`, `FireProductionAdvection.*`, `FireCPUBackend.*` |
-| E Integration | `V2` path in the driver, humid ambient, checkpoint codec 14, steam frame from Q9, evidence; integration gates | `FireRunDriver.*`, `FireRun.cpp`, `FireRunCheckpoint.*`, `FireRunFrames.cpp`, `FireSolver.*`, `FireCase.*` |
+| E Integration | `V2` path in the driver, humid ambient, checkpoint codec 16 (14 and 15 are taken), steam frame from Q9, evidence; integration gates | `FireRunDriver.*`, `FireRun.cpp`, `FireRunCheckpoint.*`, `FireRunFrames.cpp`, `FireSolver.*`, `FireCase.*` |
 | F Coupling, schema, optics, points | implicit-coupling veto semantics and carries, schema-3 `V2` validation, water-mist optics generator, K_i multiplicity | `SimulationGroup.*`, `FireSequence*.cpp`, `FireOptics.*`, `Job.cpp` (fire medium binding), `SimulatedPoints*` |
 
 Order: Lane 0 with F in parallel; then A, B, C and E's V1-neutral work; then E

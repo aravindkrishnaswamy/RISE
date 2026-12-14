@@ -167,3 +167,4 @@ FireCharBedCouplingTest	exclusive	35	Char-bed + wet-companion coupled fire solve
 Phase2SteamTransportGateTest	wide:4	150	MLT long-chain and replicated BDPT renders (~4 cores)
 Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dousing, scaled ember/bed integrator parity, and heptane/propane spray flare-up
 FireSixFluxV2Test	pool	1
+FireV2ThermochemistryTest	pool	5
