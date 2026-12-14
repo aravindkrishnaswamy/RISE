@@ -360,7 +360,15 @@ namespace
 		bed.fuelMassFluxKGPerM2S[inlet]=0.0137f;bed.waterMassFluxKGPerM2S[inlet]=0.0071f;
 		bed.thermalFluxWPerM2[inlet]=5123.75f;
 		bed.thermalFluxWPerM2[wall]=-812.5f;   // a quenched (cooling) wall face
-		const float rhoInj=0.6913f;
+		// A fuel-laden bed cell and a light injection (u_z ~ 3 m/s): the carrier
+		// u_z Q(cell 0) dwarfs F_imposed, so carrier + (F_imposed - carrier) does
+		// not round back to F_imposed; only the explicit low = high override does.
+		{
+			const std::size_t cell=Cell(r.shape,3u,2u,0u);
+			const auto rich=Tuple({{0.3,0.233,0.767,0.0,0.011,0.0,0.0,0.0}},0.3,0.011,320.0);
+			SetCell(f,cell,rich);
+		}
+		const float rhoInj=0.007f;
 		r.frozenVelocityMPerS[2][inlet]=(0.0137f+0.0071f)/rhoInj;
 		FireProductionScalarPhysicalFluxPrerequisiteV2Request physical;
 		physical.shape=r.shape;physical.boundary=r.boundary;physical.conservativeValues=r.beginning;
