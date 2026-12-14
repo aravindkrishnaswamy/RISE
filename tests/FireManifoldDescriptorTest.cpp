@@ -119,6 +119,18 @@ namespace
 				v2.CellStateWords() == 11u,
 				label+" word counts: 336-word EOS table, ambient+injected 22 words + 4 per bed face");
 			FireManifoldDescriptor mixed;
+			const FireSimulationTransportRecord& otherTransport = std::string(fuelId) == "methane" ?
+				FireSimulationTransportRecord::OpenPropaneV2() : FireSimulationTransportRecord::OpenMethaneV2();
+			std::string mixedError;
+			Check(!FireManifoldDescriptor::Build(fuel,otherTransport,mixed,&mixedError) &&
+				mixedError == "fire manifold descriptor transport record is not the fuel's own" &&
+				!FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(),
+					FireSimulationTransportRecord::OpenPropaneV1(),mixed),
+				label+": another fuel's transport record is refused: "+mixedError);
+			Check(v2.massBlockFuelScale == std::max(1.0,v2.nuH2OMass) &&
+				fuel.AdmissibilityBoundsV2().coefficients[11] == -v2.nuH2OMass &&
+				(std::string(fuelId) != "wood" || (v2.nuH2OMass < 1.0 && v2.massBlockFuelScale == 1.0)),
+				label+": one nu: row-1 coefficient -nu and mass-block weight max(1, nu) (wood: nu < 1, weight 1)");
 			Check(!FireManifoldDescriptor::Build(fuel,FireSimulationTransportRecord::OpenV1(),mixed) &&
 				!FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(),transport,mixed) &&
 				!FireManifoldDescriptor::Build(FireSimulationMethaneRecord(),transport,mixed),
@@ -170,13 +182,16 @@ namespace
 			rebuilt.caseRecordId == recordV1.caseRecordId &&
 			rebuilt.derived.acceptedTemperatureMinK == 300.0 && rebuilt.derived.acceptedTemperatureMaxK == 2300.0,
 			"V1 case: the bracket is derived, not serialized (the envelope revalidates bit for bit): "+error);
+		// fire-case-v1 refuses a V2 fuel; the bracket of a V2 record is its domain.
 		FireCase::RecordV1 recordV2;
 		authored.fuelRecordId=v2.RecordId();
-		Check(FireCase::BuildMethaneV1(authored,v2,{v2.RecordId()},recordV2,error) &&
-			recordV2.derived.acceptedTemperatureMinK == 250.0 &&
-			recordV2.derived.acceptedTemperatureMaxK == 5000.0 &&
-			recordV2.derived.maximumAcceptedTemperatureK == 2300.0,
-			"V2 case: accepted bracket is the record domain [250, 5000] K: "+error);
+		error.clear();
+		double minimumK=0.0, maximumK=0.0, v1MinimumK=0.0, v1MaximumK=0.0;
+		FireCase::AcceptedTemperatureBracket(v2,2300.0,minimumK,maximumK);
+		FireCase::AcceptedTemperatureBracket(v1,2300.0,v1MinimumK,v1MaximumK);
+		Check(!FireCase::BuildMethaneV1(authored,v2,{v2.RecordId()},recordV2,error) &&
+			minimumK == 250.0 && maximumK == 5000.0 && v1MinimumK == 300.0 && v1MaximumK == 2300.0,
+			"V2 fuel: BuildMethaneV1 refuses it, and its accepted bracket is the record domain [250, 5000] K: "+error);
 	}
 }
 
