@@ -7,9 +7,10 @@
 //  (the V2 source authority, inside the trialStep halving loop) commits
 //  the tentative columns only after the substep is accepted.  The V1
 //  (Phase 2) bed in FireWetCompanion.* and Bed/CharBedColumn.* is not
-//  touched: the V2 column root below is its own function, with the same
-//  bed thermodynamics (CharBed::DefaultMaterials) and the same saturation
-//  walk, but with
+//  touched: the V2 column root below is its own function, with the Phase 2
+//  char record and fuel liquid proxy (CharBed::DefaultMaterials), WATER
+//  thermo from the V2 record (h_v = h_s,H2O, h_l = h_s,H2O(l) - L_v(T_ref)),
+//  and the same saturation walk, but with
 //    - a general monotone radiation closure q''_rad,net(T_bed) supplied by
 //      the 6-flux sweep (FireSixFluxRadiationV2), so bed and radiation share
 //      one T_bed^{m+1};
@@ -17,14 +18,26 @@
 //      host clamp ClampFireCharBedV2HostCooling, applied afterwards);
 //    - a bed temperature interval reaching below T_min,adm = 250 K (a
 //      quenched or cryogenic bed, down to the bed records' 200 K), with the
-//      vapour injected at T_inj,eff = max(T_bed, T_min,adm).
+//      vapour injected at T_inj,eff = max(T_bed, T_min,adm).  There is no
+//      ice model: retained liquid water below 273.15 K is a retryable
+//      rejection (an invalid start state if it is already there).
+//
+//  Failures are either invalid input (fail closed) or physical and
+//  retryable (`retryable` set): no root above 200 K, above T_max, no
+//  liquid-retaining interval, wet bed below 273.15 K, banking below the
+//  floor.  Halving the substep is the caller's response to the latter.
 //
 //  Energy convention.  q''_bed,tot is the energy the bed actually gives the
 //  gas: conduction plus the bed-record vapour enthalpy of what leaves at
-//  T_bed.  q''_bed,vap = j_f h_s,f(T_inj) + m''_w h_s,H2O(T_inj) uses the gas
-//  record (F_imposed), and q''_conv = q''_bed,tot - q''_bed,vap folds in the
-//  sensible warming from T_bed to T_inj and any record anchor difference, so
-//  bed + gas energy closes exactly.  The column root's bisection residual is
+//  T_bed.  q''_bed,vap = j_f h_s,f(T_inj) + m''_w h_s,H2O(T_inj) uses the V2
+//  record (F_imposed).  The fuel proxy's vapour enthalpy differs from the V2
+//  fuel species': that difference j_f (h_v,proxy(T_bed) - h_s,f(T_inj)) is
+//  published as fuelRecordMismatch and kept OUT of q''_conv (so the cooling
+//  clamp never throttles it), and
+//    q''_bed,tot = q''_conv + q''_bed,vap + fuelRecordMismatch,
+//  with q''_conv = conduction + m''_w (h_v(T_bed) - h_s,H2O(T_inj)) (the
+//  water's sensible warming to T_inj, zero above 250 K).  Bed + gas energy
+//  closes exactly when the gas receives q''_bed,tot.  The column root's bisection residual is
 //  folded into the published conduction, so the bed's own ledger
 //    H''(next) - H''(start) = dt (q''_rad - conduction + q''_dep
 //                                 - outgoing vapour enthalpy - reaction)
@@ -82,17 +95,14 @@ namespace RISE
 			double timeStepS=0.0;                             // dt_sub
 			double acceptedTemperatureMinK=0.0;               // T_min,adm (250 K)
 			double acceptedTemperatureMaxK=0.0;               // T_max (5000 K)
-			double fuelMolarMassKGPerKMol=0.0, waterMolarMassKGPerKMol=0.0;
-			double pressurePa=101325.0;
+			double pressurePa=101325.0;                       // p0 (> 0)
 			//! Endothermic pyrolysis burden beyond the fuel vaporization enthalpy
 			//! (Delta h_pyr, J/kg); a reaction sink, never handed to the gas.
 			double pyrolysisExcessJPerKG=0.0;
-			//! Gas-record sensible enthalpies (J/kg, anchored at the record's T_ref)
-			//! of the fuel and of H2O vapour at T on [T_min,adm, T_max]; used only
-			//! for q''_bed,vap.  Must be thread-safe (the 6-flux z stage calls it
-			//! from several workers).
-			std::function<bool(double temperatureK,double& fuelJPerKG,double& waterJPerKG)>
-				vapourSensibleEnthalpyJPerKG;
+			//! The run's V2 fuel record (schema 2): water thermo (H2O, H2O(l)), the
+			//! fuel species' gas enthalpy for q''_bed,vap, and the molar masses for
+			//! rho_inj.  Its const queries are called from several workers.
+			const FireSimulationMethaneRecord* record=nullptr;
 		};
 
 		//! (§4.4.2): one column's tentative update at the solved T_bed^{m+1}.
@@ -105,8 +115,9 @@ namespace RISE
 			double netRadiationWPerM2=0.0;            // q''_rad,net(T_bed^{m+1})
 			double conductionWPerM2=0.0;              // bed -> gas conduction (incl. root residual)
 			double totalEnergyFluxWPerM2=0.0;         // q''_bed,tot (bed -> gas, all of it)
-			double conductiveFluxWPerM2=0.0;          // q''_conv = q''_bed,tot - q''_bed,vap (after the host clamp)
-			double vapourEnthalpyFluxWPerM2=0.0;      // q''_bed,vap (gas record, at T_inj,eff)
+			double conductiveFluxWPerM2=0.0;          // q''_conv (after the host clamp)
+			double vapourEnthalpyFluxWPerM2=0.0;      // q''_bed,vap (V2 record, at T_inj,eff)
+			double fuelRecordMismatchWPerM2=0.0;      // j_f (h_v,proxy(T_bed) - h_s,f(T_inj)), not in q''_conv
 			double pyrolysisReactionWPerM2=0.0;       // j_f Delta h_pyr (reaction sink)
 			double injectionTemperatureK=0.0;         // T_inj,eff = max(T_bed, T_min,adm)
 			double injectionDensityKGPerM3=0.0;       // rho_inj (quenched fallback rho_g,0)
@@ -124,24 +135,29 @@ namespace RISE
 		//! and vapour enthalpy linearly with their 300 K heat capacity.
 		double FireCharBedV2MinimumTemperatureK();
 
-		//! The V2 bed enthalpy H''_bed (J/m^2) and bed-record vapour enthalpy (J/kg;
-		//! water or the fuel proxy) with that continuation: the bed ledger's terms.
-		double FireCharBedV2EnthalpyJPerM2(const Simulation::CharBed::CellState& cell);
-		double FireCharBedV2VapourEnthalpyJPerKG(bool water,double temperatureK);
+		//! The V2 bed enthalpy H''_bed (J/m^2) and bed vapour enthalpy (J/kg; water
+		//! from the V2 record, or the fuel proxy): the bed ledger's terms (NaN on
+		//! a record failure).
+		double FireCharBedV2EnthalpyJPerM2(const Simulation::CharBed::CellState& cell,
+			const FireSimulationMethaneRecord& record);
+		double FireCharBedV2VapourEnthalpyJPerKG(bool water,double temperatureK,
+			const FireSimulationMethaneRecord& record);
 
 		//! (§4.4.2): the strictly monotone 1D bed energy root for floor face
 		//! `face` against the radiation closure, with non-negative outgassing
 		//! intervals m''_w,evap in [0, m''_w/dt + m''_w,dep] and
 		//! j_f in [0, m''_f/dt + m''_f,dep] (saturation walk in boiling order).
 		//! The root is the smallest binary64 T with a non-negative residual, so it
-		//! is non-decreasing in the closure.  Fails (`error`) when no root exists
-		//! at or above FireCharBedV2MinimumTemperatureK().
+		//! is non-decreasing in the closure.  On failure `retryable` tells a
+		//! physical rejection (no root above 200 K, above T_max, wet below
+		//! 273.15 K, no liquid interval) from invalid input.
 		bool SolveFireCharBedV2Column(
 			const FireCharBedV2StepInput& input,
 			std::size_t face,
 			const FireBedRadiationClosureV2& netRadiationWPerM2,
 			FireCharBedV2ColumnResult& result,
-			std::string* error=nullptr );
+			std::string* error=nullptr,
+			bool* retryable=nullptr );
 
 		//! (§4.2.2): the zero-irradiance lower bound T_bed^(0) of face `face`:
 		//! the bed root against q''_rad,net = -eps (2/3) sigma T^4, clamped at
@@ -150,7 +166,8 @@ namespace RISE
 			const FireCharBedV2StepInput& input,
 			std::size_t face,
 			double& temperatureK,
-			std::string* error=nullptr );
+			std::string* error=nullptr,
+			bool* retryable=nullptr );
 
 		//! (§4.2.2): the bed root against `netRadiationWPerM2` clamped at
 		//! FireCharBedV2MinimumTemperatureK(): the same arithmetic as
@@ -161,7 +178,8 @@ namespace RISE
 			std::size_t face,
 			const FireBedRadiationClosureV2& netRadiationWPerM2,
 			double& temperatureK,
-			std::string* error=nullptr );
+			std::string* error=nullptr,
+			bool* retryable=nullptr );
 
 		//! The 6-flux directional blackbody flux (2/3) sigma T^4 (W/m^2), the one
 		//! expression every V2 bed and radiation closure uses.
@@ -186,15 +204,19 @@ namespace RISE
 		//! throttled (1 - lambda) cooling is banked in the tentative bed (it did
 		//! not receive that heat: its enthalpy is lowered at fixed inventory) and
 		//! reported in bankedCoolingJPerM2.  coolingScale[face] = lambda is for the
-		//! caller to apply to the interphase thermal excess.
+		//! caller to apply to the interphase thermal excess.  fuelRecordMismatch
+		//! is never clamped.  Banking below the bed floor (200 K, 273.15 K wet) is
+		//! a retryable failure.
 		bool ClampFireCharBedV2HostCooling(
 			const std::vector<double>& cellHeadroomJPerM3,
 			const std::vector<double>& interphaseThermalExcessJPerM3,
 			double timeStepS, double cellWidthM,
+			const FireSimulationMethaneRecord& record,
 			std::vector<FireCharBedV2ColumnResult>& columns,
 			std::vector<double>& bankedCoolingJPerM2,
 			std::vector<double>& coolingScale,
-			std::string* error=nullptr );
+			std::string* error=nullptr,
+			bool* retryable=nullptr );
 
 		//! (§4.4.2): packs the columns into FireCharBedV2Face words, face-major;
 		//! bottomInletMask is evaluated on the binary32 words; every word is a

@@ -29,9 +29,12 @@
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -544,8 +547,10 @@ namespace
 					if( history[s][c] < history[s - 1u][c] && monotone ) { monotone = false; where = c; step = s; }
 			Check(monotone, "e^(k) >= e^(k-1) in binary64 (first violation at sweep " + std::to_string(step) +
 				", cell " + std::to_string(where) + ")");
-			// The open box's First Law with its open/grey sides (the inflow is the
-			// code's, so this checks the cell-vs-boundary split, not the physics).
+			// The open box's First Law with its open/grey sides.  The side inflows are
+			// the code's, and per column the cell exchanges telescope into exactly
+			// those end fluxes, so this checks the cell-vs-boundary bookkeeping, not
+			// the physics (the dense solves below check the end fluxes themselves).
 			double scale = 0.0;
 			const double inflow = r.boundaryNetInflowW[0] + r.boundaryNetInflowW[1] + r.boundaryNetInflowW[2] +
 				r.boundaryNetInflowW[3] + r.boundaryNetInflowW[4] + r.boundaryNetInflowW[5];
@@ -612,11 +617,7 @@ namespace
 			input.timeStepS = dt;
 			input.acceptedTemperatureMinK = 250.0;
 			input.acceptedTemperatureMaxK = 5000.0;
-			input.fuelMolarMassKGPerKMol = rec.FindSpecies("CH4")->molecularWeightKGPerKMol;
-			input.waterMolarMassKGPerKMol = rec.FindSpecies("H2O")->molecularWeightKGPerKMol;
-			input.vapourSensibleEnthalpyJPerKG = [&rec]( const double t, double& hf, double& hw ) {
-				return rec.SensibleEnthalpyJPerKG("CH4", t, hf) && rec.SensibleEnthalpyJPerKG("H2O", t, hw);
-			};
+			input.record = &rec;
 		}
 	};
 
@@ -627,11 +628,12 @@ namespace
 		const Simulation::CharBed::CellState& s = b.state.cells[face];
 		const double t = c.temperatureK;
 		const double qDep = b.deposition.active ? b.deposition.enthalpyRateWPerM2[face] : 0.0;
-		const double vap = c.waterMassFluxKGPerM2S * FireCharBedV2VapourEnthalpyJPerKG(true, t) +
-			c.fuelMassFluxKGPerM2S * FireCharBedV2VapourEnthalpyJPerKG(false, t);
+		const FireSimulationMethaneRecord& rec = *b.input.record;
+		const double vap = c.waterMassFluxKGPerM2S * FireCharBedV2VapourEnthalpyJPerKG(true, t, rec) +
+			c.fuelMassFluxKGPerM2S * FireCharBedV2VapourEnthalpyJPerKG(false, t, rec);
 		const double rhs = dt * (c.netRadiationWPerM2 - c.conductionWPerM2 + qDep - vap - c.pyrolysisReactionWPerM2);
-		const double lhs = FireCharBedV2EnthalpyJPerM2(c.next) - FireCharBedV2EnthalpyJPerM2(s);
-		const double scale = std::fabs(FireCharBedV2EnthalpyJPerM2(s)) + std::fabs(FireCharBedV2EnthalpyJPerM2(c.next)) +
+		const double lhs = FireCharBedV2EnthalpyJPerM2(c.next, rec) - FireCharBedV2EnthalpyJPerM2(s, rec);
+		const double scale = std::fabs(FireCharBedV2EnthalpyJPerM2(s, rec)) + std::fabs(FireCharBedV2EnthalpyJPerM2(c.next, rec)) +
 			dt * (std::fabs(c.netRadiationWPerM2) + std::fabs(c.conductionWPerM2) + std::fabs(qDep) + std::fabs(vap));
 		Check(std::fabs(lhs - rhs) <= 1e-13 * scale, name + ": bed enthalpy ledger closes: " + Num(lhs - rhs) + " of " + Num(scale));
 		// The published conduction is h (T_bed - T_g) up to the root's round-off (the
@@ -655,8 +657,17 @@ namespace
 			name + ": bed mass ledger closes");
 		// q_bed,tot splits exactly into q_conv + q_bed,vap, and q_bed,tot is what the bed gives up.
 		Check(Rel(c.totalEnergyFluxWPerM2, c.conductionWPerM2 + vap) < 1e-15 + 1e-12 * (std::fabs(c.conductionWPerM2) + std::fabs(vap)) / std::max(1e-300, std::fabs(c.totalEnergyFluxWPerM2)) &&
-			std::fabs(c.conductiveFluxWPerM2 + c.vapourEnthalpyFluxWPerM2 - c.totalEnergyFluxWPerM2) <= 1e-12 * (std::fabs(c.totalEnergyFluxWPerM2) + std::fabs(c.vapourEnthalpyFluxWPerM2)),
-			name + ": q_bed,tot = conduction + vapour out = q_conv + q_bed,vap");
+			std::fabs(c.conductiveFluxWPerM2 + c.vapourEnthalpyFluxWPerM2 + c.fuelRecordMismatchWPerM2 - c.totalEnergyFluxWPerM2) <=
+				1e-12 * (std::fabs(c.totalEnergyFluxWPerM2) + std::fabs(c.vapourEnthalpyFluxWPerM2) + std::fabs(c.fuelRecordMismatchWPerM2)),
+			name + ": q_bed,tot = conduction + vapour out = q_conv + q_bed,vap + fuel mismatch");
+		// Water is V2-record thermo on both sides: above 250 K the conductive flux is
+		// the conduction exactly (no water anchor artefact in q_conv).
+		if( t >= 250.0 )
+			Check(std::fabs(c.conductiveFluxWPerM2 - c.conductionWPerM2) <= 1e-12 * (std::fabs(c.conductionWPerM2) + std::fabs(vap)) + 1e-12,
+				name + ": q_conv = conduction (no record artefact): " + Num(c.conductiveFluxWPerM2 - c.conductionWPerM2));
+		// The heptane-proxy vs V2 fuel-species mismatch, bounded (and only with outgassing fuel).
+		Check(std::fabs(c.fuelRecordMismatchWPerM2) <= 1.0e5 * c.fuelMassFluxKGPerM2S,
+			name + ": fuel record mismatch within 100 kJ/kg of j_f: " + Num(c.fuelRecordMismatchWPerM2));
 	}
 
 	// An isothermal column at T over a bed at T: the 6-flux closure must give q_rad_net = 0.
@@ -836,7 +847,8 @@ namespace
 		std::vector<double> banked, scale;
 		std::string error;
 		const std::vector<FireCharBedV2ColumnResult> before = cols;
-		Check(ClampFireCharBedV2HostCooling(headroom, excess, dt, dz, cols, banked, scale, &error), "host clamp: " + error);
+		const FireSimulationMethaneRecord& rec = FireSimulationMethaneRecord::PhysicalMethaneV2();
+		Check(ClampFireCharBedV2HostCooling(headroom, excess, dt, dz, rec, cols, banked, scale, &error), "host clamp: " + error);
 		if( banked.size() == 4u ) {
 			Check(Rel(scale[0], 0.25) < 1e-15 && Rel(scale[1], 0.5 / 1.5) < 4e-16 &&
 				scale[2] == 1.0 && scale[3] == 1.0, "host clamp: lambda = headroom / (bed + interphase cooling)");
@@ -845,7 +857,7 @@ namespace
 				"host clamp: q_conv scaled, unclamped faces untouched");
 			for( std::size_t f = 0u; f < 2u; ++f ) {
 				const double expected = dt * (cols[f].conductiveFluxWPerM2 - before[f].conductiveFluxWPerM2);
-				const double dH = FireCharBedV2EnthalpyJPerM2(before[f].next) - FireCharBedV2EnthalpyJPerM2(cols[f].next);
+				const double dH = FireCharBedV2EnthalpyJPerM2(before[f].next, rec) - FireCharBedV2EnthalpyJPerM2(cols[f].next, rec);
 				Check(banked[f] > 0.0 && Rel(banked[f], expected) < 1e-15 && std::fabs(dH - banked[f]) <= 1e-9 * banked[f] + 1e-12,
 					"host clamp: face " + std::to_string(f) + " banks the throttled cooling in the bed enthalpy: " + Num(dH) + " vs " + Num(banked[f]));
 				Check(Rel(cols[f].totalEnergyFluxWPerM2, before[f].totalEnergyFluxWPerM2 + banked[f] / dt) < 1e-14,
@@ -868,7 +880,7 @@ namespace
 		cfg.initialTemperatureK = 350.0;
 		cfg.initialCharKGPerM2 = 2.0;
 		cfg.initialWaterKGPerM2 = 0.3;
-		b.Make(9u, 7u, 0.1, cfg, 900.0, 0.4, 0.05);
+		b.Make(9u, 7u, 0.1, cfg, 900.0, 0.4, 0.01);
 		Case k;
 		k.Resize(9u, 7u, 6u);
 		Lcg rng;
@@ -909,6 +921,476 @@ namespace
 			"1-vs-4 workers: bit-identical publication, bed and boundary exchange");
 	}
 
+
+	// ------------------------------------------------------------------
+	// Review item 1: the stop rule continues past the 1e-3 criterion; acceptance
+	// must be evaluated on the published iterate, whatever sweep it is.
+	bool MonotoneHistory( const std::vector<std::vector<double>>& history, std::string& where )
+	{
+		for( std::size_t s = 1u; s < history.size(); ++s )
+			for( std::size_t c = 0u; c < history[s].size(); ++c )
+				if( history[s][c] < history[s - 1u][c] ) {
+					where = "sweep " + std::to_string(s) + ", cell " + std::to_string(c);
+					return false;
+				}
+		return true;
+	}
+
+	void StopRuleConsistency()
+	{
+		Case k = NonIsothermalOpenBox(0.02);
+		k.Finish();
+		std::vector<double> last;
+		k.input.sweepObserver = [&last]( unsigned int, const std::vector<double>& e ) { last = e; };
+		FireSixFluxRadiationV2Result full;
+		if( !Solve(k, full, "stop rule (full)") || full.retryableRejection ) { Check(false, "stop rule: full solve rejected"); return; }
+		std::printf("info: stop rule: criterion met at sweep %u, %u sweeps used\n", full.sweepsToCriterion, full.sweeps);
+		Check(full.sweepsToCriterion >= 1u && full.sweepsToCriterion <= full.sweeps && full.convergenceMeasure <= 1e-3,
+			"stop rule: the 1e-3 criterion holds on the published iterate and is reported");
+		Check(last == full.eulerEmissionWPerM3, "stop rule: the published emission is the last sweep's");
+		const auto consistent = [&]( const Case& kc, const FireSixFluxRadiationV2Result& r, const std::string& name ) {
+			bool ok = true;
+			for( std::size_t c = 0u; c < kc.N(); ++c ) {
+				const double h = kc.hStar[c] + r.radiationEnthalpyDeltaJPerM3[c];
+				ok = ok && h < kc.H(c, 5000.0) && h >= kc.H(c, 250.0);
+			}
+			double scale = 0.0, inflow = 0.0;
+			for( const double w : r.boundaryNetInflowW ) inflow += w;
+			const double defect = FirstLawDefect(kc, r, inflow, scale);
+			Check(ok && std::fabs(defect) <= 1e-12 * scale && r.convergenceMeasure <= 1e-3,
+				name + ": accepted publication satisfies the acceptance checks and the cell/side balance");
+		};
+		consistent(k, full, "stop rule (full)");
+		// Stopping exactly at the criterion is also an accepted, consistent publication.
+		Case atCriterion = k;
+		atCriterion.Finish();
+		atCriterion.input.sweepObserver = nullptr;
+		atCriterion.input.maximumSweeps = full.sweepsToCriterion;
+		FireSixFluxRadiationV2Result early;
+		if( Solve(atCriterion, early, "stop rule (M_max = criterion)") ) {
+			Check(!early.retryableRejection && early.sweeps == full.sweepsToCriterion,
+				"stop rule: M_max = sweepsToCriterion is accepted at that sweep");
+			if( !early.retryableRejection ) consistent(atCriterion, early, "stop rule (M_max = criterion)");
+		}
+		if( full.sweepsToCriterion > 1u ) {
+			Case before = k;
+			before.Finish();
+			before.input.sweepObserver = nullptr;
+			before.input.maximumSweeps = full.sweepsToCriterion - 1u;
+			FireSixFluxRadiationV2Result r;
+			if( Solve(before, r, "stop rule (M_max < criterion)") )
+				Check(r.retryableRejection, "stop rule: one sweep short of the criterion is rejected");
+		}
+		// The cone is checked on the published iterate: a headroom just inside the
+		// published cooling accepts, one ulp-scale tighter rejects.
+		std::size_t coolest = 0u;
+		for( std::size_t c = 0u; c < k.N(); ++c )
+			if( full.radiationEnthalpyDeltaJPerM3[c] < full.radiationEnthalpyDeltaJPerM3[coolest] ) coolest = c;
+		const double cooling = -full.radiationEnthalpyDeltaJPerM3[coolest];
+		for( int tighter = 0; tighter < 2; ++tighter ) {
+			Case cone = k;
+			cone.Finish();
+			cone.input.sweepObserver = nullptr;
+			std::vector<double> headroom(cone.N(), 1e30);
+			headroom[coolest] = tighter ? cooling * (1.0 - 1e-9) : cooling * (1.0 + 1e-9);
+			cone.input.coneLowerHeadroomJPerM3 = &headroom;
+			FireSixFluxRadiationV2Result r;
+			if( Solve(cone, r, "stop rule cone") )
+				Check(r.retryableRejection == (tighter == 1),
+					std::string("stop rule: cone headroom ") + (tighter ? "below" : "above") +
+					" the published cooling " + (tighter ? "rejects" : "accepts"));
+		}
+	}
+
+	// Review item 4: monotonicity of long transparent columns and of a stiff box.
+	void MonotonicityLongAndStiff()
+	{
+		for( int periodic = 0; periodic < 2; ++periodic ) {
+			Case k;
+			k.Resize(64u, 1u, 1u);
+			Lcg rng;
+			for( std::size_t c = 0u; c < k.N(); ++c ) {
+				k.tStar[c] = 300.0 + 1700.0 * rng.Next();
+				k.kE[c] = 0.001 + 0.05 * rng.Next();
+				k.capacity[c] = 200.0;
+			}
+			AllSides(k, periodic ? FireSixFluxBoundaryV2::Periodic : FireSixFluxBoundaryV2::Wall, 0.0, 300.0);
+			k.input.timeStepS = 0.5;
+			k.Finish();
+			std::vector<std::vector<double>> history;
+			k.input.sweepObserver = [&history]( unsigned int, const std::vector<double>& e ) { history.push_back(e); };
+			FireSixFluxRadiationV2Result r;
+			const std::string name = periodic ? "64-cell periodic column" : "64-cell reflective column";
+			if( !Solve(k, r, name) ) continue;
+			std::string where;
+			Check(history.size() >= 3u && MonotoneHistory(history, where),
+				name + ": e^(k) >= e^(k-1) in binary64 over " + std::to_string(history.size() - 1u) + " sweeps " + where);
+		}
+		Case stiff = NonIsothermalOpenBox(1.0);
+		stiff.Finish();
+		std::vector<std::vector<double>> history;
+		stiff.input.sweepObserver = [&history]( unsigned int, const std::vector<double>& e ) { history.push_back(e); };
+		FireSixFluxRadiationV2Result r;
+		if( Solve(stiff, r, "stiff box") ) {
+			std::string where;
+			Check(history.size() >= 3u && MonotoneHistory(history, where),
+				"stiff box (dt = 1 s): e^(k) >= e^(k-1) in binary64 over " + std::to_string(history.size() - 1u) + " sweeps " + where);
+		}
+	}
+
+	// Review item 7: a long-double dense solve of a non-periodic column with both
+	// closures (grey wall, Open or bed) for given emissions.
+	void DenseColumnReference( const std::vector<double>& tau, const std::vector<double>& source,
+		const long double rho0, const long double b0, const long double rho1, const long double b1,
+		std::vector<long double>& plus, std::vector<long double>& minus )
+	{
+		const std::size_t n = tau.size(), m = 2u * (n + 1u);
+		std::vector<long double> a(m * m, 0.0L), rhs(m, 0.0L);
+		const auto P = [&]( std::size_t i ) { return i; };            // F+ at face i
+		const auto M = [&]( std::size_t i ) { return n + 1u + i; };   // F- at face i
+		std::size_t row = 0u;
+		a[row * m + P(0)] = 1.0L; a[row * m + M(0)] = -rho0; rhs[row++] = b0;
+		a[row * m + M(n)] = 1.0L; a[row * m + P(n)] = -rho1; rhs[row++] = b1;
+		for( std::size_t i = 0u; i < n; ++i ) {
+			const long double t = std::exp(-(long double)tau[i]);
+			a[row * m + P(i + 1u)] = 1.0L; a[row * m + P(i)] = -t; rhs[row++] = source[i];
+			a[row * m + M(i)] = 1.0L; a[row * m + M(i + 1u)] = -t; rhs[row++] = source[i];
+		}
+		for( std::size_t col = 0u; col < m; ++col ) {
+			std::size_t piv = col;
+			for( std::size_t r = col + 1u; r < m; ++r ) if( std::fabs(a[r * m + col]) > std::fabs(a[piv * m + col]) ) piv = r;
+			for( std::size_t j = 0u; j < m; ++j ) std::swap(a[col * m + j], a[piv * m + j]);
+			std::swap(rhs[col], rhs[piv]);
+			for( std::size_t r = col + 1u; r < m; ++r ) {
+				const long double fct = a[r * m + col] / a[col * m + col];
+				if( fct == 0.0L ) continue;
+				for( std::size_t j = col; j < m; ++j ) a[r * m + j] -= fct * a[col * m + j];
+				rhs[r] -= fct * rhs[col];
+			}
+		}
+		std::vector<long double> x(m, 0.0L);
+		for( std::size_t r = m; r > 0u; --r ) {
+			long double sum = rhs[r - 1u];
+			for( std::size_t j = r; j < m; ++j ) sum -= a[(r - 1u) * m + j] * x[j];
+			x[r - 1u] = sum / a[(r - 1u) * m + (r - 1u)];
+		}
+		plus.assign(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(n + 1u));
+		minus.assign(x.begin() + static_cast<std::ptrdiff_t>(n + 1u), x.end());
+	}
+
+	void DenseReferences()
+	{
+		const long double bAmb = (2.0L / 3.0L) * kSigma * std::pow(400.0L, 4);
+		// (a) a grey-wall / Open x column with kappa_E > 0 at (effectively) fixed T.
+		{
+			Case k;
+			const std::size_t n = 12u;
+			k.Resize(n, 1u, 1u);
+			Lcg rng;
+			for( std::size_t c = 0u; c < n; ++c ) {
+				k.tStar[c] = 500.0 + 1000.0 * rng.Next();
+				k.kE[c] = 0.05 + 8.0 * rng.Next();
+				k.capacity[c] = 1e15; k.curvature[c] = 0.0;   // frozen temperature
+				if( c % 3u == 1u ) { k.kS[c] = 2.0 * rng.Next(); k.eS[c] = 4.0 * k.kS[c] * kSigma * std::pow(350.0, 4); }
+			}
+			AllSides(k, FireSixFluxBoundaryV2::Open, 1.0, 0.0);
+			k.input.boundary[0] = FireSixFluxBoundaryV2::Wall;
+			k.input.wallEmissivity[0] = 0.35;
+			k.input.wallTemperatureK[0] = 900.0;
+			k.input.ambientTemperatureK = 400.0;
+			k.Finish();
+			FireSixFluxRadiationV2Result r;
+			if( Solve(k, r, "dense grey/Open column") && !r.retryableRejection ) {
+				std::vector<double> tau(n), src(n);
+				for( std::size_t c = 0u; c < n; ++c ) {
+					tau[c] = (k.kE[c] + k.kS[c]) * k.input.cellWidthM;
+					src[c] = k.input.cellWidthM * FireSixFluxPsi0(tau[c]) * (r.eulerEmissionWPerM3[c] + k.eS[c]) / 6.0;
+				}
+				std::vector<long double> plus, minus;
+				DenseColumnReference(tau, src, 0.65L, 0.35L * (2.0L / 3.0L) * kSigma * std::pow(900.0L, 4), 0.0L, bAmb, plus, minus);
+				double worst = 0.0;
+				for( std::size_t c = 0u; c < n; ++c ) {
+					const long double g = FireSixFluxPsi0(tau[c]) * (plus[c] + minus[c + 1u] + 4.0L * bAmb) +
+						k.input.cellWidthM * FireSixFluxPsi1(tau[c]) * (r.eulerEmissionWPerM3[c] + k.eS[c]);
+					worst = std::max(worst, Rel(r.incidentRadiationWPerM2[c], double(g)));
+				}
+				const double area = k.input.cellWidthM * k.input.cellWidthM;
+				Check(worst < 1e-12, "grey-wall/Open column: G matches the long-double dense solve: " + Num(worst));
+				Check(Rel(r.boundaryNetInflowW[0], double((plus[0] - minus[0]) * area)) < 1e-11 &&
+					Rel(r.boundaryNetInflowW[1], double((minus[n] - plus[n]) * area)) < 1e-11,
+					"grey-wall/Open column: the side exchanges match the dense solve");
+				Check(Rel(r.eulerEmissionWPerM3[3], 4.0 * k.kE[3] * kSigma * std::pow(k.tStar[3], 4)) < 1e-12,
+					"grey-wall/Open column: the frozen-T emission is 4 kappa sigma T*^4");
+			}
+		}
+		// (b) the bed column closure against the dense solve at the published T_bed.
+		{
+			BedCase b;
+			FireCharBedConfig cfg;
+			cfg.enabled = true;
+			cfg.initialTemperatureK = 400.0;
+			cfg.initialCharKGPerM2 = 1.5;
+			cfg.emissivity = 0.8;
+			cfg.convectionWPerM2K = 10.0;
+			b.Make(1u, 1u, 0.1, cfg, 700.0, 0.5, 0.05);
+			Case k;
+			const std::size_t n = 8u;
+			k.Resize(1u, 1u, n);
+			Lcg rng;
+			for( std::size_t c = 0u; c < n; ++c ) {
+				k.tStar[c] = 700.0 + 600.0 * rng.Next();
+				k.kE[c] = 0.2 + 5.0 * rng.Next();
+				k.capacity[c] = 1e15; k.curvature[c] = 0.0;
+			}
+			b.gasT[0] = k.tStar[0];
+			AllSides(k, FireSixFluxBoundaryV2::Open, 1.0, 0.0);
+			k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+			k.input.boundary[5] = FireSixFluxBoundaryV2::Wall;
+			k.input.wallEmissivity[5] = 0.6;
+			k.input.wallTemperatureK[5] = 700.0;
+			k.input.ambientTemperatureK = 400.0;
+			k.input.bed = &b.input;
+			k.input.timeStepS = 0.05;
+			k.Finish();
+			FireSixFluxRadiationV2Result r;
+			if( Solve(k, r, "dense bed column") && !r.retryableRejection ) {
+				const double tb = r.bedColumns[0].temperatureK;
+				std::vector<double> tau(n), src(n);
+				for( std::size_t c = 0u; c < n; ++c ) {
+					tau[c] = k.kE[c] * k.input.cellWidthM;
+					src[c] = k.input.cellWidthM * FireSixFluxPsi0(tau[c]) * r.eulerEmissionWPerM3[c] / 6.0;
+				}
+				std::vector<long double> plus, minus;
+				DenseColumnReference(tau, src, 1.0L - 0.8L, 0.8L * (2.0L / 3.0L) * kSigma * std::pow((long double)tb, 4),
+					0.4L, 0.6L * (2.0L / 3.0L) * kSigma * std::pow(700.0L, 4), plus, minus);
+				const long double qNet = minus[0] - plus[0];
+				Check(Rel(r.bedColumns[0].netRadiationWPerM2, double(qNet)) < 1e-12,
+					"bed column: q_rad_net matches the dense solve's F_-z,out - F_+z,in: " +
+					Num(r.bedColumns[0].netRadiationWPerM2) + " vs " + Num(double(qNet)));
+				double worst = 0.0;
+				for( std::size_t c = 0u; c < n; ++c ) {
+					const long double g = FireSixFluxPsi0(tau[c]) * (plus[c] + minus[c + 1u] + 4.0L * bAmb) +
+						k.input.cellWidthM * FireSixFluxPsi1(tau[c]) * r.eulerEmissionWPerM3[c];
+					worst = std::max(worst, Rel(r.incidentRadiationWPerM2[c], double(g)));
+				}
+				Check(worst < 1e-12, "bed column: G matches the dense solve: " + Num(worst));
+			}
+		}
+	}
+
+	// Review item 7: an isothermal cavity whose seed starts below the answer (a
+	// 300 K wall of emissivity 1e-300 lowers Phi_floor but exchanges nothing).
+	void IsothermalLowSeed()
+	{
+		const double T = 1200.0;
+		Case k;
+		k.Resize(5u, 4u, 3u);
+		Lcg rng;
+		for( std::size_t c = 0u; c < k.N(); ++c ) { k.tStar[c] = T; k.kE[c] = 0.05 + 4.0 * rng.Next(); }
+		AllSides(k, FireSixFluxBoundaryV2::Wall, 0.3, T);
+		k.input.wallEmissivity[2] = 1e-300;
+		k.input.wallTemperatureK[2] = 300.0;
+		k.input.timeStepS = 0.01;
+		k.Finish();
+		FireSixFluxRadiationV2Result r;
+		if( !Solve(k, r, "isothermal low seed") || r.retryableRejection ) { Check(false, "isothermal low seed rejected"); return; }
+		double worstG = 0.0;
+		for( std::size_t c = 0u; c < k.N(); ++c ) worstG = std::max(worstG, Rel(r.incidentRadiationWPerM2[c], 4.0 * kSigma * std::pow(T, 4)));
+		Check(r.sweeps >= 3u && worstG < 1e-13,
+			"isothermal cavity from a seed far below (300 K): G = 4 sigma T^4 after " + std::to_string(r.sweeps) + " sweeps: " + Num(worstG));
+	}
+
+	// Review item 6: a wet bed radiating to a 3 K sky would freeze; no ice model.
+	void WetBedFreezing()
+	{
+		const auto run = [&]( const double dt, FireSixFluxRadiationV2Result& r, std::string& err ) {
+			BedCase b;
+			FireCharBedConfig cfg;
+			cfg.enabled = true;
+			cfg.initialTemperatureK = 290.0;
+			cfg.initialCharKGPerM2 = 0.1;
+			cfg.initialWaterKGPerM2 = 0.2;
+			cfg.emissivity = 1.0;
+			cfg.convectionWPerM2K = 0.0;
+			b.Make(1u, 1u, 0.1, cfg, 250.0, 1.4, dt);
+			Case k;
+			k.Resize(1u, 1u, 2u);
+			k.tStar = {250.0, 250.0};
+			k.kE = {0.0, 0.0};
+			AllSides(k, FireSixFluxBoundaryV2::Periodic, 0.0, 0.0);
+			k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+			k.input.boundary[5] = FireSixFluxBoundaryV2::Open;
+			k.input.ambientTemperatureK = 3.0;
+			k.input.bed = &b.input;
+			k.input.timeStepS = dt;
+			k.Finish();
+			return SolveFireSixFluxRadiationV2(k.input, r, &err);
+		};
+		FireSixFluxRadiationV2Result r;
+		std::string err;
+		const bool ok = run(150.0, r, err);
+		Check(ok && r.retryableRejection && r.rejectionReason.find("273.15") != std::string::npos,
+			"wet bed cooling below 273.15 K: retryable rejection (no ice model): " + r.rejectionReason + err);
+		FireSixFluxRadiationV2Result small;
+		Check(run(1.0, small, err) && !small.retryableRejection && small.bedColumns.size() == 1u &&
+			small.bedColumns[0].temperatureK >= 273.15 && small.bedColumns[0].temperatureK < 290.0,
+			"wet bed: a halved substep is accepted above 273.15 K: " + small.rejectionReason + err);
+		// A wet start state below 273.15 K is invalid input (fail closed).
+		BedCase b;
+		FireCharBedConfig cfg;
+		cfg.enabled = true; cfg.initialTemperatureK = 260.0; cfg.initialWaterKGPerM2 = 0.1;
+		b.Make(1u, 1u, 0.1, cfg, 260.0, 1.3, 1.0);
+		FireCharBedV2ColumnResult c;
+		bool retry = true;
+		Check(!SolveFireCharBedV2Column(b.input, 0u, []( double ) { return 0.0; }, c, &err, &retry) && !retry,
+			"wet bed start state below 273.15 K fails closed (not retryable)");
+	}
+
+	// Review item 3 and nits: invalid input fails closed, never as a rejection.
+	void BedAndRadiationInvalidInputs()
+	{
+		const auto bedCase = [&]( BedCase& b ) {
+			FireCharBedConfig cfg;
+			cfg.enabled = true; cfg.initialTemperatureK = 400.0; cfg.initialCharKGPerM2 = 1.0;
+			b.Make(1u, 1u, 0.1, cfg, 600.0, 0.5, 0.05);
+		};
+		const auto radiation = [&]( BedCase& b, const std::function<void(Case&)>& mutate, const std::string& name ) {
+			Case k;
+			k.Resize(1u, 1u, 2u);
+			k.tStar = {600.0, 600.0};
+			k.kE = {1.0, 1.0};
+			AllSides(k, FireSixFluxBoundaryV2::Periodic, 0.0, 0.0);
+			k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+			k.input.boundary[5] = FireSixFluxBoundaryV2::Open;
+			k.input.ambientTemperatureK = 300.0;
+			k.input.bed = &b.input;
+			k.input.timeStepS = 0.05;
+			k.Finish();
+			mutate(k);
+			FireSixFluxRadiationV2Result r;
+			std::string err;
+			const bool ok = SolveFireSixFluxRadiationV2(k.input, r, &err);
+			Check(!ok && !err.empty() && !r.retryableRejection, name + " fails closed: " + err);
+		};
+		{ BedCase b; bedCase(b); b.input.record = nullptr; radiation(b, []( Case& ) {}, "bed without a V2 record"); }
+		{ BedCase b; bedCase(b); b.input.record = &FireSimulationMethaneRecord::PhysicalV1(); radiation(b, []( Case& ) {}, "bed with a V1 record"); }
+		{ BedCase b; bedCase(b); b.input.pressurePa = 0.0; radiation(b, []( Case& ) {}, "bed with zero pressure"); }
+		{ BedCase b; bedCase(b); b.input.acceptedTemperatureMinK = 260.0; radiation(b, []( Case& ) {}, "bed bracket differing from the radiation's"); }
+		{ BedCase b; bedCase(b); radiation(b, []( Case& k ) { k.eS[0] = 10.0; }, "spray emission without absorption"); }
+		{ BedCase b; bedCase(b); radiation(b, []( Case& k ) { k.hStar[1] += 1e-3 * (k.H(1, 5000.0) - k.H(1, 250.0)); }, "H* inconsistent with cellEnthalpy(T*)"); }
+	}
+
+	// Nit: the sync clamp respects the cone headroom.
+	void SyncRespectsCone()
+	{
+		Case k;
+		k.Resize(1u, 1u, 1u);
+		const double T = 600.0;
+		k.tStar = {T};
+		k.kE = {0.1};
+		k.kS = {1.0};
+		k.eS = {4.0 * 1.0 * kSigma * std::pow(T, 4)};
+		k.served = {1e5};
+		AllSides(k, FireSixFluxBoundaryV2::Wall, 0.0, 0.0);
+		k.input.timeStepS = 1e-3;
+		k.Finish();
+		std::vector<double> lower(1u, 10.0);
+		k.input.coneLowerHeadroomJPerM3 = &lower;
+		FireSixFluxRadiationV2Result r;
+		if( Solve(k, r, "sync cone") && !r.retryableRejection )
+			Check(r.radiationEnthalpyDeltaJPerM3[0] >= -10.0 && r.radiationEnthalpyDeltaJPerM3[0] < -9.999 &&
+				r.couplingVeto && r.spraySyncClipWPerM3[0] < 0.0,
+				"spray sync: clamped to the cone headroom (total change >= -10 J/m^3), veto raised: " +
+				Num(r.radiationEnthalpyDeltaJPerM3[0]));
+	}
+
+	// Nit: 1-vs-4 bit identity on a larger grid, asserting the worker count used.
+	void WorkerBitIdentityLarge()
+	{
+		BedCase b;
+		FireCharBedConfig cfg;
+		cfg.enabled = true; cfg.initialTemperatureK = 360.0; cfg.initialCharKGPerM2 = 2.0; cfg.initialWaterKGPerM2 = 0.4;
+		b.Make(24u, 20u, 0.05, cfg, 1100.0, 0.3, 0.02);
+		Case k;
+		k.Resize(24u, 20u, 16u);
+		Lcg rng;
+		for( std::size_t c = 0u; c < k.N(); ++c ) {
+			k.tStar[c] = 300.0 + 1600.0 * rng.Next();
+			k.kE[c] = 0.1 + 4.0 * rng.Next();
+		}
+		for( std::size_t f = 0u; f < 24u * 20u; ++f ) b.gasT[f] = k.tStar[f];
+		AllSides(k, FireSixFluxBoundaryV2::Open, 1.0, 0.0);
+		k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+		k.input.ambientTemperatureK = 300.0;
+		k.input.cellWidthM = 0.05;
+		k.input.bed = &b.input;
+		k.input.timeStepS = 0.02;
+		k.Finish();
+		FireSixFluxRadiationV2Result one, four;
+		k.input.workerCount = 1u;
+		const bool a = Solve(k, one, "large 1 worker");
+		k.input.workerCount = 4u;
+		const bool c = Solve(k, four, "large 4 workers");
+		if( !a || !c ) return;
+		const unsigned int expected = std::min(4u, FireWorkerCapacity());
+		Check(one.workersUsed == 1u && four.workersUsed == expected && expected >= 2u,
+			"large bit identity: workers used 1 and " + std::to_string(four.workersUsed));
+		bool bed = one.bedColumns.size() == four.bedColumns.size();
+		for( std::size_t f = 0u; bed && f < one.bedColumns.size(); ++f )
+			bed = std::memcmp(&one.bedColumns[f], &four.bedColumns[f], sizeof(FireCharBedV2ColumnResult)) == 0;
+		Check(!one.retryableRejection && one.sweeps == four.sweeps &&
+			one.radiationEnthalpyDeltaJPerM3 == four.radiationEnthalpyDeltaJPerM3 &&
+			one.incidentRadiationWPerM2 == four.incidentRadiationWPerM2 && one.eulerEmissionWPerM3 == four.eulerEmissionWPerM3 &&
+			one.radiationTemperatureK == four.radiationTemperatureK && bed,
+			"large (24x20x16 + bed) 1-vs-4 workers: bit-identical publication and bed (" + one.rejectionReason + ")");
+	}
+
+	// A 32^3 synthetic plume for cost measurement (informational timing) and a
+	// First-Law check at scale.
+	void Synthetic32Cubed()
+	{
+		Case k;
+		const std::size_t n = 32u;
+		k.Resize(n, n, n);
+		Lcg rng;
+		for( std::size_t z = 0u; z < n; ++z ) for( std::size_t y = 0u; y < n; ++y ) for( std::size_t x = 0u; x < n; ++x ) {
+			const std::size_t c = (z * n + y) * n + x;
+			const double r2 = (double(x) - 15.5) * (double(x) - 15.5) + (double(y) - 15.5) * (double(y) - 15.5);
+			k.tStar[c] = 300.0 + 1500.0 * std::exp(-r2 / 40.0) * (1.0 - double(z) / 48.0) + 20.0 * rng.Next();
+			k.kE[c] = 0.2 + 2.0 * std::exp(-r2 / 60.0);
+			k.capacity[c] = 400.0 + 800.0 * rng.Next();
+		}
+		AllSides(k, FireSixFluxBoundaryV2::Open, 1.0, 300.0);
+		k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+		k.input.wallEmissivity[4] = 0.9;
+		k.input.wallTemperatureK[4] = 300.0;
+		k.input.ambientTemperatureK = 300.0;
+		k.input.cellWidthM = 0.05;
+		k.input.timeStepS = 5e-3;
+		k.input.workerCount = 4u;
+		k.Finish();
+		std::atomic<unsigned long long> calls(0u);
+		const Case* kp = &k;
+		k.input.cellEnthalpy = [kp, &calls]( const std::size_t c, const double t, double& h ) {
+			calls.fetch_add(1u, std::memory_order_relaxed);
+			h = kp->H(c, t);
+			return true;
+		};
+		FireSixFluxRadiationV2Result r;
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool ok = Solve(k, r, "32^3 plume");
+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		if( !ok ) return;
+		std::printf("info: 32^3 plume: %u sweeps, %.3f s (4 workers), %.1f cellEnthalpy calls per cell update\n",
+			r.sweeps, seconds, double(calls.load()) / (3.0 * double(r.sweeps) * double(k.N())));
+		Check(!r.retryableRejection, "32^3 plume accepted: " + r.rejectionReason);
+		if( r.retryableRejection ) return;
+		double scale = 0.0, inflow = 0.0;
+		for( const double w : r.boundaryNetInflowW ) inflow += w;
+		const double defect = FirstLawDefect(k, r, inflow, scale);
+		Check(std::fabs(defect) <= 1e-12 * scale, "32^3 plume: cells + sides balance: " + Num(defect));
+	}
+
 	void InvalidInputsFailClosed()
 	{
 		Case k;
@@ -943,6 +1425,15 @@ int main()
 	QuenchedCryogenicBed();
 	WorkerBitIdentity();
 	InvalidInputsFailClosed();
+	Synthetic32Cubed();
+	StopRuleConsistency();
+	MonotonicityLongAndStiff();
+	DenseReferences();
+	IsothermalLowSeed();
+	WetBedFreezing();
+	BedAndRadiationInvalidInputs();
+	SyncRespectsCone();
+	WorkerBitIdentityLarge();
 	if( failures ) {
 		std::printf("FireSixFluxV2Test: %d failure(s)\n", failures);
 		return 1;

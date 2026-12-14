@@ -38,24 +38,43 @@
 //  for the smallest binary64 T with a non-negative residual, and sets the
 //  emission to 4 kappa_E sigma T^4 (interior), or to the energy-limited
 //  (R - (H(T_bound) - H*)/dt)/alpha_esc at a bound (capped against the
-//  bound's emission so the map stays monotone).  Every operation is
-//  monotone, so e^(k) >= e^(k-1) in binary64.  Columns and cells are
-//  independent within a stage, so any worker count gives the same bits.
+//  bound's emission so the map stays monotone).  The root is an Illinois
+//  (bracketed secant) iteration from the cell's warm lower bracket (its last
+//  negative-residual T: R only rises), finished by bisection to adjacent
+//  binary64 values, so the result does not depend on the path.  Every
+//  operation of a sweep is monotone, so e^(k) >= e^(k-1) holds in binary64
+//  for k >= 2; for k = 1 the seed carries a margin of 16 (N_max + 8) ulps
+//  below Phi_floor (N_max the longest column), which covers one sweep's
+//  transport round-off.  Columns and cells are independent within a stage,
+//  so any worker count gives the same bits.
 //
 //  Conservative sweep.  After sweep k the (k+1) sweep runs every axis from
 //  e^(k) + e_spray (the bed root solved against that sweep's closure, so bed
 //  and radiation share T_bed^{m+1}), giving G and
 //    Delta H_rad,c = dt (kappa_E G - e_E^(k)).
-//  The solve stops when, for every cell,
-//    dt |R^(k+1) - R^(k)| / max(1, C_T T^(k)) <= 1e-3   (C_T: chord heat capacity)
-//    H* + Delta H_rad < H(T_max), H* + Delta H_rad >= H(T_min,adm)
-//    -coneLower <= Delta H_rad <= coneUpper            (when supplied)
-//  Failing the last two, or not converging in M_max sweeps, is a retryable
-//  rejection (halve trialStep; never a coupling veto).
+//
+//  Stop rule (a deliberate deviation from §4.2.2).  The spec stops at the
+//  first sweep M with dt |R^(M+1) - R^(M)| / max(1, C_T T^(M)) <= 1e-3
+//  (C_T: chord heat capacity).  Here that test is necessary, and sweeping
+//  then continues while the largest relative change of R and T_bed still
+//  falls by at least 4x per sweep and is above 1e-14, up to M_max: weakly
+//  coupled substeps publish the fixed point to round-off (stopping at 1e-3
+//  leaves a spurious exchange of that order at Second-Law equilibrium, e.g.
+//  over a bed seeded at T_bed^(0) < T), stiff ones stop as soon as the
+//  criterion holds.  result.sweepsToCriterion and result.sweeps report both.
+//  Acceptance is evaluated on the final, published iterate only:
+//    the criterion (result.convergenceMeasure <= 1e-3),
+//    H* + Delta H_rad < H(T_max), H* + Delta H_rad >= H(T_min,adm),
+//    -coneLower <= Delta H_rad <= coneUpper (when supplied),
+//    the bed root at the published closure.
+//  Failing any, or not converging in M_max sweeps, is a retryable rejection
+//  (halve trialStep; never a coupling veto).  Invalid input fails closed.
 //
 //  Spray sync.  delta q = (kappa_spray G - e_spray) - spray_rad_net_rate
 //  (+ the staggered carry in / dt) is the radiation the spray did not take;
-//  it is clamped so the gas cell stays in [H(T_min,adm), H(T_max)] and the
+//  it is clamped so the cell's total change stays admissible (at or above
+//  H(T_min,adm), strictly below H(T_max), inside the cone headroom when
+//  supplied, which the sync must respect like any other source) and the
 //  clamped part is added to the gas: radiationEnthalpyDelta =
 //  Delta H_rad + dt delta q_eff, so gas + served spray + boundary close
 //  exactly.  The clip is a coupling veto (implicit policy) or the
@@ -99,7 +118,10 @@ namespace RISE
 		//! (§4.2.2): the frozen inputs of one substep's sweep, cell-major
 		//! (z*ny+y)*nx+x.  `cellEnthalpy` evaluates H_s,c(T) at the cell's frozen
 		//! composition (Lane A supplies it from the V2 record); it must be
-		//! non-decreasing in T and thread-safe.
+		//! non-decreasing in T and thread-safe, and H*_c must equal
+		//! cellEnthalpy(T*_c) to 1e-8 of H(T_max) - H(T_min).  Spray emission
+		//! needs spray absorption (Kirchhoff).  A bed must use the same accepted
+		//! bracket and substep.
 		struct FireSixFluxRadiationV2Input
 		{
 			std::array<std::size_t,3> dims{{0u,0u,0u}};
@@ -153,7 +175,10 @@ namespace RISE
 			//! Net radiant power into the domain through each side (W; -x,+x,-y,+y,-z,+z;
 			//! the -z entry includes the bed), sum_faces (F_in - F_out) dA.
 			std::array<double,6> boundaryNetInflowW{{0.0,0.0,0.0,0.0,0.0,0.0}};
-			unsigned int sweeps=0u;                            // M
+			unsigned int sweeps=0u;                            // M (sweeps used)
+			unsigned int sweepsToCriterion=0u;                 // first sweep meeting the 1e-3 test (0: never)
+			double convergenceMeasure=0.0;                     // the 1e-3 test's value on the published iterate
+			unsigned int workersUsed=0u;                       // min(workerCount, FireWorkerCapacity())
 			bool retryableRejection=false;                     // stiffness or cone breach: halve trialStep
 			bool couplingVeto=false;                           // a clipped spray-sync rate (policy implicit)
 			std::string rejectionReason;
