@@ -449,6 +449,27 @@ int main(int argc, char** argv)
 		Check(driverFailures == 4, "all four case derivation failures reach the check handler");
 	}
 
+	// Phase 3 manifold v2 (Lane E): the metadata planner derives the V2 case (bound to the
+	// schema-2 record of the fuel) exactly as the launch plan's V2 driver does, at tiers 4 and 6
+	// on the CPU backend, with and without a humid ambient; the V2 case differs from V1's.
+	for (const FuelCase& f : {fuelCases[0], fuelCases[1], fuelCases[5]}) {
+		for (const double tier : {4.0, 6.0}) {
+			const std::string name = std::string(f.fuel) + " tier " + Text(tier) + " cpu manifold v2";
+			FireCapstoneOptions o = Options(f, tier);
+			std::string v1Id, v2Id, humidId;
+			const Settings cpu = {{"RISE_FIRE_BACKEND", "cpu"}};
+			ExpectPlan(Compare(name + " (V1 reference)", o, cpu, tally, &v1Id), name + ": V1 reference plans");
+			o.manifoldV2 = true;
+			ExpectPlan(Compare(name, o, cpu, tally, &v2Id), name + ": plans");
+			o.ambientRelativeHumidity = 0.5;
+			ExpectPlan(Compare(name + " ambient_rh 0.5", o, cpu, tally, &humidId), name + " ambient_rh 0.5: plans");
+			if (tier == 4.0 || PlansOnThisHost())
+				Check(!v1Id.empty() && !v2Id.empty() && v2Id != v1Id && humidId == v2Id,
+					name + ": the V2 case is its own (the schema-2 record) and the humid ambient is not a case input",
+					v1Id + " / " + v2Id + " / " + humidId);
+		}
+	}
+
 	// The historical r244 and r244+r245 domain studies (tier 6).
 	{
 		FireCapstoneOptions o = Options(methane, 6.0);

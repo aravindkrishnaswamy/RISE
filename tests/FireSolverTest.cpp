@@ -746,6 +746,12 @@ void Configuration(const fs::path& root, bool metal)
 		badManifold.code != 0 && badHumidity.code != 0,
 		"manifold v2 is refused until Phase 3a integration (and needs backend cpu); ambient_rh > 0 needs manifold v2",
 		manifoldV2Cpu.output + manifoldV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
+	// Lane E: the V1-only Phase 2 wet companion is refused beside manifold v2 (which carries its
+	// water in the state), before the availability refusal, so the reason is the conflict.
+	const auto manifoldV2Wet = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+		{"wet_companion", V::Bool(true)}}));
+	Check(manifoldV2Wet.code != 0 && manifoldV2Wet.output.find("cannot be combined with wet_companion") != std::string::npos,
+		"manifold v2 with the V1 wet companion is refused as a conflict", manifoldV2Wet.output);
 	{
 		const ParameterSchema& schema = FireParameterSchema();
 		V completedDefaults, completedBase;
