@@ -358,6 +358,9 @@ namespace RISE
 			std::vector<double> condensedWaterPhaseDeltaKGPerM3; // per cell
 			std::vector<double> interphaseMassClipKGPerM3;       // delta_rho_clip >= 0
 			std::vector<double> interphaseEnthalpyClipJPerM3;
+			//! The admitted Delta_interphase [11][cells] (binary64; empty without one):
+			//! the driver carries requested - admitted into the next substep (Lane E).
+			std::vector<double> interphaseAppliedDelta;
 			std::vector<double> reactedFuelKGPerM3, gasHeatReleaseWPerM3, sootHeatReleaseWPerM3;
 			std::vector<double> radiationEnthalpyDeltaJPerM3;
 			std::vector<MethaneSourcePacketV2> packets;          // per cell, binary64

@@ -105,7 +105,9 @@ namespace
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalMethaneV2();
 		const double t0=300.0,t1=250.0,p0=fuel.ThermodynamicPressurePa();
 		double ps0=0.0,ps1=0.0;
-		if(!FireRunLiquidWaterSaturationPressurePa(t0,ps0,&detail)||!FireRunLiquidWaterSaturationPressurePa(t1,ps1,&detail))
+		// The run's one saturation curve: the record's (LiquidWaterSaturationPressurePaV2).
+		if(!FireSim::LiquidWaterSaturationPressurePaV2(fuel,t0,ps0,&detail)||
+			!FireSim::LiquidWaterSaturationPressurePaV2(fuel,t1,ps1,&detail))
 			return false;
 		const double x0=ps0/p0,x1=ps1/p0;
 		const double dryMoles=1.0-x0,vapourMoles0=x0,vapourMoles1=dryMoles*x1/(1.0-x1);
@@ -122,10 +124,11 @@ namespace
 	// dew point where p_sat(T_dew) = x_H2O p0, found by bisection.
 	bool FlueGasReference(std::string& detail)
 	{
-		const double xH2O=2.0/(1.0+2.0+7.52),p0=101325.0;
+		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		const double xH2O=2.0/(1.0+2.0+7.52),p0=fuel.ThermodynamicPressurePa();
 		double lo=250.0,hi=373.0;
 		for(int i=0;i<100;++i){const double mid=0.5*(lo+hi);double p=0.0;
-			if(!FireRunLiquidWaterSaturationPressurePa(mid,p,&detail))return false;
+			if(!FireSim::LiquidWaterSaturationPressurePaV2(fuel,mid,p,&detail))return false;
 			(p<xH2O*p0?lo:hi)=mid;}
 		char text[160];
 		std::snprintf(text,sizeof(text),"stoichiometric methane flue gas x_H2O %.6g, dew point %.4f K (the 360 K plume is "

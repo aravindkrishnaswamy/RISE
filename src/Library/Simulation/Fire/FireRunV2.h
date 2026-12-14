@@ -41,15 +41,18 @@ namespace RISE
 		constexpr std::uint64_t FireRunCheckpointV2Version=16u;
 
 		//! V2 state a checkpoint carries beside the V1 run prefix (§2.2.3, §4.2.2,
-		//! §4.4.2): the 11-component tuple, the accepted temperatures, the
-		//! staggered interphase carries, the radiation sync carry and the V2 bed.
+		//! §4.4.2): the 11-component tuple, the accepted temperatures, the staggered
+		//! interphase carry (the coupling ports' increments the source authority could
+		//! not admit yet, fed back into the next substep's Delta_interphase), the MAC
+		//! momentum carry, the radiation sync carry and the V2 bed.
 		struct FireRunV2CheckpointState
 		{
 			std::vector<double> conservativeV2;                  // [11][cells], component-major
 			std::vector<double> temperatureK;                    // per cell, the accepted inversion
 			FireStateProducerPrecision producerPrecision=FireStateProducerPrecision::Binary32;
-			std::vector<double> interphaseMassCarryKGPerM3;      // per cell, <= 0; empty = none
-			std::vector<double> interphaseEnthalpyCarryJPerM3;   // per cell; empty = none
+			//! [11][cells] requested - applied Delta_interphase; empty = none.  Its
+			//! constituent and Q0/Q1 components are <= 0 (an unadmitted withdrawal).
+			std::vector<double> interphaseCarry;
 			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S; // MAC faces x, y, z; empty = none
 			std::vector<double> radSyncCarryJPerM3;              // per cell; empty = none
 			FireSim::FireCharBedState bedState;                  // V2 bed (hasBottomBed)
@@ -59,6 +62,23 @@ namespace RISE
 			{
 				return conservativeV2.size()/FireManifoldV2::ComponentCount;
 			}
+		};
+
+		//! What a V2 run is beyond its fire-case-v1 envelope (which binds the fuel's V1
+		//! record): the V2 record, the ambient (temperature and relative humidity) and
+		//! the bed configuration.  Written in every version-16 checkpoint and compared
+		//! exactly on resume, so a humid run never resumes as a dry one.
+		struct FireRunV2RunBinding
+		{
+			std::string fuelRecordIdV2;
+			double ambientTemperatureK=0.0;
+			double ambientRelativeHumidity=0.0;
+			bool bedEnabled=false,bedIsothermalInit=false;
+			double bedInitialTemperatureK=0.0,bedInitialCharKGPerM2=0.0,bedInitialWaterKGPerM2=0.0;
+			double bedInitialFuelKGPerM2=0.0,bedEmissivity=0.0,bedConvectionWPerM2K=0.0;
+
+			//! Bitwise equality (doubles compared by their bits).
+			bool SameAs(const FireRunV2RunBinding& other) const;
 		};
 
 		//! The V2 section of a version-16 checkpoint payload.  The writer refuses an
@@ -72,9 +92,12 @@ namespace RISE
 		//! A whole V2 checkpoint: the V1 run prefix (identity, MAC momentum and
 		//! velocity, run values, statistics integrals and the accepted timeline; its
 		//! 9-component `states` stay empty) plus the V2 section.
+		//! Note: the run prefix includes WriteSolverFrameValues; any change of that
+		//! layout must bump the V2 version (16) as it bumps the V1 versions.
 		struct FireRunV2Checkpoint
 		{
 			MethaneRunCheckpoint run;
+			FireRunV2RunBinding binding;
 			FireRunV2CheckpointState v2;
 		};
 
@@ -110,13 +133,6 @@ namespace RISE
 		//! schema-2 record of the same fuel.  Null for an unknown fuel id.
 		const FireSimulationMethaneRecord* FireRunFuelRecord(const std::string& fuelId,bool manifoldV2);
 
-		//! Saturation pressure of liquid water p_sat,l(T) [Pa]: the IAPWS-95 auxiliary
-		//! equation (Wagner and Pruss 2002) on [273.16, 647.096] K and the Murphy and
-		//! Koop (2005) supercooled-liquid equation on [250, 273.16) K.  False outside
-		//! [250, 647.096] K.
-		bool FireRunLiquidWaterSaturationPressurePa(double temperatureK,double& pressurePa,
-			std::string* error=nullptr);
-
 		//! A runtime V2 boundary tuple (§4.1.1): the ambient (humid along (0, Z_w)) or
 		//! the injected fuel stream.
 		struct FireRunStateV2
@@ -138,13 +154,20 @@ namespace RISE
 
 		//! The runtime humid ambient (§4.1.1): the record's dry air at the case's
 		//! ambientTemperatureK mixed isobarically with water vapour at mole fraction
-		//! x_w = rh p_sat,l(T)/p0, i.e. moved along (0, Z_w) in ker(A_3s): Q0 = 0 and
-		//! Q1 = rho_H2O exactly.  With rh = 0 every density is computed exactly as the
-		//! V1 driver computes its ambient (so a V2 record with V1's dry air gives the V1
-		//! densities bit for bit).  Refuses a non-V2 record, a record whose dry air
-		//! already carries water, rh outside [0, 1] and x_w >= 1.
+		//! x_w = rh p_sat,l(T)/p0, p_sat,l the record-derived curve
+		//! (LiquidWaterSaturationPressurePaV2, the one the saturation adjustment uses),
+		//! i.e. moved along (0, Z_w) in ker(A_3s): Q0 = 0 and Q1 = rho_H2O exactly.  With
+		//! rh = 0 every density is computed exactly as the V1 driver computes its ambient
+		//! (so a V2 record with V1's dry air gives the V1 densities bit for bit).
+		//! Refuses a non-V2 record, a record whose dry air already carries water, rh
+		//! outside [0, 1] and x_w >= 1.
 		bool BuildFireRunAmbientV2(const FireSimulationMethaneRecord& fuel,double ambientTemperatureK,
 			double ambientRelativeHumidity,FireRunStateV2& ambient,std::string* error=nullptr);
+		//! True when a V2 tuple at T, carrying no H2O(l), is not supersaturated by the
+		//! saturation adjustment's own test (its f~(0) <= 0 fast exit, Lane A): no
+		//! spurious condensation.  False with `error` otherwise.
+		bool FireRunV2StateUndersaturated(const FireSimulationMethaneRecord& fuel,const double* state,
+			double temperatureK,std::string* error=nullptr);
 		//! The injected fuel stream at the record's injected temperature (Z_f = 1, Z_w = 0).
 		bool BuildFireRunInjectedV2(const FireSimulationMethaneRecord& fuel,FireRunStateV2& injected,
 			std::string* error=nullptr);
@@ -174,6 +197,15 @@ namespace RISE
 		//! the input has no source.
 		bool BuildFireRunV2InterphaseDelta(const FireSim::FireWetInterphaseInput& input,
 			std::size_t cells,double timeStepS,std::vector<double>& delta,std::string* error=nullptr);
+		//! Adds a carry [11][cells] (empty: none) to a substep's Delta_interphase.
+		bool AddFireRunV2InterphaseCarry(const std::vector<double>& carry,std::size_t cells,
+			std::vector<double>& delta,std::string* error=nullptr);
+		//! The next carry: requested - applied, component by component ([11][cells]);
+		//! empty when every component is zero.  A constituent or Q0/Q1 carry must lie in
+		//! [requested, 0] (the authority only ever withholds part of a withdrawal).
+		bool NextFireRunV2InterphaseCarry(const std::vector<double>& requested,
+			const std::vector<double>& applied,std::size_t cells,std::vector<double>& carry,
+			std::string* error=nullptr);
 
 		//! Fast-mode conservation closure over an accepted-stage budget laid out for a
 		//! D-component manifold with S species (§2.2.3): species rows
@@ -221,6 +253,8 @@ namespace RISE
 			std::array<std::vector<float>,3> momentumKGPerM2S;
 			std::array<std::vector<float>,3> velocityMPerS;
 		};
+		//! Contract: true with exactly one of result.accepted / result.retryable set (a
+		//! retryable rejection halves trialStep); false is a hard refusal with `error`.
 		bool FireRunV2TransportStep(const FireRunV2TransportStepRequest& request,
 			FireRunV2TransportStepResult& result,std::string* error=nullptr);
 

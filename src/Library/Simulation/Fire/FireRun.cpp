@@ -291,9 +291,9 @@ namespace RISE
 			if(r244LateralDouble&&(resolutionTier!=6.0||options.poolDiameterM!=CapstonePoolDiameterM||
 				options.heatReleaseRateKW!=CapstoneHeatReleaseRateKW)){
 				structuredError="r244_domain_study_scope_conflict";return false;}
-			// The V2 manifold derives its case from the schema-2 record of the same fuel,
-			// exactly as RunFireMethaneDriverV2 does.
-			const FireSimulationMethaneRecord* pFuel=FireRunFuelRecord(options.fuelId,options.manifoldV2);
+			// The case is fire-case-v1 on the fuel's V1 record for both manifolds (Phase 3a
+			// case binding), exactly as RunFireMethaneDriverV2 derives it.
+			const FireSimulationMethaneRecord* pFuel=FireRunFuelRecord(options.fuelId,false);
 			if(!pFuel){structuredError="unknown_fuel_id:"+options.fuelId;return false;}
 			const FireSimulationMethaneRecord& fuel=*pFuel;
 			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
@@ -440,7 +440,8 @@ namespace RISE
 		// M8b: the CPU backend's step is not byte-identical to Metal's; the receipt says which ran.
 		if(persistence.cpuBackend)receipt<<"backend cpu-m8-v1\n";
 		if(!options.fuelId.empty()&&options.fuelId!="methane")receipt<<"fuel "<<options.fuelId<<"\n";
-		if(options.manifoldV2)receipt<<"manifold v2\nambient_rh "<<options.ambientRelativeHumidity<<"\n";
+		if(options.manifoldV2)receipt<<"manifold v2\nambient_rh "<<std::setprecision(17)<<
+			options.ambientRelativeHumidity<<"\n";
 		// r271 A/B: the opt-in compact viscous stencil does not change the case, and both
 		// settings share one kernel source text, so the receipt records the selection.
 		// v2 adds the compact-diagonal nu_t for heat, species and the combustion mixing
@@ -477,6 +478,10 @@ namespace RISE
 		const std::filesystem::path& outputDirectory=options.outputDirectory;
 		// The capstone publishes legacy OpenVDB frames and their sealed manifest.
 		if(!LegacyFrameExportAvailable()||!ProductionTemporalOptionsAccepted(options))return 91;
+		// The standalone capstone publishes legacy OpenVDB frames, their .time records and the
+		// partial manifest; the V2 manifold publishes none of them yet (its frames go through
+		// the solver adapter's rendezvous), so it is refused here.
+		if(options.manifoldV2)return 91;
 		if(!ProductionTemporalEnvironmentAccepted(options.config)||std::filesystem::exists(outputDirectory)||
 			std::filesystem::is_symlink(outputDirectory))return 91;
 		std::error_code directoryError;
@@ -563,7 +568,7 @@ namespace RISE
 				dimensions,result.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,
 				true,options.poolDiameterM,options.heatReleaseRateKW,false,0.0,
 				resolutionTier,true,manifestFrames,targetTimeS,1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,
-				options.fuelId,persistence.config,false,options.manifoldV2);
+				options.fuelId,persistence.config);
 			const std::filesystem::path manifestPath=
 				outputDirectory/"sequence_manifest.rise-fire.cbor";
 			std::ofstream manifestOutput(manifestPath,std::ios::binary|std::ios::trunc);
@@ -653,6 +658,8 @@ namespace RISE
 			while(receipt>>key>>value){
 				if(key=="domain_study")return 91;
 				if(key=="fuel"&&value!="methane")return 91;
+				// A V2 run publishes no legacy frames to rebuild a manifest from.
+				if(key=="manifold"||key=="ambient_rh")return 91;
 				if(key=="case_record_id")receiptCaseId=value;
 				// A superseded stencil (v1, momentum only) cannot be rebuilt by this build.
 				if(key=="viscous_stencil"){if(value!="r271-compact-mac-v2")return 91;receiptCompact=true;}

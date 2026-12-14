@@ -391,7 +391,7 @@ bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapston
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
 		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
 		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
-		capstone.fuelId,capstone.config,includeSteam,capstone.manifoldV2);
+		capstone.fuelId,capstone.config,includeSteam);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -1019,9 +1019,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	}
 	// The V2 manifold carries water vapour and H2O(l) in its own state, so the Phase 2 wet
 	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed.
-	if (manifoldV2 && wetCompanion_)
-		return Fail(error,"parameter manifold v2 cannot be combined with wet_companion (the V2 manifold carries "
-			"its water in the state; the wet companion is V1 only)");
+	if (!FireSolverAdmitManifoldCompanion(manifoldV2,wetCompanion_,error)) return false;
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
@@ -2044,6 +2042,14 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 bool FireSolverManifoldV2Available()
 {
 	return false;
+}
+
+bool FireSolverAdmitManifoldCompanion(const bool manifoldV2,const bool wetCompanion,std::string& error)
+{
+	if (manifoldV2 && wetCompanion)
+		return Fail(error,"parameter manifold v2 cannot be combined with wet_companion (the V2 manifold carries "
+			"its water in the state; the wet companion is V1 only)");
+	return true;
 }
 
 bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,std::string& error)

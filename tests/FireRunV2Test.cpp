@@ -19,7 +19,9 @@
 //    fast-mode conservation closure (V1 layout = the historical one).
 //  - The V2 driver end to end against the Phase 3a skeletons: a V2 run
 //    refuses cleanly with the V2 source authority's reason; the zero-step
-//    probe derives a V2 case distinct from V1's.
+//    probe derives V1's fire-case-v1 case (Phase 3a case binding); the
+//    version-16 resume binding (ambient_rh, ambient T, bed) and state checks;
+//    the staggered interphase carry against the real V2 authority.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -29,6 +31,9 @@
 #include "../src/Library/Simulation/Fire/FireRunDriver.h"
 #include "../src/Library/Simulation/Fire/FireRunCheckpoint.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
+#include "../src/Library/Simulation/Fire/FireSixFluxRadiationV2.h"
+#include "../src/Library/Utilities/FireProductionSourceV2.h"
+#include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireCase.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "TestTempDir.h"
@@ -120,8 +125,14 @@ namespace
 			c.v2.conservativeV2[i]=static_cast<double>(static_cast<float>(0.001*(i%37+1)));
 		c.v2.temperatureK.resize(cells);
 		for(std::size_t cell=0u;cell<cells;++cell)c.v2.temperatureK[cell]=300.0+0.125*cell;
-		c.v2.interphaseMassCarryKGPerM3.assign(cells,-1.0e-6);c.v2.interphaseMassCarryKGPerM3[1]=0.0;
-		c.v2.interphaseEnthalpyCarryJPerM3.assign(cells,2.5);
+		c.v2.interphaseCarry.assign(FireManifoldV2::ComponentCount*cells,0.0);
+		for(std::size_t cell=0u;cell<cells;cell+=2u){
+			c.v2.interphaseCarry[FireManifoldV2::WaterVapourComponent*cells+cell]=-1.0e-6;
+			c.v2.interphaseCarry[FireManifoldV2::WaterMixtureFractionComponent*cells+cell]=-1.0e-6;
+			c.v2.interphaseCarry[FireManifoldV2::EnergyComponent*cells+cell]=2.5;
+		}
+		c.binding.fuelRecordIdV2=FireSimulationMethaneRecord::PhysicalMethaneV2().RecordId();
+		c.binding.ambientTemperatureK=300.0;c.binding.ambientRelativeHumidity=0.5;
 		for(unsigned int axis=0u;axis<3u;++axis)
 			c.v2.interphaseMomentumCarryKGPerM2S[axis].assign(c.run.momentum.component[axis].size(),1.0e-3*(axis+1));
 		c.v2.radSyncCarryJPerM3.assign(cells,-0.75);
@@ -129,6 +140,9 @@ namespace
 			FireSim::FireCharBedConfig bed;bed.enabled=true;bed.initialTemperatureK=310.0;
 			bed.initialCharKGPerM2=4.0;bed.initialWaterKGPerM2=0.5;
 			c.v2.bedState.Reset(shape.nx,shape.ny,shape.cellWidthM,bed);
+			c.binding.bedEnabled=true;c.binding.bedInitialTemperatureK=310.0;c.binding.bedInitialCharKGPerM2=4.0;
+			c.binding.bedInitialWaterKGPerM2=0.5;c.binding.bedEmissivity=bed.emissivity;
+			c.binding.bedConvectionWPerM2K=bed.convectionWPerM2K;
 		}
 		return c;
 	}
@@ -146,8 +160,7 @@ namespace
 			a.run.planeHeatReleaseIntegral==b.run.planeHeatReleaseIntegral&&
 			a.v2.producerPrecision==b.v2.producerPrecision&&
 			a.v2.conservativeV2==b.v2.conservativeV2&&a.v2.temperatureK==b.v2.temperatureK&&
-			a.v2.interphaseMassCarryKGPerM3==b.v2.interphaseMassCarryKGPerM3&&
-			a.v2.interphaseEnthalpyCarryJPerM3==b.v2.interphaseEnthalpyCarryJPerM3&&
+			a.v2.interphaseCarry==b.v2.interphaseCarry&&a.binding.SameAs(b.binding)&&
 			a.v2.radSyncCarryJPerM3==b.v2.radSyncCarryJPerM3&&
 			a.v2.bedState.Active()==b.v2.bedState.Active();
 		for(unsigned int axis=0u;axis<3u;++axis)
@@ -224,8 +237,14 @@ namespace
 		// Inconsistent states never reach a file.
 		{
 			FireRunV2Checkpoint bad=SampleV2Checkpoint(false);RISECBOR64::Bytes bytes;
-			bad.v2.interphaseMassCarryKGPerM3[0]=1.0e-9;
+			bad.v2.interphaseCarry[FireManifoldV2::WaterVapourComponent*12u+1u]=1.0e-9;
 			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"a positive interphase mass carry is refused");
+			bad=SampleV2Checkpoint(false);bad.v2.interphaseCarry.pop_back();
+			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"an interphase carry off the tuple layout is refused");
+			bad=SampleV2Checkpoint(false);bad.binding.ambientRelativeHumidity=1.5;
+			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"an invalid run binding is refused");
+			bad=SampleV2Checkpoint(false);bad.binding.bedEnabled=true;
+			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"a binding naming a bed the state lacks is refused");
 			bad=SampleV2Checkpoint(false);bad.v2.conservativeV2[3]=0.1;
 			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"a binary32 V2 tuple that is not binary32 is refused");
 			bad=SampleV2Checkpoint(false);bad.v2.conservativeV2.pop_back();
@@ -275,28 +294,50 @@ namespace
 		return 610.94*std::exp(17.625*t/(t+243.04));
 	}
 
+	// Independent references (not the run's curve): the IAPWS-95 auxiliary equation (Wagner
+	// and Pruss 2002) at and above 273.16 K and Murphy and Koop (2005) supercooled liquid below.
+	double IAPWSLiquidSaturationPa(const double t)
+	{
+		if(t>=273.16){
+			const double tc=647.096,th=1.0-t/tc;
+			return 22.064e6*std::exp(tc/t*(-7.85951783*th+1.84408259*std::pow(th,1.5)-11.7866497*std::pow(th,3.0)+
+				22.6807411*std::pow(th,3.5)-15.9618719*std::pow(th,4.0)+1.80122502*std::pow(th,7.5)));
+		}
+		return std::exp(54.842763-6763.22/t-4.210*std::log(t)+0.000367*t+
+			std::tanh(0.0415*(t-218.8))*(53.878-1331.22/t-9.44523*std::log(t)+0.014025*t));
+	}
+
+	// The run's one saturation curve is the record's (LiquidWaterSaturationPressurePaV2, Lane A);
+	// it is cross-checked here against IAPWS-95 / Murphy-Koop, the IAPWS table and Magnus.
 	void SaturationPressure()
 	{
 		std::string error;
-		// IAPWS-95 saturation table (Wagner and Pruss 2002, Table 13.1), five significant figures.
+		const FireSimulationMethaneRecord& v2=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		double worst=0.0,worstT=0.0;
+		for(double t=250.0;t<=373.0;t+=1.0){
+			double p=0.0;
+			if(!FireSim::LiquidWaterSaturationPressurePaV2(v2,t,p,&error)){Check(false,"record p_sat evaluates: "+error);break;}
+			const double deviation=std::fabs(p/IAPWSLiquidSaturationPa(t)-1.0);
+			if(deviation>worst){worst=deviation;worstT=t;}
+		}
+		std::printf("record p_sat,l vs IAPWS-95/Murphy-Koop on [250, 373] K: worst relative %.3e at %.0f K\n",worst,worstT);
+		Check(worst<=2.0e-2,"the record's p_sat,l agrees with IAPWS-95 / Murphy-Koop within 2% on [250, 373] K");
+		// IAPWS-95 saturation table (Wagner and Pruss 2002, Table 13.1): the independent reference
+		// itself reproduces it, and the record curve is within the loose cross-check.
 		const std::array<std::array<double,2>,4> table={{{{273.16,611.655}},{{300.0,3536.8}},
 			{{350.0,41682.0}},{{373.124,101325.0}}}};
 		for(const auto& row:table){
 			double p=0.0;
-			Check(FireRunLiquidWaterSaturationPressurePa(row[0],p,&error)&&std::fabs(p/row[1]-1.0)<=1.0e-4,
-				"p_sat,l("+std::to_string(row[0])+" K) = "+std::to_string(p)+" Pa matches the IAPWS-95 table "+
+			Check(std::fabs(IAPWSLiquidSaturationPa(row[0])/row[1]-1.0)<=1.0e-4&&
+				FireSim::LiquidWaterSaturationPressurePaV2(v2,row[0],p,&error)&&std::fabs(p/row[1]-1.0)<=2.0e-2,
+				"p_sat,l("+std::to_string(row[0])+" K): record "+std::to_string(p)+" Pa, IAPWS table "+
 				std::to_string(row[1])+" Pa");
 		}
-		// The Magnus form (an independent empirical fit over liquid water, -40..50 C).
 		for(double t=255.0;t<=320.0;t+=5.0){
 			double p=0.0;
-			const double tolerance=t<273.16?1.0e-2:5.0e-3;
-			Check(FireRunLiquidWaterSaturationPressurePa(t,p,&error)&&std::fabs(p/Magnus(t)-1.0)<=tolerance,
-				"p_sat,l("+std::to_string(t)+" K) agrees with Magnus: "+std::to_string(p)+" vs "+std::to_string(Magnus(t)));
+			Check(FireSim::LiquidWaterSaturationPressurePaV2(v2,t,p,&error)&&std::fabs(p/Magnus(t)-1.0)<=2.5e-2,
+				"record p_sat,l("+std::to_string(t)+" K) agrees with Magnus: "+std::to_string(p)+" vs "+std::to_string(Magnus(t)));
 		}
-		double p=0.0;
-		Check(!FireRunLiquidWaterSaturationPressurePa(249.0,p,&error)&&
-			!FireRunLiquidWaterSaturationPressurePa(700.0,p,&error),"p_sat,l refuses outside [250, 647.096] K");
 	}
 
 	void HumidAmbient()
@@ -312,7 +353,7 @@ namespace
 				FireRunStateV2 humid;
 				const std::string tag=" (T "+std::to_string(t)+" K, rh "+std::to_string(rh)+")";
 				if(!BuildFireRunAmbientV2(v2,t,rh,humid,&error)){Check(false,"humid ambient builds"+tag+": "+error);continue;}
-				double psat=0.0;FireRunLiquidWaterSaturationPressurePa(t,psat,&error);
+				double psat=0.0;FireSim::LiquidWaterSaturationPressurePaV2(v2,t,psat,&error);
 				const double xw=rh*psat/p0;
 				double dryMoles=0.0;std::array<double,6> weight{};
 				for(std::size_t k=0u;k<6u;++k){weight[k]=v2.FindSpecies(order[k].c_str())->molecularWeightKGPerKMol;
@@ -356,6 +397,19 @@ namespace
 				Check(Same(cellTotal,FireRunV2RepresentedTotalDensityKGPerM3(humid.state.data()))&&
 					FireRunV2ReducedGravity(FireRunV2RepresentedTotalDensityKGPerM3(humid.state.data()),cellTotal)==0.0,
 					"the uniform humid initial field is in exact hydrostatic equilibrium"+tag);
+				// One saturation curve: the represented ambient at its own inverted temperature is
+				// not supersaturated by the saturation adjustment's test (no spurious condensation),
+				// and 2 K colder the same air at rh = 1 is (the check can fail).
+				double tr=0.0,pr=0.0;
+				Check(FireSim::InvertAcceptedConservativeStateV2(v2,represented.data(),11u,250.0,5000.0,
+					FireStateProducerPrecision::Binary32,tr,pr,&error)&&
+					FireRunV2StateUndersaturated(v2,represented.data(),tr,&error),
+					"the represented ambient starts without spurious condensation"+tag+": "+error);
+				if(rh==1.0){
+					error.clear();
+					Check(!FireRunV2StateUndersaturated(v2,represented.data(),tr-2.0,&error),
+						"saturated air 2 K below its temperature is supersaturated"+tag);
+				}
 			}
 		}
 		// rh = 0 reproduces the V1 driver's ambient bit for bit.
@@ -438,29 +492,73 @@ namespace
 
 	// ------------------------------------------------------------------ the V2 driver against the skeletons
 
-	void Driver()
+	// The radiation stub: zero exchange, or a stiffness rejection (counted).
+	struct RadiationStub
 	{
+		bool retry=false;unsigned int calls=0u;
+		FireRunTestHooks Hooks()
+		{
+			FireRunTestHooks hooks;
+			hooks.v2RadiationSolverForTest=[this](const FireSim::FireSixFluxRadiationV2Input& in,
+				FireSim::FireSixFluxRadiationV2Result& out,std::string*){
+				++calls;out=FireSim::FireSixFluxRadiationV2Result();
+				out.radiationEnthalpyDeltaJPerM3.assign(in.dims[0]*in.dims[1]*in.dims[2],0.0);
+				out.retryableRejection=retry;return true;};
+			return hooks;
+		}
+	};
+
+	void Driver(const std::filesystem::path& root)
+	{
+		std::string error;
 		FireRunPersistenceOptions p;
 		p.cpuBackend=true;p.productionMetal=true;p.portedProductionTransport=true;
 		p.manifoldV2=true;p.fuelId="methane";
 		const double tier=4.0,pool=0.3,hrr=33.0;
-		// The zero-step probe derives the V2 case (bound to the schema-2 record), distinct from V1's.
+		// The zero-step probe: the case is fire-case-v1 on the V1 record for both manifolds
+		// (Phase 3a case binding), so the V2 probe's case is V1's; an empty fuel id is methane.
 		const SolverFrameValues probe=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,p);
 		FireRunPersistenceOptions v1=p;v1.manifoldV2=false;
 		const SolverFrameValues probeV1=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,v1);
-		Check(probe.succeeded&&probeV1.succeeded&&probe.caseRecordId.size()==64u&&probe.caseRecordId!=probeV1.caseRecordId&&
+		FireRunPersistenceOptions unnamed=p;unnamed.fuelId.clear();
+		const SolverFrameValues probeUnnamed=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,unnamed);
+		Check(probe.succeeded&&probeV1.succeeded&&probe.caseRecordId.size()==64u&&probe.caseRecordId==probeV1.caseRecordId&&
 			probe.dimensions==probeV1.dimensions&&Same(probe.cellWidthM,probeV1.cellWidthM)&&
-			Same(probe.flowThroughTimeS,probeV1.flowThroughTimeS)&&Same(probe.statisticsStartS,probeV1.statisticsStartS),
-			"the V2 probe derives the case geometry of V1 with a V2 identity: "+probe.structuredError+probeV1.structuredError);
-		// One step: the V2 path runs to the V2 source authority and refuses with its reason.
+			Same(probe.flowThroughTimeS,probeV1.flowThroughTimeS)&&Same(probe.statisticsStartS,probeV1.statisticsStartS)&&
+			probeUnnamed.succeeded&&probeUnnamed.caseRecordId==probe.caseRecordId,
+			"the V2 probe derives V1's fire-case-v1 case (and an empty fuel id is methane): "+
+			probe.structuredError+probeV1.structuredError+probeUnnamed.structuredError);
+		// One step: Lane A's authority runs and calls the 6-flux, which is Lane B's skeleton here.
 		const SolverFrameValues stepped=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,p);
 		Check(!stepped.succeeded&&stepped.structuredError.rfind("v2_source_authority_refused:",0)==0&&
-			stepped.structuredError.find("BuildCanonicalSourceAuthorityV2 is not implemented yet")!=std::string::npos,
-			"a V2 step refuses cleanly with the skeleton authority's reason: "+stepped.structuredError);
-		FireRunPersistenceOptions humid=p;humid.ambientRelativeHumidity=0.5;
-		const SolverFrameValues humidStep=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,humid);
-		Check(humidStep.structuredError.rfind("v2_source_authority_refused:",0)==0,
-			"a humid V2 step reaches the authority too: "+humidStep.structuredError);
+			stepped.structuredError.find("SolveFireSixFluxRadiationV2 is not implemented yet")!=std::string::npos,
+			"a V2 step refuses cleanly at the unintegrated 6-flux: "+stepped.structuredError);
+		// With a zero-exchange radiation stub, Lane A accepts the driver's request and the step
+		// stops at the Lane C transport seam (dry and humid).
+		for(const double rh:{0.0,0.5,1.0}){
+			RadiationStub stub;const FireRunTestHooks hooks=stub.Hooks();
+			FireRunPersistenceOptions q=p;q.ambientRelativeHumidity=rh;q.testHooks=&hooks;
+			const SolverFrameValues r=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q);
+			Check(r.structuredError.rfind("v2_transport_refused:",0)==0&&
+				r.structuredError.find("not integrated yet (Phase 3a, Lane C)")!=std::string::npos&&stub.calls==1u,
+				"Lane A's authority accepts the V2 driver's request (rh "+std::to_string(rh)+"): "+r.structuredError);
+		}
+		// Retryable rejections halve trialStep (17 attempts, then a refusal with a reason).
+		{
+			RadiationStub stub;stub.retry=true;const FireRunTestHooks hooks=stub.Hooks();
+			FireRunPersistenceOptions q=p;q.testHooks=&hooks;
+			const SolverFrameValues r=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q);
+			Check(r.structuredError=="solver_failure:V2 substep did not converge after 16 halvings"&&stub.calls==17u,
+				"a retryable rejection halves trialStep 16 times before refusing: "+r.structuredError+
+				" ("+std::to_string(stub.calls)+" attempts)");
+		}
+		// V1 hooks are refused with V2.
+		{
+			FireRunTestHooks hooks;hooks.injectSolverFailure=true;
+			FireRunPersistenceOptions q=p;q.testHooks=&hooks;
+			Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q).structuredError=="manifold_v2_scope_conflict",
+				"V1 test hooks are refused with V2");
+		}
 		// Scope: V2 + Metal, ambient_rh on V1, the wet companion, a diagnostic.
 		FireRunPersistenceOptions metal=p;metal.cpuBackend=false;
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,metal).structuredError.rfind("manifold_v2_path_refused:",0)==0,
@@ -475,12 +573,155 @@ namespace
 		FireRunPersistenceOptions diagnostic=p;diagnostic.projectedHeunCostDiagnostic=true;
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,diagnostic).structuredError=="manifold_v2_scope_conflict",
 			"historical diagnostics are refused with V2");
-		// char_bed with v2 takes the V2 bed path (it, too, stops at the skeleton authority).
-		FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
-		FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;
-		const SolverFrameValues bedStep=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,charBed);
-		Check(bedStep.structuredError.rfind("v2_source_authority_refused:",0)==0,
-			"char_bed with v2 runs the V2 path: "+bedStep.structuredError);
+		// char_bed with v2 takes the V2 bed path, which fails closed until the authority publishes
+		// bed columns, headroom and thermal excess (never zeros).
+		{
+			RadiationStub stub;const FireRunTestHooks hooks=stub.Hooks();
+			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
+			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;charBed.testHooks=&hooks;
+			const SolverFrameValues bedStep=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,charBed);
+			Check(bedStep.structuredError.rfind("v2_bed_failure:",0)==0&&
+				bedStep.structuredError.find("headroom")!=std::string::npos,
+				"char_bed with v2 runs the V2 bed path and fails closed: "+bedStep.structuredError);
+		}
+
+		// General resume from a version-16 checkpoint: the run binding (ambient_rh, ambient T,
+		// bed, V2 record) and the state are checked, as V1 checks its own.
+		{
+			const FireSimulationMethaneRecord& v2=FireSimulationMethaneRecord::PhysicalMethaneV2();
+			FireRunStateV2 humid;
+			Check(BuildFireRunAmbientV2(v2,v2.ReferenceTemperatureK(),0.5,humid,&error),"resume ambient: "+error);
+			std::array<double,11> represented{};
+			for(std::size_t c=0u;c<11u;++c)represented[c]=static_cast<double>(static_cast<float>(humid.state[c]));
+			double t=0.0,pr=0.0;
+			FireSim::InvertAcceptedConservativeStateV2(v2,represented.data(),11u,250.0,5000.0,
+				FireStateProducerPrecision::Binary32,t,pr,&error);
+			PeriodicMACShape shape;shape.nx=probe.dimensions[0];shape.ny=probe.dimensions[1];shape.nz=probe.dimensions[2];
+			shape.cellWidthM=probe.cellWidthM;
+			const std::size_t cells=shape.CellCount();
+			RISECBOR64::Bytes build;std::string buildId;
+			Implementation::CurrentRendererBuildIdentity(build,buildId);
+			FireRunV2Checkpoint c;
+			c.run.caseRecordId=probe.caseRecordId;c.run.producerBuildId=buildId;
+			c.run.dimensions=probe.dimensions;c.run.cellWidthM=probe.cellWidthM;
+			for(unsigned int axis=0u;axis<3u;++axis){
+				c.run.momentum.component[axis].assign(OpenMACFaceCount3D(shape,axis),0.0);
+				c.run.velocity.component[axis].assign(OpenMACFaceCount3D(shape,axis),0.0);
+			}
+			c.run.centerlineTemperatureIntegral.assign(shape.nz,0.0);c.run.centerlineVelocityIntegral.assign(shape.nz,0.0);
+			c.run.planeHeatReleaseIntegral.assign(shape.nz,0.0);
+			c.run.values.statisticsStartS=probe.statisticsStartS;
+			c.run.values.acceptedTimeStepHistoryS={1.0e-3};c.run.simulationTimeS=1.0e-3;
+			c.run.previousStepS=1.0e-3;c.run.lastAcceptedStepS=1.0e-3;c.run.acceptedSteps=1u;
+			c.binding.fuelRecordIdV2=v2.RecordId();c.binding.ambientTemperatureK=v2.ReferenceTemperatureK();
+			c.binding.ambientRelativeHumidity=0.5;
+			c.v2.conservativeV2.resize(11u*cells);
+			for(std::size_t k=0u;k<11u;++k)
+				std::fill(c.v2.conservativeV2.begin()+static_cast<std::ptrdiff_t>(k*cells),
+					c.v2.conservativeV2.begin()+static_cast<std::ptrdiff_t>((k+1u)*cells),represented[k]);
+			c.v2.temperatureK.assign(cells,t);
+			auto resume=[&](const FireRunV2Checkpoint& checkpoint,const double rh){
+				const std::filesystem::path path=root/"resume.checkpoint";
+				std::string saveError;
+				if(!SaveFireRunV2Checkpoint(path,checkpoint,saveError))return "save failed: "+saveError;
+				FireRunPersistenceOptions q=p;q.ambientRelativeHumidity=rh;
+				q.generalResume=true;q.generalResumeCheckpointPath=path;
+				q.restoreValues=[](SolverFrameValues&,std::string&){return true;};
+				return RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,q).structuredError;
+			};
+			const std::string good=resume(c,0.5);
+			Check(good.rfind("v2_source_authority_refused:",0)==0,
+				"a matching V2 checkpoint resumes (the next step reaches the authority): "+good);
+			const std::string dry=resume(c,0.0);
+			Check(dry.find("run binding")!=std::string::npos,"an rh 0.5 checkpoint does not resume as rh 0: "+dry);
+			FireRunV2Checkpoint bad=c;bad.binding.ambientTemperatureK=310.0;
+			Check(resume(bad,0.5).find("run binding")!=std::string::npos,"another ambient temperature is refused");
+			bad=c;bad.v2.temperatureK[3]=std::nextafter(t,1000.0);
+			Check(resume(bad,0.5).find("temperature is not its tuple's inversion")!=std::string::npos,
+				"a stored temperature that is not the tuple's inversion is refused");
+			bad=c;bad.v2.producerPrecision=FireStateProducerPrecision::Binary64;
+			Check(resume(bad,0.5).find("binary32")!=std::string::npos,"a binary64 V2 checkpoint is refused");
+			bad=c;bad.run.planeHeatReleaseIntegral.push_back(0.0);
+			Check(resume(bad,0.5).find("centerline")!=std::string::npos,"centerline statistics off the grid are refused");
+			bad=c;bad.run.caseRecordId=std::string(64,'f');
+			Check(resume(bad,0.5).find("not this case")!=std::string::npos,"another case is refused");
+		}
+	}
+
+	// The staggered interphase carry against Lane A's real authority: a withdrawal beyond
+	// alpha_sub rho_v is clipped; requested - admitted is carried into the next substep and
+	// nothing leaks (sum admitted + final carry = sum of port increments, component by component).
+	void InterphaseCarryLedger()
+	{
+		std::string error;
+		const FireSimulationMethaneRecord& v2=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		FireCase::AuthoredV1 authored;
+		authored.poolDiameterM=0.03;authored.heatReleaseRateKW=0.10;authored.envelope={{0.0,0.0},{0.5,1.0},{1.0,1.0}};
+		authored.durationS=1.0;authored.quality="draft";authored.seed=1234;authored.outputFramesPerS=4.0;
+		const FireSimulationMethaneRecord& caseFuel=FireSimulationMethaneRecord::PhysicalV1();
+		authored.fuelRecordId=caseFuel.RecordId();
+		FireCase::RecordV1 record;
+		FireManifoldDescriptor manifold;
+		Check(FireCase::BuildMethaneV1(authored,caseFuel,{caseFuel.RecordId()},record,error)&&
+			FireManifoldDescriptor::Build(v2,FireSimulationTransportRecord::ForFuel(v2),manifold,&error),
+			"carry ledger case and descriptor: "+error);
+		const std::size_t cells=64u,target=21u;
+		FireRunStateV2 humid;BuildFireRunAmbientV2(v2,300.0,0.5,humid,&error);
+		RISE::FireProductionFrozenMethaneSourceRequest request;
+		request.shape.nx=request.shape.ny=request.shape.nz=4;request.shape.cellWidthM=0.01f;
+		request.timeStepS=1.0e-4f;request.attemptIdentity=7u;request.caseRecordEnvelope=record.envelopeBytes;
+		request.pilotCommandMask.assign(cells,0u);request.mixingTimeS.assign(cells,1.0e-3);request.workerCount=1u;
+		FireSim::FireSourceAuthorityV2Inputs inputs;
+		inputs.manifold=&manifold;inputs.saturationTimeScaleS=1.0e-2;
+		inputs.beginningConservativeValues.assign(11u*cells,0.0f);inputs.macroStepGasDensityKGPerM3.assign(cells,0.0);
+		for(std::size_t cell=0u;cell<cells;++cell){
+			double gas=0.0;
+			for(std::size_t k=0u;k<11u;++k){const float v=static_cast<float>(humid.state[k]);
+				inputs.beginningConservativeValues[k*cells+cell]=v;if(k>=2u&&k<8u)gas+=v;}
+			inputs.macroStepGasDensityKGPerM3[cell]=gas;
+		}
+		for(unsigned int axis=0u;axis<3u;++axis)inputs.cellVelocityMPerS[axis].assign(cells,0.0f);
+		// Port increments per substep: withdraw 0.9 rho_v from one cell (with its vapour enthalpy).
+		const double rv=static_cast<double>(static_cast<float>(humid.state[6]));
+		double hv=0.0;v2.SensibleEnthalpyBySpeciesOrderJPerKG(4u,300.0,hv,&error);
+		std::vector<double> ports(11u*cells,0.0);
+		ports[6u*cells+target]=-0.9*rv;ports[1u*cells+target]=-0.9*rv;ports[10u*cells+target]=-0.9*rv*hv;
+		std::vector<double> carry,appliedSum(11u*cells,0.0),portSum(11u*cells,0.0);
+		bool ok=true,clipSeen=false,carryMatchesClip=true;
+		for(unsigned int substep=0u;substep<3u&&ok;++substep){
+			inputs.interphaseDelta=ports;
+			ok=AddFireRunV2InterphaseCarry(carry,cells,inputs.interphaseDelta,&error);
+			const std::vector<double> requested=inputs.interphaseDelta;
+			FireSim::FireSourceAuthorityV2Result result;
+			ok=ok&&FireSim::BuildCanonicalSourceAuthorityV2(request,inputs,result,&error)&&
+				result.interphaseAppliedDelta.size()==11u*cells;
+			if(!ok)break;
+			ok=NextFireRunV2InterphaseCarry(requested,result.interphaseAppliedDelta,cells,carry,&error);
+			for(std::size_t i=0u;i<ports.size();++i){appliedSum[i]+=result.interphaseAppliedDelta[i];portSum[i]+=ports[i];}
+			const double clip=result.interphaseMassClipKGPerM3[target];
+			clipSeen=clipSeen||clip>0.0;
+			// Independent of the carry arithmetic: the H2O carry is minus Lane A's own clip.
+			const double h2oCarry=carry.empty()?0.0:carry[6u*cells+target];
+			carryMatchesClip=carryMatchesClip&&std::fabs(h2oCarry+clip)<=1.0e-15*rv;
+		}
+		Check(ok&&clipSeen&&!carry.empty()&&carryMatchesClip,
+			"the authority clips the withdrawal and the H2O carry is minus its clip: "+error);
+		double worst=0.0;
+		for(std::size_t i=0u;i<portSum.size()&&!carry.empty();++i){
+			const double scale=std::max(1.0e-30,std::fabs(portSum[i]));
+			worst=std::max(worst,std::fabs(appliedSum[i]+carry[i]-portSum[i])/scale);
+		}
+		Check(ok&&worst<=1.0e-14,"no interphase mass or enthalpy leaks: admitted + carry = requested ports "
+			"(worst relative "+std::to_string(worst)+")");
+		// A substep with no ports and no carry leaves no carry.
+		std::vector<double> none;
+		Check(NextFireRunV2InterphaseCarry({},{},cells,none,&error)&&none.empty()&&
+			NextFireRunV2InterphaseCarry(ports,ports,cells,none,&error)&&none.empty(),
+			"a fully admitted (or absent) increment clears the carry");
+		std::vector<double> requestedAddition(11u*cells,0.0),admittedMore(11u*cells,0.0);
+		admittedMore[6u*cells]=1.0;
+		Check(!NextFireRunV2InterphaseCarry(requestedAddition,admittedMore,cells,none,&error),
+			"an admission beyond the request is refused");
 	}
 }
 
@@ -492,7 +733,8 @@ int main()
 	SaturationPressure();
 	HumidAmbient();
 	SmallPieces();
-	Driver();
+	InterphaseCarryLedger();
+	Driver(root);
 	std::filesystem::remove_all(ScratchTestRoot("FireRunV2Test_"),ec);
 	if(failures){std::printf("FireRunV2Test: %d of %d checks failed\n",failures,checks);return 1;}
 	std::printf("FireRunV2Test: all %d checks passed\n",checks);
