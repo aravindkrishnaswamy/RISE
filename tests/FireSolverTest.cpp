@@ -727,6 +727,43 @@ void Configuration(const fs::path& root, bool metal)
 		"pilot_duration 1 (the default is stated by leaving it out) and a pilot on the inert plume are refused",
 		pilotOne.output + pilotInert.output);
 
+	// Phase 3 parameters: manifold (v1 default) and ambient_rh (0 default) enter the key only
+	// when non-default, so stating the defaults keeps the V1 key and effective parameters.
+	// Phase 3a refuses manifold v2 (Metal: needs backend cpu; cpu: not integrated yet) and a
+	// humid ambient on the V1 manifold.
+	const auto manifoldDefaults = Configure(root, Window({{"manifold", V::String("v1")}, {"ambient_rh", V::Float(0.0)}}));
+	const auto manifoldV2Cpu = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")}}));
+	const auto manifoldV2Metal = Configure(root, Window({{"manifold", V::String("v2")}}));
+	const auto humidV1 = Configure(root, Window({{"ambient_rh", V::Float(0.5)}}));
+	const auto badManifold = Configure(root, Window({{"manifold", V::String("v3")}}));
+	const auto badHumidity = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+		{"ambient_rh", V::Float(1.5)}}));
+	Check(manifoldDefaults.code == 0 && manifoldDefaults.key == base.key && manifoldDefaults.effective == base.effective,
+		"manifold v1 and ambient_rh 0 (the defaults) key like leaving them out", manifoldDefaults.output);
+	Check(manifoldV2Cpu.code != 0 && manifoldV2Cpu.output.find("not available yet (Phase 3a integration)") != std::string::npos &&
+		manifoldV2Metal.code != 0 && manifoldV2Metal.output.find("needs backend cpu until Phase 3b") != std::string::npos &&
+		humidV1.code != 0 && humidV1.output.find("ambient_rh > 0 requires manifold v2") != std::string::npos &&
+		badManifold.code != 0 && badHumidity.code != 0,
+		"manifold v2 is refused until Phase 3a integration (and needs backend cpu); ambient_rh > 0 needs manifold v2",
+		manifoldV2Cpu.output + manifoldV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
+	{
+		const ParameterSchema& schema = FireParameterSchema();
+		V completedDefaults, completedBase;
+		std::string completeError, refusedError;
+		const bool completes = schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v1")},
+			{"ambient_rh", V::Float(0.0)}})), completedDefaults, completeError) &&
+			schema.completeParameters(V::MapValue(Window()), completedBase, completeError);
+		Bytes defaultsBytes, baseBytes;
+		Check(completes && RISECBOR64::Encode(completedDefaults, defaultsBytes, &completeError) &&
+			RISECBOR64::Encode(completedBase, baseBytes, &completeError) && defaultsBytes == baseBytes &&
+			!completedDefaults.Find("manifold") && !completedDefaults.Find("ambient_rh") &&
+			!schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+				{"backend", V::String("cpu")}})), completedDefaults, refusedError) &&
+			refusedError.find("Phase 3a integration") != std::string::npos,
+			"the schema completion keys the manifold defaults like Configure and refuses manifold v2 the same way",
+			completeError + refusedError);
+	}
+
 	// v5 default soot closure: LSP prefactor 0.68, LTB mixing cap 1, d_p 20 nm, radiative cap 0.45,
 	// self-absorption 2. Explicit defaults normalize identically to omitted defaults; stray LSP/LTB
 	// env vars are never legacy defaults; active LSP requires radiative coupling and refuses conflicts.

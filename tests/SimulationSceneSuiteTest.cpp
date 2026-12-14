@@ -934,10 +934,10 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 14 && !completed.Find("backend") &&
+		completed.GetMap().size() == schema.parameters.size() - 16 && !completed.Find("backend") &&
 		!completed.Find("fuel") && !completed.Find("pilot_duration") && !completed.Find("condensable_yield") &&
 		!completed.Find("enclosure_skirt_m") && !completed.Find("wet_companion") && !completed.Find("char_bed") &&
-		!completed.Find("workers"),
+		!completed.Find("manifold") && !completed.Find("ambient_rh") && !completed.Find("workers"),
 		"completion states every schema parameter but backend/fuel (keyed only when non-default), keyed-only-when-set "
 		"options and the unkeyed run control workers", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
@@ -980,6 +980,9 @@ void TestFire(const fs::path& root)
 	const std::string cpuKey = keyOf(window + "\tbackend\tcpu\n");
 	Check(!cpuKey.empty() && cpuKey != base && cpuKey.size() == 64, "backend cpu has its own key", cpuKey);
 	Check(keyOf(window + "\tfuel\tmethane\n") == base, "fuel methane (the default) keys like fuel left out");
+	// Phase 3: manifold v1 and ambient_rh 0 are the defaults and key like leaving them out.
+	Check(keyOf(window + "\tmanifold\tv1\n\tambient_rh\t0\n") == base,
+		"manifold v1 and ambient_rh 0 (the defaults) key like leaving them out");
 	const std::string propaneKey = keyOf(window + "\tfuel\tpropane\n");
 	Check(!propaneKey.empty() && propaneKey != base && propaneKey.size() == 64, "fuel propane has its own key", propaneKey);
 	const std::string propaneNistKey = keyOf(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t34.4\n");

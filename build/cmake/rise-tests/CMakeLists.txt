@@ -320,6 +320,7 @@ set(RISE_STRICT_FP_TESTS
     FireSimulationRecordsTest
     FireSolverTest
     FireWindowMetadataTest
+    FireManifoldDescriptorTest
 )
 
 foreach(test_src ${TEST_SOURCES})

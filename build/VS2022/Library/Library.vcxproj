@@ -631,6 +631,26 @@
       <FloatingPointModel>Strict</FloatingPointModel>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Utilities\FireManifoldDescriptor.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionSourceV2.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCharBedV2.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireSixFluxRadiationV2.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunV2.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -1481,6 +1501,11 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireWetCompanion.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireManifoldDescriptor.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireProductionSourceV2.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCharBedV2.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireSixFluxRadiationV2.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunV2.h" />
     <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.h" />
     <ClInclude Include="..\..\..\src\Library\Interfaces\BlackBodyPainterV2Options.h" />

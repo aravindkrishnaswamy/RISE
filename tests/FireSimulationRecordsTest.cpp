@@ -199,6 +199,256 @@ namespace
 			!record.LoadCanonicalRecord(bytes,&error) && !error.empty();
 	}
 
+	// Phase 3 V2 substance records (Appendix A §2.1, §4.1.1, §4.2.1).  The
+	// references are independent of the loader: formula molar masses from the
+	// IUPAC/CEA atomic weights, published water properties, dense sampling of
+	// cp against the 1/64 K certificate, and the §4.1.1 row semantics on
+	// hand-built states.
+	void TestV2Records(
+		const FireSimulationMethaneRecord& methaneV1,
+		const FireSimulationMethaneRecord& propaneV1,
+		const FireSimulationMethaneRecord& woodV1,
+		const FireSimulationTransportRecord& transportV1 )
+	{
+		struct Fuel { const char* id; const char* species; double c, h, o; };
+		const Fuel fuels[3] = {
+			{"methane","CH4",1.0,4.0,0.0},
+			{"propane","C3H8",3.0,8.0,0.0},
+			{"wood","WOOD_VOL",1.0,52.0/25.0,24.0/25.0}
+		};
+		const FireSimulationMethaneRecord* v1[3] = {&methaneV1,&propaneV1,&woodV1};
+		const FireSimulationMethaneRecord* v2[3] = {
+			&FireSimulationMethaneRecord::PhysicalMethaneV2(),
+			&FireSimulationMethaneRecord::PhysicalPropaneV2(),
+			&FireSimulationMethaneRecord::PhysicalWoodV2()
+		};
+		// IUPAC 2007 / NASA CEA standard atomic weights (kg/kmol).
+		const double atomicC = 12.0107, atomicH = 1.00794, atomicO = 15.9994;
+		const double waterMolarMass = 2.0*atomicH+atomicO;
+		for( std::size_t fuel=0; fuel<3; ++fuel ) {
+			const FireSimulationMethaneRecord& record = *v2[fuel];
+			const std::string label = std::string("V2 ")+fuels[fuel].id;
+			Check(record.IsValid() && record.SchemaVersion() == 2u &&
+				record.FuelId() == fuels[fuel].id &&
+				record.SpeciesOrder() == std::vector<std::string>({
+					fuels[fuel].species,"O2","N2","CO2","H2O","CO","C(gr)","H2O(l)"}) &&
+				!record.IsPredictiveQualified() &&
+				record.RecordId() != v1[fuel]->RecordId() && record.RecordId().size() == 64 &&
+				FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuels[fuel].id) == &record &&
+				FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(record.RecordId()) == &record &&
+				FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(record.RecordId()) == nullptr,
+				(label+" record loads with the 8-species (Z_f, Z_w) order and its own ID").c_str());
+			Check(v1[fuel]->SchemaVersion() == 1u && v1[fuel]->TemperatureMinK() == 300.0 &&
+				v1[fuel]->SpeciesOrder().size() == 7u && v1[fuel]->AdmissibilityBoundsV2().rowNames.empty(),
+				(label+": the V1 record is still schema 1 on [300, 5000] K with 7 species").c_str());
+			FireSimulationMethaneRecord reloaded;
+			Check(reloaded.LoadCanonicalRecord(record.RecordBytes()) &&
+				reloaded.RecordId() == record.RecordId() && reloaded.SchemaVersion() == 2u,
+				(label+" record round-trips through LoadCanonicalRecord").c_str());
+			// Domain endpoints [250, 5000] K: every species evaluates at both
+			// ends and rejects outside; V1 still rejects 250 K.
+			Check(record.TemperatureMinK() == 250.0 && record.TemperatureMaxK() == 5000.0 &&
+				record.ReferenceTemperatureK() == 300.0,
+				(label+" thermo domain is [250, 5000] K anchored at 300 K").c_str());
+			bool endpoints = true;
+			for( const std::string& species : record.SpeciesOrder() ) {
+				double cp = 0.0, hs = 0.0;
+				endpoints = endpoints && record.CpJPerKGK(species.c_str(),250.0,cp) && cp > 0.0 &&
+					record.CpJPerKGK(species.c_str(),5000.0,cp) && cp > 0.0 &&
+					!record.CpJPerKGK(species.c_str(),249.999,cp) &&
+					!record.CpJPerKGK(species.c_str(),5000.001,cp) &&
+					record.SensibleEnthalpyJPerKG(species.c_str(),300.0,hs) && std::fabs(hs) <= 1.0e-8;
+			}
+			double cpV1 = 0.0;
+			Check(endpoints && !v1[fuel]->CpJPerKGK("N2",250.0,cpV1),
+				(label+" species evaluate at 250 K and 5000 K, h_s(300 K) = 0, and reject outside").c_str());
+			// nu_H2O,mass from the formula: (H/2) W_H2O / W_fuel.
+			const double fuelMolarMass = fuels[fuel].c*atomicC+fuels[fuel].h*atomicH+fuels[fuel].o*atomicO;
+			const double nu = 0.5*fuels[fuel].h*waterMolarMass/fuelMolarMass;
+			Check(NearRelative(record.WaterProductMassPerFuelMass(),nu,1.0e-14) &&
+				record.WaterProductMassPerFuelMass() == v1[fuel]->WaterProductMassPerFuelMass() &&
+				record.AdmissibilityBoundsV2().massBlockFuelScale == std::max(1.0,
+					record.WaterProductMassPerFuelMass()),
+				(label+" nuH2OMass equals (H/2) W_H2O / W_fuel from atomic weights; mass-block scale max(1, nu)").c_str());
+			// The 13 rows.
+			const FireAdmissibilityBoundsV2& bounds = record.AdmissibilityBoundsV2();
+			Check(bounds.rowNames.size() == 13u && bounds.coefficients.size() == 13u*11u &&
+				bounds.stateOrder.size() == 11u && bounds.stateOrder[1] == "rho_tot_Z_w" &&
+				bounds.stateOrder[10] == "H_s" && bounds.rowNames[1] == "total_water_nonnegative" &&
+				bounds.rowNames[2] == "carrier_nonnegative" && bounds.rowNames[10] == "H2O(l)_nonnegative" &&
+				bounds.rowNames[11] == "enthalpy_lower" && bounds.rowNames[12] == "enthalpy_upper",
+				(label+" carries the 13 explicit admissibility rows").c_str());
+			// Humid air at 300 K (1.17 kg/m3, Z_w = 0.01): admissible (every row <= 0).
+			const std::vector<double>& ambient = record.AmbientMassFractions();
+			std::array<double,11> humid{{}};
+			const double rho = 1.17, zw = 0.01;
+			humid[1] = rho*zw;
+			for( std::size_t k=0; k<8u && k<ambient.size(); ++k ) humid[2u+k] = rho*(1.0-zw)*ambient[k];
+			humid[2u+4u] += rho*zw;
+			humid[10] = 0.0;
+			std::array<double,13> values{{}};
+			bool admissible = record.AdmissibilityRowValuesV2(humid.data(),11u,values.data(),13u);
+			for( const double value : values ) admissible = admissible && value <= 1.0e-15;
+			Check(admissible && values[1] < 0.0 && values[11] < 0.0 && values[12] < 0.0,
+				(label+": humid 300 K air satisfies all 13 rows").c_str());
+			// Each mass row fires on its own violation.
+			std::array<double,11> state = humid;
+			state[0] = -1.0e-6;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) &&
+				NearRelative(values[0],1.0e-6,1.0e-12),
+				(label+": row 0 rejects negative rho_tot Z_f").c_str());
+			state = humid; state[0] = 0.1; state[1] = -1.01*nu*0.1;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) &&
+				NearRelative(values[1],0.01*nu*0.1,1.0e-10),
+				(label+": row 1 rejects nu Q0 + Q1 < 0 (negative non-combustion water)").c_str());
+			state = humid; state[1] = 2.0*rho;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) && values[2] > 0.0,
+				(label+": row 2 rejects a stream mass exceeding the constituents (negative carrier)").c_str());
+			state = humid; state[9] = -1.0e-9;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) &&
+				values[10] == 1.0e-9,
+				(label+": row 10 rejects negative H2O(l)").c_str());
+			// Enthalpy rows: H_s below sum q h(250 K) or above sum q h(5000 K).
+			double lower = 0.0, upper = 0.0;
+			for( std::size_t k=0; k<8u; ++k ) {
+				double hLow = 0.0, hHigh = 0.0;
+				record.SensibleEnthalpyBySpeciesOrderJPerKG(k,250.0,hLow);
+				record.SensibleEnthalpyBySpeciesOrderJPerKG(k,5000.0,hHigh);
+				lower += humid[2u+k]*hLow; upper += humid[2u+k]*hHigh;
+			}
+			state = humid; state[10] = lower-1.0;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) &&
+				NearRelative(values[11],1.0,1.0e-6) && values[12] < 0.0,
+				(label+": row 11 rejects H_s below the 250 K enthalpy").c_str());
+			state = humid; state[10] = upper+1.0;
+			Check(record.AdmissibilityRowValuesV2(state.data(),11u,values.data(),13u) &&
+				NearRelative(values[12],1.0,1.0e-6) && values[11] < 0.0,
+				(label+": row 12 rejects H_s above the 5000 K enthalpy").c_str());
+			Check(!record.AdmissibilityRowValuesV2(humid.data(),9u,values.data(),13u) &&
+				!v1[fuel]->AdmissibilityRowValuesV2(humid.data(),11u,values.data(),13u),
+				(label+": row evaluation refuses a 9-component tuple and V1 records").c_str());
+			// The 1/64 K cp certificate is a true lower bound: dense sampling at
+			// 0.01 K never falls below a segment's certified lower.
+			bool certified = true;
+			for( const std::string& name : record.SpeciesOrder() ) {
+				const FireThermochemistrySpecies* species = record.FindSpecies(name.c_str());
+				if( !species ) { certified = false; continue; }
+				for( const FireThermochemistrySegment& segment : species->segments ) {
+					const std::size_t samples = static_cast<std::size_t>(
+						(segment.temperatureMaxK-segment.temperatureMinK)*100.0);
+					for( std::size_t n=0; n<=samples; ++n ) {
+						const double t = std::min(segment.temperatureMaxK,
+							segment.temperatureMinK+0.01*static_cast<double>(n));
+						double cp = 0.0;
+						const double* a = segment.coefficients;
+						cp = (a[0]/(t*t)+a[1]/t+a[2]+a[3]*t+a[4]*t*t+a[5]*t*t*t+a[6]*t*t*t*t)*
+							8314.46261815324/species->molecularWeightKGPerKMol;
+						certified = certified && cp >= segment.certifiedCpLowerJPerKGK;
+					}
+				}
+			}
+			Check(certified,(label+": dense cp sampling never undercuts a certified lower bound").c_str());
+			// H2O(l): 4 segments, Appendix A §2.1 water values.
+			const FireThermochemistrySpecies* liquid = record.FindSpecies("H2O(l)");
+			Check(liquid && liquid->segments.size() == 4u &&
+				liquid->segments[1].temperatureMinK == 373.15 && liquid->segments[1].temperatureMaxK == 500.0 &&
+				liquid->segments[1].certifiedCpLowerJPerKGK >= 1948.1 &&
+				record.LiquidWaterLatentHeatReferenceJPerKG() == 2438000.0,
+				(label+": H2O(l) has 4 segments and certifies cp >= 1948.1 J/(kg K) on [373.15, 500] K").c_str());
+			double lv300 = 0.0, lv373 = 0.0, lvMinimum = 1.0e300, cpLiquid = 0.0;
+			bool latent = record.LatentHeatOfVaporizationJPerKG(300.0,lv300) &&
+				record.LatentHeatOfVaporizationJPerKG(373.15,lv373) &&
+				record.CpJPerKGK("H2O(l)",300.0,cpLiquid);
+			for( double t=250.0; latent && t<=5000.0; t+=0.5 ) {
+				double lv = 0.0;
+				latent = record.LatentHeatOfVaporizationJPerKG(t,lv);
+				lvMinimum = std::min(lvMinimum,lv);
+			}
+			// Steam tables (IAPWS-95): L_v(373.15 K) = 2.2565 MJ/kg; cp_l(300 K) ~ 4180 J/(kg K).
+			Check(latent && std::fabs(lv300-2.438e6) <= 1.0e-6 &&
+				std::fabs(lv373-2.2565e6) <= 0.02e6 && lvMinimum >= 2.11e6 &&
+				std::fabs(cpLiquid-4180.0) <= 1.0e-9,
+				(label+": L_v(300 K) = 2.438 MJ/kg, L_v(373.15 K) ~ 2.257 MJ/kg, L_v >= 2.11 MJ/kg on [250, 5000] K").c_str());
+			Check(record.TransportLookupTemperatureMinK() == 250.0 &&
+				record.TransportLookupTemperatureMaxK() == 3000.0 &&
+				record.OpacityLookupTemperatureMinK() == 300.0 &&
+				record.OpacityLookupTemperatureMaxK() == 2500.0,
+				(label+" declares the clamped transport [250, 3000] K and opacity [300, 2500] K subdomains").c_str());
+			// Gas and aerosol split records.
+			const FireSimulationPhaseThermochemistryRecordV2& gas =
+				FireSimulationPhaseThermochemistryRecordV2::GasV2(fuels[fuel].id);
+			const FireSimulationPhaseThermochemistryRecordV2& aerosol =
+				FireSimulationPhaseThermochemistryRecordV2::AerosolV2(fuels[fuel].id);
+			bool gasSpecies = gas.IsValid() && gas.Species().size() == 6u;
+			for( std::size_t k=0; gasSpecies && k<6u; ++k )
+				gasSpecies = k < record.SpeciesOrder().size() && gas.Species()[k].id == record.SpeciesOrder()[k];
+			Check(gasSpecies && gas.RecordPhase() == FireSimulationPhaseThermochemistryRecordV2::Phase::Gas &&
+				aerosol.IsValid() && aerosol.RecordPhase() ==
+					FireSimulationPhaseThermochemistryRecordV2::Phase::Aerosol &&
+				aerosol.Species().size() == 2u && aerosol.FindSpecies("C(gr)") &&
+				aerosol.FindSpecies("H2O(l)") && !aerosol.FindSpecies("H2O") &&
+				gas.TemperatureMinK() == 250.0 && aerosol.TemperatureMaxK() == 5000.0 &&
+				gas.RecordId() != aerosol.RecordId(),
+				(label+" gas (6 species) and aerosol (C(gr), H2O(l)) records load on [250, 5000] K").c_str());
+			// Transport: 111 knots on [250, 3000] K, clamped above.
+			const FireSimulationTransportRecord& transport = FireSimulationTransportRecord::ForFuel(record);
+			double mu3000 = 0.0, mu4500 = 0.0, k3000 = 0.0, k4500 = 0.0, muLow = 0.0;
+			Check(transport.IsValid() && transport.SchemaVersion() == 2u &&
+				&transport != &FireSimulationTransportRecord::ForFuel(*v1[fuel]) &&
+				transport.TemperatureMinK() == 250.0 && transport.TemperatureMaxK() == 3000.0 &&
+				transport.StateTemperatureMinK() == 250.0 && transport.StateTemperatureMaxK() == 5000.0 &&
+				transport.TemperatureKnotCount() == 111u && transport.FindSpecies(fuels[fuel].species) &&
+				transport.LowTemperatureSidecarSHA256().size() == 64u,
+				(label+" transport: 111 knots on [250, 3000] K inside the [250, 5000] K state domain").c_str());
+			Check(transport.ViscosityPaS("N2",3000.0,mu3000) && transport.ViscosityPaS("N2",4500.0,mu4500) &&
+				transport.ConductivityWPerMK("N2",3000.0,k3000) && transport.ConductivityWPerMK("N2",4500.0,k4500) &&
+				mu3000 == mu4500 && k3000 == k4500 && transport.ViscosityPaS("N2",5000.0,mu4500) &&
+				!transport.ViscosityPaS("N2",5000.5,mu4500) && !transport.ViscosityPaS("N2",249.5,muLow) &&
+				transport.ViscosityPaS("N2",250.0,muLow),
+				(label+" transport clamps lookups above 3000 K and rejects outside [250, 5000] K").c_str());
+			std::array<double,6> fractions{{0.0,0.23,0.77,0.0,0.0,0.0}};
+			double mixMu3000 = 0.0, mixK3000 = 0.0, mixMuHot = 0.0, mixKHot = 0.0;
+			Check(transport.MixturePropertiesBySpeciesOrder(fractions.data(),6u,record,3000.0,mixMu3000,mixK3000) &&
+				transport.MixturePropertiesBySpeciesOrder(fractions.data(),6u,record,4200.0,mixMuHot,mixKHot) &&
+				mixMu3000 == mixMuHot && mixK3000 == mixKHot,
+				(label+" ordered mixture transport clamps at 3000 K").c_str());
+			// Published N2 at 250 K (Lemmon & Jacobsen 2004): mu = 15.5 uPa s, k = 22.3 mW/(m K).
+			double kLow = 0.0;
+			Check(transport.ConductivityWPerMK("N2",250.0,kLow) &&
+				std::fabs(muLow-15.5e-6) <= 0.5e-6 && std::fabs(kLow-22.3e-3) <= 1.5e-3,
+				(label+" N2 transport at 250 K matches published values").c_str());
+		}
+		// V1 transport keeps rejecting out of [300, 3000] K (no clamp).
+		double mu = 0.0;
+		Check(transportV1.SchemaVersion() == 1u && !transportV1.ViscosityPaS("N2",3500.0,mu) &&
+			!transportV1.ViscosityPaS("N2",250.0,mu) && transportV1.ViscosityPaS("N2",3000.0,mu),
+			"V1 transport still rejects lookups outside [300, 3000] K");
+		Check(!FireSimulationPhaseThermochemistryRecordV2::GasV2("hydrogen").IsValid() &&
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ById("hydrogen") == nullptr,
+			"unknown V2 fuels fail closed");
+		// The V2 transport validator is live: a V2 record with a reject policy,
+		// fewer knots, or a lost clamp policy is refused.
+		const FireSimulationTransportRecord& methaneTransport = FireSimulationTransportRecord::OpenMethaneV2();
+		RISECBOR64::Value transportValue;
+		std::string error;
+		Check(RISECBOR64::DecodeCanonical(methaneTransport.RecordBytes(),transportValue,&error),
+			"V2 transport record decodes");
+		FireSimulationTransportRecord reloadedTransport;
+		Check(reloadedTransport.LoadCanonicalRecord(methaneTransport.RecordBytes()) &&
+			reloadedTransport.SchemaVersion() == 2u,"V2 transport record round-trips");
+		Check(Rejects<FireSimulationTransportRecord>(ReplaceFirstTransportPolicy(transportValue,"reject")),
+			"V2 transport refuses a curve without the clamp policy");
+		Check(Rejects<FireSimulationTransportRecord>(TwoKnotFirstTransportCurve(transportValue)),
+			"V2 transport refuses a curve without its 111 knots");
+		Check(Rejects<FireSimulationTransportRecord>(ReplaceMember(transportValue,
+			"lookup_temperature_policy",RISECBOR64::Value::String("reject"))),
+			"V2 transport refuses a record without the clamp lookup policy");
+		Check(Rejects<FireSimulationTransportRecord>(ReplaceMember(transportValue,
+			"state_temperature_domain_K",RISECBOR64::Value::ArrayValue({
+				RISECBOR64::Value::Float(250.0),RISECBOR64::Value::Float(3000.0)}))),
+			"V2 transport refuses a state domain other than [250, 5000] K");
+	}
+
 	template<class Record>
 	std::string RejectionError( const RISECBOR64::Value& value )
 	{
@@ -1020,6 +1270,8 @@ int main()
 		wood.SensibleEnthalpiesBySpeciesOrderJPerKG(1500.0, woodEnth1500.data(), 7) &&
 		woodEnth1500[0] > 2.0e6,
 		"wood species-order sensible enthalpy evaluation succeeds across temperature range");
+
+	TestV2Records(methane,propane,wood,transport);
 
 	if( failures ) {
 		std::printf("FireSimulationRecordsTest: %d failure(s)\n",failures);

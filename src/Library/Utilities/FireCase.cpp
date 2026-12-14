@@ -112,6 +112,17 @@ std::uint64_t RISE::FireCase::SplitMix64(std::uint64_t value)
 
 namespace
 {
+	// Appendix A §2.1 accepted-state bracket (not serialized).  Out of line for the
+	// same reason as the helpers below: BuildMethaneV1's fast-math arithmetic must
+	// not be perturbed by inlined new code.  V1 keeps today's [300, 2300] K.
+	RISE_FIRECASE_NOINLINE void DeriveAcceptedTemperatureBracket(
+		const RISE::FireSimulationMethaneRecord& fuel,RISE::FireCase::DerivedV1& d)
+	{
+		d.acceptedTemperatureMinK=fuel.TemperatureMinK();
+		d.acceptedTemperatureMaxK=fuel.SchemaVersion()==2u ? fuel.TemperatureMaxK() :
+			d.maximumAcceptedTemperatureK;
+	}
+
 	// r270 floor radiation stays out of line: BuildMethaneV1 is compiled with
 	// fast-math, and inlining new code there would perturb its historical
 	// identity-bearing arithmetic.
@@ -677,6 +688,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	d.pilotDurationMultiplier=1.0;
 	d.pilotAmbientTemperatureK=fuel.ReferenceTemperatureK();
 	d.pilotRampExponentPerFlowThrough=10.0;
+	DeriveAcceptedTemperatureBracket(fuel,d);
 	if(!(d.pilotSetpointTemperatureK<d.maximumAcceptedTemperatureK))
 		return Fail(error,"fire case pilot setpoint is not below its physical temperature ceiling");
 	d.sourceAreaM2=sourceArea;

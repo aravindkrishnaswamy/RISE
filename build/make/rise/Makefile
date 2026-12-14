@@ -267,12 +267,15 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/Cloth/ClothValidation.cpp \
 	Simulation/Coupling/ClothRigidCoupling.cpp \
 	Simulation/Fire/FireCPUBackend.cpp \
+	Simulation/Fire/FireCharBedV2.cpp \
 	Simulation/Fire/FireCondensableStream.cpp \
 	Simulation/Fire/FireParameterSchema.cpp \
 	Simulation/Fire/FireRun.cpp \
 	Simulation/Fire/FireRunCheckpoint.cpp \
 	Simulation/Fire/FireRunDriver.cpp \
 	Simulation/Fire/FireRunFrames.cpp \
+	Simulation/Fire/FireRunV2.cpp \
+	Simulation/Fire/FireSixFluxRadiationV2.cpp \
 	Simulation/Fire/FireSolver.cpp \
 	Simulation/Fire/FireWetCompanion.cpp \
 	Simulation/Fire/PremixedBurnerSolver.cpp \
@@ -300,11 +303,13 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/SimulationGroup.cpp \
 	Simulation/SimulationPortAdapters.cpp \
 	Simulation/SimulationTransform.cpp \
+	Utilities/FireManifoldDescriptor.cpp \
 	Utilities/FireOptics.cpp \
 	Utilities/FireProductionAdvection.cpp \
 	Utilities/FireProductionForce.cpp \
 	Utilities/FireProductionProjection.cpp \
 	Utilities/FireProductionSource.cpp \
+	Utilities/FireProductionSourceV2.cpp \
 	Utilities/FireProductionTables.cpp \
 	Utilities/FireProductionTransport.cpp \
 	Utilities/FireSequence.cpp \
@@ -550,7 +555,7 @@ STRICT_FP_TESTS = CharBedColumnTest FireWetCompanionTest FireCharBedCouplingTest
 	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
 	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \
 	FireParcelIgnitionTest FireProductionAcceptedFuelBudgetTest FireProductionProjectionTest \
-	FireSimulationRecordsTest FireSolverTest FireWindowMetadataTest
+	FireSimulationRecordsTest FireSolverTest FireWindowMetadataTest FireManifoldDescriptorTest
 STRICT_FP_LIBRARY_FLAG_TESTS = FireProductionCalibrationTest FireSequenceTest
 STRICT_FP_TEST_CPPFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CPPFLAGS),$(call TEST_CPPFLAGS_FOR,$(1)))
 STRICT_FP_TEST_CXXFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CXXFLAGS),$(call TEST_CXXFLAGS_FOR,$(1)))

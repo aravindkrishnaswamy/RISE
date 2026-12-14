@@ -116,6 +116,27 @@ namespace RISE
 			derivedUnionFactorEpsilon32(0.0),kappaEpsilon32(0.0) {}
 	};
 
+	//! Phase 3 V2 explicit admissibility rows (Appendix A §4.1.1): each row r
+	//! asserts dot(row_r, Q) <= 0 over the 11-component V2 tuple
+	//! Q = [rho_tot*Z_f, rho_tot*Z_w, FUEL, O2, N2, CO2, H2O, CO, C(gr), H2O(l), H_s].
+	//! Rows 0..10 are exact rationals rounded to binary64 (fuel, total water,
+	//! carrier, eight constituents); rows 11..12 carry the binary64 lower/upper
+	//! sensible-enthalpy bounds h_k(250 K) and h_k(5000 K).
+	struct FireAdmissibilityBoundsV2
+	{
+		static constexpr std::size_t RowCount = 13u;
+		static constexpr std::size_t ColumnCount = 11u;
+		static constexpr std::size_t MassRowCount = 11u;
+		std::vector<std::string> stateOrder;
+		std::vector<std::string> rowNames;
+		//! Row-major RowCount x ColumnCount.
+		std::vector<double> coefficients;
+		//! max(1, nuH2OMass): the fuel weight of the shared V2 mass-block scale.
+		double massBlockFuelScale;
+
+		FireAdmissibilityBoundsV2() : massBlockFuelScale(0.0) {}
+	};
+
 	//! Canonical synthetic RED inputs.  These records are deliberately not
 	//! loadable as physical fuel presets.
 	struct FireSimulationSolverFixtureRecords
@@ -174,6 +195,13 @@ namespace RISE
 		FireCertifiedNullspace m_nonadvectiveFluxProjection;
 		FireAcceptedStateFeasibilityEnvelope m_acceptedStateFeasibilityEnvelope;
 		std::vector<std::string> m_predictiveBlockers;
+		// Phase 3 (schema_version 2) members; V1 records leave the V2-only ones empty.
+		unsigned int m_schemaVersion;
+		double m_waterProductMassPerFuelMass;
+		double m_liquidWaterLatentHeatReferenceJPerKG;
+		double m_transportLookupMinK, m_transportLookupMaxK;
+		double m_opacityLookupMinK, m_opacityLookupMaxK;
+		FireAdmissibilityBoundsV2 m_admissibilityBoundsV2;
 
 		bool LoadSemanticRecord(
 			const RISECBOR64::Value& record,
@@ -205,8 +233,46 @@ namespace RISE
 		//! Resolves a built-in physical fuel record by its canonical 64-hex SHA-256 record ID
 		//! (empty defaults to methane for backwards compatibility); returns nullptr if unknown.
 		static const FireSimulationMethaneRecord* FindPhysicalFuelByRecordId( const std::string& recordId );
+		//! Phase 3 embedded V2 records (schema_version 2, 2.0.0-preview.1, preview_only):
+		//! the 8-species order [FUEL, O2, N2, CO2, H2O, CO, C(gr), H2O(l)] on [250, 5000] K.
+		static const FireSimulationMethaneRecord& PhysicalMethaneV2();
+		static const FireSimulationMethaneRecord& PhysicalPropaneV2();
+		static const FireSimulationMethaneRecord& PhysicalWoodV2();
+		//! V2 record by fuel id ("methane", "propane", "wood"; empty = methane); nullptr if unknown.
+		static const FireSimulationMethaneRecord* FindPhysicalFuelV2ById( const std::string& fuelId );
+		//! V2 record by canonical SHA-256 record ID; nullptr if unknown (no empty default).
+		static const FireSimulationMethaneRecord* FindPhysicalFuelV2ByRecordId( const std::string& recordId );
 
 		bool IsValid() const { return m_valid; }
+		//! 1 for the byte-frozen V1 records, 2 for the Phase 3 V2 records (0 when invalid).
+		unsigned int SchemaVersion() const { return m_valid ? m_schemaVersion : 0u; }
+		//! nu_H2O,mass: kg of H2O produced per kg of fuel by the primary reaction
+		//! (exact record rational rounded to binary64; defined for V1 and V2).
+		double WaterProductMassPerFuelMass() const { return m_waterProductMassPerFuelMass; }
+		//! V2 only: the 13 explicit admissibility rows (empty for V1 records).
+		const FireAdmissibilityBoundsV2& AdmissibilityBoundsV2() const
+		{
+			return m_admissibilityBoundsV2;
+		}
+		//! V2 only: dot(row_r, Q) for the 13 rows over an 11-component V2 tuple.
+		bool AdmissibilityRowValuesV2(
+			const double* conservativeValues, std::size_t count,
+			double* rowValues, std::size_t rowCount,
+			std::string* error = 0 ) const;
+		//! V2 only: L_v(T_ref = 300 K) of H2O(l) (J/kg; 0 for V1 records).
+		double LiquidWaterLatentHeatReferenceJPerKG() const
+		{
+			return m_liquidWaterLatentHeatReferenceJPerKG;
+		}
+		//! V2 only: L_v(T) = L_v(T_ref) + h_s,H2O(T) - h_s,H2O(l)(T) (J/kg) on the record domain.
+		bool LatentHeatOfVaporizationJPerKG(
+			double temperatureK, double& result, std::string* error = 0 ) const;
+		//! Lookup subdomains (V2: transport [250, 3000] K, HITEMP opacity [300, 2500] K,
+		//! clamped for lookup only; V1: transport [300, 3000] K, opacity [300, 2500] K).
+		double TransportLookupTemperatureMinK() const { return m_transportLookupMinK; }
+		double TransportLookupTemperatureMaxK() const { return m_transportLookupMaxK; }
+		double OpacityLookupTemperatureMinK() const { return m_opacityLookupMinK; }
+		double OpacityLookupTemperatureMaxK() const { return m_opacityLookupMaxK; }
 		bool IsPredictiveQualified() const
 		{
 			return m_valid && m_predictiveBlockers.empty();
@@ -462,6 +528,50 @@ namespace RISE
 			) const;
 	};
 
+	//! Phase 3 V2 phase-split thermochemistry record (schema_version 2): the gas
+	//! ("fire_sim_gas_thermochemistry_v2") or aerosol ("fire_sim_aerosol_thermochemistry_v2",
+	//! C(gr) and H2O(l)) subset of a V2 fuel record on [250, 5000] K.  The embedded
+	//! records are cross-checked species by species against their V2 fuel record.
+	class FireSimulationPhaseThermochemistryRecordV2
+	{
+	public:
+		enum class Phase : unsigned char { Invalid=0u, Gas=1u, Aerosol=2u };
+
+		FireSimulationPhaseThermochemistryRecordV2();
+
+		bool LoadCanonicalRecord(
+			const RISECBOR64::Bytes& bytes,
+			std::string* error = 0
+			);
+
+		//! Embedded gas/aerosol records for "methane", "propane" or "wood"
+		//! (empty = methane); an invalid record for an unknown fuel.
+		static const FireSimulationPhaseThermochemistryRecordV2& GasV2( const std::string& fuelId );
+		static const FireSimulationPhaseThermochemistryRecordV2& AerosolV2( const std::string& fuelId );
+
+		bool IsValid() const { return m_valid; }
+		Phase RecordPhase() const { return m_phase; }
+		const std::string& RecordName() const { return m_recordName; }
+		const std::string& RecordId() const { return m_recordId; }
+		const RISECBOR64::Bytes& RecordBytes() const { return m_recordBytes; }
+		const std::string& SourceSnapshotSHA256() const { return m_sourceSnapshot; }
+		double TemperatureMinK() const { return m_temperatureMinK; }
+		double TemperatureMaxK() const { return m_temperatureMaxK; }
+		const std::vector<FireThermochemistrySpecies>& Species() const { return m_species; }
+		const FireThermochemistrySpecies* FindSpecies( const char* id ) const;
+
+	private:
+		bool m_valid;
+		Phase m_phase;
+		std::string m_recordName;
+		std::string m_recordId;
+		std::string m_sourceSnapshot;
+		RISECBOR64::Bytes m_recordBytes;
+		double m_temperatureMinK;
+		double m_temperatureMaxK;
+		std::vector<FireThermochemistrySpecies> m_species;
+	};
+
 	//! Per-species temperature-indexed PCHIP curves for dynamic viscosity (Pa*s)
 	//! and thermal conductivity (W/(m*K)), reusing DifferentiableSpectrum over K.
 	struct FireTransportSpecies
@@ -490,11 +600,26 @@ namespace RISE
 		double m_criticalFlameTemperatureK;
 		std::vector<FireTransportSpecies> m_species;
 		std::vector<std::string> m_predictiveBlockers;
+		// Phase 3 (schema_version 2): lookups clamp to [m_temperatureMinK,
+		// m_temperatureMaxK] for state temperatures inside the state domain.
+		unsigned int m_schemaVersion;
+		double m_stateTemperatureMinK;
+		double m_stateTemperatureMaxK;
+		std::string m_lowTemperatureSidecarSHA256;
 
 		bool LoadSemanticRecord(
 			const RISECBOR64::Value& record,
 			std::string* error
 			);
+		//! V1: the temperature unchanged (out-of-domain lookups are rejected).
+		//! V2: clamped into the transport domain when inside the state domain.
+		double LookupTemperatureK( double temperatureK ) const
+		{
+			if( m_schemaVersion < 2u || !(temperatureK >= m_stateTemperatureMinK) ||
+				!(temperatureK <= m_stateTemperatureMaxK) ) return temperatureK;
+			return temperatureK > m_temperatureMaxK ? m_temperatureMaxK :
+				(temperatureK < m_temperatureMinK ? m_temperatureMinK : temperatureK);
+		}
 
 	public:
 		FireSimulationTransportRecord();
@@ -507,10 +632,28 @@ namespace RISE
 		static const FireSimulationTransportRecord& OpenV1();
 		static const FireSimulationTransportRecord& OpenPropaneV1();
 		static const FireSimulationTransportRecord& OpenWoodV1();
-		//! Returns the transport record matching the given fuel (OpenV1 for methane, OpenPropaneV1 for propane, OpenWoodV1 for wood).
+		//! Phase 3 V2 transport (schema_version 2): 111 knots on [250, 3000] K, lookups
+		//! clamped above 3000 K up to the [250, 5000] K state domain.
+		static const FireSimulationTransportRecord& OpenMethaneV2();
+		static const FireSimulationTransportRecord& OpenPropaneV2();
+		static const FireSimulationTransportRecord& OpenWoodV2();
+		//! Returns the transport record matching the given fuel (OpenV1 for methane, OpenPropaneV1 for propane, OpenWoodV1 for wood;
+		//! the Open*V2 record of the same fuel for a schema_version 2 fuel record).
 		static const FireSimulationTransportRecord& ForFuel( const FireSimulationMethaneRecord& fuel );
 
 		bool IsValid() const { return m_valid; }
+		//! 1 for V1 records, 2 for V2 (0 when invalid).
+		unsigned int SchemaVersion() const { return m_valid ? m_schemaVersion : 0u; }
+		//! V2: the state temperature domain [250, 5000] K inside which lookups clamp.
+		double StateTemperatureMinK() const { return m_stateTemperatureMinK; }
+		double StateTemperatureMaxK() const { return m_stateTemperatureMaxK; }
+		//! V2: SHA-256 of the canonical low-temperature Cantera sidecar.
+		const std::string& LowTemperatureSidecarSHA256() const { return m_lowTemperatureSidecarSHA256; }
+		//! Number of tabulated temperature knots (identical for every species).
+		std::size_t TemperatureKnotCount() const
+		{
+			return m_species.empty() ? 0u : m_species.front().viscosity.Wavelengths().size();
+		}
 		bool IsPredictiveQualified() const
 		{
 			return m_valid && m_predictiveBlockers.empty();

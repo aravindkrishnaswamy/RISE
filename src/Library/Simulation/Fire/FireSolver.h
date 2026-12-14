@@ -77,6 +77,24 @@ bool FireSolverCanonicalPhase2Parameter(const std::string& parameter,const RISEC
 	RISECBOR64::Value& canonical,bool& keep,std::string& error);
 bool FireSolverIsPhase2Parameter(const std::string& parameter);
 
+//! Phase 3 parameters (Appendix A §4.1.1, docs/MULTI_SIMULATION_MOLECULAR_INTERACTION.md
+//! "Phase 3 plan"): `manifold` ("v1", the default, or "v2") and `ambient_rh` (ambient
+//! relative humidity in [0, 1], default 0).  Their effective-parameter form, shared by
+//! FireSolver::Configure and FireParameterSchema's completion: `manifold` keeps
+//! String("v2") only for v2, `ambient_rh` keeps Float(value) only when > 0, so the
+//! defaults (stated or left out) never enter a cache key.  False (with `error`) for
+//! any other name or an invalid value.
+bool FireSolverIsPhase3Parameter(const std::string& parameter);
+bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const RISECBOR64::Value& authored,
+	RISECBOR64::Value& canonical,bool& keep,std::string& error);
+//! Phase 3a admission of (manifold, backend, ambient_rh), shared by Configure and the
+//! completion: ambient_rh > 0 needs manifold v2; manifold v2 needs backend cpu until
+//! Phase 3b; and manifold v2 is refused until FireSolverManifoldV2Available().
+bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,
+	std::string& error);
+//! False until Lane E wires the V2 CPU path (Phase 3a integration).
+bool FireSolverManifoldV2Available();
+
 //! Canonical v5 soot-closure default resolution shared by FireSolver::Configure and
 //! FireParameterSchema::Complete so scene key prediction and solver configuration
 //! produce identical effective parameters.

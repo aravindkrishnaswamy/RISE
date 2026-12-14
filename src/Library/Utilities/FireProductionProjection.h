@@ -146,6 +146,16 @@ namespace RISE
 		//! M8c: fast mode's early V-cycle stop on the CPU resident schedule (the run's
 		//! FireSim::FireFastAdaptiveVCycles); false keeps the fixed schedule.
 		bool fastAdaptiveVCycles=false;
+		//! Phase 3 (Lane C, Appendix A §4.3): the absolute floor of the residual band
+		//! sigma_global, and in-place 19 -> 38 -> 64 V-cycle escalation for
+		//! V2 || hasInterphaseSources.  Defaults keep the dry V1 schedule (19/12/16).
+		float projectionTolerancePerS=0.0f;
+		bool multiphaseEscalation=false;
+		//! Phase 3 (Lanes B/C, Appendix A §4.4.2): the V2 bottom bed's water mass flux
+		//! m_dot''_w,evap and per-face injection density rho_inj (bottomFuelMask is the
+		//! bottomInletMask).  Empty on every V1 run (the single injectedGasDensityKGPerM3).
+		std::vector<float> bottomWaterMassFluxKGPerM2S;
+		std::vector<float> bottomInjectionDensityKGPerM3;
 		//! The run's settings for the Metal projection's diagnostics (restoration
 		//! probes, fault injection, fast mode); null: the defaults.
 		const FireRunConfig* runConfig=nullptr;

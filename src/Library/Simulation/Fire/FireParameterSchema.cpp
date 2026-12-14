@@ -80,6 +80,15 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			if (keep) m.emplace_back(member.first, canonical);
 			continue;
 		}
+		// Phase 3 (manifold, ambient_rh): the same single canonical form, keyed only
+		// when non-default (manifold v2, ambient_rh > 0), so V1 scenes keep their keys.
+		if (FireSolverIsPhase3Parameter(member.first)) {
+			V canonical;
+			bool keep = false;
+			if (!FireSolverCanonicalPhase3Parameter(member.first, member.second, canonical, keep, error)) return false;
+			if (keep) m.emplace_back(member.first, canonical);
+			continue;
+		}
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
@@ -103,6 +112,24 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	if (const V* v = authored.Find("heat_release_rate_kw"); v && !Number(v, hrr))
 		return Fail(error, "parameter heat_release_rate_kw must be a finite number");
 	if (!FireFuelPoolCaseSupported(fuelId, diameter, hrr, error)) return false;
+	// Phase 3a admission, exactly as FireSolver::Configure refuses it.
+	{
+		bool manifoldV2 = false;
+		double ambientRelativeHumidity = 0.0;
+		for (const char* name : {"manifold", "ambient_rh"}) {
+			const V* v = authored.Find(name);
+			if (!v) continue;
+			V canonical;
+			bool keep = false;
+			if (!FireSolverCanonicalPhase3Parameter(name, *v, canonical, keep, error)) return false;
+			if (!keep) continue;
+			if (std::string(name) == "manifold") manifoldV2 = true;
+			else ambientRelativeHumidity = canonical.GetFloat();
+		}
+		const V* backend = authored.Find("backend");
+		const bool cpu = backend && backend->GetType() == V::Text && backend->GetText() == "cpu";
+		if (!FireSolverAdmitManifold(manifoldV2, cpu, ambientRelativeHumidity, error)) return false;
+	}
 	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
 		const std::string& txt = v->GetText();
 		char* end = nullptr;
@@ -294,6 +321,17 @@ ParameterSchema Build()
 	P("char_bed_isothermal_init", SchemaType::Bool, "FALSE", "",
 		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
 		"(requires char_bed TRUE and inert_plume TRUE; keyed only when TRUE)");
+	// Phase 3: the conservative manifold and the humid ambient (keyed only when non-default).
+	{ auto& p = P("manifold", SchemaType::Enum, "v1", "",
+		"Conservative manifold: v1 (default; the 9-component dry methane manifold, byte-frozen) or v2 (Phase 3 "
+		"preview: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l), on [250, 5000] K; requires backend "
+		"cpu until Phase 3b, and is refused until the V2 solver path is integrated).  Enters the cache key only "
+		"as v2");
+	  p.values = {"v1", "v2"}; }
+	{ auto& p = P("ambient_rh", SchemaType::Real, "0", "1",
+		"Ambient relative humidity in [0, 1] (default 0, dry air): the ambient and inflow carry water vapour along "
+		"the water mixture fraction Z_w.  Requires manifold v2; enters the cache key only when > 0");
+	  range(p, 0, 1); }
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

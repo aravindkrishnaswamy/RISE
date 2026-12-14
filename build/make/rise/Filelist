@@ -96,17 +96,22 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/RISECBOR64.cpp				\
 	$(PATHLIBRARY)Utilities/FireOptics.cpp				\
 	$(PATHLIBRARY)Utilities/FireSimulationRecords.cpp		\
+	$(PATHLIBRARY)Utilities/FireManifoldDescriptor.cpp		\
 	$(PATHLIBRARY)Utilities/PremixedChemistryRecords.cpp		\
 	$(PATHLIBRARY)Utilities/FireProductionTables.cpp		\
 	$(PATHLIBRARY)Utilities/FireProductionAdvection.cpp	\
 	$(PATHLIBRARY)Utilities/FireProductionProjection.cpp	\
 	$(PATHLIBRARY)Utilities/FireProductionTransport.cpp	\
 	$(PATHLIBRARY)Utilities/FireProductionSource.cpp	\
+	$(PATHLIBRARY)Utilities/FireProductionSourceV2.cpp	\
 	$(PATHLIBRARY)Utilities/FireProductionForce.cpp	\
 	$(PATHLIBRARY)Utilities/FireCase.cpp			\
 	$(PATHLIBRARY)Utilities/FireSequence.cpp			\
 	$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp	\
 	$(PATHLIBRARY)Simulation/Fire/FireWetCompanion.cpp		\
+	$(PATHLIBRARY)Simulation/Fire/FireCharBedV2.cpp		\
+	$(PATHLIBRARY)Simulation/Fire/FireSixFluxRadiationV2.cpp	\
+	$(PATHLIBRARY)Simulation/Fire/FireRunV2.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedProjection.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp		\

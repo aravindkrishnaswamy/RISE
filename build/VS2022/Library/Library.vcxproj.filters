@@ -336,6 +336,21 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireWetCompanion.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Utilities\FireManifoldDescriptor.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionSourceV2.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCharBedV2.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireSixFluxRadiationV2.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunV2.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.cpp">
       <Filter>Simulation</Filter>
     </ClCompile>
@@ -1936,6 +1951,21 @@
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireWetCompanion.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireManifoldDescriptor.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireProductionSourceV2.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCharBedV2.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireSixFluxRadiationV2.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunV2.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h">

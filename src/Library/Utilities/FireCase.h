@@ -97,6 +97,12 @@ namespace RISE
 			double flameHeightM=0.0, effectiveFlameHeightM=0.0;
 			double characteristicDiameterM=0.0, cellWidthM=0.0,resolutionTier=0.0;
 			double maximumAcceptedTemperatureK=0.0;
+			// Appendix A §2.1 accepted-state inversion bracket [acceptedTemperatureMinK,
+			// acceptedTemperatureMaxK] for every EOS admissibility / inversion site.
+			// V1: [fuel.TemperatureMinK() = 300, maximumAcceptedTemperatureK = 2300] K,
+			// today's bracket; V2 (schema-2 fuel): the record domain [250, 5000] K.
+			// Not serialized: the canonical case bytes and caseRecordId are unchanged.
+			double acceptedTemperatureMinK=0.0, acceptedTemperatureMaxK=0.0;
 			std::uint64_t nx=0,ny=0,nz=0;
 			double extentXM=0.0,extentYM=0.0,extentZM=0.0;
 			// Physical geometry residence time; an experimental clock is separate.
