@@ -532,8 +532,10 @@ namespace RISE
 		// RGB PDF Evaluation
 		//////////////////////////////////////////////////////////////////////
 
-		/// Wavelength-independent short-circuit PDFs (medium, null material,
-		/// BSSRDF entry) that need no reconstructed record.
+		/// Short-circuit PDFs (medium, null material, BSSRDF entry) that need
+		/// no reconstructed record.  `isPel` selects the medium vertex's
+		/// density: the Pel walks sample phase closures with PdfProposal (a
+		/// fire medium's chromatic Pel phase), the NM walks with Pdf.
 		/// \return true if `outPdf` was set; false to proceed to SPF query.
 		inline bool EvalPdfAtVertexShortCircuit(
 			const BDPTVertex& vertex,
@@ -577,7 +579,9 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit, /*isPel=*/false ) ) {
+			// RGB (Pel): a medium vertex's density is the phase PROPOSAL density
+			// the Pel walks sample with (PdfProposal; == Pdf for non-fire phases).
+			if( EvalPdfAtVertexShortCircuit( ctx.Vertex(), wi, wo, shortCircuit, /*isPel=*/true ) ) {
 				return shortCircuit;
 			}
 
@@ -607,7 +611,7 @@ namespace RISE
 			)
 		{
 			Scalar shortCircuit = 0;
-			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit, /*isPel=*/false ) ) {
+			if( EvalPdfAtVertexShortCircuit( vertex, wi, wo, shortCircuit, /*isPel=*/true ) ) {
 				return shortCircuit;
 			}
 

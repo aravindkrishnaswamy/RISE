@@ -210,13 +210,12 @@ namespace
 		return false;
 	}
 
-	//! G10 Tier-1 guard: PT is the only fire/smoke target, and the other
-	//! candidate integrators do not share its heterogeneous/emissive-volume
-	//! feature set.  A medium therefore requires PT when it is spatially
-	//! heterogeneous, or when its homogeneous coefficients carry emission.
-	//! Scan both object interiors and the global medium; stop at the first
-	//! match.  Homogeneous media ignore the query point by contract.
-	bool SceneHasActiveFireMedium( const IScene& scene )
+	//! True when ANY fire medium (emissive or not -- cold steam included)
+	//! is bound globally or as an object interior.  Every fire-medium render,
+	//! a probe delegate's included, needs the fire provenance preflight
+	//! authorization; this says nothing about which integrator may render it
+	//! (that is SceneHasPTOnlyMedium).
+	bool SceneHasFireMedium( const IScene& scene )
 	{
 		if( const IMedium* g = scene.GetGlobalMedium() ) {
 			if( g->IsFireMedium() ) return true;
@@ -240,6 +239,16 @@ namespace
 		return scan.found;
 	}
 
+	//! G10 Tier-1 guard: PT is the only target for emissive fire and for
+	//! heterogeneous media, and the other candidate integrators do not
+	//! share its heterogeneous/emissive-volume feature set.  A medium
+	//! therefore requires PT when it is a fire medium with ACTIVE volume
+	//! emission in the rasterizer's domain (a non-emissive fire medium --
+	//! cold steam below its thermal cutoff -- is ordinary scattering media
+	//! that BDPT/VCM/MLT handle), when it is spatially heterogeneous, or when
+	//! its homogeneous coefficients carry emission.  Scan both object
+	//! interiors and the global medium; stop at the first match.  Homogeneous
+	//! media ignore the query point by contract.
 	bool SceneHasPTOnlyMedium( const IScene& scene, const bool spectralDomain )
 	{
 		auto requiresPT = [spectralDomain]( const IMedium* medium ) -> bool {
@@ -860,7 +869,7 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 			~ProbeOutputGuard() { safe_release(output); }
 		} probeOutputGuard{ cap };
 		d->AddRasterizerOutput( cap );
-		if( SceneHasActiveFireMedium( *scene ) ) {
+		if( SceneHasFireMedium( *scene ) ) {
 			AuthorizeInternalFireDelegate( *d, *scene, FireRenderPreflightAuthorization::InternalProbe );
 		}
 		if( mFailProbeForTest.exchange(false,std::memory_order_acq_rel) ) {
@@ -873,10 +882,11 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 		// Phase-3 inter-run proxy. The opt-in test mode instead supplies
 		// distinct salts and forces one thread.
 		const auto t0 = std::chrono::steady_clock::now();
-		{
-			PixelBasedRasterizerHelper::PreparedProbeScope preparedProbeScope;
-			d->RasterizeScene( *scene, /*pRect*/ 0, /*pRasterSequence*/ 0 );
-		}
+		// A probe of a scene with time-varying media is legal only while the
+		// caller holds PixelBasedRasterizerHelper::PreparedProbeScope over a
+		// frame it installed (Job's fire preflights do); anywhere else the
+		// delegate's prepared-render guard refuses it (fail closed).
+		d->RasterizeScene( *scene, /*pRect*/ 0, /*pRasterSequence*/ 0 );
 		const auto t1 = std::chrono::steady_clock::now();
 		totalSeconds += std::chrono::duration<double>( t1 - t0 ).count();
 
@@ -1491,12 +1501,9 @@ bool AutoRasterizer::HonorsRegion() const
 
 bool AutoRasterizer::LastRenderCompleted() const
 {
-	IRasterizer* delegate = RetainDelegate();
-	const IFireRasterizerState* state =
-		dynamic_cast<const IFireRasterizerState*>(delegate);
-	const bool completed = !state || state->LastRenderCompleted();
-	safe_release(delegate);
-	return completed;
+	// Wrapper-owned (see DelegateCompleted): set false at every render
+	// entry, true only after a delegate ran and reported completion.
+	return mRenderCompleted.load(std::memory_order_acquire);
 }
 
 bool AutoRasterizer::ResolveForFirePreflight( const IScene& scene ) const
@@ -2017,10 +2024,26 @@ unsigned int AutoRasterizer::PredictTimeToRasterizeScene(
 	return 0;
 }
 
+//! Completion of the last render driven through this wrapper, owned by the
+//! wrapper: false from entry until a delegate has run AND reported its own
+//! completion.  A render that returns before any delegate runs (no delegate)
+//! therefore never reads as completed through a delegate flag left over
+//! from an earlier render (Job judges success by LastRenderCompleted).
+static bool DelegateCompleted( const IRasterizer* delegate )
+{
+	if( !delegate ) return false;
+	const IFireRasterizerState* state =
+		dynamic_cast<const IFireRasterizerState*>(delegate);
+	return !state || state->LastRenderCompleted();
+}
+
 unsigned int AutoRasterizer::PredictTimeToRasterizeScenePrepared(
 	const IScene& scene, const ISampling2D& sampling, unsigned int* actual,
 	const Scalar nominal, IRenderPreparationController& controller ) const
 {
+	// Prepared entries resolve here as well, but Job resolves first, in its
+	// fire preflight, on the frame it installed (PreparedProbeScope); this
+	// call is then a no-op unless a PT-only medium appeared.
 	EnsureResolved(&scene);
 	SyncDelegateFrameStore();
 	IRasterizer* delegate = RetainDelegate();
@@ -2039,6 +2062,7 @@ void AutoRasterizer::RasterizeScene(
 	IRasterizeSequence* pRasterSequence
 	) const
 {
+	mRenderCompleted.store(false,std::memory_order_release);
 	EnsureResolved( &pScene );
 	SyncDelegateFrameStore();
 	FireOutputTopologyLease fireOutputTopologyLease(
@@ -2051,6 +2075,7 @@ void AutoRasterizer::RasterizeScene(
 		safe_release(delegate);
 		throw;
 	}
+	mRenderCompleted.store(DelegateCompleted(delegate),std::memory_order_release);
 	safe_release(delegate);
 	ValidateFireOutputLeaseState();
 }
@@ -2060,12 +2085,14 @@ void AutoRasterizer::RasterizeScenePrepared(
 	IRenderPreparationController& controller, const Rect* rect,
 	IRasterizeSequence* sequence ) const
 {
-	EnsureResolved(&scene);
+	mRenderCompleted.store(false,std::memory_order_release);
+	EnsureResolved(&scene);	// see PredictTimeToRasterizeScenePrepared
 	SyncDelegateFrameStore();
 	IRasterizer* delegate = RetainDelegate();
 	try { if( delegate ) delegate->RasterizeScenePrepared(
 		scene,nominal,controller,rect,sequence); }
 	catch( ... ) { safe_release(delegate); throw; }
+	mRenderCompleted.store(DelegateCompleted(delegate),std::memory_order_release);
 	safe_release(delegate);
 }
 
@@ -2081,6 +2108,7 @@ void AutoRasterizer::RasterizeSceneAnimation(
 	IRasterizeSequence* pRasterSequence
 	) const
 {
+	mRenderCompleted.store(false,std::memory_order_release);
 	EnsureResolved( &pScene );
 	SyncDelegateFrameStore();
 	FireOutputTopologyLease fireOutputTopologyLease(
@@ -2097,6 +2125,7 @@ void AutoRasterizer::RasterizeSceneAnimation(
 		safe_release(delegate);
 		throw;
 	}
+	mRenderCompleted.store(DelegateCompleted(delegate),std::memory_order_release);
 	safe_release(delegate);
 	ValidateFireOutputLeaseState();
 }
@@ -2107,7 +2136,8 @@ void AutoRasterizer::RasterizeSceneAnimationPrepared(
 	IRenderPreparationController& controller, const Rect* rect,
 	const unsigned int* frame, IRasterizeSequence* sequence ) const
 {
-	EnsureResolved(&scene);
+	mRenderCompleted.store(false,std::memory_order_release);
+	EnsureResolved(&scene);	// see PredictTimeToRasterizeScenePrepared
 	SyncDelegateFrameStore();
 	IRasterizer* delegate = RetainDelegate();
 	try { if( delegate ) {
@@ -2115,6 +2145,7 @@ void AutoRasterizer::RasterizeSceneAnimationPrepared(
 		delegate->RasterizeSceneAnimationPrepared(scene,timeStart,timeEnd,
 			frameCount,fields,invertFields,controller,rect,frame,sequence); } }
 	catch( ... ) { safe_release(delegate); throw; }
+	mRenderCompleted.store(DelegateCompleted(delegate),std::memory_order_release);
 	safe_release(delegate);
 }
 

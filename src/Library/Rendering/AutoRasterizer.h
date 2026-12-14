@@ -191,6 +191,11 @@ namespace RISE
 			//! Number of candidate renders the probe issued (0 if it didn't run).
 			unsigned int LastProbeRenders() const;
 
+			//! The caster every delegate (and probe delegate) shares; Job
+			//! invalidates its light samplers when it re-poses a frame for
+			//! resolution (PixelBasedRasterizerHelper::PreparePoseForResolution).
+			IRayCaster* GetRayCaster() const { return mCaster; }
+
 			//! G1 fix-round (2026-08-10): run the ONE-TIME integrator
 			//! resolution NOW, against `scene` exactly as it currently
 			//! stands, instead of lazily at the first render-time entry.
@@ -390,6 +395,9 @@ namespace RISE
 
 			// Integrator-agnostic build inputs (addref'd; released in dtor).
 			IRayCaster*					mCaster;
+
+			//! Wrapper-owned completion of the last render (LastRenderCompleted).
+			mutable std::atomic<bool>	mRenderCompleted{ true };
 			ISampling2D*				mSamples;
 			IPixelFilter*				mFilter;
 

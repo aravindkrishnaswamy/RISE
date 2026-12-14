@@ -2178,10 +2178,17 @@ namespace {
 		const IObject* pWalkContactTarget = 0;		// DL-408: pending contact launch
 		const IObject* pWalkContactSource = 0;
 		Point3 walkContactPoint;
+		// Exact null boundaries (Phase 2): crossing one continues the SAME
+		// transport segment -- no vertex, no depth, no new vertex stream.
+		// `nullPassesTotal` counts every pass on this walk and never
+		// resets, so `depth + nullPassesTotal` is distinct for every loop
+		// iteration (each iteration advances exactly one of the two): the
+		// per-SEGMENT medium-distance stream key (Phase 2 review B2).
 		Scalar nullAccumDist = 0;
 		bool rejectZeroDistanceBoundary = false;
 		bool continueSameNullSegment = false;
 		unsigned int nullPasses = 0;
+		unsigned int nullPassesTotal = 0;
 		unsigned int depthIncrement = 1;
 		for( unsigned int depth = 0; depth < maxEyeTotalDepth; depth += depthIncrement )
 		{
@@ -2227,6 +2234,13 @@ namespace {
 			} else {
 				ri.geometric.bIsCameraRay = ( depth == 0 );
 				ri.geometric.pCamera = scene.GetCamera();
+				// A segment continuing across an exact null boundary starts ON
+				// that boundary: reject it at zero distance (`exit`) and accept
+				// any other surface at a positive distance, as PT's
+				// ContinueAcrossNullBoundary cast does.
+				if( rejectZeroDistanceBoundary ) {
+					ri.geometric.minimumSurfaceRange = 0.0;
+				}
 				scene.GetObjects()->IntersectRaySampled( ri, sampler, true, true, rejectZeroDistanceBoundary );
 			}
 			rejectZeroDistanceBoundary = false;
@@ -2296,10 +2310,25 @@ namespace {
 						// BDPTUtilities::MediumDistanceStream.  PSSMLT (MLT)
 						// lanes are unbounded, so nothing can spill there and
 						// its chains keep their pre-DL-283 lane layout.
+						// The vertex stream is re-opened at slot 0 after the
+						// draw.  That replays nothing: the only sampler draws
+						// between the loop-top StartStream and here are the
+						// IntersectRaySampled coverage / mix-lobe draws, which
+						// take the alpha lane (GetAlpha1D, never reset by
+						// StartStream) -- also across a null pass, where the
+						// next segment's cast runs before this re-open.
+						// tests/VolumeWalkStreamReuseTest.cpp's audit runs a
+						// mix-material fixture through the null box to hold
+						// that.
+						// Phase 2 review B2: keyed per SEGMENT
+						// (`depth + nullPassesTotal`), not per depth -- a
+						// null pass keeps `depth`, and re-drawing the
+						// previous segment's free-flight number would forbid
+						// a scatter within the surviving segment's length.
 						const bool bOwnStream = sampler.HasFixedDimensionBudget();
 						if( bOwnStream ) {
 							sampler.StartStream( BDPTUtilities::MediumDistanceStream(
-								BDPTUtilities::eEyeWalk, depth ) );
+								BDPTUtilities::eEyeWalk, depth + nullPassesTotal ) );
 						}
 						t_m = SampleMediumDistance<Tag>(
 							*pMed, currentRay, maxDist, sampler, scattered, tag );
@@ -2346,7 +2375,13 @@ namespace {
 						mv.pMaterial = 0;
 						mv.pObject = 0;
 						mv.pMediumVol = pMed;
-						if( phaseClosures ) {
+						// A fire medium's phase varies with position (and
+						// wavelength), so its collision closure is built here
+						// and retained by the caller's `phaseClosures` for as
+						// long as the vertex lives.  Every other medium's
+						// closure IS its shared phase function: nothing to
+						// retain, so non-fire scenes never touch the vector.
+						if( phaseClosures && pMed->IsFireMedium() ) {
 							Scalar nmVal = 0;
 							if constexpr( Traits::is_nm ) {
 								nmVal = tag.nm;
@@ -2580,6 +2615,16 @@ namespace {
 					}
 					else if( ri.geometric.bHit )
 					{
+						// No-scatter SURVIVAL: the eye subpath reached the
+						// surface (or null boundary) WITHOUT a medium scatter
+						// event.  Under the analog estimator that "no scatter"
+						// outcome is itself a stochastic survival whose
+						// probability already carries Beer-Lambert (via the
+						// analog survival pdf); multiplying beta by the full
+						// Tr again would double-count.  Apply the survival
+						// weight Tr / pSurvival (BDPTNoScatterSurvivalWeight:
+						// = 1 for monochrome/NM, the per-channel ratio for
+						// Pel, the log-domain ratio for fire media).
 						beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, maxDist, tag );
 					}
 				}
@@ -2588,9 +2633,14 @@ namespace {
 			// Exact null medium boundary: transition enclosure state and keep
 			// marching on the same subpath segment with zero vertex/depth cost.
 			if( ri.geometric.bHit && IsExactNullBoundaryMaterial( ri.pMaterial ) ) {
-				if( ++nullPasses > 64u ) {
+				// Fail closed rather than reuse a medium-distance stream:
+				// MediumDistanceStream clamps its key at kWalkIterationCap - 1,
+				// so a walk whose `depth + nullPassesTotal` would reach it ends.
+				if( ++nullPasses > 64u ||
+					depth + nullPassesTotal + 1u >= BDPTUtilities::kWalkIterationCap ) {
 					break;
 				}
+				++nullPassesTotal;
 				nullAccumDist += ri.geometric.surfaceRange;
 				ApplyExactNullBoundaryTransition( ri.pMaterial, ri.pObject, iorStack );
 				currentRay = ContinueExactNullBoundaryRay( ri.geometric.ray, ri.geometric.surfaceRange );
@@ -2748,6 +2798,13 @@ namespace {
 			// Check surface depth limit (medium scatters don't count).
 			// Unified surface-bounce cap (DL-210): bounds SURFACE vertices to
 			// maxEyeDepth on both Pel and NM walks, matching GenerateLightSubpathImpl.
+			// Medium vertices are bounded by max_volume_bounce alone.  PT's
+			// rule differs (Phase 2 review B3b, not changed here): there a
+			// scatter at depth d is a vertex only while d + 1 < maxDepth
+			// (PathTracingIntegrator.h, SetMaxPathDepth), while this walk
+			// samples medium vertices on every segment, including the one
+			// after its maxEyeDepth-th surface vertex.  PT(n) and BDPT(n, 0)
+			// therefore differ in fog only when the depth cap binds.
 			if( eyeSurfaceBounces >= maxEyeDepth ) {
 				break;
 			}
@@ -7636,10 +7693,13 @@ unsigned int GenerateLightSubpathImpl(
 			walkContactPoint = ls.position;
 		}
 	}
+	// Exact null boundaries: see the eye walk's twin (`nullPassesTotal`
+	// keys the per-segment medium-distance stream, Phase 2 review B2).
 	Scalar nullAccumDist = 0;
 	bool rejectZeroDistanceBoundary = false;
 	bool continueSameNullSegment = false;
 	unsigned int nullPasses = 0;
+	unsigned int nullPassesTotal = 0;
 	unsigned int depthIncrement = 1;
 	for( unsigned int depth = 0; depth < maxLightTotalDepth; depth += depthIncrement )
 	{
@@ -7683,6 +7743,10 @@ unsigned int GenerateLightSubpathImpl(
 			}
 		} else {
 			ri.geometric.pCamera = scene.GetCamera();
+			// Null-boundary continuation: see the eye walk's twin.
+			if( rejectZeroDistanceBoundary ) {
+				ri.geometric.minimumSurfaceRange = 0.0;
+			}
 			scene.GetObjects()->IntersectRaySampled( ri, sampler, true, true, rejectZeroDistanceBoundary );
 		}
 		rejectZeroDistanceBoundary = false;
@@ -7726,11 +7790,12 @@ unsigned int GenerateLightSubpathImpl(
 				Scalar t_m = 0;
 				if( !bAtCap ) {
 					// DL-283: own stream block under a fixed-budget sampler
-					// -- see the eye subpath's twin.
+					// -- see the eye subpath's twin, including its per-
+					// SEGMENT key (Phase 2 review B2).
 					const bool bOwnStream = sampler.HasFixedDimensionBudget();
 					if( bOwnStream ) {
 						sampler.StartStream( BDPTUtilities::MediumDistanceStream(
-							BDPTUtilities::eLightWalk, depth ) );
+							BDPTUtilities::eLightWalk, depth + nullPassesTotal ) );
 					}
 					t_m = SampleMediumDistance<Tag>(
 						*pMed, currentRay, maxDist, sampler, scattered, tag );
@@ -7761,7 +7826,8 @@ unsigned int GenerateLightSubpathImpl(
 					mv.pMaterial = 0;
 					mv.pObject = 0;
 					mv.pMediumVol = pMed;
-					if( phaseClosures ) {
+					// Fire media only: see the eye subpath's twin.
+					if( phaseClosures && pMed->IsFireMedium() ) {
 						Scalar nmVal = 0;
 						if constexpr( Traits::is_nm ) {
 							nmVal = tag.nm;
@@ -7880,6 +7946,13 @@ unsigned int GenerateLightSubpathImpl(
 				}
 				else if( ri.geometric.bHit )
 				{
+					// No-scatter SURVIVAL: the light subpath reached the surface
+					// WITHOUT a medium scatter event.  Same analog convention as
+					// the eye-subpath surface-hit branch -- the survival
+					// probability already carries the analog Beer-Lambert, so
+					// apply the weight Tr / pSurvival, NOT the full Tr, or the
+					// medium reads ~2x too thick.  Must match the eye side so
+					// BDPT connections stay unbiased.
 					const Scalar survDist = IsExactNullBoundaryMaterial( ri.pMaterial )
 						? ri.geometric.surfaceRange : ri.geometric.range;
 					beta = beta * BDPTNoScatterSurvivalWeight<Tag>( *pMed, currentRay, survDist, tag );
@@ -7890,9 +7963,14 @@ unsigned int GenerateLightSubpathImpl(
 		// Exact null medium boundary: transition enclosure state and keep
 		// marching on the same light subpath segment with zero vertex/depth cost.
 		if( ri.geometric.bHit && IsExactNullBoundaryMaterial( ri.pMaterial ) ) {
-			if( ++nullPasses > 64u ) {
+			// Fail closed rather than reuse a medium-distance stream:
+			// MediumDistanceStream clamps its key at kWalkIterationCap - 1,
+			// so a walk whose `depth + nullPassesTotal` would reach it ends.
+			if( ++nullPasses > 64u ||
+				depth + nullPassesTotal + 1u >= BDPTUtilities::kWalkIterationCap ) {
 				break;
 			}
+			++nullPassesTotal;
 			nullAccumDist += ri.geometric.surfaceRange;
 			ApplyExactNullBoundaryTransition( ri.pMaterial, ri.pObject, iorStack );
 			currentRay = ContinueExactNullBoundaryRay( ri.geometric.ray, ri.geometric.surfaceRange );
@@ -8006,10 +8084,15 @@ unsigned int GenerateLightSubpathImpl(
 		GradedIndexMedium::RecordVertex( iorStack, v.pGradedMedium, v.gradedIOR );
 
 		// Convert pdfFwdPrev from solid angle to area measure
+		// The area-measure Jacobian spans the whole segment from the
+		// previous VERTEX, null passes included.  `scatterIncomingDistance`
+		// does not: it is the sampler's LIVE ray range (set with the vertex
+		// above, exactly as on the eye side) -- the ray the SPF sampled
+		// against started at the last null boundary, and companion replay
+		// (DL-222) must rebuild that same ray.
 		const Scalar totalDistSurface = nullAccumDist + ri.geometric.range;
 		nullAccumDist = 0;
 		nullPasses = 0;
-		v.scatterIncomingDistance = totalDistSurface;
 		const Scalar distSq = totalDistSurface * totalDistSurface;
 		// Solid-angle <-> area Jacobian uses the GEOMETRIC normal —
 		// the area-element parameterisation depends on the actual face

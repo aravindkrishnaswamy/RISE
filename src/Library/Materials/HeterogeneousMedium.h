@@ -485,6 +485,11 @@ namespace RISE
 		Scalar m_steamG;
 		Scalar m_hotAbsorptionMass633;
 		Scalar m_hotExtinctionMass633;
+		/// Pel hot-soot extinction per unit carbon mass at 633 nm:
+		/// absorption/(1-m_sootAlbedoHot).  The single hot-extinction
+		/// definition for the Pel path (GetCoefficients, fast optical depth,
+		/// PelTrackingMajorant).
+		Scalar m_hotPelExtinctionMass633;
 		Scalar m_coolExtinctionMass633;
 		Scalar m_condExtinctionMass633;
 		Scalar m_steamExtinctionMass633;

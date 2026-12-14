@@ -1791,6 +1791,16 @@ int main()
 			!FireOpticsPreset::IsQualifiedPredictiveRecordId(synthetic.RecordId()) &&
 			!FireOpticsPreset::IsQualifiedPredictiveRecordId(""),
 			"the qualified predictive record set is exactly PredictiveV1" );
+		{
+			const FireOpticsPreset& mist = FireOpticsPreset::PredictiveWithWaterMistV2();
+			Check( mist.IsValid() && mist.HasWaterMistOptics() &&
+				!FireOpticsPreset::IsQualifiedPredictiveRecordId(mist.RecordId()),
+				"the unpinned water-mist V2 record is not a qualified predictive record before Phase 3" );
+			const FireFidelityEvaluation mistEval =
+				mist.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+			Check( !mistEval.predictiveAllowed && HasReason(mistEval,"qualified_record_override"),
+				"a predictive request on the water-mist V2 record is refused as a record override" );
+		}
 		const FireFidelityEvaluation unknown =
 			predictive.EvaluateFidelity(true,false,false,true,"");
 		Check( !unknown.predictiveAllowed && HasReason(unknown,"producer_unqualified"),

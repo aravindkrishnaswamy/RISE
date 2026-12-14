@@ -154,6 +154,16 @@ namespace
 
 }
 
+void PixelBasedRasterizerHelper::PreparePoseForResolution(
+	const IScene& scene, IRayCaster* caster, const Scalar nominal )
+{
+	EvaluatePreparedAnimator(scene,nominal);
+	SetPreparedNominalSceneTime(scene,nominal);
+	if(scene.GetObjects())scene.GetObjects()->InvalidateSpatialStructure();
+	if(const auto* concrete=dynamic_cast<const Scene*>(&scene))const_cast<Scene*>(concrete)->BumpLightTopologyGeneration();
+	if(caster) caster->InvalidateLightSamplers();
+}
+
 RenderTimeSupport RISE::ComputePathTimeSupport(
 	const IScene& scene, const Scalar nominal, const Rect* crop,
 	const unsigned int fieldParity )

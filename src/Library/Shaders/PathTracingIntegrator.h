@@ -203,7 +203,13 @@ namespace RISE
 			//! vertices: n == 1 is direct lighting only (camera hit, 0 bounces;
 			//! spectral fire may still march the outgoing segment once for
 			//! source/thermal collision without processing its endpoint); n == 2
-			//! is camera hit + 1 indirect bounce.
+			//! is camera hit + 1 indirect bounce.  Medium scatters advance no
+			//! depth (Phase 2; `max_volume_bounce` bounds them), but a scatter
+			//! at loop depth d is a vertex only while d + 1 < n, in Pel, NM,
+			//! HWSS and every camera walk alike (n == 1: no volume vertex).
+			//! BDPT/VCM/MLT bound medium vertices by `max_volume_bounce` alone,
+			//! so PT and BDPT differ in fog when the depth cap binds; see
+			//! BDPTIntegrator.cpp's eye walk (Phase 2 review B3b).
 			void SetMaxPathDepth( unsigned int n ) { mMaxPathDepth = ( n == 0 ) ? kDefaultPathTracingMaxDepth : n; }
 
 			//! `indirect` render mode (docs/gui/RENDER_MODES.md §3): suppresses
@@ -299,8 +305,13 @@ namespace RISE
 				Scalar castRRCompensation_ = 1,
 				//! Self-excluded emitter object at previous vertex (full weight on return hit).
 				const IObject* pNEESelfObject_ = nullptr,
+				//! Indirect-only split: camera-visible contributions go here.
 				RISEPel* pDirectResult = nullptr,
+				//! `firstHit` ends a volume walk (volumeBounces > 0): its vertex
+				//! draws from PTVolumeWalkStream( 0, volumeBounces ), never
+				//! `16 + startDepth` (Phase 2 review B1), and it is no guiding root.
 				bool enteredFromVolumeScatter_ = false,
+				//! The volume scatter before `firstHit` was camera-visible.
 				bool lastScatterWasCameraDirect_ = false
 				) const;
 

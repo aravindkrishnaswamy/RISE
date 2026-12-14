@@ -80,6 +80,8 @@
 #include "../src/Library/Rendering/FrameStore.h"
 #include "../src/Library/Rendering/Rasterizer.h"
 #include "../src/Library/RISE_API.h"
+#include "../src/Library/Interfaces/ILogPriv.h"
+#include "../src/Library/Interfaces/ILogPrinter.h"
 #include "TestTempDir.h"
 
 using namespace RISE;
@@ -2834,6 +2836,51 @@ static void TestNullDelegateBuildFailsClosedAndRetries()
 	std::remove(path.c_str());
 }
 
+//! Refuses every preparation, as a fire sequence or asset that cannot
+//! install the requested frame does.
+class RefusingPreparation : public IRenderPreparationController
+{
+public:
+	bool PrepareMediaForRender( const RenderTimeSupport&, std::string& error ) override
+		{ error = "test refusal"; return false; }
+	bool AcquireRenderFreeze( std::string& ) override { return true; }
+	bool ReleaseRenderFreeze( std::string& ) override { return true; }
+};
+
+static void TestPreparedRefusalIsNotCompletion()
+{
+	const std::string label =
+		"Auto prepared render whose frame preparation is refused reports not completed";
+	std::cout << "Testing " << label << std::endl;
+	IJobPriv* job = nullptr;
+	std::string path;
+	if( !LoadAutoLifecycleJob(job,path,"prepared_refusal") ) {
+		Check(false,"fixture setup: "+label);
+		safe_release(job);
+		if( !path.empty() ) std::remove(path.c_str());
+		return;
+	}
+	AutoRasterizer* rasterizer = dynamic_cast<AutoRasterizer*>(job->GetRasterizer());
+	const bool firstRendered = job->Rasterize() && rasterizer && rasterizer->LastRenderCompleted();
+	RefusingPreparation refuse;
+	bool refusedCompleted = true;
+	bool animationRefusedCompleted = true;
+	if( rasterizer ) {
+		rasterizer->RasterizeScenePrepared(*job->GetScene(),0.0,refuse,nullptr,nullptr);
+		refusedCompleted = rasterizer->LastRenderCompleted();
+		rasterizer->RasterizeSceneAnimationPrepared(*job->GetScene(),0.0,1.0,2,false,false,
+			refuse,nullptr,nullptr,nullptr);
+		animationRefusedCompleted = rasterizer->LastRenderCompleted();
+	}
+	// Job::RasterizeStillAtTime / the animation path commit iff
+	// FireRasterizerLastRenderCompleted: a refused preparation must not read
+	// as the previous render's completion.
+	Check(firstRendered && !refusedCompleted && !animationRefusedCompleted,
+		"a refused prepare leaves LastRenderCompleted false (still & animation): "+label);
+	safe_release(job);
+	std::remove(path.c_str());
+}
+
 static void TestReplayAddRefFailurePreservesRetains()
 {
 	const std::string label =
@@ -3122,6 +3169,43 @@ static void TestPostResolutionAddReentrancy()
 	std::remove(path.c_str());
 }
 
+//! Collects every logged message containing "fire render rejected" while
+//! armed (process-lifetime printer, registered once).
+class FireRejectionLog : public virtual ILogPrinter, public virtual Implementation::Reference
+{
+public:
+	void Print( const LogEvent& event ) override
+	{
+		const std::string msg( event.szMessage );
+		if( msg.find( "fire render rejected" ) == std::string::npos ) return;
+		std::lock_guard<std::mutex> lk( mMutex );
+		if( mArmed ) mMsgs.push_back( msg );
+	}
+	void Flush() override {}
+	void Arm() { std::lock_guard<std::mutex> lk( mMutex ); mMsgs.clear(); mArmed = true; }
+	std::vector<std::string> Disarm()
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		mArmed = false;
+		return mMsgs;
+	}
+private:
+	std::mutex mMutex;
+	bool mArmed = false;
+	std::vector<std::string> mMsgs;
+};
+
+static FireRejectionLog& TheFireRejectionLog()
+{
+	static FireRejectionLog* log = nullptr;
+	if( !log ) {
+		log = new FireRejectionLog();
+		GlobalLogPriv()->AddPrinter( log );
+		log->release();	// AddPrinter addref'd; the log keeps it for the process
+	}
+	return *log;
+}
+
 static void TestResolvedAutoFirePreflight()
 {
 	const std::string label = "resolved unpinned Auto fails closed after fire is installed";
@@ -3148,12 +3232,23 @@ static void TestResolvedAutoFirePreflight()
 	job->GetScene()->SetGlobalMedium(fire);
 	unsigned int predictedMs = 0xA5A5A5A5u;
 	unsigned int actualMs = 0x5A5A5A5Au;
+	TheFireRejectionLog().Arm();
 	const bool predictionRejected =
 		!job->PredictRasterizationTime(1,&predictedMs,&actualMs);
 	const bool rejected = !job->Rasterize();
+	const std::vector<std::string> reasons = TheFireRejectionLog().Disarm();
 	Check(firstRendered && rasterizer &&
 		initialResolved == AutoIntegratorChoice::VCM,
 		"unpinned Auto first resolves to VCM on the caustic fixture: " + label);
+	// Since Phase 2 a resolved unpinned Auto re-resolves when a PT-only
+	// medium appears (AutoRasterizer::EnsureResolved), so the unsupported
+	// VCM delegate is never asked to render fire.  PT supports fire; the
+	// render is still refused, and must be refused for the RIGHT reason:
+	// the fire medium here was bound straight onto the scene
+	// (SetGlobalMedium), so it is neither a declared fire_medium nor
+	// registered with the Job and has no provenance to record.  (The
+	// rejection used to append the primary-EXR output hint, which sent the
+	// reader to the outputs; re-adding an EXR could never satisfy it.)
 	Check(rasterizer &&
 		rasterizer->ResolvedIntegrator() == AutoIntegratorChoice::PT,
 		"unpinned Auto re-resolves back to PT when emissive fire appears: " + label);
@@ -3162,6 +3257,16 @@ static void TestResolvedAutoFirePreflight()
 		"prediction preflight rejects without provenance EXR after re-resolve: " + label);
 	Check(rejected,
 		"render preflight rejects without provenance EXR after re-resolve: " + label);
+	bool everyReasonIsProvenance = !reasons.empty();
+	for( const std::string& r : reasons ) {
+		std::cout << "    rejection: " << r << std::endl;
+		everyReasonIsProvenance = everyReasonIsProvenance &&
+			r.find("output_provenance_unavailable") != std::string::npos &&
+			r.find("global_medium 'scene' has no provenance") != std::string::npos &&
+			r.find("linear 32-bit EXR") == std::string::npos;
+	}
+	Check(reasons.size() == 2u && everyReasonIsProvenance,
+		"both rejections name the unmanaged fire medium (not the outputs or the integrator): " + label);
 	safe_release(fire);
 	safe_release(phase);
 	safe_release(job);
@@ -3476,6 +3581,7 @@ int main( const int argc, const char* const argv[] )
 	TestCrossThreadCallbackMutationFailsClosed();
 	TestProbeFailureRestoresFilmAndReferences();
 	TestNullDelegateBuildFailsClosedAndRetries();
+	TestPreparedRefusalIsNotCompletion();
 	TestReplayAddRefFailurePreservesRetains();
 	TestReplayNonConvergenceIsBounded();
 	TestSyncReplayTracksReentrantRemoval();

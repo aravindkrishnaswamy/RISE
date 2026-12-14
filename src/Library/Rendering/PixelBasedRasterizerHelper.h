@@ -91,9 +91,13 @@ namespace RISE
 				Scalar base_cur_time;
 			};
 
-			//! Scoped depth guard permitting internal AutoRasterizer probes
-			//! on scenes carrying time-varying fire media whose frame has
-			//! already been prepared.
+			//! Scoped depth guard declaring that THIS thread's caller has
+			//! installed the frame it is about to render (time-varying media
+			//! and assets prepared, PreparePoseForResolution applied), so an
+			//! AutoRasterizer resolution -- Tier-1 medium scans and Tier-2
+			//! probe renders -- may run on a scene with time-varying media.
+			//! Job's fire preflights hold it; nothing else may: an unprepared
+			//! probe of a time-varying scene must keep failing closed.
 			class PreparedProbeScope
 			{
 			public:
@@ -102,6 +106,16 @@ namespace RISE
 				PreparedProbeScope( const PreparedProbeScope& ) = delete;
 				PreparedProbeScope& operator=( const PreparedProbeScope& ) = delete;
 			};
+
+			//! The non-media half of PrepareAndFreeze for a caller that has
+			//! already installed a frame's time-varying media itself: the
+			//! animator pose and nominal scene time at `nominal`, then the
+			//! spatial-structure / light-topology / light-sampler
+			//! invalidation that preparation requires.  No freeze and no
+			//! controller call, so the delegate's own prepared entry still
+			//! prepares (a no-op for installed state) and freezes exactly once.
+			static void PreparePoseForResolution(
+				const IScene& scene, IRayCaster* caster, const Scalar nominal );
 
 			//! Viewport-private camera override for interactive still-frame
 			//! RasterizeScene (docs/gui/CAMERAS_AND_VIEWS.md §5.5).  Non-owning;

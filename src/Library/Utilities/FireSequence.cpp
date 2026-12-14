@@ -882,10 +882,10 @@ namespace RISE
 				// the declared domain is exactly the intersection of the fuel, gas-thermochemistry
 				// and aerosol-thermochemistry record domains, within [250, 5000] K.  Transport and
 				// opacity are validated against their own (clamped, in V2) lookup subdomains, not
-				// here.  Job::AddFireMedium still requires the declared domain to equal the
-				// intersection that includes transport and opacity, so with today's V1 records
-				// (transport [300, 3000] K, opacity [300, 2500] K) a schema 3 record loads but
-				// does not render until Phase 3 relaxes that check for clamped V2 records.
+				// here.  Job::AddFireMedium requires the declared domain to equal the
+				// intersection that includes transport and opacity for every cache except a
+				// preview_only schema 3 steam cache that binds its steam (Phase 2); predictive
+				// schema 3 records wait for the Phase 3 clamped V2 records.
 				FireSimulationThermochemistryRecord gas;
 				if( !gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&error) )
 					return Fail(error,"fire sequence gas thermochemistry record is not semantically valid: "+error);

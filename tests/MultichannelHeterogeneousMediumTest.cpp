@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <random>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -2218,7 +2219,11 @@ namespace
 			const Ray rayCM( Point3( 50, 50, 12.5 ), Vector3( 0, 0, 1 ) );
 			const Scalar transM = m->EvalDistancePdf( rayM, 0.5, false, 0.5 );
 			const Scalar transCM = cm->EvalDistancePdf( rayCM, 50.0, false, 50.0 );
-			const Scalar expectedTau = IMedium::PelProposalExtinction(cM.sigma_t) * 0.5;
+			// Spec Appendix A section 6.1: the Pel proposal extinction is the channel mean
+			// (sigma_r + sigma_g + sigma_b)/3, written out here rather than calling the
+			// code under test.
+			const Scalar expectedTau =
+				((cM.sigma_t[0] + cM.sigma_t[1] + cM.sigma_t[2]) / 3.0) * 0.5;
 			Check( Near( -std::log( transM ), expectedTau, 1e-10 ),
 				"deterministic optical depth matches the uniform slab" );
 			Check( Near( transCM, transM, 1e-12 ),
@@ -2286,6 +2291,113 @@ namespace
 		safe_release( medium );
 		safe_release( carbon );
 		safe_release( temperature );
+	}
+
+
+	// A V1 predictive medium exposing the protected Pel majorant.
+	class PelProbeMedium final : public MultichannelHeterogeneousMedium
+	{
+	public:
+		PelProbeMedium( const IScalarPainter& carbon, const IScalarPainter& temperature,
+			const IPhaseFunction& phase ) :
+		  MultichannelHeterogeneousMedium(
+			carbon, temperature, nullptr,
+			nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+			400.0, 460.0, 460.0, 560.0, 380.0, 620.0,
+			8, 8, 8, Point3( 0, 0, 0 ), Point3( 1, 1, 1 ), 1.0,
+			FireOpticsPreset::PredictiveV1(), phase,
+			nullptr, 0.0, false )
+		{
+		}
+		Scalar PelMajorant() const { return PelTrackingMajorant(); }
+	protected:
+		~PelProbeMedium() override = default;
+	};
+
+	// The Pel fast optical depth feeds the log-domain weights exp(tau_prop - tau_c)
+	// used by PT/BDPT.  It must equal the integral of the very sigma_t that
+	// GetCoefficients reports (which drives sampling and transmittance), so that the
+	// weights are unbiased.  Reference 1: independent midpoint quadrature of
+	// GetCoefficients along the ray.  Reference 2: ratio-tracking transmittance
+	// under a global majorant, a different estimator that never touches the
+	// optical-depth routine.  The fixture is a hot sooty V1 predictive medium whose
+	// temperature (600..1600 K) sweeps through the phi(T) transition, where
+	// HotAlbedo(633) and HotAlbedo(550) differ.
+	void TestPelFastOpticalDepthMatchesGetCoefficients()
+	{
+		std::cout << "TestPelFastOpticalDepthMatchesGetCoefficients" << std::endl;
+		const FireOpticsPreset& optics = FireOpticsPreset::PredictiveV1();
+		Check( std::fabs(optics.HotAlbedo(633.0) - optics.HotAlbedo(550.0)) > 1e-6,
+			"fixture precondition: predictive hot albedo is wavelength dependent" );
+		TrilinearProductPainter* carbon = new TrilinearProductPainter( 1.0, 2.0 );
+		TrilinearProductPainter* temperature = new TrilinearProductPainter( 600.0, 1000.0 );
+		HenyeyGreensteinPhaseFunction* phase = new HenyeyGreensteinPhaseFunction( 0.0 );
+		PelProbeMedium* medium = new PelProbeMedium( *carbon, *temperature, *phase );
+		Check( medium->IsValid() && medium->IsBound(), "V1 predictive Pel probe medium constructs" );
+		if( medium->IsValid() && medium->IsBound() ) {
+			const Vector3 dir = Vector3( 1, 1, 1 ) * (1.0/std::sqrt(3.0));
+			const Ray ray( Point3( 0.0, 0.0, 0.0 ), dir );
+			const Scalar length = std::sqrt(3.0);
+			RISEPel tauFast( 0.0 );
+			Scalar tauProp = 0.0;
+			Check( medium->EvalDeterministicOpticalDepthPel( ray, length, tauFast, tauProp ),
+				"Pel deterministic optical depth is available" );
+
+			const int steps = 40000;
+			RISEPel tauRef( 0.0 );
+			Scalar maxProposal = 0.0;
+			for( int i = 0; i < steps; ++i ) {
+				const Scalar t = (Scalar(i)+0.5)/Scalar(steps)*length;
+				const Point3 pt( ray.origin.x + t*dir.x, ray.origin.y + t*dir.y,
+					ray.origin.z + t*dir.z );
+				const RISEPel st = medium->GetCoefficients( pt ).sigma_t;
+				tauRef = tauRef + st*(length/Scalar(steps));
+				maxProposal = std::max( maxProposal,
+					(st[0]+st[1]+st[2])/3.0 );
+				for( int c = 0; c < 3; ++c ) maxProposal = std::max( maxProposal, st[c] );
+			}
+			Check( tauRef[0] > 0.1 && tauRef[0] < 50.0, "fixture optical depth is order unity or more" );
+			for( int c = 0; c < 3; ++c ) {
+				Check( NearRelative( tauFast[c], tauRef[c], 2e-4 ),
+					"Pel fast tau per channel equals the quadrature of GetCoefficients sigma_t" );
+			}
+			Check( NearRelative( tauProp, (tauRef[0]+tauRef[1]+tauRef[2])/3.0, 2e-4 ),
+				"Pel fast proposal tau equals the channel-mean quadrature (Appendix A 6.1)" );
+
+			// The Pel majorant (per unit carbon) must bound every channel.
+			const Scalar carbonMax = 3.0;
+			const Scalar majorant = carbonMax*medium->PelMajorant();
+			Check( majorant >= maxProposal*(1.0 - 1e-12),
+				"PelTrackingMajorant bounds GetCoefficients sigma_t" );
+
+			// Ratio tracking, independent of the optical-depth routine.
+			std::mt19937_64 rng( 0x5eed1234ull );
+			std::uniform_real_distribution<double> uni( 0.0, 1.0 );
+			const int samples = 200000;
+			double sum[3] = { 0.0, 0.0, 0.0 };
+			for( int s = 0; s < samples; ++s ) {
+				double w[3] = { 1.0, 1.0, 1.0 };
+				Scalar t = 0.0;
+				for(;;) {
+					t += -std::log( 1.0 - uni(rng) )/majorant;
+					if( t >= length ) break;
+					const Point3 pt( ray.origin.x + t*dir.x, ray.origin.y + t*dir.y,
+						ray.origin.z + t*dir.z );
+					const RISEPel st = medium->GetCoefficients( pt ).sigma_t;
+					for( int c = 0; c < 3; ++c ) w[c] *= (1.0 - st[c]/majorant);
+				}
+				for( int c = 0; c < 3; ++c ) sum[c] += w[c];
+			}
+			for( int c = 0; c < 3; ++c ) {
+				const double estimate = sum[c]/double(samples);
+				Check( std::fabs( estimate - std::exp(-tauFast[c]) ) < 4e-3,
+					"ratio-tracking transmittance equals exp(-tau_fast): Pel weights are unbiased" );
+			}
+		}
+		safe_release( medium );
+		safe_release( phase );
+		safe_release( temperature );
+		safe_release( carbon );
 	}
 
 	void TestPhiAwareQuadratureAndDistancePdf()
@@ -4912,6 +5024,7 @@ int main()
 	TestFlatGridsMatchAccessorReference();
 	TestPhiSupMajorant();
 	TestPhiAwareQuadratureAndDistancePdf();
+	TestPelFastOpticalDepthMatchesGetCoefficients();
 	TestChemSPDNormalizationClippingAndSceneScale();
 	TestChemReactionMixtureAgainstAttenuatedReference();
 	TestNonFiniteRejection();

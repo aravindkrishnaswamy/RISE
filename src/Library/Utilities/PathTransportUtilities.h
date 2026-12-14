@@ -70,12 +70,15 @@ namespace RISE
 		// [4096, 8192): `4096 + 1024 * lane + (scatterIndex % 1024)` for
 		// lanes 0..3. Keeps open-ended volume walks and HWSS lanes from
 		// overrunning the vertex stream (`16 + depth`, stride 32) into the
-		// surface hand-off's streams. Ceilings: `max_volume_bounce <= 1024`
+		// surface hand-off's streams. Ceilings: `max_volume_bounce <= 1023`
 		// and PT main-loop depth `<= 4080`. Streams lie in SobolSampler's
 		// Owen-permuted wrap region (past stream 256).
 		//////////////////////////////////////////////////////////////////////
 		static const int kPTVolumeWalkStreamBase = 4096;
 		static const unsigned int kPTVolumeWalkLaneStride = 1024;
+
+		//! Largest max_volume_bounce PT accepts: a walk uses indices 0..N.
+		static const unsigned int kPTMaxVolumeBounce = kPTVolumeWalkLaneStride - 1u;
 
 		inline int PTVolumeWalkStream( const unsigned int lane, const unsigned int scatterIndex )
 		{

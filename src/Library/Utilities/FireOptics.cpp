@@ -2222,8 +2222,10 @@ namespace RISE
 				v1.GetType() != Value::Map ) {
 				return FireOpticsPreset();
 			}
-			// Certified [380, 780] nm Mie cloud-droplet water-mist table (r_eff ~ 5 um,
-			// rho_w = 1000 kg/m^3): k_ext = 0.30 m^2/g, omega_0 = 0.99999, g = 0.85.
+			// Uncertified placeholder water-mist table over [380, 780] nm: six identical
+			// rows (k_ext = 0.30 m^2/g, omega_0 = 0.99999, g = 0.85, nominal r_eff ~ 5 um
+			// cloud droplets).  It carries no pinned digest and no Mie computation; Phase 3
+			// replaces it with a computed, digest-pinned table.  Not qualified for predictive.
 			const double wavelengths[6] = { 380.0, 450.0, 550.0, 633.0, 700.0, 780.0 };
 			Value::Values rows;
 			Value::Values zeroSlopes;
@@ -2775,9 +2777,9 @@ namespace RISE
 
 	bool FireOpticsPreset::IsQualifiedPredictiveRecordId( const std::string& recordId )
 	{
-		return !recordId.empty() &&
-			(recordId == PredictiveV1().RecordId() ||
-			 recordId == PredictiveWithWaterMistV2().RecordId());
+		// PredictiveWithWaterMistV2() is deliberately absent until Phase 3 pins
+		// a computed table and its digest.
+		return !recordId.empty() && recordId == PredictiveV1().RecordId();
 	}
 
 	FireFidelityEvaluation FireOpticsPreset::EvaluateFidelity(

@@ -47,7 +47,9 @@ namespace
 		const unsigned int previous_;
 	};
 
-	bool SceneHasActiveFireMedium( const IScene& scene )
+	// Any fire medium, emissive or not (cold steam included): all of them
+	// need the fire provenance authorization.
+	bool SceneHasFireMedium( const IScene& scene )
 	{
 		const IMedium* global = scene.GetGlobalMedium();
 		if( global && global->IsFireMedium() ) return true;
@@ -551,7 +553,7 @@ void Rasterizer::AuthorizeInternalFireReentry(
 	const IScene& scene,
 	const FireRenderPreflightAuthorization authorization ) const
 {
-	if( SceneHasActiveFireMedium(scene) ) {
+	if( SceneHasFireMedium(scene) ) {
 		if( !AuthorizeFireRenderPreflight(scene,authorization) ) {
 			throw std::runtime_error(
 				"output_provenance_unavailable: internal fire reentry authorization failed");

@@ -6,19 +6,25 @@
 //       at 373.15 K, EvalDeterministicOpticalDepthPel / EvalLogDistancePdf
 //       at tau = 25 & tau = 800 without underflow)
 //    2. Isothermal 1200 K flame-over-bed Kirchhoff cavity radiance parity
-//       (< 1e-4 relative error in Pel & Spectral, zero negative Pel blue)
+//       (Pel < 1e-4; the RENDERED Spectral mean within 4 measured standard
+//       errors at N = 32768, se < 0.75 % -- NM MIS-combines the thermal
+//       collision with volume-emission NEE, so it is not zero-variance)
 //    3. Thick white steam (tau = 25, omega_0 = 0.99999, T = 373.15 K) &
 //       mixed carbon + condensed + steam slab:
 //       - Exact DL-247 max_volume_bounce = 0 deterministic Tr parity
-//       - max_volume_bounce = 256 thick white multiple-scattering parity
-//         (camera-inside global/null-boundary vs camera-outside null-boundary,
-//         uniform env furnace & glowing 1200 K V2 "per_nm" bed)
+//       - max_volume_bounce = 256 camera-inside (global, null box) vs
+//         outside (null box) and NM vs native HWSS, within 4 measured se
+//       - an INDEPENDENT adding-doubling slab reference (SolveSlab), against
+//         PT at the 1024 cap (Pel & NM, inside & outside) and the mixed slab
+//         (NM 550 nm); tolerance 4 measured se + quadrature + 0.2 %
 //       - End-to-end Direct + Indirect == Full across Pel, NM (CRN), and
 //         native HWSS (camera-inside & camera-outside null-boundary)
 //    4. Native "grid.v1" cache + fire_medium V2 parser (`channel_steam steam`,
-//       `thermal_cutoff_kelvin 500`) + BDPT/VCM/MLT + VCM `vm_enabled true`
-//       `"pel_transport"` provenance + AutoRasterizer (`probe TRUE`, >= 256 SPP)
-//       + animation `HasActiveVolumeEmission` false -> true re-resolution to PT
+//       `thermal_cutoff_kelvin 500`) + PT/BDPT/VCM parity within 4 measured
+//       se (tau ~ 2.5; tau = 25 renders admitted & clean -- see the block's
+//       comment) + MLT admission + VCM `vm_enabled true` `"pel_transport"`
+//       provenance + AutoRasterizer Tier-2 probe route (PT) + animation
+//       `HasActiveVolumeEmission` false -> true re-resolution to PT
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -26,8 +32,10 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -73,9 +81,11 @@
 #include "../src/Library/Utilities/FireOptics.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/IndependentSampler.h"
+#include "../src/Library/Utilities/MediumTransport.h"
 #include "../src/Library/Utilities/PlanckRadiance.h"
 #include "../src/Library/Utilities/RISECBOR64.h"
 #include "../src/Library/Utilities/RandomNumbers.h"
+#include "../src/Library/Utilities/SobolSampler.h"
 #include "../src/Library/Utilities/Reference.h"
 #include "../src/Library/Utilities/RuntimeContext.h"
 #include "../src/Library/Utilities/StabilityConfig.h"
@@ -332,6 +342,235 @@ bool WriteSyntheticV2SteamCache(
 	return writer.Seal( error );
 }
 
+
+//////////////////////////////////////////////////////////////////////
+// Independent slab reference: adding-doubling (van de Hulst; Wiscombe
+// 1976) for a plane-parallel, homogeneous, vertically symmetric slab
+// under azimuthally uniform illumination, so only the m = 0 Fourier
+// component of the phase function matters.  It shares NOTHING with the
+// renderer's transport: no distance sampling, no phase sampling, no
+// estimator -- a discrete-ordinate matrix solution of the RTE.  Its only
+// inputs are the medium's optical properties at one wavelength (sigma_t,
+// omega_0 and the phase function's VALUES p(cos Theta), tabulated from the
+// medium's own collision closure -- an input, not the transport).
+//
+// Discretization: n-point Gauss-Legendre in mu on (0, 1) per hemisphere,
+// 720-point trapezoid in azimuth (spectrally accurate for the periodic
+// integrand), each incident column renormalized to conserve the
+// scattered energy (the usual remedy for a forward-peaked phase function
+// on a finite quadrature).  A thin layer d_tau = tau / 2^K (~1e-6) is
+// initialized to first order in d_tau and doubled K times:
+//   R' = R + T (I - R R)^-1 R T,   T' = T (I - R R)^-1 T.
+// R_ij / T_ij map the radiance incident along mu_j to the radiance leaving
+// along mu_i (2 pi w_j folded in).  The caller checks flux conservation
+// at omega_0 = 1 and convergence in n.
+//////////////////////////////////////////////////////////////////////
+void GaussLegendre01( const int n, std::vector<double>& x, std::vector<double>& w )
+{
+	x.assign( n, 0.0 );
+	w.assign( n, 0.0 );
+	for( int i = 0; i < n; ++i ) {
+		double z = std::cos( PI * ( i + 0.75 ) / ( n + 0.5 ) );
+		double dp = 1.0;
+		for( int it = 0; it < 100; ++it ) {
+			double p0 = 1.0, p1 = z;
+			for( int k = 2; k <= n; ++k ) {
+				const double p2 = ( ( 2.0 * k - 1.0 ) * z * p1 - ( k - 1.0 ) * p0 ) / k;
+				p0 = p1; p1 = p2;
+			}
+			dp = n * ( z * p1 - p0 ) / ( z * z - 1.0 );
+			const double dz = p1 / dp;
+			z -= dz;
+			if( std::fabs( dz ) < 1e-15 ) break;
+		}
+		x[i] = 0.5 * ( 1.0 - z );
+		w[i] = 1.0 / ( ( 1.0 - z * z ) * dp * dp );	// = 0.5 * 2/((1-z^2) P'^2)
+	}
+}
+
+bool InvertMatrix( std::vector<double> a, const int n, std::vector<double>& inv )
+{
+	inv.assign( std::size_t( n ) * n, 0.0 );
+	for( int i = 0; i < n; ++i ) inv[std::size_t( i ) * n + i] = 1.0;
+	for( int c = 0; c < n; ++c ) {
+		int piv = c;
+		for( int r = c + 1; r < n; ++r )
+			if( std::fabs( a[std::size_t( r ) * n + c] ) > std::fabs( a[std::size_t( piv ) * n + c] ) ) piv = r;
+		if( std::fabs( a[std::size_t( piv ) * n + c] ) < 1e-300 ) return false;
+		if( piv != c ) {
+			for( int k = 0; k < n; ++k ) {
+				std::swap( a[std::size_t( c ) * n + k], a[std::size_t( piv ) * n + k] );
+				std::swap( inv[std::size_t( c ) * n + k], inv[std::size_t( piv ) * n + k] );
+			}
+		}
+		const double d = a[std::size_t( c ) * n + c];
+		for( int k = 0; k < n; ++k ) { a[std::size_t( c ) * n + k] /= d; inv[std::size_t( c ) * n + k] /= d; }
+		for( int r = 0; r < n; ++r ) {
+			if( r == c ) continue;
+			const double f = a[std::size_t( r ) * n + c];
+			if( f == 0.0 ) continue;
+			for( int k = 0; k < n; ++k ) {
+				a[std::size_t( r ) * n + k] -= f * a[std::size_t( c ) * n + k];
+				inv[std::size_t( r ) * n + k] -= f * inv[std::size_t( c ) * n + k];
+			}
+		}
+	}
+	return true;
+}
+
+std::vector<double> MatMul( const std::vector<double>& a, const std::vector<double>& b, const int n )
+{
+	std::vector<double> c( std::size_t( n ) * n, 0.0 );
+	for( int i = 0; i < n; ++i )
+		for( int k = 0; k < n; ++k ) {
+			const double aik = a[std::size_t( i ) * n + k];
+			if( aik == 0.0 ) continue;
+			for( int j = 0; j < n; ++j ) c[std::size_t( i ) * n + j] += aik * b[std::size_t( k ) * n + j];
+		}
+	return c;
+}
+
+struct SlabReference
+{
+	std::vector<double> mu, w, R, T;
+	int n = 0;
+	bool ok = false;
+	//! Radiance leaving along the node closest to the normal (mu ~ 1)
+	//! under uniform radiance `below` on the viewed face and `above` on the
+	//! far face.
+	double NormalRadiance( const double below, const double above ) const
+	{
+		const int i = n - 1;	// GaussLegendre01 orders mu ascending
+		double r = 0, t = 0;
+		for( int j = 0; j < n; ++j ) { r += R[std::size_t( i ) * n + j]; t += T[std::size_t( i ) * n + j]; }
+		return r * below + t * above;
+	}
+	//! Hemispherical albedo + transmittance of a uniform unit illumination
+	//! (1 - absorbed fraction): exactly 1 for a conservative slab.
+	double FluxBalance() const
+	{
+		double out = 0;
+		for( int i = 0; i < n; ++i ) {
+			double r = 0, t = 0;
+			for( int j = 0; j < n; ++j ) { r += R[std::size_t( i ) * n + j]; t += T[std::size_t( i ) * n + j]; }
+			out += 2.0 * w[i] * mu[i] * ( r + t );
+		}
+		return out;
+	}
+};
+
+SlabReference SolveSlab( const double tau, const double omega,
+	const std::function<double( double )>& phase, const int n )
+{
+	SlabReference S;
+	S.n = n;
+	GaussLegendre01( n, S.mu, S.w );
+	const int M = 720;
+	std::vector<double> Pr( std::size_t( n ) * n ), Pt( std::size_t( n ) * n );
+	for( int i = 0; i < n; ++i ) {
+		for( int j = 0; j < n; ++j ) {
+			const double a = S.mu[i] * S.mu[j];
+			const double b = std::sqrt( std::max( 0.0, 1.0 - S.mu[i] * S.mu[i] ) ) *
+				std::sqrt( std::max( 0.0, 1.0 - S.mu[j] * S.mu[j] ) );
+			double sr = 0, st = 0;
+			for( int k = 0; k < M; ++k ) {
+				const double c = std::cos( 2.0 * PI * k / M );
+				sr += phase( -a + b * c );
+				st += phase( a + b * c );
+			}
+			Pr[std::size_t( i ) * n + j] = sr / M;
+			Pt[std::size_t( i ) * n + j] = st / M;
+		}
+	}
+	// Column j: energy scattered from incident direction j over all
+	// outgoing directions, sum_i 2 pi w_i (Pr + Pt), renormalized to 1.
+	for( int j = 0; j < n; ++j ) {
+		double sum = 0;
+		for( int i = 0; i < n; ++i ) sum += 2.0 * PI * S.w[i] * ( Pr[std::size_t( i ) * n + j] + Pt[std::size_t( i ) * n + j] );
+		if( !( sum > 0 ) ) return S;
+		for( int i = 0; i < n; ++i ) { Pr[std::size_t( i ) * n + j] /= sum; Pt[std::size_t( i ) * n + j] /= sum; }
+	}
+	int K = 0;
+	while( tau / std::ldexp( 1.0, K ) > 1e-6 ) ++K;
+	const double dtau = tau / std::ldexp( 1.0, K );
+	S.R.assign( std::size_t( n ) * n, 0.0 );
+	S.T.assign( std::size_t( n ) * n, 0.0 );
+	for( int i = 0; i < n; ++i ) {
+		for( int j = 0; j < n; ++j ) {
+			const double f = omega * dtau / S.mu[i] * 2.0 * PI * S.w[j];
+			S.R[std::size_t( i ) * n + j] = f * Pr[std::size_t( i ) * n + j];
+			S.T[std::size_t( i ) * n + j] = f * Pt[std::size_t( i ) * n + j];
+		}
+		// First order, like the scattering terms: the thin layer then
+		// conserves energy exactly on the quadrature (omega_0 = 1), and the
+		// O(d_tau) initialization error is ~1e-6.
+		S.T[std::size_t( i ) * n + i] += 1.0 - dtau / S.mu[i];
+	}
+	for( int d = 0; d < K; ++d ) {
+		std::vector<double> RR = MatMul( S.R, S.R, n );
+		for( int i = 0; i < n; ++i )
+			for( int j = 0; j < n; ++j )
+				RR[std::size_t( i ) * n + j] = ( i == j ? 1.0 : 0.0 ) - RR[std::size_t( i ) * n + j];
+		std::vector<double> A;
+		if( !InvertMatrix( RR, n, A ) ) return S;
+		const std::vector<double> TA = MatMul( S.T, A, n );
+		const std::vector<double> newR = [&]() {
+			std::vector<double> x = MatMul( MatMul( TA, S.R, n ), S.T, n );
+			for( std::size_t k = 0; k < x.size(); ++k ) x[k] += S.R[k];
+			return x;
+		}();
+		S.T = MatMul( TA, S.T, n );
+		S.R = newR;
+	}
+	S.ok = true;
+	return S;
+}
+
+//! p(cos Theta) of a medium's collision phase closure at `nm`, with
+//! cos Theta measured between the INCIDENT TRAVEL direction and the
+//! scattered direction.  The closure's own argument convention is
+//! detected from its forward peak (every slab here is forward-scattering).
+std::function<double( double )> ClosurePhase( const IMedium& medium, const Point3& pt, const Scalar nm,
+	std::shared_ptr<MediumTransport::CollisionPhaseClosure>& keep )
+{
+	keep = std::make_shared<MediumTransport::CollisionPhaseClosure>( medium, pt, nm, true );
+	const IPhaseFunction* ph = keep->Get();
+	if( !ph ) return []( double ) { return 0.0; };
+	const Vector3 z( 0, 0, 1 );
+	const bool travelTravel = ph->Evaluate( z, z ) >= ph->Evaluate( z, -z );
+	return [ph, travelTravel]( double c ) {
+		c = std::max( -1.0, std::min( 1.0, c ) );
+		const double s = std::sqrt( std::max( 0.0, 1.0 - c * c ) );
+		const Vector3 in( 0, 0, 1 );
+		const Vector3 out( s, 0, travelTravel ? c : -c );
+		return double( ph->Evaluate( in, out ) );
+	};
+}
+
+//! Reference radiance seen looking straight into the slab (normal
+//! incidence) at wavelength `nm`, uniform radiance `below` on the viewed
+//! face and `above` on the far face.  Returns the n = 48 solution and
+//! reports the n = 32 -> 48 change in `discretization`.
+bool SlabNormalReference( const IMedium& medium, const Point3& pt, const Scalar nm,
+	const double thickness, const double below, const double above,
+	double& value, double& discretization, double& fluxAtUnitAlbedo )
+{
+	const MediumCoefficientsNM c = medium.GetCoefficientsNM( pt, nm );
+	if( !( c.sigma_t > 0 ) ) return false;
+	std::shared_ptr<MediumTransport::CollisionPhaseClosure> keep;
+	const auto phase = ClosurePhase( medium, pt, nm, keep );
+	const double tau = c.sigma_t * thickness;
+	const double omega = c.sigma_s / c.sigma_t;
+	const SlabReference s48 = SolveSlab( tau, omega, phase, 48 );
+	const SlabReference s32 = SolveSlab( tau, omega, phase, 32 );
+	const SlabReference s48c = SolveSlab( tau, 1.0, phase, 48 );
+	if( !s48.ok || !s32.ok || !s48c.ok ) return false;
+	value = s48.NormalRadiance( below, above );
+	discretization = std::fabs( value - s32.NormalRadiance( below, above ) );
+	fluxAtUnitAlbedo = s48c.FluxBalance();
+	return std::isfinite( value );
+}
+
 //////////////////////////////////////////////////////////////////////
 // 1. Optics & tau=25 steam medium invariants
 //////////////////////////////////////////////////////////////////////
@@ -345,8 +584,8 @@ void TestWaterMistOpticsAndHighTauLogDomain()
 	Check( v2.HasWaterMistOptics(), "V2 preset has water mist optics" );
 	Check( FireOpticsPreset::IsQualifiedPredictiveRecordId( v1.RecordId() ),
 		"V1 record id is qualified predictive" );
-	Check( FireOpticsPreset::IsQualifiedPredictiveRecordId( v2.RecordId() ),
-		"V2 record id is qualified predictive" );
+	Check( !FireOpticsPreset::IsQualifiedPredictiveRecordId( v2.RecordId() ),
+		"V2 water-mist record id is NOT qualified predictive until Phase 3 pins it" );
 	Check( NearRel( v2.WaterMistExtinctionMass( 550.0 ), 0.30, 1e-9 ),
 		"V2 water mist k_ext(550 nm) == 0.30 m^2/g" );
 	Check( NearRel( v2.WaterMistAlbedo( 550.0 ), 0.99999, 1e-9 ),
@@ -487,9 +726,13 @@ void TestIsothermal1200KKirchhoffCavity()
 		Scalar tauProp = 0.0;
 		Check( fireMed->EvalDeterministicOpticalDepthPel( ray1m, 1.0, tauPel, tauProp ),
 			"1200 K Kirchhoff analytic Pel optical depth succeeds" );
-		// Verify for a purely absorbing 1200 K grey-steam flame (albedo = 0, n = 0 -> zero
-		// chromatic proposal variance in Pel AND zero-variance exact Kirchhoff in NM!)
-		// that PathTracingIntegrator matches B(1200 K) to < 1e-4 in both Pel & Spectral!
+		// A purely absorbing 1200 K grey-steam flame (albedo = 0, n = 0): Pel's
+		// delta-tracking collision estimator is zero-variance here (every sample
+		// scores B(1200 K)), so Pel is held to < 1e-4.  NM is NOT zero-variance:
+		// its thermal collision source is MIS-combined with the volume-emission
+		// NEE strategy (the medium is a registered volume emitter), so each NM
+		// sample scatters around B (measured per-sample sd ~80 %); its rendered
+		// mean is held to 4 x its measured standard error at N = 32768.
 		const FireOpticsPreset absOptics = FireOpticsPreset::CreateExplicitSyntheticFixtureWithSteam(
 			0.37, 1800.0, 0.0, 0.0, 8.7, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.50, 0.0, 0.0, 0.0 );
 		UniformScalarPainter* pC = new UniformScalarPainter( 0.0 );
@@ -514,31 +757,25 @@ void TestIsothermal1200KKirchhoffCavity()
 		PathTracingIntegrator* absPt = new PathTracingIntegrator( ManifoldSolverConfig(), absStab );
 		// Check BOTH:
 		//  (a) ray toward -Z (facing uniform 1200 K cavityEnv, surfaceBounded=false ->
-		//      pure delta tracking, zero equiangular variance): Pel & Spectral match
-		//      B(1200 K) to < 1e-4 (actually ~1e-12)!
+		//      pure delta tracking, zero equiangular variance): Pel matches
+		//      B(1200 K) to < 1e-4 (measured ~1e-12); Spectral within its
+		//      measured noise (see above).
 		//  (b) ray toward +Z (facing 1200 K bed_quad, surfaceBounded=true -> exercises
 		//      bed_quad + BlackBodyPainter V2 + equiangular MIS): Pel matches < 1e-4
 		//      and Spectral matches unbiased within MC SE!
 		const RasterizerState rast = { 0, 0 };
 		const Ray rayEnv( Point3( 0, 0, 0 ), Vector3( 0, 0, -1 ) );
 		RISEPel sumEnvPel( 0, 0, 0 );
-		double sumEnv550 = 0.0, sumEnv650 = 0.0;
 		bool envNeg = false;
 		for( unsigned int i = 0; i < 256; ++i ) {
-			RandomNumberGenerator rP( 0x74000u + i ), r5( 0x75000u + i ), r6( 0x76000u + i );
+			RandomNumberGenerator rP( 0x74000u + i );
 			RuntimeContext cP( rP, RuntimeContext::PASS_NORMAL, false );
-			RuntimeContext c5( r5, RuntimeContext::PASS_NORMAL, false );
-			RuntimeContext c6( r6, RuntimeContext::PASS_NORMAL, false );
-			IndependentSampler sP( rP ), s5( r5 ), s6( r6 );
+			IndependentSampler sP( rP );
 			const RISEPel p = absPt->IntegrateRay( cP, rast, rayEnv, *job->GetScene(), *absCaster, sP, cavityEnv, nullptr );
 			if( p.r < 0.0 || p.g < 0.0 || p.b < 0.0 ) envNeg = true;
 			sumEnvPel = sumEnvPel + p;
-			sumEnv550 += absPt->IntegrateRayNM( c5, rast, rayEnv, 550.0, *job->GetScene(), *absCaster, s5, cavityEnv, nullptr );
-			sumEnv650 += absPt->IntegrateRayNM( c6, rast, rayEnv, 650.0, *job->GetScene(), *absCaster, s6, cavityEnv, nullptr );
 		}
 		const RISEPel mEnvPel = sumEnvPel * ( 1.0 / 256.0 );
-		const double mEnv550 = sumEnv550 / 256.0;
-		const double mEnv650 = sumEnv650 / 256.0;
 		// Verify exact (< 1e-4, actually ~1e-12) Kirchhoff cavity identity in both
 		// Pel (zero-variance delta tracking on PathTracingIntegrator) and Spectral
 		// (pointwise j_NM / sigma_a_NM == B_NM(1200 K) == bed/env BlackBodyPainter
@@ -558,8 +795,31 @@ void TestIsothermal1200KKirchhoffCavity()
 		Check( NearRel( cavExact550, ref550, 1e-4 ) && NearRel( cavExact650, ref650, 1e-4 ) &&
 			NearRel( env550, ref550, 1e-12 ) && NearRel( env650, ref650, 1e-12 ),
 			"1200 K Kirchhoff cavity Spectral (550 & 650 nm) radiance parity < 1e-4" );
-		Check( NearRel( mEnv550, ref550, 0.15 ) && NearRel( mEnv650, ref650, 0.15 ),
-			"1200 K Kirchhoff cavity Spectral MC equiangular-MIS env ray unbiased" );
+		// The RENDERED spectral result at a tolerance set by its own measured
+		// noise: N = 32768 samples per wavelength, 4 x the standard error of
+		// the mean (~0.45 % at 550 nm, measured), and the standard error
+		// itself must stay below 0.75 % so the band cannot widen silently.
+		{
+			const unsigned int Nk = 32768;
+			double s5 = 0, q5 = 0, s6 = 0, q6 = 0;
+			for( unsigned int i = 0; i < Nk; ++i ) {
+				RandomNumberGenerator r5( 0x7a0000u + i ), r6( 0x7b0000u + i );
+				RuntimeContext c5( r5, RuntimeContext::PASS_NORMAL, false );
+				RuntimeContext c6( r6, RuntimeContext::PASS_NORMAL, false );
+				IndependentSampler sm5( r5 ), sm6( r6 );
+				const double e5 = absPt->IntegrateRayNM( c5, rast, rayEnv, 550.0, *job->GetScene(), *absCaster, sm5, cavityEnv, nullptr );
+				const double e6 = absPt->IntegrateRayNM( c6, rast, rayEnv, 650.0, *job->GetScene(), *absCaster, sm6, cavityEnv, nullptr );
+				s5 += e5; q5 += e5 * e5; s6 += e6; q6 += e6 * e6;
+			}
+			const double m5 = s5 / Nk, m6 = s6 / Nk;
+			const double se5 = std::sqrt( std::max( 0.0, q5 / Nk - m5 * m5 ) / ( Nk - 1.0 ) );
+			const double se6 = std::sqrt( std::max( 0.0, q6 / Nk - m6 * m6 ) / ( Nk - 1.0 ) );
+			std::printf( "  1200 K Kirchhoff env ray NM (N=%u): 550 nm %.9g +/- %.3g ref %.9g | 650 nm %.9g +/- %.3g ref %.9g\n",
+				Nk, m5, se5, ref550, m6, se6, ref650 );
+			Check( std::fabs( m5 - ref550 ) <= 4.0 * se5 && std::fabs( m6 - ref650 ) <= 4.0 * se6 &&
+				se5 <= 0.0075 * ref550 && se6 <= 0.0075 * ref650,
+				"1200 K Kirchhoff cavity RENDERED Spectral env ray matches B(1200 K) within 4 measured se (se < 0.75%)" );
+		}
 
 		const unsigned int Nabs = 4096;
 		RISEPel sumAbsPel( 0, 0, 0 );
@@ -831,6 +1091,9 @@ void TestThickSteamPTParityAndDirectIndirect()
 			const unsigned int N = 2048;
 			double meanPelIn = 0.0, meanPelOut = 0.0, meanPelNullIn = 0.0;
 			double meanNMIn = 0.0, meanNMOut = 0.0, meanHWSSOut = 0.0;
+			// Second moments, for the measured-noise tolerances below.
+			double sqPelIn = 0.0, sqPelOut = 0.0, sqPelNullIn = 0.0;
+			double sqNMIn = 0.0, sqNMOut = 0.0, sqHWSSOut = 0.0;
 			bool allFinite = true;
 			for( unsigned int i = 0; i < N; ++i ) {
 				RandomNumberGenerator r1( 0x256a000u + i ), r2( 0x256b000u + i ), r3( 0x256c000u + i );
@@ -847,21 +1110,35 @@ void TestThickSteamPTParityAndDirectIndirect()
 				meanPelIn += pIn.r;
 				meanPelOut += pOut.r;
 				meanPelNullIn += pNIn.r;
+				sqPelIn += pIn.r * pIn.r;
+				sqPelOut += pOut.r * pOut.r;
+				sqPelNullIn += pNIn.r * pNIn.r;
 
 				const Scalar nmIn = pt->IntegrateRayNM( c1, rast, rayInside, 550.0, *jobGlobal->GetScene(), *casterG, s1, envMap, nullptr );
 				const Scalar nmOut = pt->IntegrateRayNM( c2, rast, rayOutside, 550.0, *jobNull->GetScene(), *casterN, s2, envMap, nullptr );
 				allFinite = allFinite && std::isfinite( nmIn ) && std::isfinite( nmOut ) && nmIn >= 0.0 && nmOut >= 0.0;
 				meanNMIn += nmIn;
 				meanNMOut += nmOut;
+				sqNMIn += nmIn * nmIn;
+				sqNMOut += nmOut * nmOut;
 
 				SampledWavelengths swl = SampledWavelengths::SampleEquidistant( 0.425, 380.0, 780.0 );
 				Scalar hOut[SampledWavelengths::N] = {};
 				pt->IntegrateRayHWSS( c2, rast, rayOutside, swl, *jobNull->GetScene(), *casterN, s2, envMap, hOut );
 				allFinite = allFinite && std::isfinite( hOut[0] ) && hOut[0] >= 0.0;
 				meanHWSSOut += hOut[0];
+				sqHWSSOut += hOut[0] * hOut[0];
 			}
 			meanPelIn /= N; meanPelOut /= N; meanPelNullIn /= N;
 			meanNMIn /= N; meanNMOut /= N; meanHWSSOut /= N;
+			auto seOf = []( double mean, double sq ) {
+				const double var = std::max( 0.0, sq / N - mean * mean ) * N / ( N - 1.0 );
+				return std::sqrt( var / N );
+			};
+			const double sePelIn = seOf( meanPelIn, sqPelIn ), sePelOut = seOf( meanPelOut, sqPelOut );
+			const double sePelNullIn = seOf( meanPelNullIn, sqPelNullIn );
+			const double seNMIn = seOf( meanNMIn, sqNMIn ), seNMOut = seOf( meanNMOut, sqNMOut );
+			const double seHWSSOut = seOf( meanHWSSOut, sqHWSSOut );
 
 			// Also check shadow transmittance along -Z from z = 0.05 in global vs null-box
 			const Ray testBack( Point3( 0, 0, 0.05 ), Vector3( 0, 0, -1 ) );
@@ -875,10 +1152,137 @@ void TestThickSteamPTParityAndDirectIndirect()
 			Check( allFinite, "tau=25 thick white steam produces 100% finite non-negative samples" );
 			Check( meanPelIn > 0.3 && meanPelOut > 0.3 && meanNMIn > 0.3 && meanNMOut > 0.3 && meanHWSSOut > 0.3,
 				"tau=25 thick white steam scatters brightly at max_volume_bounce=256 (zero underflow)" );
-			Check( NearRel( meanPelIn, meanPelOut, 0.15 ) && NearRel( meanPelNullIn, meanPelOut, 0.15 ),
-				"tau=25 thick white steam Pel camera-inside/null-inside/outside agree" );
-			Check( NearRel( meanNMIn, meanNMOut, 0.15 ) && NearRel( meanNMOut, meanHWSSOut, 0.15 ),
-				"tau=25 thick white steam NM/HWSS camera-inside/outside agree" );
+			// max_volume_bounce = 256 rows: camera inside (global medium and
+			// null box) and outside (null box) must agree within 4 x the
+			// measured standard error of their difference -- an index-matched
+			// null boundary and a global medium are the same transport.
+			{
+				auto agree = []( double a, double sa, double b, double sb ) {
+					return std::fabs( a - b ) <= 4.0 * std::sqrt( sa * sa + sb * sb );
+				};
+				std::printf( "  tau=25 mvb=256 PT: Pel in %.6f +/- %.6f  out %.6f +/- %.6f  nullIn %.6f +/- %.6f\n",
+					meanPelIn, sePelIn, meanPelOut, sePelOut, meanPelNullIn, sePelNullIn );
+				std::printf( "                     NM in %.6f +/- %.6f  out %.6f +/- %.6f  HWSS out %.6f +/- %.6f\n",
+					meanNMIn, seNMIn, meanNMOut, seNMOut, meanHWSSOut, seHWSSOut );
+				Check( agree( meanPelIn, sePelIn, meanPelOut, sePelOut ) &&
+					agree( meanPelNullIn, sePelNullIn, meanPelOut, sePelOut ),
+					"tau=25 mvb=256 Pel camera-inside (global, null) / outside agree within 4 measured se" );
+				Check( agree( meanNMIn, seNMIn, meanNMOut, seNMOut ) &&
+					agree( meanHWSSOut, seHWSSOut, meanNMOut, seNMOut ),
+					"tau=25 mvb=256 NM inside/outside and native HWSS agree within 4 measured se" );
+			}
+
+			// INDEPENDENT REFERENCE (adding-doubling, SolveSlab above).  The
+			// camera looks along +z at the 1 m slab's centre: the radiance it
+			// receives is the slab's reflection of the uniform environment
+			// below plus its transmission of what lies above, which is the
+			// black 8 x 8 m emitter-only bed 1 mm over the slab (it subtends
+			// all but the last 0.014 deg of the upper hemisphere).  The slab is
+			// 8 m wide and 1 m thick; lateral leakage to its edges, 4 m (~15
+			// transport mean free paths) away, decays like exp(-4 pi) ~ 4e-6.
+			// The steam is achromatic (the V2 water-mist table is flat), so
+			// Pel channels share the 550 nm optics; each wavelength's
+			// reference is built from that wavelength's own coefficients and
+			// collision closure anyway.
+			//
+			// TRUNCATION.  The adding-doubling solution is the full Neumann
+			// series.  At max_volume_bounce = 256 the slowest diffusion mode
+			// (tau_tr = tau (1 - g) = 3.75, extrapolated thickness ~5.2
+			// transport mfp) survives ~38 transport steps with weight
+			// ~exp(-0.12 x 38) ~ 1 %, which is the size of the effect being
+			// measured -- so the reference rows render at the 1024 cap
+			// (weight ~1e-8) with their own, larger sample counts.
+			//
+			// TOLERANCE: 4 x the measured standard error of the PT mean + 2 x
+			// the n = 32 -> 48 quadrature change of the reference + 0.2 % for
+			// the neglected grazing environment leak past the bed.
+			//
+			// SLAB UNIFORMITY.  medTau25's 4-voxel lattice spans exactly the
+			// slab (z in [0, 1]), so its trilinear reconstruction tapers the
+			// density inside the outer half-voxels: the slab's optical depth
+			// is NOT 25 and its profile is not uniform (printed below).  The
+			// reference rows therefore render a PADDED copy (lattice z in
+			// [-0.5, 1.5], as in [1]) inside the null box, whose interior
+			// [0, 1] is exactly uniform with tau = 25.0 -- the plane-parallel
+			// homogeneous slab the reference solves.  An independent
+			// analog Monte Carlo of that slab (normal-incidence albedo by
+			// reciprocity, 2e6 photons, infinite lateral extent) gives
+			// 0.67210 +/- 0.00033, and this solver with the analytic
+			// HG(0.85) gives 0.67242 (n = 48) -> 0.67230 (n = 192).
+			MultichannelHeterogeneousMedium* medPad = MakeUniformV2Medium(
+				0.0, 373.15, 0.0, steamTau25,
+				Point3( -4.5, -4.5, -0.5 ), Point3( 4.5, 4.5, 1.5 ), 500.0, true );
+			{
+				const Ray slabAxis( Point3( 0, 0, 0 ), Vector3( 0, 0, 1 ) );
+				RISEPel tauT( 0, 0, 0 ), tauP( 0, 0, 0 );
+				Scalar propT = 0, propP = 0;
+				const bool okT = medTau25->EvalDeterministicOpticalDepthPel( slabAxis, 1.0, tauT, propT );
+				const bool okP = medPad->EvalDeterministicOpticalDepthPel( slabAxis, 1.0, tauP, propP );
+				std::printf( "  slab optical depth along z: unpadded lattice %.4f, padded %.4f\n",
+					okT ? tauT.g : -1.0, okP ? tauP.g : -1.0 );
+				Check( okP && NearRel( tauP.g, 25.0, 1e-4 ),
+					"padded tau=25 reference slab is uniform with tau = 25.0" );
+			}
+			if( slabObj ) slabObj->AssignInteriorMedium( *medPad );
+			casterN->AttachScene( jobNull->GetScene() );
+			{
+				StabilityConfig stab1024 = stab256;
+				stab1024.maxVolumeBounce = 1023;	// PT ceiling (kPTMaxVolumeBounce)
+				stab1024.rrMinDepth = 1023;
+				PathTracingIntegrator* ptRef = new PathTracingIntegrator( ManifoldSolverConfig(), stab1024 );
+				// RISE_P2STEAM_REF_N raises the sample count for precision runs.
+				const char* refNEnv = std::getenv( "RISE_P2STEAM_REF_N" );
+				const unsigned int Nref = refNEnv && std::atoi( refNEnv ) > 0 ?
+					unsigned( std::atoi( refNEnv ) ) : 8192u;
+				double sNMo = 0, qNMo = 0, sNMi = 0, qNMi = 0, sPo = 0, qPo = 0;
+				for( unsigned int i = 0; i < Nref; ++i ) {
+					RandomNumberGenerator r1( 0x1024a00u + i ), r2( 0x1024b00u + i ), r3( 0x1024c00u + i );
+					RuntimeContext c1( r1, RuntimeContext::PASS_NORMAL, false );
+					RuntimeContext c2( r2, RuntimeContext::PASS_NORMAL, false );
+					RuntimeContext c3( r3, RuntimeContext::PASS_NORMAL, false );
+					IndependentSampler s1( r1 ), s2( r2 ), s3( r3 );
+					const double no = ptRef->IntegrateRayNM( c1, rast, rayOutside, 550.0, *jobNull->GetScene(), *casterN, s1, envMap, nullptr );
+					const double ni = ptRef->IntegrateRayNM( c2, rast, rayInside, 550.0, *jobNull->GetScene(), *casterN, s2, envMap, nullptr );
+					const double po = ptRef->IntegrateRay( c3, rast, rayOutside, *jobNull->GetScene(), *casterN, s3, envMap, nullptr ).r;
+					sNMo += no; qNMo += no * no; sNMi += ni; qNMi += ni * ni; sPo += po; qPo += po * po;
+				}
+				auto stat = [Nref]( double sum, double sq, double& mean ) {
+					mean = sum / Nref;
+					return std::sqrt( std::max( 0.0, sq / Nref - mean * mean ) / ( Nref - 1.0 ) );
+				};
+				double mNMo = 0, mNMi = 0, mPo = 0;
+				const double seNMo = stat( sNMo, qNMo, mNMo ), seNMi = stat( sNMi, qNMi, mNMi ), sePo = stat( sPo, qPo, mPo );
+				safe_release( ptRef );
+
+				const Point3 mid( 0, 0, 0.5 );
+				const Scalar env550 = envMap->GetRadianceNM( rayOutside, rast, 550.0 );
+				const RISEPel bedPel3b = BlackBodyPainter::EvaluateRadianceColorV2( 1200.0, true, 500.0 ) * INV_PI;
+				double ref550 = 0, dq550 = 0, flux550 = 0;
+				const bool okRef550 = SlabNormalReference( *medPad, mid, 550.0, 1.0,
+					env550, PlanckSpectralRadianceNM( 550.0, 1200.0 ), ref550, dq550, flux550 );
+				double refPelR = 0, dqPelR = 0, fluxPel = 0;
+				const bool okRefPel = SlabNormalReference( *medPad, mid, 550.0, 1.0,
+					1.0, bedPel3b.r, refPelR, dqPelR, fluxPel );
+				Check( okRef550 && okRefPel, "tau=25 adding-doubling reference solves" );
+				Check( std::fabs( flux550 - 1.0 ) < 1e-6,
+					"adding-doubling conserves flux at omega_0 = 1 (|R + T - 1| < 1e-6)" );
+				std::printf( "  tau=25 adding-doubling: NM550 %.6f (quad %.2e, flux@w=1 %.9f)  Pel.r %.6f\n",
+					ref550, dq550, flux550, refPelR );
+				std::printf( "  tau=25 mvb=1024 PT (N=%u): NM out %.6f +/- %.6f  NM in %.6f +/- %.6f  Pel out %.6f +/- %.6f\n",
+					Nref, mNMo, seNMo, mNMi, seNMi, mPo, sePo );
+				auto within = [&]( double mean, double se, double ref, double dq ) {
+					return std::fabs( mean - ref ) <= 4.0 * se + 2.0 * dq + 0.002 * ref;
+				};
+				Check( within( mNMo, seNMo, ref550, dq550 ) && within( mNMi, seNMi, ref550, dq550 ),
+					"tau=25 thick white steam NM 550 nm (camera outside & inside the null box) matches adding-doubling" );
+				Check( within( mPo, sePo, refPelR, dqPelR ),
+					"tau=25 thick white steam Pel (camera outside null box) matches adding-doubling" );
+				Check( seNMo < 0.012 * ref550 && seNMi < 0.012 * ref550 && sePo < 0.012 * refPelR,
+					"tau=25 reference rows are precise enough to test it (se < 1.2%)" );
+			}
+			if( slabObj ) slabObj->AssignInteriorMedium( *medTau25 );
+			casterN->AttachScene( jobNull->GetScene() );
+			safe_release( medPad );
 
 			// Mixed carbon + condensed + steam chromatic slab at T = 373.15 K
 			MultichannelHeterogeneousMedium* mixedMed = MakeUniformV2Medium(
@@ -888,23 +1292,49 @@ void TestThickSteamPTParityAndDirectIndirect()
 				"373.15 K mixed carbon+condensed+steam slab is non-emissive" );
 			if( slabObj ) slabObj->AssignInteriorMedium( *mixedMed );
 			casterN->AttachScene( jobNull->GetScene() );
-			double mixPelR = 0.0, mixPelB = 0.0, mixNM550 = 0.0;
+			double mixPelR = 0.0, mixPelB = 0.0, mixNM550 = 0.0, mixNMsq = 0.0;
 			bool mixFinite = true;
-			for( unsigned int i = 0; i < 256; ++i ) {
+			const unsigned int Nmix = 8192;
+			const unsigned int NmixPel = 1024;
+			for( unsigned int i = 0; i < Nmix; ++i ) {
 				RandomNumberGenerator rm( 0x998800u + i );
 				RuntimeContext rcm( rm, RuntimeContext::PASS_NORMAL, false );
 				IndependentSampler smpm( rm );
-				const RISEPel mp = pt->IntegrateRay( rcm, rast, rayOutside, *jobNull->GetScene(), *casterN, smpm, envMap, nullptr );
+				const RISEPel mp = ( i < NmixPel )
+					? pt->IntegrateRay( rcm, rast, rayOutside, *jobNull->GetScene(), *casterN, smpm, envMap, nullptr )
+					: RISEPel( 0, 0, 0 );
 				const Scalar mnm = pt->IntegrateRayNM( rcm, rast, rayOutside, 550.0, *jobNull->GetScene(), *casterN, smpm, envMap, nullptr );
 				mixFinite = mixFinite && std::isfinite( mp.r ) && std::isfinite( mp.g ) && std::isfinite( mp.b ) &&
 					mp.r >= 0.0 && mp.g >= 0.0 && mp.b >= 0.0 && std::isfinite( mnm ) && mnm >= 0.0;
-				mixPelR += mp.r; mixPelB += mp.b; mixNM550 += mnm;
+				mixPelR += mp.r; mixPelB += mp.b; mixNM550 += mnm; mixNMsq += mnm * mnm;
 			}
+			mixPelR /= NmixPel; mixPelB /= NmixPel; mixNM550 /= Nmix;
+			const double seMixNM = std::sqrt( std::max( 0.0, mixNMsq / Nmix - mixNM550 * mixNM550 ) / ( Nmix - 1.0 ) );
 			std::cout << "  mixed carbon+condensed+steam: finite=" << mixFinite
-			          << " pelR=" << ( mixPelR / 256.0 ) << " pelB=" << ( mixPelB / 256.0 )
-			          << " nm550=" << ( mixNM550 / 256.0 ) << std::endl;
+			          << " pelR=" << mixPelR << " pelB=" << mixPelB
+			          << " nm550=" << mixNM550 << " +/- " << seMixNM << std::endl;
 			Check( mixFinite && mixPelR > 0.0 && mixPelB > 0.0 && mixNM550 > 0.0,
 				"mixed carbon+condensed+steam chromatic slab renders finite positive radiance (zero NaN/underflow)" );
+			// The same independent adding-doubling reference, now with the
+			// mixture's absorption (carbon) and its blended phase function
+			// (the medium's own collision closure at 550 nm: steam HG plus
+			// the condensed/carbon lobes, weighted by their scattering).
+			// Tolerance as for the pure-steam rows above.
+			{
+				const Point3 mid( 0, 0, 0.5 );
+				const Scalar env550 = envMap->GetRadianceNM( rayOutside, rast, 550.0 );
+				double refMix = 0, dqMix = 0, fluxMix = 0;
+				const bool okMix = SlabNormalReference( *mixedMed, mid, 550.0, 1.0,
+					env550, PlanckSpectralRadianceNM( 550.0, 1200.0 ), refMix, dqMix, fluxMix );
+				const MediumCoefficientsNM cm = mixedMed->GetCoefficientsNM( mid, 550.0 );
+				std::printf( "  mixed slab 550 nm: tau %.4f omega0 %.6f  adding-doubling %.6f (quad %.2e)  PT NM %.6f +/- %.6f\n",
+					cm.sigma_t, cm.sigma_t > 0 ? cm.sigma_s / cm.sigma_t : 0.0, refMix, dqMix, mixNM550, seMixNM );
+				Check( okMix && cm.sigma_s < cm.sigma_t && std::fabs( fluxMix - 1.0 ) < 1e-6,
+					"mixed slab reference solves (absorbing mixture, flux-conserving quadrature)" );
+				Check( okMix && std::fabs( mixNM550 - refMix ) <= 4.0 * seMixNM + 2.0 * dqMix + 0.002 * refMix &&
+					seMixNM < 0.025 * refMix,
+					"mixed carbon+condensed+steam slab NM 550 nm matches adding-doubling" );
+			}
 
 			// --- Subtest 3c: End-to-end Direct + Indirect == Full across Pel, NM (CRN), and native HWSS ---
 			IJobPriv* jobDI = buildScene( true );
@@ -1068,6 +1498,7 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 
 	const std::filesystem::path workDir = std::filesystem::path( TempPath( "v2_cache_root", "" ) );
 	const std::filesystem::path steamCacheDir = workDir / "steam";
+	const std::filesystem::path denseCacheDir = workDir / "steam_tau25";
 	const std::filesystem::path hotCacheDir = workDir / "hot_fire";
 	std::error_code ec;
 	std::filesystem::remove_all( workDir, ec );
@@ -1080,11 +1511,15 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		"write synthetic V2 non-emissive 373.15 K steam cache: " + err );
 	Check( WriteSyntheticV2SteamCache( hotCacheDir, '2', 2.0f, 1400.0f, 0.5f, err ),
 		"write synthetic V2 emissive 1400 K fire cache: " + err );
+	// tau = 25 across the 3 m cube: sigma_t = 25/3 per m = 0.30 m^2/g x 27.78 g/m^3.
+	Check( WriteSyntheticV2SteamCache( denseCacheDir, '3', float( 25.0 / 3.0 / 0.30 ), 373.15f, 0.0f, err ),
+		"write synthetic V2 non-emissive 373.15 K tau = 25 steam cache: " + err );
 
 	const std::string exrOut = ( workDir / "out" ).string();
 	// Note: WriteSyntheticV2SteamCache places its 4x4x4 cube (dx = 0.75 m) on [0, 3]^3
 	// with center (1.5, 1.5, 1.5).  Center the camera, null-boundary box, light, and
 	// front-facing floor (+Y normal!) around (1.5, 1.5, 1.5).
+	const std::filesystem::path* pSceneSteamCache = &steamCacheDir;
 	auto makeSteamScene = [&]( const std::string& rasterizerBlock, bool addCausticGlass = false ) -> std::string {
 		std::string s;
 		s += "RISE ASCII SCENE 7\n";
@@ -1095,7 +1530,7 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		s += "uniformcolor_painter\n{\n\tname pnt_wall\n\tcolor 0.75 0.75 0.75\n}\n";
 		s += "lambertian_material\n{\n\tname mat_wall\n\treflectance pnt_wall\n}\n";
 		s += "null_boundary_material\n{\n\tname mat_null\n}\n";
-		s += "simulation_cache\n{\n\tname steam_src\n\tcache " + steamCacheDir.string() + "\n}\n";
+		s += "simulation_cache\n{\n\tname steam_src\n\tcache " + pSceneSteamCache->string() + "\n}\n";
 		s += "fire_medium\n{\n\tname steam_med\n";
 		s += "\tsource steam_src.volume\n\tfidelity_mode preview\n";
 		s += "\tchannel_carbon carbon\n\tchannel_temperature temperature\n";
@@ -1156,61 +1591,186 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		return clean;
 	};
 
-	RISEPel ptPelMean( 0, 0, 0 ), ptSpecMean( 0, 0, 0 );
-	RISEPel bdptPelMean( 0, 0, 0 ), bdptSpecMean( 0, 0, 0 );
-	RISEPel vcmPelMean( 0, 0, 0 ), vcmSpecMean( 0, 0, 0 );
-	RISEPel mltPelMean( 0, 0, 0 ), mltSpecMean( 0, 0, 0 );
-
-	Check( renderIntegrator( "pt_pel",
-		"pathtracing_pel_rasterizer\n{\n\tsamples 16\n\tmax_volume_bounce 32\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", ptPelMean, false ),
-		"PT Pel renders V2 non-emissive steam cache cleanly" );
-	Check( renderIntegrator( "pt_spec",
-		"pathtracing_spectral_rasterizer\n{\n\tsamples 32\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
-		"\tspectral_samples 1\n\tmax_volume_bounce 32\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", ptSpecMean, true ),
-		"PT Spectral renders V2 non-emissive steam cache cleanly" );
-	Check( renderIntegrator( "bdpt_pel",
-		"bdpt_pel_rasterizer\n{\n\tsamples 16\n\tmax_eye_depth 12\n\tmax_light_depth 12\n\tmax_volume_bounce 32\n"
-		"\toidn_denoise FALSE\n\tpixel_filter box\n}\n", bdptPelMean, false ),
-		"BDPT Pel admitted & renders V2 non-emissive steam cleanly" );
-	Check( renderIntegrator( "bdpt_spec",
-		"bdpt_spectral_rasterizer\n{\n\tsamples 32\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
-		"\tspectral_samples 1\n\tmax_eye_depth 12\n\tmax_light_depth 12\n\tmax_volume_bounce 32\n"
-		"\toidn_denoise FALSE\n\tpixel_filter box\n}\n", bdptSpecMean, true ),
-		"BDPT Spectral admitted & renders V2 non-emissive steam cleanly" );
-	Check( renderIntegrator( "vcm_pel",
-		"vcm_pel_rasterizer\n{\n\tsamples 16\n\tmax_eye_depth 12\n\tmax_light_depth 12\n\tmax_volume_bounce 32\n"
-		"\tvc_enabled true\n\tvm_enabled true\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", vcmPelMean, false ),
-		"VCM Pel admitted & renders V2 non-emissive steam cleanly" );
-	Check( renderIntegrator( "vcm_spec",
-		"vcm_spectral_rasterizer\n{\n\tsamples 32\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
-		"\tspectral_samples 1\n\tmax_eye_depth 12\n\tmax_light_depth 12\n\tmax_volume_bounce 32\n"
-		"\tvc_enabled true\n\tvm_enabled true\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", vcmSpecMean, true ),
-		"VCM Spectral (vm_enabled true) admitted & renders V2 non-emissive steam cleanly" );
-	Check( renderIntegrator( "mlt_pel",
-		"mlt_rasterizer\n{\n\tbootstrap_samples 256\n\tchains 8\n\tmutations_per_pixel 16\n"
-		"\tmax_eye_depth 8\n\tmax_light_depth 8\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", mltPelMean, false ),
-		"MLT Pel admitted & renders V2 non-emissive steam cleanly" );
-	Check( renderIntegrator( "mlt_spec",
-		"mlt_spectral_rasterizer\n{\n\tbootstrap_samples 1024\n\tchains 16\n\tmutations_per_pixel 64\n"
-		"\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n\tspectral_samples 1\n"
-		"\tmax_eye_depth 8\n\tmax_light_depth 8\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n", mltSpecMean, true ),
-		"MLT Spectral admitted & renders V2 non-emissive steam cleanly" );
-
 	auto lum = []( const RISEPel& c ) {
 		return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 	};
-	std::cout << "  steam means (Pel R / Spectral Y): PT=(" << ptPelMean.r << "," << lum( ptSpecMean )
-	          << ") BDPT=(" << bdptPelMean.r << "," << lum( bdptSpecMean )
-	          << ") VCM=(" << vcmPelMean.r << "," << lum( vcmSpecMean )
-	          << ") MLT=(" << mltPelMean.r << "," << lum( mltSpecMean ) << ")" << std::endl;
 
-	Check( ptPelMean.r > 0.05 && NearRel( bdptPelMean.r, ptPelMean.r, 0.20 ) &&
-		NearRel( vcmPelMean.r, ptPelMean.r, 0.20 ) && NearRel( mltPelMean.r, ptPelMean.r, 0.25 ),
-		"Pel PT/BDPT/VCM/MLT agree on V2 non-emissive steam" );
-	const double ptSpecY = lum( ptSpecMean );
-	Check( ptSpecY > 0.05 && NearRel( lum( bdptSpecMean ), ptSpecY, 0.20 ) &&
-		NearRel( lum( vcmSpecMean ), ptSpecY, 0.20 ) && NearRel( lum( mltSpecMean ), ptSpecY, 0.25 ),
-		"Spectral PT/BDPT/VCM/MLT agree on V2 non-emissive steam (luminance Y)" );
+	// BIDIRECTIONAL PARITY, with tolerances from MEASURED noise.  PT, BDPT
+	// and VCM (vm on) render the same steam cube Nrep times each, every
+	// render an independent replicate (a distinct SobolSampler value salt
+	// and libc seed); the image-mean statistic is Pel R or spectral
+	// luminance Y; pairs must agree within 4 x the standard error of their
+	// difference, and that band must be under 15 % of the PT mean (so the
+	// rows keep the power to see a real defect).  Measured per-render
+	// spread at 16/32 spp: 7-20 %; these rows render 64/128 spp.
+	//
+	// WHY tau ~ 2.5 HERE AND NOT 25.  Measured at tau = 25 (this cube with
+	// 27.8 g/m^3 steam, 8 x 8 px, 16/32 spp, 5 replicates): the image mean
+	// scatters by 11-41 % per render (se 5-18 %), so a 4 se band would be
+	// 20-70 % wide -- no test at all -- and ~100x the samples per replicate
+	// would be needed.  The tau = 25 transport is instead gated in [3]
+	// against the independent adding-doubling slab reference; BDPT/VCM at
+	// tau ~ 2.5 run the same steam collision closures, null-boundary
+	// passes, Pel proposal weights and DL-247 truncation.  Every integrator
+	// still renders the tau = 25 cube once below (admitted, clean).
+	//
+	// MLT.  Its bootstrap seeds are a pure function of the sample index,
+	// so replicates are bit-identical and its noise cannot be measured by
+	// replication.  Its image brightness is fixed by the bootstrap estimate
+	// b and by how the (short) chains distribute splats over the film.  The
+	// old reading at tau = 25 -- MLT 4.94 (Pel) vs PT/BDPT/VCM 3.4-4.0 with
+	// bootstrap 1024 / 8 chains / 16 mutations per pixel -- is that
+	// configuration, not transport: on the same geometry with a non-fire
+	// tau = 25 fog (scratch harness, 2026-12-13) the BDPT path estimator
+	// under PSSMLTSampler matches IndependentSampler (4.914 +/- 0.062 vs
+	// 4.951 +/- 0.060, N = 200000), and the MLT image converges to BDPT's
+	// (3.77 +/- 0.07) as the chains lengthen: 3.78 / 3.37 / 3.28 at 1k
+	// mutations (bootstrap 1k / 16k / 131k), 3.49 at 131k mutations, 3.68
+	// at 262k.  So MLT is gated here with long chains, against the
+	// replicated BDPT mean: within 4 x BDPT's measured se plus 5 % for
+	// MLT's unreplicable normalization (the -2.4 % / +2.6 % residuals
+	// measured above at tau = 25 / 2.5).
+	struct Rep { double mean = 0, se = 0, sd = 0; bool clean = true; int n = 0; };
+	const int Nrep = 6;
+	auto replicate = [&]( const std::string& tag, const std::string& block, bool spectral,
+		const std::filesystem::path& cache, int reps ) {
+		Rep r;
+		std::vector<double> v;
+		pSceneSteamCache = &cache;
+		for( int i = 0; i < reps; ++i ) {
+			SobolSamplerTestHooks::ValueSalt().store( 0x25a000u + 977u * unsigned( i ) );
+			std::srand( 0x25b000u + unsigned( i ) );
+			RISEPel m( 0, 0, 0 );
+			r.clean = renderIntegrator( tag + "_" + std::to_string( i ), block, m, spectral ) && r.clean;
+			v.push_back( spectral ? lum( m ) : m.r );
+		}
+		SobolSamplerTestHooks::ValueSalt().store( 0u );
+		pSceneSteamCache = &steamCacheDir;
+		for( double x : v ) r.mean += x;
+		r.mean /= reps;
+		if( reps > 1 ) {
+			for( double x : v ) r.sd += ( x - r.mean ) * ( x - r.mean );
+			r.sd = std::sqrt( r.sd / ( reps - 1 ) );
+			r.se = r.sd / std::sqrt( double( reps ) );
+		}
+		r.n = reps;
+		std::printf( "  %-14s %s mean %.5f sd %.5f se %.5f (n=%d)\n", tag.c_str(),
+			spectral ? "Y" : "R", r.mean, r.sd, r.se, reps );
+		return r;
+	};
+	const std::string mvb = "\tmax_volume_bounce 32\n\toidn_denoise FALSE\n\tpixel_filter box\n";
+	const std::string ptPelBlock = "pathtracing_pel_rasterizer\n{\n\tsamples 64\n" + mvb + "}\n";
+	const std::string ptSpecBlock =
+		"pathtracing_spectral_rasterizer\n{\n\tsamples 128\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
+		"\tspectral_samples 1\n" + mvb + "}\n";
+	const std::string bdptPelBlock =
+		"bdpt_pel_rasterizer\n{\n\tsamples 64\n\tmax_eye_depth 12\n\tmax_light_depth 12\n" + mvb + "}\n";
+	const std::string bdptSpecBlock =
+		"bdpt_spectral_rasterizer\n{\n\tsamples 128\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
+		"\tspectral_samples 1\n\tmax_eye_depth 12\n\tmax_light_depth 12\n" + mvb + "}\n";
+	const std::string vcmPelBlock =
+		"vcm_pel_rasterizer\n{\n\tsamples 64\n\tmax_eye_depth 12\n\tmax_light_depth 12\n"
+		"\tvc_enabled true\n\tvm_enabled true\n" + mvb + "}\n";
+	const std::string vcmSpecBlock =
+		"vcm_spectral_rasterizer\n{\n\tsamples 128\n\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n"
+		"\tspectral_samples 1\n\tmax_eye_depth 12\n\tmax_light_depth 12\n"
+		"\tvc_enabled true\n\tvm_enabled true\n" + mvb + "}\n";
+	const std::string mltPelBlock =
+		"mlt_rasterizer\n{\n\tbootstrap_samples 1024\n\tchains 8\n\tmutations_per_pixel 16\n"
+		"\tmax_eye_depth 12\n\tmax_light_depth 12\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n";
+	const std::string mltSpecBlock =
+		"mlt_spectral_rasterizer\n{\n\tbootstrap_samples 1024\n\tchains 16\n\tmutations_per_pixel 64\n"
+		"\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n\tspectral_samples 1\n"
+		"\tmax_eye_depth 12\n\tmax_light_depth 12\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n";
+
+	std::cout << "  parity at tau ~ 2.5 (measured noise):" << std::endl;
+	const Rep ptPel = replicate( "pt_pel", ptPelBlock, false, steamCacheDir, Nrep );
+	const Rep ptSpec = replicate( "pt_spec", ptSpecBlock, true, steamCacheDir, Nrep );
+	const Rep bdptPel = replicate( "bdpt_pel", bdptPelBlock, false, steamCacheDir, Nrep );
+	const Rep bdptSpec = replicate( "bdpt_spec", bdptSpecBlock, true, steamCacheDir, Nrep );
+	const Rep vcmPel = replicate( "vcm_pel", vcmPelBlock, false, steamCacheDir, Nrep );
+	const Rep vcmSpec = replicate( "vcm_spec", vcmSpecBlock, true, steamCacheDir, Nrep );
+	const Rep mltPel = replicate( "mlt_pel", mltPelBlock, false, steamCacheDir, 1 );
+	const Rep mltSpec = replicate( "mlt_spec", mltSpecBlock, true, steamCacheDir, 1 );
+	Check( ptPel.clean && bdptPel.clean && vcmPel.clean && mltPel.clean,
+		"Pel PT/BDPT/VCM/MLT admit & render V2 non-emissive steam cleanly" );
+	Check( ptSpec.clean && bdptSpec.clean && vcmSpec.clean && mltSpec.clean,
+		"Spectral PT/BDPT/VCM(vm)/MLT admit & render V2 non-emissive steam cleanly" );
+	auto agree = [&]( const Rep& a, const Rep& b, const std::string& what ) {
+		const double tol = 4.0 * std::sqrt( a.se * a.se + b.se * b.se );
+		char buf[256];
+		std::snprintf( buf, sizeof( buf ), "%s: |%.5f - %.5f| = %.5f <= 4 se %.5f (< 15%% of PT)",
+			what.c_str(), a.mean, b.mean, std::fabs( a.mean - b.mean ), tol );
+		Check( a.mean > 0.05 && a.sd > 0 && b.sd > 0 && std::fabs( a.mean - b.mean ) <= tol &&
+			tol <= 0.15 * a.mean, buf );
+	};
+	agree( ptPel, bdptPel, "Pel BDPT vs PT" );
+	agree( ptPel, vcmPel, "Pel VCM (vm) vs PT" );
+	agree( ptSpec, bdptSpec, "Spectral BDPT vs PT" );
+	agree( ptSpec, vcmSpec, "Spectral VCM (vm) vs PT" );
+
+	auto mltGate = [&]( const Rep& mlt, const Rep& bdpt, const std::string& what ) {
+		const double tol = 4.0 * bdpt.se + 0.05 * bdpt.mean;
+		char buf[256];
+		std::snprintf( buf, sizeof( buf ), "%s: |%.5f - %.5f| = %.5f <= 4 se + 5%% = %.5f (cap 15%%)",
+			what.c_str(), mlt.mean, bdpt.mean, std::fabs( mlt.mean - bdpt.mean ), tol );
+		Check( mlt.clean && bdpt.sd > 0 && std::fabs( mlt.mean - bdpt.mean ) <= tol &&
+			tol <= 0.15 * bdpt.mean, buf );
+	};
+	const std::string mltLongPel =
+		"mlt_rasterizer\n{\n\tbootstrap_samples 65536\n\tchains 64\n\tmutations_per_pixel 4096\n"
+		"\tmax_eye_depth 12\n\tmax_light_depth 12\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n";
+	const std::string mltMidSpec =
+		"mlt_spectral_rasterizer\n{\n\tbootstrap_samples 16384\n\tchains 16\n\tmutations_per_pixel 512\n"
+		"\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n\tspectral_samples 1\n"
+		"\tmax_eye_depth 12\n\tmax_light_depth 12\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n";
+	const Rep mltSpecMid = replicate( "mlt_spec_mid", mltMidSpec, true, steamCacheDir, 1 );
+	mltGate( mltSpecMid, bdptSpec, "Spectral MLT (long chains) vs BDPT at tau ~ 2.5" );
+	std::string bdptPelHi = bdptPelBlock;	// 256 spp: BDPT's se at tau = 25 must stay well inside the 15 % cap
+	{
+		const std::size_t at = bdptPelHi.find( "samples 64\n" );
+		if( at != std::string::npos ) bdptPelHi.replace( at, 11, "samples 256\n" );
+	}
+	const Rep bdptPel25 = replicate( "t25_bdpt_pel_rep", bdptPelHi, false, denseCacheDir, Nrep );
+	const Rep mltPel25 = replicate( "t25_mlt_pel_long", mltLongPel, false, denseCacheDir, 1 );
+	mltGate( mltPel25, bdptPel25, "Pel MLT (long chains) vs BDPT at tau = 25" );
+	// The MLT gate compares MLT with BDPT, whose path generator it shares;
+	// BDPT itself is tied to an independent estimator at tau = 25 here: PT
+	// (no shared transport code), replicated at 1024 spp.  4 measured se
+	// of the difference, the band capped at 15 % of PT's mean.
+	{
+		std::string ptHi = ptPelBlock;
+		const std::size_t at = ptHi.find( "samples 64\n" );
+		if( at != std::string::npos ) ptHi.replace( at, 11, "samples 1024\n" );
+		const Rep ptPel25 = replicate( "t25_pt_pel_rep", ptHi, false, denseCacheDir, Nrep );
+		const double tol = 4.0 * std::sqrt( ptPel25.se * ptPel25.se + bdptPel25.se * bdptPel25.se );
+		char buf[256];
+		std::snprintf( buf, sizeof( buf ), "tau=25 Pel BDPT vs PT: |%.5f - %.5f| = %.5f <= 4 se %.5f (cap 15%%)",
+			bdptPel25.mean, ptPel25.mean, std::fabs( bdptPel25.mean - ptPel25.mean ), tol );
+		Check( ptPel25.clean && ptPel25.sd > 0 && std::fabs( bdptPel25.mean - ptPel25.mean ) <= tol &&
+			tol <= 0.15 * ptPel25.mean, buf );
+	}
+
+	std::cout << "  tau = 25 cube, one render each (admission + clean output):" << std::endl;
+	auto lowSpp = []( std::string b ) {
+		const std::size_t p64 = b.find( "samples 64\n" );
+		if( p64 != std::string::npos ) b.replace( p64, 11, "samples 16\n" );
+		const std::size_t p128 = b.find( "samples 128\n" );
+		if( p128 != std::string::npos ) b.replace( p128, 12, "samples 32\n" );
+		return b;
+	};
+	const Rep d1 = replicate( "t25_pt_pel", lowSpp( ptPelBlock ), false, denseCacheDir, 1 );
+	const Rep d2 = replicate( "t25_pt_spec", lowSpp( ptSpecBlock ), true, denseCacheDir, 1 );
+	const Rep d3 = replicate( "t25_bdpt_pel", lowSpp( bdptPelBlock ), false, denseCacheDir, 1 );
+	const Rep d4 = replicate( "t25_bdpt_spec", lowSpp( bdptSpecBlock ), true, denseCacheDir, 1 );
+	const Rep d5 = replicate( "t25_vcm_pel", lowSpp( vcmPelBlock ), false, denseCacheDir, 1 );
+	const Rep d6 = replicate( "t25_vcm_spec", lowSpp( vcmSpecBlock ), true, denseCacheDir, 1 );
+	const Rep d7 = replicate( "t25_mlt_pel", mltPelBlock, false, denseCacheDir, 1 );
+	const Rep d8 = replicate( "t25_mlt_spec", mltSpecBlock, true, denseCacheDir, 1 );
+	Check( d1.clean && d2.clean && d3.clean && d4.clean && d5.clean && d6.clean && d7.clean && d8.clean &&
+		d1.mean > 0.05 && d2.mean > 0.05 && d3.mean > 0.05 && d4.mean > 0.05 &&
+		d5.mean > 0.05 && d6.mean > 0.05 && d7.mean > 0.05 && d8.mean > 0.05,
+		"PT/BDPT/VCM/MLT (Pel & Spectral) admit & render the tau = 25 steam cube cleanly" );
 
 	// Verify VCM spectral with vm_enabled=true tags "pel_transport" in fire render provenance metadata.
 	{
@@ -1257,6 +1817,18 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		if( loaded && job ) {
 			AutoRasterizer* autoRast = dynamic_cast<AutoRasterizer*>( job->GetRasterizer() );
 			Check( autoRast != nullptr, "rasterizer is AutoRasterizer" );
+			// Resolve FIRST through the prediction preflight (the GUI and the
+			// CLI estimate before rendering).  It must install the frame and
+			// probe it, not cache the fail-closed "insufficient probe signal"
+			// fallback an unprepared probe of this time-varying scene gets.
+			unsigned int predictedMs = 0, actualMs = 0;
+			const bool predicted = job->PredictRasterizationTime( 1, &predictedMs, &actualMs );
+			if( autoRast ) {
+				const std::string predictReason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
+				std::cout << "  AutoRasterizer route after prediction: " << predictReason << std::endl;
+				Check( predicted && predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
+					"prediction resolves Auto with a valid Tier-2 probe on the prepared frame (" + predictReason + ")" );
+			}
 			const bool rendered1 = job->Rasterize();
 			Check( rendered1, "AutoRasterizer (probe TRUE, 256 SPP) renders non-emissive steam without preflight failure" );
 			if( autoRast ) {
@@ -1264,6 +1836,19 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				std::cout << "  AutoRasterizer non-emissive steam route: " << reason << std::endl;
 				Check( reason.find( "fire, heterogeneous, or emissive medium" ) == std::string::npos,
 					"AutoRasterizer short-circuits non-emissive fire_medium before !IsHomogeneous()" );
+				// The route is the Tier-2 probe's, with a VALID signal, and
+				// it is PT -- NOT the "-> bdpt" the Phase 2 audit table
+				// claimed.  Job installs this frame's cache-backed steam state
+				// (PrepareInitialInputs) before its fire preflight resolves
+				// Auto, and holds PreparedProbeScope there, so both PT and
+				// BDPT candidates render the real frame.  On this
+				// non-emissive steam + glass scene PT's sigma^2 x T is below
+				// BDPT's (measured ratio 0.27-0.65x, threshold 1.35x): the
+				// probe keeps PT.  "insufficient probe signal" (a candidate
+				// refused, e.g. on an unprepared frame) fails this check.
+				Check( autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
+					autoRast->LastProbeRenders() >= 2 && reason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
+					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT (" + reason + ")" );
 			}
 
 			// Now transition obj_steam to the declared emissive 1400 K fire_medium

@@ -832,7 +832,16 @@ static void EnvironmentGeneratedDensity()
  unsigned inspected[2] = {}; bool finite[2] = {true,true}; double worstRoot[2] = {}, worstTarget[2] = {}, worstVCM[2] = {};
  for(int spectral=0; spectral<2; ++spectral) {
   RandomNumberGenerator rng(346700u+unsigned(spectral)); IndependentSampler sampler(rng);
-  for(unsigned sample=0; sample<1024; ++sample) {
+  // Draw until 128 environment roots reached a target (cap 65536 draws).
+  // The root class is drawn with probability EnvSelectProbability()
+  // (0.0595 for this omni-plus-sky fixture: 0.025 uniform support plus
+  // 0.95 x the power ratio, LightSampler::RecomputeEnvSelectProbability),
+  // and about half the parallel rays miss the 4-unit box, so the fixed
+  // 1024 draws this loop used to make inspected only ~30 roots: the
+  // ">100" coverage check below could never hold with this fixture, at
+  // the Phase 2 base 3003dd7ed as well (it is not a regression of any
+  // integrator change).  The coverage requirement itself is unchanged.
+  for(unsigned sample=0; sample<65536u && inspected[spectral]<128u; ++sample) {
    std::vector<BDPTVertex> vertices; std::vector<uint32_t> starts;
    if(spectral) integrator->GenerateLightSubpathNM(*job->GetScene(),*caster,sampler,vertices,starts,550,rng,nullptr);
    else integrator->GenerateLightSubpath(*job->GetScene(),*caster,sampler,vertices,starts,rng);

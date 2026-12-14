@@ -137,7 +137,7 @@ namespace RISE
 			using RISE::Cst::NodeKind;
 			using RISE::Cst::Document;
 
-			bool SceneHasActiveFireMedium( const IScenePriv* scene )
+			bool SceneHasFireMedium( const IScenePriv* scene )
 			{
 				if( !scene ) return false;
 				const IMedium* global = scene->GetGlobalMedium();
@@ -27229,7 +27229,7 @@ namespace RISE
 				// success or failure) -- matches the pre-fix contract exactly,
 				// just resolved fresh here instead of on the calling thread.
 				res.integrator = mJob->GetActiveRasterizerName();
-				if( SceneHasActiveFireMedium(mJob->GetScene()) ) {
+				if( SceneHasFireMedium(mJob->GetScene()) ) {
 					res.ok = false;
 					res.message = "output_provenance_unavailable: agent image outputs "
 						"cannot emit the required fire primary and sidecar";
@@ -38454,7 +38454,7 @@ namespace RISE
 			SceneEditController::RenderRefusal refusal =
 				SceneEditController::RenderRefusal::None;
 			const bool parked = mController->RunPreviewRenderParked( [&]() {
-				if( SceneHasActiveFireMedium(mJob ? mJob->GetScene() : nullptr) ) {
+				if( SceneHasFireMedium(mJob ? mJob->GetScene() : nullptr) ) {
 					fireOutputRejected = true;
 					return;
 				}

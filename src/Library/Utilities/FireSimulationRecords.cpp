@@ -3295,7 +3295,7 @@ namespace RISE
 			optics.RecordName() == m_sootDensityOpticsRecordName &&
 			optics.RecordId() == m_sootDensityOpticsRecordId;
 		const bool matchesQualifiedV2Superset =
-			FireOpticsPreset::IsQualifiedPredictiveRecordId( optics.RecordId() ) &&
+			optics.RecordId() == FireOpticsPreset::PredictiveWithWaterMistV2().RecordId() &&
 			optics.HasWaterMistOptics() &&
 			FireOpticsPreset::PredictiveV1().RecordName() == m_sootDensityOpticsRecordName &&
 			FireOpticsPreset::PredictiveV1().RecordId() == m_sootDensityOpticsRecordId &&

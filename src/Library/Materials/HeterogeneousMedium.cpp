@@ -2411,6 +2411,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_steamG( optics.PelApproximateWaterMistG() ),
   m_hotAbsorptionMass633( optics.HotAbsorptionMass(633.0) ),
   m_hotExtinctionMass633( optics.HotExtinctionMass(633.0) ),
+  m_hotPelExtinctionMass633( optics.PelApproximateHotAlbedo() < 1.0 ?
+	  optics.HotAbsorptionMass(633.0)/(1.0-optics.PelApproximateHotAlbedo()) : 0.0 ),
 	  m_coolExtinctionMass633( optics.CoolExtinctionMass(633.0) ),
 	  m_condExtinctionMass633( optics.CondensedExtinctionMass(633.0) ),
 	  m_steamExtinctionMass633( optics.WaterMistExtinctionMass(633.0) ),
@@ -2424,7 +2426,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_samplingCondMass( 0.0 ),
 	  m_samplingSteamMass( 0.0 ),
 	  m_thermalCutoffKelvin( (RISE::IsFiniteDouble(thermalCutoffKelvin) && thermalCutoffKelvin > 0.0) ? thermalCutoffKelvin : 0.0 ),
-	  m_useV2PelThermalEmission( useV2PelThermalEmission || optics.HasWaterMistOptics() ),
+	  m_useV2PelThermalEmission( useV2PelThermalEmission ),
 	  m_effectiveAbsorptionAblation( NoEffectiveAbsorptionAblation ),
 	  m_emissionBinSize( 0, 0, 0 ),
 	  m_thermalEmissionImportance( 0.0 ),
@@ -2760,6 +2762,7 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  clone->m_steamG=m_steamG;
  clone->m_hotAbsorptionMass633=m_hotAbsorptionMass633;
  clone->m_hotExtinctionMass633=m_hotExtinctionMass633;
+ clone->m_hotPelExtinctionMass633=m_hotPelExtinctionMass633;
  clone->m_coolExtinctionMass633=m_coolExtinctionMass633;
  clone->m_condExtinctionMass633=m_condExtinctionMass633;
  clone->m_steamExtinctionMass633=m_steamExtinctionMass633;
@@ -2865,6 +2868,7 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_steamG,other.m_steamG);
 	swap(m_hotAbsorptionMass633,other.m_hotAbsorptionMass633);
 	swap(m_hotExtinctionMass633,other.m_hotExtinctionMass633);
+	swap(m_hotPelExtinctionMass633,other.m_hotPelExtinctionMass633);
 	swap(m_coolExtinctionMass633,other.m_coolExtinctionMass633);
 	swap(m_condExtinctionMass633,other.m_condExtinctionMass633);
 	swap(m_steamExtinctionMass633,other.m_steamExtinctionMass633);
@@ -4171,7 +4175,7 @@ bool MultichannelHeterogeneousMedium::EvalDeterministicOpticalDepthPelFast(
 	}
 	tauPerChannel = m_sceneUnitMeters * (
 		m_pelCoolMean * (m_coolExtinctionMass633 * total[0]) +
-		m_pelHotMean  * (m_hotExtinctionMass633  * total[1]) +
+		m_pelHotMean  * (m_hotPelExtinctionMass633 * total[1]) +
 		m_pelCondMean * (m_condExtinctionMass633 * total[2]) +
 		m_pelSteamMean * (m_steamExtinctionMass633 * total[3]) );
 	tauProposal = PelProposalExtinction( tauPerChannel );
@@ -4549,7 +4553,7 @@ Scalar MultichannelHeterogeneousMedium::PelTrackingMajorant() const
 	Scalar projectedMassMaximum = 0.0;
 	for( unsigned int channel = 0; channel < 3u; ++channel ) {
 		projectedMassMaximum = fmax( projectedMassMaximum,
-			m_hotExtinctionMass633*m_pelHotMean[channel] );
+			m_hotPelExtinctionMass633*m_pelHotMean[channel] );
 		projectedMassMaximum = fmax( projectedMassMaximum,
 			m_coolExtinctionMass633*m_pelCoolMean[channel] );
 		projectedMassMaximum = fmax( projectedMassMaximum,

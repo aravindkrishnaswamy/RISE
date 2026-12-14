@@ -2256,8 +2256,17 @@ PathTracingIntegrator::PathTracingIntegrator(
   pClaySPF( 0 ),
   pClayMaterial( 0 )
 {
-	if( stabilityConfig.maxVolumeBounce > 1024u ) {
-		stabilityConfig.maxVolumeBounce = 1024u;
+	// PTVolumeWalkStream keeps 1024 streams per lane (index mod 1024), and a
+	// walk of N scatters touches indices 0..N (the surface hand-off after
+	// the N-th scatter takes index N).  N = 1024 would wrap that hand-off
+	// onto scatter 1's stream, so the ceiling is 1023 -- refused loudly.
+	if( stabilityConfig.maxVolumeBounce > PathTransportUtilities::kPTMaxVolumeBounce ) {
+		GlobalLog()->PrintEx( eLog_Error,
+			"PathTracingIntegrator:: max_volume_bounce %u exceeds the supported %u "
+			"(per-scatter sampler streams); clamped to %u",
+			stabilityConfig.maxVolumeBounce, PathTransportUtilities::kPTMaxVolumeBounce,
+			PathTransportUtilities::kPTMaxVolumeBounce );
+		stabilityConfig.maxVolumeBounce = PathTransportUtilities::kPTMaxVolumeBounce;
 	}
 	if( smsConfig.enabled )
 	{
@@ -2506,7 +2515,14 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 		rc.pGuidingField->IsCollectingTrainingSamples();
 	PTIGuidingPathRecorder* guidingRecorder = useGuidingPathSegments ?
 		&GetPTIGuidingPathRecorder() : 0;
-	const bool guidingRootRay = guidingRecorder != 0 && startDepth == 0;
+	// A root is the camera-visible surface hit only.  Since Phase 2 the
+	// volume hand-offs (camera-scatter continuation, camera/HWSS walk
+	// surface hand-offs) also enter at startDepth 0, but they continue a
+	// path that already has volume vertices behind it (volumeBounces > 0):
+	// treating them as roots would Begin() the recorder mid-path and apply
+	// the pending guide updates to a partial result.
+	const bool guidingRootRay = guidingRecorder != 0 && startDepth == 0 &&
+		volumeBounces == 0 && !enteredFromVolumeScatter_initial;
 	if( guidingRootRay ) {
 		guidingRecorder->Begin();
 	}
@@ -2646,10 +2662,33 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			if( pCurrentMedium && volumeBounces >= stabilityConfig.maxVolumeBounce &&
 				!pCurrentMedium->HasActiveVolumeEmission( !Traits::is_pel ) )
 			{
+				// DL-247 RULING -- `max_volume_bounce` N is the order at
+				// which EVERY integrator truncates the medium's Neumann
+				// series: a path contributes only if it has at most N
+				// medium-scatter vertices, and every medium segment on it
+				// carries its true transmittance.  Past the cap no
+				// further scatter is permitted, so the segment is not
+				// SAMPLED (a sampled "scatter" would have nowhere to go);
+				// it carries its deterministic Beer-Lambert
+				// transmittance.  This loop used to sample anyway and let
+				// a scattered-at-cap event fall through all three
+				// branches below with NO attenuation -- the medium turned
+				// to vacuum past the cap, which neither BDPT/VCM (which
+				// drop paths with more than N scatter vertices) nor this
+				// file's own camera walks (deterministic Tr at the cap)
+				// did.  tests/MediumInsideOutsideInvariantTest.cpp's
+				// max_volume_bounce 2 rows are the parity proof.  A medium
+				// with ACTIVE volume emission is the exception: its
+				// thermal source is scored at sampled collisions whether
+				// or not a scatter may follow (the collision branch below
+				// ends the path there), so only it keeps sampling.
 				const Scalar maxDist = bHit
 					? ( IsExactNullBoundaryMaterial( ri.pMaterial )
 						? ri.geometric.surfaceRange : ri.geometric.range )
 					: RISE_INFINITY;
+				// The medium's additive source along the segment is scored
+				// before the cap attenuates what lies beyond it (spectral
+				// only, matching the sampled branch below).
 				if constexpr ( !Traits::is_pel ) {
 					const Scalar additiveEmission = PTFullSegmentAdditiveEmissionNM(
 						*pCurrentMedium, currentRay, maxDist, tag.nm, rc.random );
@@ -2713,6 +2752,19 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				if( scattered )
 				{
 					const Point3 scatterPt = currentRay.PointAtLength( t_m );
+					// VOLUME-DEPTH RULE (Phase 2; ONE rule for Pel, NM, native
+					// HWSS and every camera walk): a medium scatter does not
+					// advance path depth -- `max_volume_bounce` bounds the
+					// number of scatters -- but a scatter on the segment
+					// marched at loop depth `depth` is a full vertex (NEE +
+					// continuation) only when the path could still take a
+					// vertex past this level, `depth + 1 < maxDepth`.  At the
+					// last level a collision is terminal: its own thermal
+					// source is scored (fire), nothing downstream is.  So
+					// `maxDepth == 1` is "camera-visible surface + its NEE":
+					// no volume vertex at all, in every variant
+					// (PathTracingThermalEmissionTest pins the fire side;
+					// HWSS walks and the camera walks apply the same gate).
 					const MediumContinuationAvailability mediumAvailability =
 						ResolveMediumContinuationAvailability(
 							depth + 1 < maxDepth, volumeBounces, stabilityConfig );
@@ -3143,6 +3195,21 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						smsChain->broken = true;
 					}
 					lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 );
+					// VOLUME-DEPTH RULE (see `mediumAvailability`): an allowed
+					// scatter keeps `depth`; a terminal-level collision whose
+					// continuation only scores sources advances to the
+					// transport-only pass.  SAMPLER STREAMS (Phase 2 review
+					// B1): this vertex drew its NEE, phase and roulette
+					// numbers from the stream already open (`16 + depth` for
+					// the walk's first scatter, PTVolumeWalkStream( 0, k-1 )
+					// for scatter k >= 2).  What follows it -- the next
+					// scatter OR the surface vertex that ends the walk --
+					// draws from PTVolumeWalkStream( 0, k ), opened here and
+					// never re-opened: the surface branch below keeps it
+					// rather than restarting `16 + depth`, which would replay
+					// this walk's first scatter vertex.  Every walk stream
+					// therefore serves exactly one vertex (`volumeBounces`
+					// only grows along a path, so the index never repeats).
 					depthIncrement = ( depth + 1 < maxDepth ) ? 0u : 1u;
 					continueSameTransportSegment = true;
 					enteredFromVolumeScatter = true;
@@ -3446,12 +3513,17 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			continue;
 		}
 
-		// Non-null surface hit: if we arrived from a volume walk stream,
-		// restore the surface vertex stream for this bounce depth.
-		if( enteredFromVolumeScatter ) {
-			sampler.StartStream( 16 + depth );
-			enteredFromVolumeScatter = false;
-		}
+		// Non-null surface hit that ends a volume walk: it KEEPS the walk
+		// stream PTVolumeWalkStream( 0, volumeBounces ) opened after the
+		// walk's last scatter (or by a hand-off entering with
+		// `enteredFromVolumeScatter_initial`).  Re-opening `16 + depth`
+		// here -- what Appendix A §6.2 originally prescribed -- replays the
+		// numbers the walk's first scatter vertex (or the camera-scatter
+		// vertex) already drew from that stream, because volume scatters no
+		// longer advance `depth` (Phase 2 review B1;
+		// tests/VolumeWalkStreamReuseTest.cpp).  The next surface depth
+		// opens `16 + depth + 1` as usual.
+		enteredFromVolumeScatter = false;
 
 		// ============================================================
 		// Surface hit processing
@@ -6827,7 +6899,22 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				}
 			}
 
-			// NEE at scatter point.
+			// NEE at scatter point.  GUI render modes P2b `indirect` fix
+			// (review-p2b P2-e): this in-scattering NEE is on the PRIMARY
+			// camera-ray segment -- the medium/volumetric analog of the
+			// depth==0 surface vertex the loop's own NEE gate (see
+			// SetIndirectOnly's doc) suppresses.  There is no explicit
+			// `depth` variable at this call site (it runs before the main
+			// loop's first iteration), so the camera-visible rule applies
+			// unconditionally here rather than via a depth comparison: a
+			// camera ray that scatters in fog before ever reaching a
+			// surface is exactly the "direct light at the camera-visible
+			// point" case indirect-only must suppress -- otherwise a camera
+			// in fog with a lamp still shows the direct single-scatter
+			// glow.  Still EVALUATED (same RNG consumption/shadow-ray cost
+			// as every other mode, matching the surface site's lockstep
+			// contract) so the sampler stream stays in lockstep across
+			// modes; the contribution goes to `pDirectResult` instead.
 			if( pLS && pPhase && mediumAvailability.vertexAllowed )
 			{
 				Value Ld = PTEvaluateInScattering<Tag>(
@@ -6975,6 +7062,12 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				continuationResult = IntegrateFromHitForTag<Tag>(
 					rc, rast, continuation, scene, caster,
 					sampler, pRadianceMap,
+					// VOLUME-DEPTH RULE: an allowed camera scatter consumed no
+					// depth, so the continuation's first surface is depth 0
+					// (a terminal one at maxDepth 1 only marches sources, at
+					// depth 1).  Its stream: `enteredFromVolumeScatter` opens
+					// PTVolumeWalkStream( 0, 1 ) -- stream 16 holds this
+					// camera vertex's own NEE/phase/roulette draws.
 					( 1 < effectiveMaxDepth ) ? 0u : 1u,
 					iorStack, effectivePdf,
 					Traits::zero(), true, 1.0,
@@ -7121,6 +7214,14 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			Scalar walkT = t_m;
 			Scalar walkPdf = 0;
 			unsigned int volumeBounces = 0;
+
+			// VOLUME-DEPTH RULE (see the main loop's `mediumAvailability`):
+			// every scatter of this walk sits at depth 0, a full vertex only
+			// while `0 + 1 < maxDepth`.  At maxDepth 1 the camera collision
+			// is terminal (no NEE, no continuation), as in the fire route.
+			if( !( 1 < EffectivePathTracingMaxDepth( rc, mMaxPathDepth ) ) ) {
+				return result;
+			}
 
 			for( ;; )
 			{
@@ -7326,7 +7427,11 @@ PathTracingIntegrator::IntegrateRayTemplated(
 							0, 0, 0, 0, volumeBounces, 0,
 							pAOV, tag, walkPdf,
 							pDirectResult ? &directAtHit : nullptr,
-							/*enteredFromVolumeScatter=*/false,
+							// B1: the hit vertex takes PTVolumeWalkStream( 0,
+							// volumeBounces ) -- scatter k drew from stream k-1,
+							// so stream `volumeBounces` is still unused.  Stream
+							// 16 (start depth 0) is the camera vertex's.
+							/*enteredFromVolumeScatter=*/true,
 							/*lastScatterWasCameraDirect=*/( volumeBounces == 1 ) );
 						if( pDirectResult ) {
 							*pDirectResult = *pDirectResult + throughput * survivalWeight * directAtHit;
@@ -7354,7 +7459,7 @@ PathTracingIntegrator::IntegrateRayTemplated(
 							0, 0, 0, 0, volumeBounces, 0,
 							pAOV, tag, walkPdf,
 							pDirectResult ? &directAtHit : nullptr,
-							/*enteredFromVolumeScatter=*/false,
+							/*enteredFromVolumeScatter=*/true,	// B1: see above
 							/*lastScatterWasCameraDirect=*/( volumeBounces == 1 ) );
 						if( pDirectResult ) {
 							*pDirectResult = *pDirectResult + throughput * Tr * directAtHit;
@@ -7692,6 +7797,12 @@ Scalar PathTracingIntegrator::IntegrateFromHitNM(
     if(rc.smsForceLegacy && pSolver && pSolver->ExtendedModeActive(scene)) {
         pSolver->WarnHWSSLegacyMode();
     }
+	// Thin forwarder to the shared templated body.  pAOV carries the
+	// denoiser AOV for the spectral (NM) path: NMTag::supports_aov is
+	// true, so IntegrateFromHitTemplated records normal/albedo at the
+	// first non-delta vertex (Accurate mode) exactly as the RGB path.
+	// The spectral rasterizer plumbs a PixelAOV through IntegrateRayNM;
+	// callers that do not denoise (PathTracingShaderOp) pass null.
 	return IntegrateFromHitTemplated<NMTag>(
 		rc, rast, firstHit, scene, caster, sampler, pRadianceMap,
 		startDepth, initialIorStack, bsdfPdf, bsdfTimesCosNM,
@@ -8268,18 +8379,21 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					// this one starts MID-PATH rather than at the camera:
 					//   - `throughput` starts at `throughputComp[w]`, not 1.
 					//   - `walkDepth` / `walkVolumeBounces` start at the
-					//     carried `depth` / `volumeBounces` and BOTH advance
-					//     per scatter, so Russian roulette sees exactly the
+					//     carried `depth` / `volumeBounces`; only
+					//     `walkVolumeBounces` advances per scatter (the
+					//     VOLUME-DEPTH RULE: a scatter consumes no path
+					//     depth), so Russian roulette sees exactly the
 					//     `depth + volumeBounces` schedule the RGB/NM main
 					//     loop produces by falling through its `continue`
-					//     (that loop's `continue` bumps `depth` too).
+					//     with `depthIncrement = 0`.
 					//   - `importance` is the carried path importance -- the
 					//     RGB/NM main loop's volume RR reference.  The camera
 					//     walks pass 1.0 only because that IS the value at
 					//     camera entry.
-					//   - the walk stops when `walkDepth` reaches `maxDepth`,
-					//     dropping the remainder exactly as the enclosing
-					//     `for( depth < maxDepth )` would have.
+					//   - no path-depth stop inside the walk: `walkDepth`
+					//     < maxDepth holds throughout, and the surface
+					//     hand-off is the vertex at `walkDepth`, as in the
+					//     Pel/NM loop.
 					//   - the surface hand-off carries this loop's live
 					//     per-type bounce counters, `rayType` and
 					//     `glossyFilterWidth`, and passes
@@ -8291,14 +8405,14 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					//     branch would have shaded had the walk been able to
 					//     `continue` in-loop the way the RGB/NM twin does.
 					//
-					// INDIRECT-ONLY.  Nothing to suppress.  This loop's
-					// indirect-only gates fire at `depth == 0` (NEE) and
-					// `depth == 1` (the BSDF-sampled env partner of that
-					// suppressed NEE).  Every vertex of this walk sits at
-					// least one BSDF scatter past the camera-visible vertex,
-					// so its NEE is genuine indirect illumination and its
-					// phase-sampled env partner pairs with an NEE that WAS
-					// evaluated.
+					// INDIRECT-ONLY.  Entered after >= 1 BSDF scatter, every
+					// vertex of this walk is normally genuine indirect
+					// illumination.  The one exception is a walk at
+					// `depth == 0` with no prior volume vertex (an HWSS body
+					// entered from a camera-segment hand-off): its first
+					// scatter is camera-visible, so its NEE and the
+					// phase-sampled env partner of that NEE go to
+					// `pDirectResult` (the Pel/NM `directCameraSegment` twin).
 					// ====================================================
 					const bool bSoloSuppressEnv = PTSoloSuppressEnvironment( caster );
 
@@ -8329,6 +8443,12 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 
 						for( ;; )
 						{
+							// VOLUME-DEPTH RULE (the Pel/NM loop's
+							// `mediumAvailability`): a scatter at `walkDepth`
+							// is a vertex only while `walkDepth + 1 <
+							// maxDepth`; otherwise the collision is terminal.
+							if( !( walkDepth + 1 < maxDepth ) ) break;
+
 							// DL-247: a stream of its own per lane and
 							// scatter event -- see PTVolumeWalkStream.
 							sampler.StartStream( PTVolumeWalkStream( w, walkVolumeBounces ) );
@@ -8427,6 +8547,14 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							walkRay = Ray( scatterPt, wi );
 							walkPdf = phasePdf;
 							walkVolumeBounces++;
+							// VOLUME-DEPTH RULE (see the Pel/NM main loop's
+							// `mediumAvailability`): a scatter consumes no path
+							// depth, so `walkDepth` stays at the enclosing
+							// loop's `depth` (< maxDepth) and there is no
+							// path-depth cap inside the walk -- only
+							// `max_volume_bounce` and roulette end it, exactly
+							// as the Pel/NM loop's `continue` with
+							// `depthIncrement = 0`.
 
 							//
 							// --- follow the continuation ---------------
@@ -8436,10 +8564,37 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							ri2.geometric.pCamera = scene.GetCamera();
 							scene.GetObjects()->IntersectRaySampled( ri2, sampler );
 
+							//
+							// --- sample this wavelength's medium along it
+							//
+							// DL-247: the IntegrateRayHWSS walk's defect,
+							// on the surface-bounce -> medium path; read
+							// that site's comment.  The segment to the next
+							// surface is IN the medium, so it is sampled
+							// (scatter -> continue the walk; no-scatter ->
+							// survival weight 1 / noScatterPdfScale, the
+							// analog no-event weight at this lane's OWN
+							// `lambda`) whether or not it ends on geometry.
+							// At the bounce cap it carries its deterministic
+							// Beer-Lambert transmittance.  Handing it
+							// straight to IntegrateFromHitNM let it cross as
+							// if through vacuum: +6 % inside vs outside the
+							// absorbing box of
+							// tests/MediumInsideOutsideInvariantTest.cpp
+							// once the camera-side walk was fixed (a camera
+							// inside the box reaches this walk through the
+							// floor bounce; one outside never does, because
+							// the dielectric shell has no BSDF and HWSS
+							// falls back to per-wavelength NM there).
+							//
 							const Scalar segDist = ri2.geometric.bHit
 								? ( IsExactNullBoundaryMaterial( ri2.pMaterial )
 									? ri2.geometric.surfaceRange : ri2.geometric.range )
 								: RISE_INFINITY;
+							// Fire branch: this lane's additive medium source
+							// along the continuation segment (full-segment
+							// estimator; independent of the collision sampling
+							// below and of the bounce cap).
 							hwssResult[w] += throughput * PTFullSegmentAdditiveEmissionNM(
 								*pCurrentMedium, walkRay, segDist, lambda, rc.random );
 							Scalar segWeight;
@@ -8476,9 +8631,20 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 									diffuseBounces, glossyBounces, transmissionBounces,
 									translucentBounces, walkVolumeBounces, glossyFilterWidth,
 									false, false,
+									// HWSS geometry is hero-driven.  Let only the hero
+									// continuation populate the shared, wavelength-independent
+									// Accurate guide so companion paths cannot race to define it.
 									w == 0 ? pAOV : 0 , -1, 1, false, nullptr, smsLegacyHandOff,
+									// DL-633: this ray leaves a VOLUME scatter, whose NEE
+									// excluded no object (the Pel/NM loop resets its own
+									// `pNEESelfObject` to 0 at a volume vertex likewise).
 									nullptr, pDirectResult ? &laneDirect : nullptr,
-									false, ( walkDepth == 0 && walkVolumeBounces == 1 ) );
+									// B1: the hit vertex takes PTVolumeWalkStream( 0,
+									// walkVolumeBounces ) (`enteredFromVolumeScatter`):
+									// `16 + walkDepth` is this loop's own stream at the
+									// walk's depth and must not be re-opened.
+									/*enteredFromVolumeScatter=*/true,
+									( walkDepth == 0 && walkVolumeBounces == 1 ) );
 								if( pDirectResult ) {
 									pDirectResult[w] += throughput * segWeight * laneDirect;
 								}
@@ -8488,6 +8654,23 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							// --- the continuation escaped the scene -----
 							const Scalar escapeWeight = segWeight;
 							const bool bDirectVolEnv = ( walkDepth == 0 && walkVolumeBounces == 1 );
+
+							// MIS PARTNER RULE -- see the RGB/NM camera walk's
+							// escape site for the full derivation (phase-sampled
+							// env hit is env-NEE's MIS partner;
+							// MediumScatterMaterial::Pdf is the density the NEE
+							// side weighs against; the phase pdf is symmetric in
+							// its two arguments; no delta phase function exists;
+							// optimal-MIS training deliberately not accumulated).
+							// envPdf/walkPdf MUST be recomputed per-wavelength:
+							// pPhase->Sample above runs inside the per-wavelength
+							// loop, so each wavelength holds its OWN sampled
+							// direction, and EnvironmentSampler::Pdf of that
+							// direction generically differs across the bundle.
+							// They coincide only in the isotropic-phase /
+							// uniform-env special case -- do NOT hoist.
+							// `walkPdf` is the pdf of the LAST phase sample, i.e.
+							// of the very vertex whose NEE this partners.
 
 							if( !bSoloSuppressEnv )
 							{
@@ -8652,6 +8835,8 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 							}
 						}
 
+						// Continuation-ray env hit -- see suppressIndirectEnv's
+						// doc above for the exact MIS-partner rule.
 						if( !soloSuppressEnv ) {
 							const Scalar envContrib = throughputComp[w] * envRadiance;
 							if( !suppressIndirectEnv ) {
@@ -8809,6 +8994,15 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					importance, rayType,
 					diffuseBounces, glossyBounces, transmissionBounces,
 					translucentBounces, volumeBounces, glossyFilterWidth,
+					// DL-295: hand the delegated body this chain's SMS
+					// state -- whether an SMS anchor preceded it
+					// (`bSMSAnchor`, which used to be a constant `true` on
+					// the claim that a BSDF vertex always precedes this
+					// hand-off; a camera -> polished-coat -> glass chain has
+					// none) and whether it already crossed a delta vertex SMS
+					// cannot represent (`bSMSChainUncovered`, forwarded as its
+					// own parameter so the delegated body's PART 1 latch AND
+					// PART 3 both see it through the next SMS caster).
 					( bSMSExtendedLoopHW || smsChainHWSS ) && bPassedThroughSpecular, laneAnchor, pAOV, misBsdfPdfComp[w],
 					1, bSMSChainUncovered,
 					( smsChainHWSS && ( !bSMSExtendedLoopHW || laneAnchor ) ) ? &*smsChainHWSS : nullptr,
@@ -8868,6 +9062,27 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 						importance, rayType,
 						diffuseBounces, glossyBounces, transmissionBounces,
 						translucentBounces, volumeBounces, glossyFilterWidth,
+						// (The gate argument reopens for an emitter outside the light
+						// table as at the no-BSDF hand-off above: DL-633.)
+						// SMS double-count guard — identical reasoning to the no-BSDF
+						// (glass) delegation above: forward whether an SMS anchor
+						// preceded this chain, so the delegated body suppresses the
+						// BSDF-sampled emission the HWSS-side SMS pass already counted.
+						// Previously dropped (defaulted false/false), double-counting HWSS
+						// SMS+SSS+glass+emitter paths — the HWSS sibling of Codex Finding 2.
+						// DL-295 review P1-1/P2-2: it used to pass a constant `true`
+						// ("reached only after >=1 non-specular SMS anchor", false for
+						// camera -> weave gap -> SSS) and no uncovered-chain state, so a
+						// gap followed by a smooth-SSS reflection read 0 under HWSS.
+						//
+						// DL-74 P2-1 (round-4 review): forward the incoming
+						// MIS PARTNER too.  Its three siblings -- the two
+						// HWSS-entry NM fallbacks and the no-BSDF (glass)
+						// mid-path delegation above -- all pass a partner;
+						// this one defaulted to -1 ("same as `bsdfPdf`").
+						// DL-170: what they forward is now THIS LANE's own
+						// `misBsdfPdfComp[w]`, not the hero's -- see the
+						// no-BSDF delegation above.
 						( bSMSExtendedLoopHW || smsChainHWSS ) && bPassedThroughSpecular, laneAnchor, pAOV, misBsdfPdfComp[w],
 						1, bSMSChainUncovered,
 						( smsChainHWSS && ( !bSMSExtendedLoopHW || laneAnchor ) ) ? &*smsChainHWSS : nullptr,
@@ -9056,6 +9271,18 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					if( depth > 0 || volumeBounces > 0 ) {
 						emission = ClampContribution( emission, stabilityConfig.directClamp );
 					}
+					// GUI render modes P2b `indirect` (HWSS twin, review-p2c
+					// P2-b fix): gate on MIS-partner existence, not depth
+					// alone -- see the RGB/NM twin's fuller comment above.
+					// The camera-visible vertex (depth == 0, no volume vertex)
+					// is always suppressed; the next vertex only when that
+					// scatter was non-delta (NEE actually ran, and was
+					// suppressed, there) -- `lastScatterWasCameraDirect` also
+					// covers a camera-visible VOLUME scatter.  A delta
+					// camera-visible scatter (mirror/glass) has no suppressed
+					// NEE partner, so this emission is the sole estimator and
+					// must survive.  Suppressed contributions go to
+					// `pDirectResult` when the caller splits direct/indirect.
 					const bool suppressIndirectEmissionHW = EffectivePathTracingIndirectOnly( rc, mIndirectOnly ) &&
 						( ( depth == 0 && volumeBounces == 0 ) ||
 						  lastScatterWasCameraDirect ||
@@ -10013,6 +10240,7 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 			const bool bSoloSuppressEnv = PTSoloSuppressEnvironment( caster );
 			const unsigned int rrMinDepth = stabilityConfig.rrMinDepth;
 			const Scalar rrThreshold = stabilityConfig.rrThreshold;
+			const unsigned int maxDepthHW = EffectivePathTracingMaxDepth( rc, mMaxPathDepth );
 
 			for( unsigned int w = 0; w < SampledWavelengths::N; w++ )
 			{
@@ -10029,6 +10257,10 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 
 				for( ;; )
 				{
+					// VOLUME-DEPTH RULE: camera-walk scatters sit at depth 0,
+					// vertices only while 1 < maxDepth (Pel/NM twin).
+					if( !( 1 < maxDepthHW ) ) break;
+
 					// DL-247: a stream of its own per lane and scatter
 					// event -- see PTVolumeWalkStream.
 					sampler.StartStream( PTVolumeWalkStream( w, volumeBounces ) );
@@ -10151,7 +10383,11 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 					// no-scatter survives to the surface (or escapes) and
 					// carries the survival weight Tr / pSurvival rather than
 					// Tr itself, which would double-count the attenuation the
-					// survival probability already encodes (G1-c).  Handing a
+					// survival probability already encodes (G1-c).  At one
+					// wavelength the analog no-event probability IS Tr, so
+					// the weight is exactly the reciprocal technique mass
+					// (NMNoEventSurvivalWeight); evaluating Tr and pSurvival
+					// separately only added (ratio-tracking) noise.  Handing a
 					// surface-bound continuation straight to
 					// IntegrateFromHitNM -- what this site used to do -- let
 					// it cross the whole segment as if through vacuum: no
@@ -10209,9 +10445,17 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 							sampler, pRadianceMap, 0, laneStacks[w], walkPdf, 0,
 							true, 1.0, IRayCaster::RAY_STATE::eRayDiffuse,
 							0, 0, 0, 0, volumeBounces, 0, false, false,
+							// HWSS geometry is hero-driven. Let only the hero
+							// continuation populate the shared, wavelength-independent
+							// Accurate guide so companion paths cannot race to define it.
+							// Phase 4: a medium hand-off is no SMS anchor (DL-340);
+							// it is extended exactly when this bundle is.
 							w == 0 ? pAOV : 0 , -1, 1, false, nullptr, !smsExtendedHWSS,
 							nullptr, pDirectResult ? &laneDirect : nullptr,
-							false, ( volumeBounces == 1 ) );
+							// B1: the hit vertex takes PTVolumeWalkStream( 0,
+							// volumeBounces ) -- scatter k drew from lane w's
+							// stream k-1 -- never stream 16, the camera vertex's.
+							/*enteredFromVolumeScatter=*/true, ( volumeBounces == 1 ) );
 						if( pDirectResult ) {
 							pDirectResult[w] += throughput * segWeight * laneDirect;
 						}
@@ -10221,6 +10465,26 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 					// --- the continuation escaped the scene -------------
 					const Scalar escapeWeight = segWeight;
 
+					// MIS PARTNER RULE -- HWSS twin of the RGB/NM
+					// IntegrateRayTemplated volume escape; see that site's
+					// doc for the full derivation (phase-sampled env hit is
+					// env-NEE's MIS partner; MediumScatterMaterial::Pdf is
+					// the pdf the NEE side weighs against; the phase pdf is
+					// symmetric in its two arguments; no delta phase
+					// function exists; optimal-MIS training deliberately not
+					// accumulated).  envPdf/walkPdf MUST be recomputed
+					// per-wavelength: pPhase->Sample above runs inside the
+					// per-wavelength loop, so each wavelength holds its OWN
+					// sampled direction, and EnvironmentSampler::Pdf of that
+					// direction generically differs across the bundle (any
+					// HG medium or non-uniform env map).  They coincide only
+					// in the isotropic-phase / uniform-env special case the
+					// VolumeEnvFurnaceTest scene exercises -- do NOT hoist
+					// this out of the loop as a "redundant" recomputation.
+					// `walkPdf` is the pdf of the LAST phase sample, i.e. of
+					// the very vertex whose NEE this partners.  Under
+					// indirect-only the scatter-1 partner goes to
+					// `pDirectResult` (or is dropped without a split).
 					const bool bDirectPartner = ( volumeBounces == 1 );
 					if( ( !bIndirectOnly || !bDirectPartner || pDirectResult ) &&
 						!bSoloSuppressEnv && scene.GetGlobalRadianceMap() )
@@ -10290,6 +10554,10 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 				0, 0, 0, 0, 0, 0, result, pAOV, -1, 1, preseededOriginLanes,
 				nullptr, pDirectResult ? directAtHit : nullptr );
 
+			// IntegrateFromHitHWSS zeroes result[] on entry, so the camera
+			// segment's additive medium source is re-added here.  The hero
+			// lane's no-event weight is its analog 1/technique-mass
+			// (NMNoEventSurvivalWeight); companions keep Tr_w / P_hero.
 			for( unsigned int w = 0; w < SampledWavelengths::N; w++ ) {
 				const Scalar weightW = bScatterAllowed
 					? ( ( w == 0 )
@@ -10329,13 +10597,23 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 	// No medium, or medium with no scatter and no surface hit
 	if( !ri.geometric.bHit )
 	{
+		// GUI render modes P2b `indirect` (HWSS twin): directly-visible
+		// background is a direct contribution -- black under indirect-only
+		// (see the RGB IntegrateRayTemplated twin), or routed to
+		// `pDirectResult` when the caller splits direct/indirect.
 		const bool bIndirectOnlyMiss = EffectivePathTracingIndirectOnly( rc, mIndirectOnly );
 		if( bIndirectOnlyMiss && !pDirectResult ) {
 			return;
 		}
+		// See RGB IntegrateRay above -- when isBackground=false the
+		// camera-visible background stays black; indirect bounces
+		// still pull from the global radiance map elsewhere.
 		if( !caster.IsRadianceMapVisibleAsBackground() ) {
 			return;
 		}
+		// review-p2d P1-1 (HWSS twin of the Pel/NM camera-background gate).
+		// Returning early is safe here: IntegrateRayHWSS zeroes result[] on
+		// entry, so an unwritten result reads black rather than garbage.
 		if( PTSoloSuppressEnvironment( caster ) ) {
 			return;
 		}

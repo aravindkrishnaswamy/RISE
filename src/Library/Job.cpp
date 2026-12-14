@@ -83,6 +83,7 @@
 #include "Rendering/RayCaster.h"		// concrete RayCaster — dynamic_cast target for SetTransparentShadows (PT only)
 #include "Rendering/HyperspectralRadiometricRasterizer.h"
 #include "Painters/BlackBodyPainter.h"
+#include "Rendering/AutoRasterizer.h"	// GetRayCaster() for resolution-time light-sampler invalidation
 #include "Rendering/PixelBasedRasterizerHelper.h"	// GetRayCaster() — reach the active rasterizer's caster for radiance_scale
 #include "Rendering/VCMRasterizerBase.h"
 #include "Rendering/BlockRasterizeSequence.h"
@@ -1776,7 +1777,7 @@ Job::~Job( )
 namespace
 {
 	bool SceneHasUnboundFireMedium( const IScene& scene );
-	bool SceneHasActiveFireMedium( const IScene& scene );	// defined with the fire render helpers below
+	bool SceneHasFireMedium( const IScene& scene );	// defined with the fire render helpers below
 }
 
 bool Job::BeginPreparedRequest()
@@ -1798,7 +1799,7 @@ bool Job::BeginPreparedRequest()
 	// render.  Fire media cannot be bound mid-request: binding goes through
 	// Job setters, which that lock refuses.
 	m_preparedRequestFrozeScene = pScene &&
-		(SceneHasActiveFireMedium(*pScene) || pScene->HasTimeVaryingMedia());
+		(SceneHasFireMedium(*pScene) || pScene->HasTimeVaryingMedia());
 	if( m_preparedRequestFrozeScene ) Transformable::BeginPreparedMutationFreeze();
 	++m_activePreparedRequests;
 	return true;
@@ -11014,8 +11015,20 @@ bool Job::AddFireMediumBoundImpl(
 	if( !optics.LoadCanonicalRecord(manifest->OpticalRecord(),&error) ) {
 		return invalid( "optical record: " + error );
 	}
+	// Binding steam needs water-mist optics, which a V1 cache record does not
+	// carry.  The swap is allowed only from the frozen PredictiveV1 record and
+	// is recorded in the installer provenance below; any other record is refused
+	// instead of being replaced silently.
+	const std::string cacheOpticalRecordId = optics.RecordId();
+	bool opticsSubstitutedForSteam = false;
 	if( bound(channelSteam) && !optics.HasWaterMistOptics() ) {
+		if( cacheOpticalRecordId != FireOpticsPreset::PredictiveV1().RecordId() ) {
+			return refuse("the cache binds `steam` but its optical record (" + cacheOpticalRecordId +
+				") carries no water-mist optics and is not PredictiveV1, so it cannot be "
+				"replaced by the water-mist record; rebake the cache with a water-mist optical record");
+		}
 		optics = FireOpticsPreset::PredictiveWithWaterMistV2();
+		opticsSubstitutedForSteam = true;
 	}
 	const RISECBOR64::Bytes* fuelBytes = manifest->EmbeddedRecord("fuel_record");
 	const RISECBOR64::Bytes* thermoBytes = manifest->EmbeddedRecord("gas_thermochemistry_record");
@@ -11037,7 +11050,17 @@ bool Job::AddFireMediumBoundImpl(
 		!std::isfinite(resolvedSootDensityKGPerM3) || resolvedSootDensityKGPerM3<=0.0 ) {
 		return invalid( "fuel/optics soot-density binding: " + error );
 	}
-	if( manifest->SchemaVersion() < 3u || m_firePredictiveRequested || !bound(channelSteam) ) {
+	// Phase 2 relaxes the four-record domain rule for exactly one kind of cache:
+	// a schema-3 steam cache that is itself preview_only (FireSequence refuses
+	// a steam channel in any other qualification) and binds its steam. Its
+	// reader already requires the declared domain to equal the fuel, gas and
+	// aerosol thermochemistry intersection. Keying on the cache's own
+	// qualification, not the requested mode, keeps a later switch to
+	// predictive from inheriting the relaxation. Everything else, predictive
+	// caches included, keeps the strict rule until the Phase 3 V2 records.
+	const bool previewSteamCache = manifest->SchemaVersion() >= 3u && bound(channelSteam) &&
+		manifest->SourceQualification() == "preview_only" && !m_firePredictiveRequested;
+	if( !previewSteamCache ) {
 		const double commonMinimum = std::max({fuel.TemperatureMinK(),
 			thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
 			opacity.TemperatureMinK()});
@@ -11049,9 +11072,8 @@ bool Job::AddFireMediumBoundImpl(
 			return invalid( "declared common temperature domain is not the embedded-record intersection" );
 		}
 	} else {
-		// Phase 2 preview_only wet-companion caches declare the fuel/gas-thermo
-		// intersection ([250, 5000] K) while Phase 3 clamped V2 transport/opacity
-		// records wait for Phase 3; predictive mode stays strictly gated above.
+		// Defence in depth: the reader already pinned the domain to the
+		// fuel/gas/aerosol intersection, which lies inside fuel and gas thermo.
 		const double commonMinimum = std::max(fuel.TemperatureMinK(), thermochemistry.TemperatureMinK());
 		const double commonMaximum = std::min(fuel.TemperatureMaxK(), thermochemistry.TemperatureMaxK());
 		if( manifest->TemperatureDomainMinimumK() < commonMinimum ||
@@ -11073,7 +11095,7 @@ bool Job::AddFireMediumBoundImpl(
 		(carbon->coreFaceBoundsMeters[4]+translation[1])/scale,
 		(carbon->coreFaceBoundsMeters[5]+translation[2])/scale);
 	const Scalar effectiveThermalCutoff = isV2 ? thermalCutoffKelvin : 0.0;
-	const bool effectiveUseV2Pel = isV2 || bound(channelSteam) || optics.HasWaterMistOptics();
+	const bool effectiveUseV2Pel = isV2;
 	HenyeyGreensteinPhaseFunction* phase = new HenyeyGreensteinPhaseFunction(0.0);
 	MultichannelHeterogeneousMedium* medium = new MultichannelHeterogeneousMedium(
 		initialFrame,manifest->ChemNormalizationIntervalsNM(),
@@ -11113,6 +11135,10 @@ bool Job::AddFireMediumBoundImpl(
 		{"scene_unit_meters",RISECBOR64::Value::Float(scale)},
 		{"sequence_id",RISECBOR64::Value::String(manifest->SequenceId())}
 	};
+	if( opticsSubstitutedForSteam ) {
+		installerMembers.push_back( {"cache_optical_record_id",RISECBOR64::Value::String(cacheOpticalRecordId)} );
+		installerMembers.push_back( {"optical_substitution",RISECBOR64::Value::String("predictive_v1_to_water_mist_v2_for_steam")} );
+	}
 	if( isV2 ) {
 		installerMembers.push_back( {"thermal_cutoff_kelvin", RISECBOR64::Value::Float(effectiveThermalCutoff)} );
 	}
@@ -16278,6 +16304,21 @@ namespace
 		return changes.PrepareDynamicFire(job,error);
 	}
 
+	//! Before a fire preflight resolves an Auto rasterizer on a frame whose
+	//! time-varying inputs PrepareInitialInputs installed: pose the scene at
+	//! `nominal` and drop the spatial / light caches, as the delegate's own
+	//! PrepareAndFreeze will, so Tier-1 scans and Tier-2 probes see exactly
+	//! the frame that renders (not a stale animator pose).
+	void PoseFrameForResolution( IRasterizer* rasterizer, const IScene& scene, const Scalar nominal )
+	{
+		IRayCaster* caster = nullptr;
+		if( auto* pixel = dynamic_cast<Implementation::PixelBasedRasterizerHelper*>(rasterizer) )
+			caster = pixel->GetRayCaster();
+		else if( auto* autoRast = dynamic_cast<Implementation::AutoRasterizer*>(rasterizer) )
+			caster = autoRast->GetRayCaster();
+		Implementation::PixelBasedRasterizerHelper::PreparePoseForResolution( scene, caster, nominal );
+	}
+
 	//! The per-frame preparation controller handed to the rasterizer: fire
 	//! sequence media, then (simulation M3b) every other time-varying asset
 	//! of the render -- one transaction, one freeze.
@@ -16364,7 +16405,30 @@ bool Job::PredictRasterizationTime(
 {
 	PreparedRequestGuard request(*this,true);
 	if( !request.IsValid() || !PreparedProgressSafe() ) return false;
-	if( !pRasterizer || num == 0 || !PrepareFireRenderFidelityMetadata(false) ) {
+	if( !pRasterizer || num == 0 ) return false;
+	// Install the prediction frame (time_start) before the preflight
+	// resolves an Auto rasterizer, exactly as the still render does, so a
+	// Tier-2 probe of a time-varying scene runs on it instead of refusing
+	// (an unprepared refusal would cache a degraded "insufficient probe
+	// signal" choice).  A failed prediction rolls them back
+	// (`predictionInputs`); a successful one keeps them, like the delegate's
+	// own prepared prediction.
+	PreparedFireChanges predictionInputs;
+	bool predictionMetadata = false;
+	{
+		std::string predictionError;
+		auto predictionControllers = ActiveFireSequenceControllers(predictionError);
+		if( pScene->HasTimeVaryingMedia() && predictionControllers.empty() ) return false;
+		if( !PrepareInitialInputs(*this,predictionControllers,ActiveTimeVaryingAssets(),
+			ComputePathTimeSupport(*pScene,Scalar(animOptions.time_start),nullptr,2u),
+			predictionInputs,predictionError) ) return false;
+		// Only a time-varying render poses at the nominal time (RasterizeScenePrepared);
+		// a plain one renders the caller's current pose, so resolve on that.
+		if( HasTimeVaryingAssets() ) PoseFrameForResolution( pRasterizer, *pScene, Scalar(animOptions.time_start) );
+		Implementation::PixelBasedRasterizerHelper::PreparedProbeScope frameInputsPrepared;
+		predictionMetadata = PrepareFireRenderFidelityMetadata(false);
+	}
+	if( !predictionMetadata ) {
 		return false;
 	}
 
@@ -16400,6 +16464,10 @@ bool Job::PredictRasterizationTime(
 	}
 
 	safe_release( pSampling );
+	// Keep the frame the prediction ran on, as the delegate's own prepared
+	// prediction did (its controller commits); a failed prediction rolls
+	// the inputs back.
+	predictionInputs.Commit();
 	return nMs != std::numeric_limits<unsigned int>::max();
 }
 
@@ -16446,7 +16514,9 @@ namespace
 		return objects.found;
 	}
 
-	bool SceneHasActiveFireMedium( const IScene& scene )
+	//! Any fire medium, emissive or not (cold steam included): all of them
+	//! take the fire provenance/preflight route.
+	bool SceneHasFireMedium( const IScene& scene )
 	{
 		const IMedium* global = scene.GetGlobalMedium();
 		if( global && global->IsFireMedium() ) return true;
@@ -16530,7 +16600,7 @@ namespace
 
 bool Job::ResolveFireRasterizerForPreflight( IRasterizer* rasterizer ) const
 {
-	if( !rasterizer || !pScene || !SceneHasActiveFireMedium(*pScene) ) return true;
+	if( !rasterizer || !pScene || !SceneHasFireMedium(*pScene) ) return true;
 	const IFireRasterizerState* state =
 		dynamic_cast<const IFireRasterizerState*>(rasterizer);
 	if( !state || !state->ResolveForFirePreflight(*pScene) ) {
@@ -16556,7 +16626,7 @@ bool Job::AuthorizeFireRasterizer(
 	if( !rasterizer || !pScene ) return true;
 	const Implementation::FrameStore* store = rasterizer->GetFrameStore();
 	const bool preparedFire = store && !store->Meta().renderFidelityStatus.empty();
-	if( !SceneHasActiveFireMedium(*pScene) && !preparedFire ) return true;
+	if( !SceneHasFireMedium(*pScene) && !preparedFire ) return true;
 	Implementation::Rasterizer* concrete =
 		dynamic_cast<Implementation::Rasterizer*>(rasterizer);
 	const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer);
@@ -16621,7 +16691,7 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	std::string scalarError;
 	if(!RefreshDynamicFireMedia(scalarError)){GlobalLog()->PrintEx(eLog_Error,"%s",scalarError.c_str());return false;}
 	ClearFireRasterizerAuthorization(pRasterizer);
-	if( !SceneHasActiveFireMedium(*pScene) ) {
+	if( !SceneHasFireMedium(*pScene) ) {
 		pScene->SetFireTemporalHold(false);
 		if( resolvedSequence ) {
 			const String options = GlobalOptions().ReadString(
@@ -16757,7 +16827,7 @@ bool Job::PrepareExternalFireAtTime(
 	std::string scalarError;
 	if(!RefreshDynamicFireMedia(scalarError)){GlobalLog()->PrintEx(eLog_Error,"%s",scalarError.c_str());return false;}
 	ClearFireRasterizerAuthorization(rasterizer);
-	if( pScene && !SceneHasActiveFireMedium(*pScene) ) {
+	if( pScene && !SceneHasFireMedium(*pScene) ) {
 		pScene->SetFireTemporalHold(false);
 		FrameStore* store = rasterizer ? rasterizer->GetFrameStore() : nullptr;
 		if( store ) store->SetFireFidelityMetadata("",{},{});
@@ -17011,6 +17081,11 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	// Which remedy the rejection names: the EXR-output hint for a provenance
 	// route problem, the reload hint for qualification drift.
 	bool outputProvenanceHint = false;
+	//! A bound fire medium with no provenance of its own: not registered with
+	//! the Job under a name, or neither sequence-backed nor authored.  Its
+	//! refusal is unrelated to the rasterizer's outputs, so it gets its own
+	//! hint instead of the primary-EXR one.
+	std::string unmanagedFireMedium;
 	bool qualificationDrift = false;
 	bool missingOpticalRecord = false;
 	bool hasFireMedia = false;
@@ -17094,7 +17169,10 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			(digest == fireAuthoredConfigDigests.end() || digest->second.empty())) ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
-			outputProvenanceHint = true;
+			if( unmanagedFireMedium.empty() ) {
+				unmanagedFireMedium = binding->bindingKind + " '" +
+					( managerName.empty() ? binding->bindingOwner : managerName ) + "'";
+			}
 			continue;
 		}
 		FrameStoreOutput::ActiveFireMedium item;
@@ -17288,12 +17366,16 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			if( reason != reasons.begin() ) joined << ", ";
 			joined << *reason;
 		}
+		const std::string unmanagedHint = unmanagedFireMedium.empty() ? std::string() :
+			"; the fire medium bound as " + unmanagedFireMedium + " has no provenance: it is "
+			"neither a declared fire_medium (authored or cache-backed) nor registered with the job";
 		GlobalLog()->PrintEx( eLog_Error,
 			"Job:: fire render rejected before workers launch (lookup support "
-			"[%g,%g] nm): %s%s%s", static_cast<double>(wavelengthMin),
+			"[%g,%g] nm): %s%s%s%s", static_cast<double>(wavelengthMin),
 			static_cast<double>(wavelengthMax), joined.str().c_str(),
 			qualificationDrift ?
 			"; fire cache qualification changed; reload the fire_medium / reopen the simulation" : "",
+			unmanagedHint.c_str(),
 			outputProvenanceHint ?
 			"; a fire render records its provenance in its primary output, which must be a linear 32-bit EXR: "
 			"make the scene's first file_rasterizeroutput `type EXR`, `bpp 32`, `color_space Rec709RGB_Linear`" : "" );
@@ -17374,10 +17456,23 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 	if(!PrepareInitialInputs(*this,activeSequenceControllers,assets,
 		ComputePathTimeSupport(*pScene,nominalTime,nullptr,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
-	if( !PrepareFireRenderFidelityMetadata(
-		animOptions.time_start,animOptions.time_end,animOptions.num_frames,
-		animOptions.do_fields,animOptions.invert_fields,nullptr,nullptr,
-		&resolvedSequence) ) {
+	// The frame's fire/time-varying inputs were installed just above
+	// (PrepareInitialInputs), so an Auto resolution inside the preflight --
+	// Tier-1 HasActiveVolumeEmission scans and Tier-2 probe renders -- reads
+	// THIS frame: the probe may run (PreparedProbeScope; without it a probe
+	// of a time-varying scene fails closed).
+	bool initialMetadata = false;
+	{
+		// Only a time-varying render poses at the nominal time (RasterizeScenePrepared);
+		// a plain one renders the caller's current pose, so resolve on that.
+		if( HasTimeVaryingAssets() ) PoseFrameForResolution( pRasterizer, *pScene, nominalTime );
+		Implementation::PixelBasedRasterizerHelper::PreparedProbeScope frameInputsPrepared;
+		initialMetadata = PrepareFireRenderFidelityMetadata(
+			animOptions.time_start,animOptions.time_end,animOptions.num_frames,
+			animOptions.do_fields,animOptions.invert_fields,nullptr,nullptr,
+			&resolvedSequence);
+	}
+	if( !initialMetadata ) {
 		return false;
 	}
 	metadataRollback.ArmPixelStateForFire();
@@ -17475,8 +17570,15 @@ bool Job::RasterizeAnimationOwned(
 			if(!PrepareInitialInputs(*this,activeControllers,assets,
 				ComputePathTimeSupport(*pScene,nominal,nullptr,2u),initialChanges,preparationError))return false;
 			ResolvedRasterSequence resolved;
-			if( !pRasterizer || !PrepareFireRenderFidelityMetadata(time_start,time_end,
-				num_frames,do_fields,invert_fields,&frame,nullptr,&resolved) ) return false;
+			// Frame inputs installed above: see Job::RasterizeStillAtTime.
+			bool frameMetadata = false;
+			if( pRasterizer ) {
+				PoseFrameForResolution( pRasterizer, *pScene, nominal );
+				Implementation::PixelBasedRasterizerHelper::PreparedProbeScope frameInputsPrepared;
+				frameMetadata = PrepareFireRenderFidelityMetadata(time_start,time_end,
+					num_frames,do_fields,invert_fields,&frame,nullptr,&resolved);
+			}
+			if( !frameMetadata ) return false;
 			sequenceRollback.ArmPixelStateForFire();
 			IRasterizeSequence* sequence = RasterizeSequenceFromResolution(resolved);
 			if( !sequence ) return false;
@@ -17604,9 +17706,18 @@ bool Job::RasterizeRegion(
 	if(!PrepareInitialInputs(*this,controllers,assets,
 		ComputePathTimeSupport(*pScene,animOptions.time_start,&rc,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
-	if( !PrepareFireRenderFidelityMetadata(animOptions.time_start,
-		animOptions.time_end,animOptions.num_frames,animOptions.do_fields,
-		animOptions.invert_fields,nullptr,&rc,&resolvedSequence) ) {
+	// Frame inputs installed above: see Job::RasterizeStillAtTime.
+	bool regionMetadata = false;
+	{
+		// Only a time-varying render poses at the nominal time (RasterizeScenePrepared);
+		// a plain one renders the caller's current pose, so resolve on that.
+		if( HasTimeVaryingAssets() ) PoseFrameForResolution( pRasterizer, *pScene, animOptions.time_start );
+		Implementation::PixelBasedRasterizerHelper::PreparedProbeScope frameInputsPrepared;
+		regionMetadata = PrepareFireRenderFidelityMetadata(animOptions.time_start,
+			animOptions.time_end,animOptions.num_frames,animOptions.do_fields,
+			animOptions.invert_fields,nullptr,&rc,&resolvedSequence);
+	}
+	if( !regionMetadata ) {
 		return false;
 	}
 	if( metadataRollback.PreparedFire() ) {

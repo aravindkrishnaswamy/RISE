@@ -10737,6 +10737,11 @@ namespace RISE
 						return refuse( "channel_condensed must be `condensed`" );
 					if( bag.Has("channel_steam") && bag.GetString("channel_steam") != "steam" )
 						return refuse( "channel_steam must be `steam`" );
+					if( bag.Has("thermal_cutoff_kelvin") ) {
+						const double cutoff = bag.GetDouble("thermal_cutoff_kelvin");
+						if( !std::isfinite(cutoff) || cutoff < 0.0 )
+							return refuse( "thermal_cutoff_kelvin must be a finite value >= 0" );
+					}
 					if( !pJob.SetFireFidelityMode(bag.GetString("fidelity_mode").c_str()) )
 						return refuse( "fidelity_mode `" + bag.GetString("fidelity_mode") + "` is not accepted" );
 					// M4: exactly one of `sequence_manifest <path>` and `source <simulation>.<output>`.
@@ -10811,7 +10816,7 @@ namespace RISE
 						{ auto& p=P(); p.name="channel_chem_co2"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"chem_CO2"}; p.description="CO2* chem channel binding; must be exactly `chem_CO2`.  All three chem channels are given together, or `chem_model none` instead"; }
 						{ auto& p=P(); p.name="channel_velocity"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"velocity"}; p.description="Optional velocity channel binding (`velocity`); enables motion blur"; }
 						{ auto& p=P(); p.name="channel_steam"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"steam"}; p.description="Optional condensed water-mist channel binding (`steam`); routes to V2 Mie water-mist optics"; }
-						{ auto& p=P(); p.name="thermal_cutoff_kelvin"; p.kind=ValueKind::Double; p.required=false; p.description="Optional visible-band thermal emission cutoff in Kelvin (default 500.0 K on V2)"; }
+						{ auto& p=P(); p.name="thermal_cutoff_kelvin"; p.kind=ValueKind::Double; p.required=false; p.description="Optional visible-band thermal emission cutoff in Kelvin, a finite value >= 0 (default 500.0 K on V2; 0 disables it); selects the V2 job API"; }
 						return cd;
 					}();
 					return d;

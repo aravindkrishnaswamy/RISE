@@ -680,7 +680,35 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 			if(!addMediumV2Steam(false,directory,log)){why="V2 steam preview bind failed: "+log;return false;}
 			if(addMediumV2Steam(true,directory,log)){why="V2 steam predictive unexpectedly bound";return false;}
 			if(!Contains(log,unqualified)){why="V2 steam predictive refused for another reason: "+log;return false;}
+			// Bound in preview first, then promoted: the relaxed domain must not
+			// survive a later switch to predictive (SetFireFidelityMode re-runs the
+			// native preflight, which refuses a preview_only cache).
+			{
+				capture->text.clear();
+				IJob* job=nullptr;
+				FireMediumV2Options opts;
+				opts.channelCarbon="carbon"; opts.channelTemperature="temperature";
+				opts.channelReaction="reaction"; opts.channelVelocity="velocity";
+				opts.channelSteam="steam"; opts.chemModelNone=true; opts.thermalCutoffKelvin=500.0;
+				bool bound=RISE_CreateJob(&job) && job &&
+					job->AddFireMediumBoundV2("fire",(directory/"manifest.cbor").string().c_str(),opts);
+				const bool promoted=bound && job->SetFireFidelityMode("predictive");
+				if(job) job->release();
+				if(!bound){why="preview bind before promotion failed: "+capture->text;return false;}
+				if(promoted){why="a preview_only steam medium was promoted to predictive after binding";return false;}
+				if(!Contains(capture->text,unqualified)){why="promotion refused for another reason: "+capture->text;return false;}
+			}
 			return true;
+		},error);
+	// A schema 3 PREVIEW cache without steam (no relaxation applies): the strict domain check
+	// itself refuses it, in both modes.  The steam-free cache has nothing unbound, so the
+	// earlier channel refusal cannot mask the domain check.
+	SolverCache previewNoSteam; previewNoSteam.predictive=false; previewNoSteam.fidelity="preview";
+	previewNoSteam.edit.schema=3u;
+	ok=ok && WithSolverCache(previewNoSteam,"a schema 3 preview cache without steam is refused by the domain check",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && [&]{for(const auto& ch:f.Channels()) if(ch.name=="steam") return false;return true;}() &&
+				refused(false,directory,domain,why);
 		},error);
 	SolverCache dry; dry.edit.schema=3u;
 	ok=ok && WithSolverCache(dry,"a predictive schema 3 cache passes the preflight but fire_medium refuses its domain "

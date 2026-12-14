@@ -203,6 +203,9 @@ namespace
 			std::vector<LightVertex>		tmpConverted;
 			std::vector<VCMMisQuantities>	tmpLightMis;
 			std::vector<VCMStep>			tmpSteps;		// DL-470: one subpath's records
+			//! Fire-medium collision phase closures of `tmpLightVerts`,
+			//! reused across this worker's subpaths (cleared by the generator).
+			std::vector<MediumTransport::CollisionPhaseClosure>	lightPhaseClosures;
 			unsigned long long				pathsShot = 0;
 			unsigned long long				storedCount = 0;
 		};
@@ -316,8 +319,7 @@ namespace
                             // rejected alpha endpoint or an empty continuation.
                             // Any branches belong to this same emission attempt.
                             ++tl.pathsShot;
-                            std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
-                            pGen->GenerateLightSubpath( scene, caster, sampler, tl.tmpLightVerts, tmpLightSubpathStarts, rc.random, &lightPhaseClosures );
+                            pGen->GenerateLightSubpath( scene, caster, sampler, tl.tmpLightVerts, tmpLightSubpathStarts, rc.random, &tl.lightPhaseClosures );
                             if( tl.tmpLightVerts.empty() ) {
                                 continue;
                             }
@@ -678,6 +680,9 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 		static_cast<std::size_t>( pIntegrator->GetMaxLightDepth() + 1 ) );
 
 	std::vector<BDPTVertex> tmpLightVerts;
+	// Fire-medium phase closures of `tmpLightVerts` (cleared per subpath by
+	// the generator; reused across this pre-pass's subpaths).
+	std::vector<MediumTransport::CollisionPhaseClosure> tmpLightPhaseClosures;
 	std::vector<LightVertex> tmpConverted;
 	std::vector<VCMMisQuantities> tmpLightMis;
 	tmpLightVerts.reserve( pIntegrator->GetMaxLightDepth() + 1 );
@@ -730,8 +735,7 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 				SobolSampler sampler( 0, y * width + x );
 				tmpLightVerts.clear();
 				static thread_local std::vector<uint32_t> tmpVolumeStarts;
-				std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
-				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpVolumeStarts, rc.random, &lightPhaseClosures );
+				pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpVolumeStarts, rc.random, &tmpLightPhaseClosures );
 				accumulateMediumVertices( tmpLightVerts );
 			}
 		}
@@ -764,8 +768,7 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 					// Auto-radius pre-pass: use single-branch subpaths so
 					// segment-length median isn't skewed by branch-crossing
 					// prefix-copy boundaries (which are not real segments).
-					std::vector<MediumTransport::CollisionPhaseClosure> lightPhaseClosures;
-					pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpLightSubpathStarts2, rc.random, &lightPhaseClosures );
+					pGen->GenerateLightSubpath( pScene, *pCaster, sampler, tmpLightVerts, tmpLightSubpathStarts2, rc.random, &tmpLightPhaseClosures );
 					if( s == 0 && sceneHasMedium ) {
 						accumulateMediumVertices( tmpLightVerts );	// DL-469
 					}
