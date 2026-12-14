@@ -603,12 +603,15 @@ static void TestUndoRedo()
 			    && std::string( row.value.c_str() ).find( "0.5" ) != std::string::npos,
 			       "the property row reflects the undone value (live scene re-derived)" );
 		}
-		Check( c.HasUnsavedChanges(),
-		       "still dirty after Undo (the Document moved away from the loaded bytes and back -- Save NoOps on byte-equality)" );
+		// Undo back to the loaded state lands on the save point (fd0af2a66):
+		// the Document hashes as loaded, so the unsaved flag clears.
+		Check( !c.HasUnsavedChanges(),
+		       "clean after Undo back to the loaded state (the save point)" );
 
 		c.Redo();
 		Check( DocText( *j ).find( "persistence 0.875" ) != std::string::npos,
 		       "Redo re-applied the edit to the Document" );
+		Check( c.HasUnsavedChanges(), "Redo away from the loaded state is dirty again" );
 		{
 			const std::vector<DirtyEntity> ents = c.Editor().Dirty().EntitySnapshot();
 			bool found = false;

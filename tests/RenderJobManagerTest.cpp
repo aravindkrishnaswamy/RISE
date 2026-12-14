@@ -23,7 +23,7 @@
 //    simulation refusal, Read refusal, no-root refusal, and mean-
 //    luminance parity with an in-process render.
 //
-//  Run from the repository root with RISE_MEDIA_PATH set.
+//  Run from the repository root (RISE_MEDIA_PATH defaults to it).
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -1443,9 +1443,13 @@ int main( int argc, char** argv )
 	}
 	AgentSession::SetBuildPlanGateDefaultEnabled( false );
 	std::printf( "=== RenderJobManagerTest (doc 92 S11) ===\n" );
+	// run_all_tests.sh unsets RISE_MEDIA_PATH and runs from the repository
+	// root; default it to that root (the render-job workers inherit it).
 	if( !std::getenv( "RISE_MEDIA_PATH" ) ) {
-		std::printf( "RISE_MEDIA_PATH is not set; run from the repository root with it set\n" );
-		return 1;
+		std::error_code cwdError;
+		const fs::path root = fs::current_path( cwdError );
+		if( cwdError ) { std::printf( "cannot read the working directory\n" ); return 1; }
+		::setenv( "RISE_MEDIA_PATH", ( root.string() + "/" ).c_str(), 1 );
 	}
 	g_self = Simulation::CurrentExecutablePath();
 	if( g_self.empty() ) g_self = fs::absolute( argv[0] );
