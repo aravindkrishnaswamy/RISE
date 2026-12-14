@@ -25,11 +25,14 @@
 
 #include "FireRunDriver.h"
 #include "FireCharBedV2.h"
+#include "FireSixFluxRadiationV2.h"
+#include "../../Utilities/FireProductionSourceV2.h"
 #include "../../Utilities/FireManifoldDescriptor.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -272,6 +275,73 @@ namespace RISE
 		//! nullspace, the enthalpy bounds, nu_H2O and the (V1, owner-pending) envelope factors.
 		bool FillFireRunV2ScalarContract(const FireSimulationMethaneRecord& fuel,
 			FireProductionScalarFCTV2Request& contract,std::string* error=nullptr);
+
+		//! The invariant configuration of a V2 domain: records, grid, boundaries, ambient,
+		//! case envelope and pilot masks, the burner inlet.  The production driver builds
+		//! it from the fire case; the integration gates build small boxes directly.
+		struct FireRunV2Domain
+		{
+			const FireSimulationMethaneRecord* fuel=nullptr;   // the V2 record
+			const FireManifoldDescriptor* manifold=nullptr;
+			PeriodicMACShape shape;
+			std::size_t sideWallMinZ=0u;
+			std::array<FireProductionProjectionBoundary,6> projectionBoundary{};
+			std::array<FireSim::FireCondensableBoundaryKind,6> interphaseBoundary{};
+			std::array<FireSim::FireSixFluxBoundaryV2,6> radiationBoundary{};
+			std::array<double,6> wallEmissivity{{0.0,0.0,0.0,0.0,0.0,0.0}};
+			std::array<double,6> wallTemperatureK{{0.0,0.0,0.0,0.0,0.0,0.0}};
+			double acceptedTemperatureMinK=0.0,acceptedTemperatureMaxK=0.0;
+			double ambientTemperatureK=0.0;
+			std::array<double,FireManifoldV2::ComponentCount> ambientRepresented{};
+			double ambientTotalDensityKGPerM3=0.0,ambientGasDensityKGPerM3=0.0;
+			double saturationTimeScaleS=0.0;
+			RISECBOR64::Bytes caseEnvelope;                     // fire-case-v1 on the V1 record
+			std::vector<unsigned char> pilotCommandMask,sourceBoundaryContactMask;
+			bool suppressInertPlumeHeat=false;
+			FireProductionBottomBedV2 burnerInlet;              // empty: no burner
+			std::vector<float> burnerInjectionDensityKGPerM3;
+			double projectionTolerancePerS=0.0;
+			bool staggeredPolicy=true;                          // false: implicit coupling (vetoes)
+			const FireRunConfig* runConfig=nullptr;
+			unsigned int workerCount=1u;
+			//! Test-only 6-flux replacement (empty: Lane B's solver).
+			std::function<bool(const FireSim::FireSixFluxRadiationV2Input&,FireSim::FireSixFluxRadiationV2Result&,
+				std::string*)> radiationSolver;
+		};
+		//! tau_sat = max(1 ms, 2 dt_acoustic) (§4.1.3; tau_sat,min = 1 ms, integrator default),
+		//! dt_acoustic the ambient sound crossing time of one cell (gamma 1.4).
+		double FireRunV2SaturationTimeScaleS(double cellWidthM,double pressurePa,double ambientGasDensityKGPerM3);
+		//! One substep's controls.
+		struct FireRunV2SubstepControls
+		{
+			double timeStepS=0.0;                               // binary32-represented
+			double beginningTimeS=0.0;
+			std::uint64_t attemptIdentity=1u;
+			bool pilotEstablished=false;
+			std::vector<double> mixingTimeS;                    // per cell
+			std::vector<double> macroStepGasDensityKGPerM3;     // rho_g^n of the macro step
+			const FireSim::FireWetInterphaseInput* ports=nullptr;  // coupling ports, or null
+			const FireSim::FireBedDepositionInput* deposition=nullptr;
+		};
+		struct FireRunV2SubstepResult
+		{
+			FireRunV2CheckpointState next;                      // accepted tuple, T, carries, bed
+			PeriodicMACField momentum,velocity;
+			FireSim::FireSourceAuthorityV2Result authority;
+			FireRunV2TransportStepResult transport;
+			std::vector<FireSim::FireCharBedV2ColumnResult> bedColumns;   // after the host clamp
+			FireProductionBottomBedV2 inlet;                    // the -z inlet the transport saw
+			std::vector<float> injectionDensityKGPerM3;
+			std::vector<double> requestedInterphase;            // ports + carry, [11][cells]
+			bool retryable=false;                               // halve the substep and retry
+		};
+		//! One V2 substep (§2.2.3): Lane A's sequential cone with Lane B's 6-flux and bed,
+		//! the §4.4.2 host clamp and inlet faces, Lane C's projected-Heun transport, the
+		//! accepted-state EOS, the carries.  True: accepted (result.next).  False with
+		//! result.retryable: a physical rejection, halve and retry; otherwise a refusal.
+		bool FireRunV2Substep(const FireRunV2Domain& domain,const FireRunV2CheckpointState& state,
+			const PeriodicMACField& momentum,const PeriodicMACField& velocity,
+			const FireRunV2SubstepControls& controls,FireRunV2SubstepResult& result,std::string* error=nullptr);
 
 		//! The V2 production driver (same arguments and options as RunFireMethaneDriver,
 		//! which dispatches here for manifold v2).  Admits only the plain CPU production
