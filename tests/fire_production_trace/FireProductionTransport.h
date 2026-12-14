@@ -2199,9 +2199,9 @@ namespace RISEFireProductionTrace
 		const std::vector<FireProductionRoundoffTrace::TraceFloat>& conservativeValues,std::vector<FireProductionRoundoffTrace::TraceFloat>& totalDensityKGPerM3);
 
 	//! §2.2.3 V2 molecular transport from the V2 transport record (clamped
-	//! lookup): mu and k of the gas mixture, nu_mol = mu / rho_tot, and the
-	//! effective coefficients with rho_tot as the carrier density
-	//! (mu_eff = mu + rho_tot nu_t, rho_tot D_eff = k/c_p + rho_tot nu_t/Sc_t).
+	//! lookup): mu and k of the gas mixture, nu_mol = mu / rho_tot, D_mol =
+	//! mu/(rho_tot Sc) with Sc = 0.7 (owner-pending), D_eff = D_mol + nu_t/Sc_t
+	//! and k_eff = k + (sum_s rho_s c_p,s) nu_t/Pr_t.
 	struct FireProductionMolecularTransportV2Request
 	{
 		FireProductionProjectionShape shape;
@@ -2218,12 +2218,19 @@ namespace RISEFireProductionTrace
 
 	struct FireProductionMolecularTransportV2Result
 	{
-		std::vector<FireProductionRoundoffTrace::TraceFloat> diffusivityM2PerS;                 // D_mol + nu_t/Sc_t
-		std::vector<FireProductionRoundoffTrace::TraceFloat> conductivityWPerMK;                // k + rho_tot c_p nu_t/Pr_t
+		std::vector<FireProductionRoundoffTrace::TraceFloat> diffusivityM2PerS;                 // mu/(rho_tot Sc) + nu_t/Sc_t
+		std::vector<FireProductionRoundoffTrace::TraceFloat> conductivityWPerMK;                // k + (sum rho_s c_p,s) nu_t/Pr_t
 		std::vector<FireProductionRoundoffTrace::TraceFloat> molecularKinematicViscosityM2PerS; // mu / rho_tot
 		std::vector<double> molecularViscosityPaS;            // mu (gas mixture)
 		std::vector<double> totalDensityKGPerM3;              // rho_tot
 	};
+
+	//! §2.2.3 V2 thermal-expansion tangent d ln(p/p0)/dt of a cell tuple Q (11
+	//! components) under the rate dQ/dt at T: gas moles FUEL..CO (positive parts)
+	//! plus dT/T, whose heat capacity is the whole mixture's (condensed included).
+	bool FireProductionV2DivergenceFromDiscreteRate(
+		const FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
+		double temperatureK,double& result,std::string* error=0 );
 
 	bool EvaluateFireProductionMolecularTransportV2CPU(
 		const FireProductionMolecularTransportV2Request& request,

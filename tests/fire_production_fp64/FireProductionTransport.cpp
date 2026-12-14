@@ -4659,6 +4659,11 @@ namespace RISEFireProductionFP64
 		constexpr std::size_t kV2Energy=RISE::FireManifoldV2::EnergyComponent;            // 10
 		constexpr std::size_t kV2Rows=RISE::FireManifoldV2::InequalityRows;               // 13
 		constexpr std::size_t kV2MassRows=RISE::FireManifoldV2::MassInequalityRows;       // 11
+		//! §2.2.3 D_mol = mu_mol/(rho_tot Sc).  Appendix A states the relationship
+		//! but no value, and the V2 transport record declares it without a
+		//! molecular Schmidt number; 0.7 is the record's only declared Schmidt
+		//! number (turbulent_schmidt) and the conventional gas value.  Owner-pending.
+		constexpr double kFireV2MolecularSchmidt=0.7;
 
 		std::size_t V2SideFaceCount(const FireProductionProjectionShape& shape,const unsigned int side)
 		{
@@ -5793,6 +5798,47 @@ namespace RISEFireProductionFP64
 		return true;
 	}
 
+	bool FireProductionV2DivergenceFromDiscreteRate(
+		const RISE::FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
+		const double temperatureK,double& result,std::string* error )
+	{
+		result=0.0;
+		if(fuel.SchemaVersion()!=2u||fuel.SpeciesOrder().size()!=kV2Species||!state||!rate||
+			!std::isfinite(temperatureK)||!(temperatureK>0.0))
+			return Fail(error,"V2 discrete-rate divergence input is invalid");
+		std::array<double,8> cp={{}},enthalpy={{}};
+		if(!fuel.CpBySpeciesOrderJPerKGK(temperatureK,cp.data(),cp.size(),error)||
+			!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(temperatureK,enthalpy.data(),enthalpy.size(),error))
+			return false;
+		// d ln(p/p0)/dt at fixed volume: the gas moles (FUEL..CO, positive parts)
+		// plus the temperature, whose rate takes the whole mixture's heat capacity.
+		double gasDensity=0.0,inverseMeanWeightSum=0.0,heatCapacity=0.0;
+		for(std::size_t species=0u;species<kV2Species;++species){
+			const double density=std::max(0.0,state[kV2SpeciesBegin+species]);
+			heatCapacity+=density*cp[species];
+			if(species+kV2SpeciesBegin<kV2GasEnd){
+				gasDensity+=density;
+				const RISE::FireThermochemistrySpecies* item=fuel.FindSpecies(fuel.SpeciesOrder()[species].c_str());
+				if(!item)return Fail(error,"V2 discrete-rate divergence species is unknown");
+				inverseMeanWeightSum+=density/item->molecularWeightKGPerKMol;
+			}
+		}
+		if(!(gasDensity>0.0)||!(inverseMeanWeightSum>0.0)||!(heatCapacity>0.0))
+			return Fail(error,"V2 discrete-rate divergence has no gas or heat capacity");
+		const double heatCapacityTemperature=heatCapacity*temperatureK;
+		double candidate=rate[kV2Energy]/heatCapacityTemperature;
+		for(std::size_t species=0u;species<kV2Species;++species){
+			const double component=rate[kV2SpeciesBegin+species];
+			candidate-=enthalpy[species]/heatCapacityTemperature*component;
+			if(species+kV2SpeciesBegin<kV2GasEnd){
+				const RISE::FireThermochemistrySpecies* item=fuel.FindSpecies(fuel.SpeciesOrder()[species].c_str());
+				candidate+=component/(item->molecularWeightKGPerKMol*inverseMeanWeightSum);
+			}
+		}
+		if(!std::isfinite(candidate))return Fail(error,"V2 discrete-rate divergence overflowed");
+		result=candidate;return true;
+	}
+
 	bool EvaluateFireProductionMolecularTransportV2CPU(
 		const FireProductionMolecularTransportV2Request& request,
 		FireProductionMolecularTransportV2Result& result, std::string* error )
@@ -5860,9 +5906,13 @@ namespace RISEFireProductionFP64
 				std::string cellError;
 				if(!fuel.CpBySpeciesOrderJPerKGK(temperature,cp.data(),cp.size(),&cellError)){
 					failure.Record(cell,cellError);return;}
-				double gasCp=0.0;
-				for(std::size_t species=0u;species<massFraction.size();++species){
-					massFraction[species]=positive[species]/gas;gasCp+=massFraction[species]*cp[species];}
+				// The volumetric heat capacity of the whole co-moving mixture (gas,
+				// C(gr) and H2O(l)): the eddy heat flux moves all of its enthalpy.
+				double volumetricHeatCapacity=0.0;
+				for(std::size_t species=0u;species<kV2Species;++species)
+					volumetricHeatCapacity+=positive[species]*cp[species];
+				for(std::size_t species=0u;species<massFraction.size();++species)
+					massFraction[species]=positive[species]/gas;
 				double viscosity=0.0,conductivity=0.0;
 				if(!transport.MixturePropertiesBySpeciesOrder(massFraction.data(),massFraction.size(),
 					fuel,temperature,viscosity,conductivity,&cellError)){failure.Record(cell,cellError);return;}
@@ -5904,11 +5954,15 @@ namespace RISEFireProductionFP64
 				double eddy=0.0;
 				if(!request.dns&&!transport.VremanEddyViscosityM2PerS(gradient,widths,eddy,&cellError)){
 					failure.Record(cell,cellError);return;}
-				double molecularD=0.0,sgsD=0.0,totalD=0.0,effectiveViscosity=0.0,effectiveConductivity=0.0;
-				// §2.2.3: the carrier density is rho_tot.
-				if(!transport.EffectiveTransport(viscosity,conductivity,total,gasCp,eddy,request.dns,
-					molecularD,sgsD,totalD,effectiveViscosity,effectiveConductivity,&cellError)){
-					failure.Record(cell,cellError);return;}
+				// §2.2.3 V2: D_mol = mu_mol/(rho_tot Sc), rho_tot D_eff = mu_mol/Sc +
+				// rho_tot nu_t/Sc_t, and k_eff = k + (sum_s rho_s c_p,s) nu_t/Pr_t.
+				const double activeEddy=request.dns?0.0:eddy;
+				const double molecularD=viscosity/(total*kFireV2MolecularSchmidt);
+				const double totalD=molecularD+activeEddy/transport.TurbulentSchmidt();
+				const double effectiveConductivity=conductivity+
+					volumetricHeatCapacity*activeEddy/transport.TurbulentPrandtl();
+				if(!(molecularD>0.0)||!std::isfinite(totalD)||!std::isfinite(effectiveConductivity)||
+					!(volumetricHeatCapacity>0.0)){failure.Record(cell,"V2 effective transport is invalid");return;}
 				result.diffusivityM2PerS[cell]=static_cast<double>(totalD);
 				result.conductivityWPerMK[cell]=static_cast<double>(effectiveConductivity);
 				result.molecularKinematicViscosityM2PerS[cell]=static_cast<double>(viscosity/total);

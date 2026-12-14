@@ -734,33 +734,12 @@ void SceneSelection(const fs::path& root)
 
 
 // ---------------------------------------------------------------------------
-// Phase 3a (Lane C): V2 CPU step cases.  The accepted-state temperature comes
-// from an independent binary64 bisection on sum rho_s h_s(T) = H_s (Lane A's
-// inversion is not used here).
+// Phase 3a (Lane C): V2 CPU step cases, with Lane A's accepted-state EOS
+// (FireRun::MakeFireProductionV2AcceptedStateEOS over [250, 5000] K).
 // ---------------------------------------------------------------------------
 constexpr std::size_t kV2D = FireManifoldV2::ComponentCount;
 
 const FireSimulationMethaneRecord& V2Fuel() { return FireSimulationMethaneRecord::PhysicalMethaneV2(); }
-
-bool V2Bisection(const std::vector<float>& q, std::vector<float>& temperature, std::string* error)
-{
-	const std::size_t cells = q.size() / kV2D;
-	temperature.assign(cells, 0.0f);
-	std::array<double, 8> h{};
-	for (std::size_t cell = 0; cell < cells; ++cell) {
-		auto energy = [&](double t) {
-			V2Fuel().SensibleEnthalpiesBySpeciesOrderJPerKG(t, h.data(), h.size());
-			double sum = 0.0;
-			for (std::size_t s = 0; s < 8u; ++s) sum += static_cast<double>(q[(2u + s) * cells + cell]) * h[s];
-			return sum - static_cast<double>(q[10u * cells + cell]);
-		};
-		double low = 250.0, high = 5000.0;
-		if (energy(low) > 0.0 || energy(high) < 0.0) { if (error) *error = "V2 bisection bracket"; return false; }
-		for (int i = 0; i < 200; ++i) { const double mid = 0.5 * (low + high); (energy(mid) > 0.0 ? high : low) = mid; }
-		temperature[cell] = static_cast<float>(0.5 * (low + high));
-	}
-	return true;
-}
 
 std::array<double, kV2D> V2Tuple(double vapour, double dry, double liquid, double t)
 {
@@ -847,7 +826,8 @@ void CPUV2Cases()
 		float total = 0.0f; for (std::size_t c = 2u; c < 10u; ++c) total += static_cast<float>(q[c]);
 		r.forceContract.ambientDensityKGPerM3 = total;
 		FireProductionProjectedHeunV2Result result;
-		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, V2Bisection, result, 4u, &error);
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), result, 4u, &error);
 		bool rest = ok && result.acceptedConservativeValues == r.beginningConservativeValues;
 		for (unsigned axis = 0; ok && axis < 3u; ++axis)
 			for (float m : result.acceptedMomentumKGPerM2S[axis]) rest = rest && m == 0.0f;
@@ -868,8 +848,9 @@ void CPUV2Cases()
 		float ambient = 0.0f; for (std::size_t k = 2u; k < 10u; ++k) ambient += static_cast<float>(air[k]);
 		r.forceContract.ambientDensityKGPerM3 = ambient;
 		FireProductionProjectedHeunV2Result one, four;
-		const bool ok1 = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, V2Bisection, one, 1u, &error);
-		const bool ok4 = ok1 && FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, V2Bisection, four, 4u, &error);
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok1 = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), one, 1u, &error);
+		const bool ok4 = ok1 && FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), four, 4u, &error);
 		const std::size_t columnFace = (4u * n + 3u) * n + 3u;   // z face at z = 4 inside the column
 		const std::size_t outsideFace = (4u * n + 0u) * n + 0u;
 		const float column = ok1 ? one.acceptedMomentumKGPerM2S[2][columnFace] : 0.0f;
@@ -897,7 +878,8 @@ void CPUV2Cases()
 		float ambient = 0.0f; for (std::size_t k = 2u; k < 10u; ++k) ambient += static_cast<float>(air[k]);
 		r.forceContract.ambientDensityKGPerM3 = ambient;
 		FireProductionProjectedHeunV2Result result;
-		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, V2Bisection, result, 1u, &error);
+		r.sourceIdentity = FireProductionV2SourceIdentity(r);
+		const bool ok = FireRun::AttemptFireProductionProjectedHeunV2StepCPU(r, manifold, FireRun::MakeFireProductionV2AcceptedStateEOS(manifold, 250.0, 5000.0), result, 1u, &error);
 		Check(!ok && error.find("open boundary") != std::string::npos,
 			"a V2 step with a mass-injecting bed and no open boundary fails closed", error);
 	}

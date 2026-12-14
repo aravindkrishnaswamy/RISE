@@ -61,6 +61,12 @@ namespace RISE
 		//! the 2 GiB scratch reserve); a clear refusal otherwise.
 		bool FireCPUBackendAdmitsV2(const FireProductionProjectionShape& shape,
 			const FireManifoldDescriptor& manifold,std::string& reason);
+		//! The production V2 accepted-state EOS for the step: every cell must pass
+		//! Lane A's ValidateAcceptedConservativeStateV2 (binary32 producer) and is
+		//! inverted by InvertAcceptedConservativeStateV2 over [lowerK, upperK] (the
+		//! case's accepted bracket), returning T and the represented p/p0.
+		FireProductionV2TemperatureInversion MakeFireProductionV2AcceptedStateEOS(
+			const FireManifoldDescriptor& manifold,double lowerTemperatureK,double upperTemperatureK);
 		//! The V2 CPU step entry point Lane E calls: admits the step, opens the
 		//! worker scope (the result does not depend on `workers`) and runs
 		//! AdvanceFireProductionProjectedHeunV2CPU.  `manifold` must be the V2

@@ -17,11 +17,13 @@
 #include "../../Utilities/FireFastMode.h"
 #include "../../Utilities/FireProductionAdvection.h"
 #include "../../Utilities/FireProductionTransport.h"
+#include "../../Utilities/FireProductionSourceV2.h"
 #include "../../Utilities/FireSimulationRecords.h"
 #include "../../Utilities/RISECBOR64.h"
 #include "../../../../tools/fire_simulator_core.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -489,22 +491,31 @@ namespace RISE
 				FireProductionProjectionFaceCount(shape,1u)+FireProductionProjectionFaceCount(shape,2u);
 			const std::uint64_t d=manifold.CellStateWords(),m=manifold.massStateDimension,
 				rows=manifold.inequalityRows;
-			// Binary32 words live at the step's peak (the Heun solve, with both stage
-			// records and the averaged stage retained):
-			//  request    Q^n, source, T, S_div, rho_inj, bed, momentum, external rate;
-			//  per stage  (R0, R1, average) composite pair 2D, f_N M + energy, the gas
-			//             and total carriers (6), projection (density, velocity,
-			//             momentum: 9 face fields; pressure, class), transport (3 cell
-			//             fields + 2 binary64), scalar request copy (2D cells), its
-			//             solve (low/accepted 2D, 13 ratios, 6D corrections, alpha and
-			//             carriers 7 face fields), nonpressure (12 face fields), rho_tot;
-			//  result     Q^{n+1}, T, endpoint projection.
-			const std::uint64_t requestWords=(2u*d+3u)*cells+3u*faces+bedFaces*(1u+manifold.bottomBedWordsPerFace);
-			const std::uint64_t stageWords=(2u*d+m+1u+6u)*faces+9u*faces+2u*cells+3u*cells+4u*cells+
-				2u*d*cells+(2u*d+rows+6u*d)*cells+7u*faces+12u*faces+cells;
-			const std::uint64_t resultWords=(d+2u)*cells+9u*faces;
-			if(stageWords>UINT64_MAX/(3u*sizeof(float)))return false;
-			const std::uint64_t words=requestWords+3u*stageWords+resultWords;
+			// Binary32 words live at the step's peak (the R2 endpoint stage, with
+			// R0, R1, the averaged stage and the Heun solve retained):
+			//  request   Q^n, source, T, S_div, rho_inj and bed, momentum, external rate;
+			//  stage     (R0, R1, endpoint) per face: composite low/delta 2D, f_N M,
+			//            energy, the four advective carriers and the two physical
+			//            ones, the solve's own low/delta copy 2D, alpha and its gas and
+			//            total fluxes, the projection (9 face fields), the stage
+			//            velocity and the nonpressure rates (12); per cell: the
+			//            scalar request copy and the solve's low/accepted (4D), the
+			//            13 limiter ratios, transport (3 binary32 + 2 binary64),
+			//            rho_tot, target, projection cells;
+			//  averaged  one more flux stage; Heun solve 2D faces + 4D cells + rows;
+			//  transient the compose's advective pair and f_N (2D + M + 3 faces)
+			//            and the limiter's six correction fields (6D cells);
+			//  result    Q^{n+1}, T, p/p0, endpoint projection and carrier.
+			const std::uint64_t stageFaceWords=2u*d+m+1u+6u+2u+2u*d+5u+9u+3u+12u;
+			const std::uint64_t stageCellWords=4u*d+rows+7u+2u+4u;
+			const std::uint64_t requestWords=(2u*d+3u)*cells+6u*faces+bedFaces*(1u+manifold.bottomBedWordsPerFace);
+			const std::uint64_t averagedWords=(2u*d+m+1u+12u)*faces;
+			const std::uint64_t heunWords=(2u*d+5u)*faces+(4u*d+rows)*cells;
+			const std::uint64_t transientWords=(2u*d+m+3u)*faces+6u*d*cells;
+			const std::uint64_t resultWords=(d+3u)*cells+12u*faces;
+			if(faces>UINT64_MAX/(4u*stageFaceWords)||cells>UINT64_MAX/(4u*(stageCellWords+6u*d)))return false;
+			const std::uint64_t words=requestWords+3u*(stageFaceWords*faces+stageCellWords*cells)+
+				averagedWords+heunWords+transientWords+resultWords;
 			if(words>UINT64_MAX/sizeof(float))return false;
 			std::uint64_t projection=0u;
 			if(!FireProductionProjectionWorkingSetBytes(shape,projection,true))return false;
@@ -526,6 +537,40 @@ namespace RISE
 					<<" GiB ceiling (half of physical memory, at most 32 GiB)";
 				reason=out.str();return false;}
 			reason.clear();return true;
+		}
+
+		FireProductionV2TemperatureInversion MakeFireProductionV2AcceptedStateEOS(
+			const FireManifoldDescriptor& manifold,const double lowerTemperatureK,
+			const double upperTemperatureK)
+		{
+			return [manifold,lowerTemperatureK,upperTemperatureK](const std::vector<float>& state,
+				std::vector<float>& temperatureK,std::vector<float>& pressureRatio,std::string* error)->bool{
+				temperatureK.clear();pressureRatio.clear();
+				const FireSimulationMethaneRecord* fuel=
+					FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(manifold.fuelRecordId);
+				const std::size_t components=FireManifoldV2::ComponentCount;
+				if(!fuel||!manifold.IsV2()||state.empty()||state.size()%components!=0u)
+					return Fail(error,"V2 accepted-state EOS inputs are invalid");
+				const std::size_t cells=state.size()/components;
+				temperatureK.assign(cells,0.0f);pressureRatio.assign(cells,0.0f);
+				std::array<double,FireManifoldV2::ComponentCount> tuple{};
+				for(std::size_t cell=0u;cell<cells;++cell){
+					for(std::size_t component=0u;component<components;++component)
+						tuple[component]=static_cast<double>(state[component*cells+cell]);
+					std::string cellError;std::size_t row=0u;
+					double t=0.0,p=0.0;
+					if(!FireSim::ValidateAcceptedConservativeStateV2(*fuel,manifold,tuple.data(),tuple.size(),
+						FireStateProducerPrecision::Binary32,&cellError,&row)||
+						!FireSim::InvertAcceptedConservativeStateV2(*fuel,tuple.data(),tuple.size(),
+							lowerTemperatureK,upperTemperatureK,FireStateProducerPrecision::Binary32,t,p,&cellError)){
+						std::ostringstream out;out<<"V2 accepted-state EOS refuses cell "<<cell<<" (row "<<row<<"): "<<cellError;
+						temperatureK.clear();pressureRatio.clear();
+						return Fail(error,out.str());
+					}
+					temperatureK[cell]=static_cast<float>(t);pressureRatio[cell]=static_cast<float>(p);
+				}
+				return true;
+			};
 		}
 
 		bool AttemptFireProductionProjectedHeunV2StepCPU(

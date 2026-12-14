@@ -1096,8 +1096,11 @@ namespace RISEFireProductionTrace
 			(HasOpenBoundary(request.boundary)||multiphase)&&cycleCount>=13u;
 		const FireProductionRoundoffTrace::TraceFloat adaptiveLength=shape.cellWidthM*static_cast<FireProductionRoundoffTrace::TraceFloat>(std::max(nx,std::max(ny,nz)));
 		std::array<std::vector<FireProductionRoundoffTrace::TraceFloat>,3> trialMomentum,trialVelocity;
+		// The end of the current batch (V1: the whole schedule; §4.3: each of the
+		// 19, 38 and 64 batches, so an escalated solve may also stop early).
+		unsigned int adaptiveEnd=cycleCount;
 		auto adaptiveStop=[&](const unsigned int executed)->bool{
-			if( executed<11u||executed>=cycleCount||(executed-11u)%2u!=0u ) return false;
+			if( executed<11u||executed>=adaptiveEnd||(executed-11u)%2u!=0u ) return false;
 			trialMomentum=result.momentumKGPerM2S;trialVelocity=result.velocityMPerS;
 			FireProductionRoundoffTrace::TraceFloat trialMaximum=maximumVelocity;
 			correctFaces(hierarchy[0].pressure,trialMomentum,trialVelocity,trialMaximum);
@@ -1170,6 +1173,7 @@ namespace RISEFireProductionTrace
 			// velocity maximum from the provisional maximum (batchMaxVelocity reset).
 			unsigned int batchEnd=cycleCount;
 			for( ;; ) {
+				adaptiveEnd=batchEnd;
 				while( result.executedVCycleCount<batchEnd&&!adaptiveStopped ) {
 					VCycle(hierarchy,0u,request.boundary,nullspace,
 						result.executedJacobiSweepCount);
