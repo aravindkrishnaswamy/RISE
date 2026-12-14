@@ -109,12 +109,25 @@ namespace RISE
 		if(!fuel.IsValid()||!transport.IsValid()||(schema!=1u&&schema!=2u)||
 			transport.SchemaVersion()!=schema)
 			return Fail(error,"fire manifold descriptor needs a valid fuel and transport record of one schema");
+		// The transport record must be the fuel's own (FireSimulationTransportRecord::ForFuel).
+		const FireSimulationTransportRecord& own=FireSimulationTransportRecord::ForFuel(fuel);
+		if(!own.IsValid()||own.RecordId()!=transport.RecordId())
+			return Fail(error,"fire manifold descriptor transport record is not the fuel's own");
 		FireManifoldDescriptor d;
 		if(schema==2u){
 			AssignTraits<FireManifoldV2>(d);
 			d.waterMixtureFractionComponent=FireManifoldV2::WaterMixtureFractionComponent;
 			d.liquidWaterComponent=FireManifoldV2::LiquidWaterComponent;
-			d.massBlockFuelScale=fuel.AdmissibilityBoundsV2().massBlockFuelScale;
+			// §4.1.1: one nu everywhere: the record's correctly rounded nu, its row-1
+			// coefficient -nu and its mass-block weight max(1, nu) must agree bitwise.
+			const FireAdmissibilityBoundsV2& bounds=fuel.AdmissibilityBoundsV2();
+			const double nu=fuel.WaterProductMassPerFuelMass();
+			if(bounds.coefficients.size()!=FireAdmissibilityBoundsV2::RowCount*
+					FireAdmissibilityBoundsV2::ColumnCount||
+				bounds.coefficients[FireAdmissibilityBoundsV2::ColumnCount]!=-nu||
+				bounds.massBlockFuelScale!=std::max(1.0,nu))
+				return Fail(error,"fire manifold V2 nu_H2O,mass is not one value across its sites");
+			d.massBlockFuelScale=bounds.massBlockFuelScale;
 		} else {
 			AssignTraits<FireManifoldV1>(d);
 		}

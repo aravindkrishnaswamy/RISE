@@ -11052,48 +11052,88 @@ bool Job::AddFireMediumBoundImpl(
 	const RISECBOR64::Bytes* opacityBytes = manifest->EmbeddedRecord("gas_opacity_record");
 	FireSimulationMethaneRecord fuel;
 	FireSimulationThermochemistryRecord thermochemistry;
+	FireSimulationPhaseThermochemistryRecordV2 gasV2;
 	FireSimulationTransportRecord transport;
 	FireSimulationGasOpacityRecord opacity;
 	if( !fuelBytes || !thermoBytes || !transportBytes || !opacityBytes ||
-		!fuel.LoadCanonicalRecord(*fuelBytes,&error) ||
-		!thermochemistry.LoadCanonicalRecord(*thermoBytes,&error) ||
-		!transport.LoadCanonicalRecord(*transportBytes,&error) ||
+		!fuel.LoadCanonicalRecord(*fuelBytes,&error,FireRecordSchema::Any) ||
+		!transport.LoadCanonicalRecord(*transportBytes,&error,
+			fuel.SchemaVersion() == 2u ? FireRecordSchema::V2 : FireRecordSchema::V1) ||
 		!opacity.LoadCanonicalRecord(*opacityBytes,&error) ) {
 		return invalid( "embedded physical record: " + error );
+	}
+	// The gas thermochemistry: a V1 record, or (a V2 fuel record's cache) its V2 gas phase.
+	double thermoMinimumK = 0.0, thermoMaximumK = 0.0;
+	if( thermochemistry.LoadCanonicalRecord(*thermoBytes,&error) ) {
+		thermoMinimumK = thermochemistry.TemperatureMinK(); thermoMaximumK = thermochemistry.TemperatureMaxK();
+	} else if( fuel.SchemaVersion() >= 2u && gasV2.LoadCanonicalRecord(*thermoBytes,&error) &&
+		gasV2.RecordPhase() == FireSimulationPhaseThermochemistryRecordV2::Phase::Gas ) {
+		thermoMinimumK = gasV2.TemperatureMinK(); thermoMaximumK = gasV2.TemperatureMaxK();
+	} else {
+		return invalid( "embedded physical record: gas thermochemistry: " + error );
 	}
 	double resolvedSootDensityKGPerM3 = 0.0;
 	if( !fuel.ResolveSootDensityKGPerM3(optics,resolvedSootDensityKGPerM3,&error) ||
 		!std::isfinite(resolvedSootDensityKGPerM3) || resolvedSootDensityKGPerM3<=0.0 ) {
 		return invalid( "fuel/optics soot-density binding: " + error );
 	}
-	// Phase 2 relaxes the four-record domain rule for exactly one kind of cache:
-	// a schema-3 steam cache that is itself preview_only (FireSequence refuses
-	// a steam channel in any other qualification) and binds its steam. Its
-	// reader already requires the declared domain to equal the fuel, gas and
-	// aerosol thermochemistry intersection. Keying on the cache's own
-	// qualification, not the requested mode, keeps a later switch to
-	// predictive from inheriting the relaxation. Everything else, predictive
-	// caches included, keeps the strict rule until the Phase 3 V2 records.
+	// Schema 3 (Appendix A §4.2 item 1): the declared domain is the thermodynamic
+	// state domain, which the reader pins to the fuel, gas and aerosol thermochemistry
+	// intersection; transport and opacity are not part of it but are checked against
+	// their declared clamped-lookup subdomains.  A V2 cache (V2 fuel and transport
+	// records, which declare those subdomains) binds on that rule, steam or not.
+	// Otherwise the four-record rule holds, relaxed for exactly one other kind of cache
+	// (Phase 2): a preview_only schema 3 steam cache that binds its steam.  Keying on the
+	// cache's own qualification, not the requested mode, keeps a later switch to
+	// predictive from inheriting a relaxation; predictive schema 3 caches fail closed
+	// earlier anyway (FireSequenceManifest::AttachSolverCache, PreflightPredictive).
+	// The reader admits V2 records only in a V2 manifest (schema 3 with the aerosol
+	// water_mist_phase) and only V1 records elsewhere; refuse any other mix here too.
+	if( fuel.SchemaVersion() != transport.SchemaVersion() ||
+		(fuel.SchemaVersion() >= 2u && manifest->SchemaVersion() < 3u) ) {
+		return invalid( "the cache mixes V1 and V2 records or embeds V2 records in a V1 sequence" );
+	}
+	const bool clampedSubdomainCache = manifest->SchemaVersion() >= 3u &&
+		fuel.SchemaVersion() >= 2u && transport.SchemaVersion() >= 2u;
 	const bool previewSteamCache = manifest->SchemaVersion() >= 3u && bound(channelSteam) &&
 		manifest->SourceQualification() == "preview_only" && !m_firePredictiveRequested;
-	if( !previewSteamCache ) {
+	const double declaredMinimum = manifest->TemperatureDomainMinimumK();
+	const double declaredMaximum = manifest->TemperatureDomainMaximumK();
+	if( clampedSubdomainCache ) {
+		// Transport: tabulated on its own domain, clamped above it inside the state domain
+		// it declares, which must be this state domain; its lower end is not clamped.
+		if( !(transport.StateTemperatureMinK() == declaredMinimum &&
+			transport.StateTemperatureMaxK() == declaredMaximum &&
+			transport.TemperatureMinK() == declaredMinimum &&
+			transport.TemperatureMaxK() > transport.TemperatureMinK() &&
+			transport.TemperatureMaxK() <= declaredMaximum &&
+			fuel.TransportLookupTemperatureMinK() == transport.TemperatureMinK() &&
+			fuel.TransportLookupTemperatureMaxK() == transport.TemperatureMaxK()) ) {
+			return invalid( "the transport record's clamped lookup subdomain is not inside the declared state domain" );
+		}
+		// Opacity: the fuel record's clamp interval, inside both the opacity record's
+		// domain (every clamped lookup is a table value) and the state domain.
+		const double opacityMinimum = fuel.OpacityLookupTemperatureMinK();
+		const double opacityMaximum = fuel.OpacityLookupTemperatureMaxK();
+		if( !(opacityMinimum < opacityMaximum &&
+			opacity.TemperatureMinK() <= opacityMinimum && opacityMaximum <= opacity.TemperatureMaxK() &&
+			declaredMinimum <= opacityMinimum && opacityMaximum <= declaredMaximum) ) {
+			return invalid( "the opacity record does not cover the clamped opacity lookup subdomain" );
+		}
+	} else if( !previewSteamCache ) {
 		const double commonMinimum = std::max({fuel.TemperatureMinK(),
-			thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
-			opacity.TemperatureMinK()});
+			thermoMinimumK,transport.TemperatureMinK(),opacity.TemperatureMinK()});
 		const double commonMaximum = std::min({fuel.TemperatureMaxK(),
-			thermochemistry.TemperatureMaxK(),transport.TemperatureMaxK(),
-			opacity.TemperatureMaxK()});
-		if( manifest->TemperatureDomainMinimumK() != commonMinimum ||
-			manifest->TemperatureDomainMaximumK() != commonMaximum ) {
+			thermoMaximumK,transport.TemperatureMaxK(),opacity.TemperatureMaxK()});
+		if( declaredMinimum != commonMinimum || declaredMaximum != commonMaximum ) {
 			return invalid( "declared common temperature domain is not the embedded-record intersection" );
 		}
 	} else {
 		// Defence in depth: the reader already pinned the domain to the
 		// fuel/gas/aerosol intersection, which lies inside fuel and gas thermo.
-		const double commonMinimum = std::max(fuel.TemperatureMinK(), thermochemistry.TemperatureMinK());
-		const double commonMaximum = std::min(fuel.TemperatureMaxK(), thermochemistry.TemperatureMaxK());
-		if( manifest->TemperatureDomainMinimumK() < commonMinimum ||
-			manifest->TemperatureDomainMaximumK() > commonMaximum ) {
+		const double commonMinimum = std::max(fuel.TemperatureMinK(), thermoMinimumK);
+		const double commonMaximum = std::min(fuel.TemperatureMaxK(), thermoMaximumK);
+		if( declaredMinimum < commonMinimum || declaredMaximum > commonMaximum ) {
 			return invalid( "declared common temperature domain exceeds the embedded thermo intersection" );
 		}
 	}
@@ -12414,6 +12454,14 @@ bool Job::AddSimulatedPointsGeometryImpl(
 	options.source.radiusScale = radius_scale;
 	options.source.colorAttribute = color_attribute ? color_attribute : "";
 	options.motionBlur = motion_blur;
+	if( areaOptions && areaOptions->version >= 2 ) {
+		options.source.multiplicityAttribute = areaOptions->multiplicityAttribute ? areaOptions->multiplicityAttribute : "";
+		const std::string law = areaOptions->multiplicityRadius ? areaOptions->multiplicityRadius : "";
+		if( law == "area" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Area;
+		else if( law == "volume" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Volume;
+		else if( law == "member" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Member;
+		else return fail( "multiplicity_radius must be area, volume or member" );
+	}
 	if( areaOptions ) {
 		options.allowAreaLight = areaOptions->allowAreaLight;
 		options.areaLightMinTemperatureK = areaOptions->areaLightMinTemperatureK;
@@ -12450,7 +12498,7 @@ bool Job::AddSimulatedPointsGeometryImpl(
 bool Job::AddSimulatedPointsGeometryV2(
 	const char* name, const char* cache, const SimulatedPointsGeometryV2Options& o )
 {
-	if( o.version != 1 ) {
+	if( o.version != 1 && o.version != 2 ) {
 		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
 		return false;
 	}
@@ -12461,7 +12509,7 @@ bool Job::AddSimulatedPointsGeometryV2(
 bool Job::AddSimulatedPointsGeometryFromSimulationV2(
 	const char* name, const char* source, const SimulatedPointsGeometryV2Options& o )
 {
-	if( o.version != 1 ) {
+	if( o.version != 1 && o.version != 2 ) {
 		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
 		return false;
 	}

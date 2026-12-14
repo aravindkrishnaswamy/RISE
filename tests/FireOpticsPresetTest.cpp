@@ -1795,7 +1795,34 @@ int main()
 			const FireOpticsPreset& mist = FireOpticsPreset::PredictiveWithWaterMistV2();
 			Check( mist.IsValid() && mist.HasWaterMistOptics() &&
 				!FireOpticsPreset::IsQualifiedPredictiveRecordId(mist.RecordId()),
-				"the unpinned water-mist V2 record is not a qualified predictive record before Phase 3" );
+				"the water-mist V2 record is not a qualified predictive record (its evidence is owner-pending)" );
+			// Phase 3: the record carries the computed, digest-pinned Mie table (owner-approved
+			// 2026-12-14; tools/generate_water_mist_optics.py, docs/data/fire_water_mist_optics_v2.json),
+			// read here from the JSON the generator writes, not from the record under test.
+			// Rows: nm, k_ext (m^2/g), omega, g; PCHIP passes through its knots exactly.
+			const double table[6][4] = {
+				{ 380.0, 0.318312621, 0.999999668, 0.854198313 }, { 450.0, 0.320460411, 0.999999859, 0.851491175 },
+				{ 550.0, 0.323436038, 0.999999771, 0.847423923 }, { 633.0, 0.325748925, 0.999998434, 0.843725837 },
+				{ 700.0, 0.327602968, 0.999996929, 0.840601915 }, { 780.0, 0.329696426, 0.999988547, 0.837226539 } };
+			bool knots = true;
+			for( const auto& row : table )
+				knots = knots && mist.WaterMistExtinctionMass(row[0]) == row[1] &&
+					mist.WaterMistAlbedo(row[0]) == row[2] && mist.WaterMistG(row[0]) == row[3];
+			Check( knots && mist.PelApproximateWaterMistKm633() == 0.325748925 &&
+				mist.PelApproximateWaterMistExponent() == 0.0,
+				"the water-mist V2 record carries the pinned Mie table (Pel proxy flat: the Mie extinction rises 1.6% from 450 to 633 nm)" );
+			RISECBOR64::Value decodedMist;
+			std::string mistError;
+			if( RISECBOR64::DecodeCanonical(mist.RecordBytes(),decodedMist,&mistError) &&
+				decodedMist.Find("water_mist") ) {
+				const RISECBOR64::Value& section = *decodedMist.Find("water_mist");
+				Check( RejectsWith(ReplaceMember(decodedMist,"water_mist",ReplaceMember(section,"table_sha256",
+					RISECBOR64::Value::String(std::string(64,'0')))),"differs from its pinned Mie table"),
+					"the water-mist table digest is pinned" );
+				Check( RejectsWith(ReplaceSpectrumCell(decodedMist,"water_mist",3u,1u,0.325748925*1.001,"k_ext_interpolation"),
+					"differs from its pinned Mie table"),
+					"a water-mist row that is not the pinned Mie table is refused" );
+			} else Check( false, "the water-mist V2 record decodes" );
 			const FireFidelityEvaluation mistEval =
 				mist.EvaluateFidelity(true,false,false,true,"predictive_qualified");
 			Check( !mistEval.predictiveAllowed && HasReason(mistEval,"qualified_record_override"),

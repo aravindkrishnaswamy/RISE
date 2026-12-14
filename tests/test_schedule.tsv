@@ -158,6 +158,7 @@ ParcelSolverTest	pool	1
 ParcelPortsTest	pool	1
 SimulationGroupDoseTest	pool	1
 SimulatedPointsMultiscaleTest	pool	1
+SimulatedPointsMultiplicityTest	pool	1
 SimulationCstHygieneTest	pool	1
 SimulationAssetLifecycleTest	pool	1
 ConnectionLegalityTest	pool	1
@@ -166,3 +167,5 @@ FireWetCompanionTest	pool	1
 FireCharBedCouplingTest	exclusive	35	Char-bed + wet-companion coupled fire solves (isothermal 300K/373.15K zero-drift and rain dousing)
 Phase2SteamTransportGateTest	wide:4	150	MLT long-chain and replicated BDPT renders (~4 cores)
 Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dousing, scaled ember/bed integrator parity, and heptane/propane spray flare-up
+FireSixFluxV2Test	pool	1
+FireV2ThermochemistryTest	pool	5

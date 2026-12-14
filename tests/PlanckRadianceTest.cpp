@@ -404,9 +404,11 @@ struct VersionGate<T, std::void_t<decltype(T::version)>>
 {
 	static bool CheckLayoutAndRefusal( IJob& job )
 	{
+		// The leading version is the struct's current layout (points options: 2 since Phase 3's
+		// multiplicity fields); the next one is unknown and must be refused.
 		T options;
-		if( offsetof(T,version) != 0 || options.version != 1 ) return false;
-		options.version = 2;
+		if( offsetof(T,version) != 0 || options.version < 1 ) return false;
+		options.version = options.version + 1;
 		auto refused = []( auto add ) {
 			std::string diag;
 			auto* old = g_cstFinalizeDiagSink;

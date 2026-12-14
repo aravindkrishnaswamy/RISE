@@ -9,7 +9,7 @@
 //       (Pel < 1e-4; the RENDERED Spectral mean within 4 measured standard
 //       errors at N = 32768, se < 0.75 % -- NM MIS-combines the thermal
 //       collision with volume-emission NEE, so it is not zero-variance)
-//    3. Thick white steam (tau = 25, omega_0 = 0.99999, T = 373.15 K) &
+//    3. Thick white steam (tau = 25, omega_0 ~ 0.999998 (Mie table), T = 373.15 K) &
 //       mixed carbon + condensed + steam slab:
 //       - Exact DL-247 max_volume_bounce = 0 deterministic Tr parity
 //       - max_volume_bounce = 256 camera-inside (global, null box) vs
@@ -216,6 +216,22 @@ MultichannelHeterogeneousMedium* MakeUniformV2Medium(
 	safe_release( pTemp );
 	safe_release( pCarbon );
 	return med;
+}
+
+//! The water-mist mass extinction the Pel steam proxy uses (k_ext at 633 nm, flat in
+//! wavelength).  Phase 3 replaced the flat 0.30 m^2/g placeholder by the computed Mie table
+//! (owner-approved 2026-12-14; tools/generate_water_mist_optics.py): steam concentrations
+//! below are tau / k_633 so the Pel optical depth stays exactly the authored tau; NM checks
+//! that need the same exactness read 633 nm, a table knot where k_ext(633) == k_633.
+double MistK633()
+{
+	return FireOpticsPreset::PredictiveWithWaterMistV2().PelApproximateWaterMistKm633();
+}
+
+//! k_ext(nm) / k_633: the spectral optical depth of a steam concentration tau / k_633 is tau times this.
+double MistRatio( const double nm )
+{
+	return FireOpticsPreset::PredictiveWithWaterMistV2().WaterMistExtinctionMass( nm ) / MistK633();
 }
 
 std::string TempPath( const std::string& tag, const std::string& ext )
@@ -586,17 +602,19 @@ void TestWaterMistOpticsAndHighTauLogDomain()
 		"V1 record id is qualified predictive" );
 	Check( !FireOpticsPreset::IsQualifiedPredictiveRecordId( v2.RecordId() ),
 		"V2 water-mist record id is NOT qualified predictive until Phase 3 pins it" );
-	Check( NearRel( v2.WaterMistExtinctionMass( 550.0 ), 0.30, 1e-9 ),
-		"V2 water mist k_ext(550 nm) == 0.30 m^2/g" );
-	Check( NearRel( v2.WaterMistAlbedo( 550.0 ), 0.99999, 1e-9 ),
-		"V2 water mist omega_0(550 nm) == 0.99999" );
-	Check( NearRel( v2.WaterMistG( 550.0 ), 0.85, 1e-9 ),
-		"V2 water mist g(550 nm) == 0.85" );
+	// Phase 3: the computed Mie table's 550 nm row (docs/data/fire_water_mist_optics_v2.json;
+	// it replaced the flat 0.30 / 0.99999 / 0.85 placeholder).
+	Check( NearRel( v2.WaterMistExtinctionMass( 550.0 ), 0.323436038, 1e-9 ),
+		"V2 water mist k_ext(550 nm) == 0.323436038 m^2/g (Mie table)" );
+	Check( NearRel( v2.WaterMistAlbedo( 550.0 ), 0.999999771, 1e-12 ),
+		"V2 water mist omega_0(550 nm) == 0.999999771 (Mie table)" );
+	Check( NearRel( v2.WaterMistG( 550.0 ), 0.847423923, 1e-9 ),
+		"V2 water mist g(550 nm) == 0.847423923 (Mie table)" );
 
 	// Use bbox z in [-0.5, 1.5] on a 4x4x4 lattice so voxel centers sit at
 	// z = -0.25, 0.25, 0.75, 1.25 and the [0, 1] slab ray lies strictly inside
 	// the uniform interior (zero trilinear border taper -> exact tau = 25.0).
-	const Scalar steamConc = Scalar( 25.0 ) / Scalar( 0.30 );
+	const Scalar steamConc = Scalar( 25.0 ) / Scalar( MistK633() );
 	MultichannelHeterogeneousMedium* steamMed = MakeUniformV2Medium(
 		0.0, 373.15, 0.0, steamConc,
 		Point3( -2.0, -2.0, -0.5 ), Point3( 2.0, 2.0, 1.5 ),
@@ -611,10 +629,11 @@ void TestWaterMistOpticsAndHighTauLogDomain()
 		"373.15 K steam has GetThermalEmissionImportance() == 0.0 identically" );
 
 	const MediumCoefficients coeffPel = steamMed->GetCoefficients( Point3( 0, 0, 0.5 ) );
-	const MediumCoefficientsNM coeffNM = steamMed->GetCoefficientsNM( Point3( 0, 0, 0.5 ), 550.0 );
+	// 633 nm: the table knot whose k_ext is the Pel proxy's, so NM sigma_t is exactly 25 too.
+	const MediumCoefficientsNM coeffNM = steamMed->GetCoefficientsNM( Point3( 0, 0, 0.5 ), 633.0 );
 	Check( NearRel( coeffNM.sigma_t, 25.0, 1e-6 ) &&
-		NearRel( coeffNM.sigma_s / coeffNM.sigma_t, 0.99999, 1e-6 ),
-		"tau=25 steam NM sigma_t=25.0 and omega_0=0.99999" );
+		NearRel( coeffNM.sigma_s / coeffNM.sigma_t, v2.WaterMistAlbedo( 633.0 ), 1e-6 ),
+		"tau=25 steam NM sigma_t=25.0 and omega_0=omega_0(633 nm) at 633 nm" );
 	Check( NearRel( IMedium::PelProposalExtinction( coeffPel.sigma_t ), 25.0, 1e-4 ),
 		"tau=25 steam Pel proposal extinction == 25.0" );
 	Check( steamMed->GetThermalEmissionNM( Point3( 0, 0, 0.5 ), 550.0 ) == 0.0 &&
@@ -637,7 +656,7 @@ void TestWaterMistOpticsAndHighTauLogDomain()
 		"EvalLogDistancePdf scatter at tau=12.5 is finite log(25)-12.5" );
 
 	MultichannelHeterogeneousMedium* extremeMed = MakeUniformV2Medium(
-		0.0, 373.15, 0.0, Scalar( 800.0 ) / Scalar( 0.30 ),
+		0.0, 373.15, 0.0, Scalar( 800.0 ) / Scalar( MistK633() ),
 		Point3( -2.0, -2.0, -0.5 ), Point3( 2.0, 2.0, 1.5 ),
 		500.0, true );
 	const Scalar logSurv800 = extremeMed->EvalLogDistancePdf( slabRay, 1.0, false, 1.0 );
@@ -922,7 +941,7 @@ void TestIsothermal1200KKirchhoffCavity()
 }
 
 //////////////////////////////////////////////////////////////////////
-// 3. Thick white steam (tau = 25, omega_0 = 0.99999, T = 373.15 K)
+// 3. Thick white steam (tau = 25, omega_0 = the Mie table's ~0.999998, T = 373.15 K)
 //    & mixed carbon + condensed + steam slab:
 //    - DL-247 max_volume_bounce = 0 exact parity
 //    - max_volume_bounce = 256 camera-inside vs camera-outside parity
@@ -961,8 +980,8 @@ void TestThickSteamPTParityAndDirectIndirect()
 		return job;
 	};
 
-	const Scalar steamTau25 = Scalar( 25.0 ) / Scalar( 0.30 );
-	const Scalar steamTau2 = Scalar( 2.0 ) / Scalar( 0.30 );
+	const Scalar steamTau25 = Scalar( 25.0 ) / Scalar( MistK633() );
+	const Scalar steamTau2 = Scalar( 2.0 ) / Scalar( MistK633() );
 
 	// --- Subtest 3a: Exact DL-247 max_volume_bounce = 0 parity ---
 	{
@@ -1015,17 +1034,20 @@ void TestThickSteamPTParityAndDirectIndirect()
 				NearRel( pelNullIn.r, bedPel.r * expectedTrNullIn, 1e-4 ),
 				"DL-247 max_volume_bounce=0 Pel matches bed * exp(-tau) inside & outside" );
 
+			// Phase 3 (Mie table): the concentration is tau / k_633, so at wavelength nm the
+			// optical depth is tau k(nm) / k_633 (MistRatio); the Pel proxy is flat at k_633.
+			const Scalar r550 = MistRatio( 550.0 );
 			const Scalar nmGlobal = pt0->IntegrateRayNM( rc1, rast, rayInside, 550.0, *jobGlobal->GetScene(), *casterG, smp1, nullptr, nullptr );
 			const Scalar nmNullOut = pt0->IntegrateRayNM( rc2, rast, rayOutside, 550.0, *jobNull->GetScene(), *casterN, smp2, nullptr, nullptr );
-			Check( NearRel( nmGlobal, bed550 * expectedTrGlobal, 1e-4 ) &&
-				NearRel( nmNullOut, bed550 * expectedTr, 1e-4 ),
+			Check( NearRel( nmGlobal, bed550 * std::pow( expectedTrGlobal, r550 ), 1e-4 ) &&
+				NearRel( nmNullOut, bed550 * std::pow( expectedTr, r550 ), 1e-4 ),
 				"DL-247 max_volume_bounce=0 NM matches bed * exp(-tau) inside & outside" );
 
 			SampledWavelengths swl = SampledWavelengths::SampleEquidistant( 0.5, 380.0, 780.0 );
 			Scalar hwssOut[SampledWavelengths::N] = {};
 			pt0->IntegrateRayHWSS( rc2, rast, rayOutside, swl, *jobNull->GetScene(), *casterN, smp2, nullptr, hwssOut );
 			const Scalar bedHero = PlanckSpectralRadianceNM( swl.lambda[0], 1200.0 );
-			Check( NearRel( hwssOut[0], bedHero * expectedTr, 1e-3 ),
+			Check( NearRel( hwssOut[0], bedHero * std::pow( expectedTr, MistRatio( swl.lambda[0] ) ), 1e-3 ),
 				"DL-247 max_volume_bounce=0 HWSS matches bed * exp(-tau)" );
 
 			MultichannelHeterogeneousMedium* medTau25 = MakeUniformV2Medium(
@@ -1036,7 +1058,7 @@ void TestThickSteamPTParityAndDirectIndirect()
 			const RISEPel pelTau25 = pt0->IntegrateRay( rc2, rast, rayOutside, *jobNull->GetScene(), *casterN, smp2, nullptr, nullptr );
 			const Scalar nmTau25 = pt0->IntegrateRayNM( rc2, rast, rayOutside, 550.0, *jobNull->GetScene(), *casterN, smp2, nullptr, nullptr );
 			Check( std::isfinite( pelTau25.r ) && NearRel( pelTau25.r, bedPel.r * std::exp( -25.0 ), 2e-3 ) &&
-				std::isfinite( nmTau25 ) && NearRel( nmTau25, bed550 * std::exp( -25.0 ), 2e-3 ),
+				std::isfinite( nmTau25 ) && NearRel( nmTau25, bed550 * std::exp( -25.0 * r550 ), 2e-3 ),
 				"DL-247 max_volume_bounce=0 at tau=25 is finite & matches exp(-25)" );
 
 			safe_release( medTau25 );
@@ -1286,7 +1308,7 @@ void TestThickSteamPTParityAndDirectIndirect()
 
 			// Mixed carbon + condensed + steam chromatic slab at T = 373.15 K
 			MultichannelHeterogeneousMedium* mixedMed = MakeUniformV2Medium(
-				0.2, 373.15, 0.5, Scalar( 12.0 ) / Scalar( 0.30 ),
+				0.2, 373.15, 0.5, Scalar( 12.0 ) / Scalar( MistK633() ),
 				Point3( -4.0, -4.0, 0.0 ), Point3( 4.0, 4.0, 1.0 ), 500.0, true );
 			Check( !mixedMed->HasActiveVolumeEmission( false ) && !mixedMed->HasActiveVolumeEmission( true ),
 				"373.15 K mixed carbon+condensed+steam slab is non-emissive" );
@@ -1342,7 +1364,7 @@ void TestThickSteamPTParityAndDirectIndirect()
 			Check( jobDI && jobDIGlobal, "Direct+Indirect fixtures load" );
 			if( jobDI && jobDIGlobal ) {
 				MultichannelHeterogeneousMedium* steamDI = MakeUniformV2Medium(
-					0.0, 373.15, 0.0, Scalar( 2.0 ) / Scalar( 0.30 ),
+					0.0, 373.15, 0.0, Scalar( 2.0 ) / Scalar( MistK633() ),
 					Point3( -4.0, -4.0, 0.0 ), Point3( 4.0, 4.0, 1.0 ), 500.0, true );
 				IObjectPriv* slabDI = jobDI->GetObjects()->GetItem( "obj_slab" );
 				if( slabDI ) slabDI->AssignInteriorMedium( *steamDI );
@@ -1511,8 +1533,8 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		"write synthetic V2 non-emissive 373.15 K steam cache: " + err );
 	Check( WriteSyntheticV2SteamCache( hotCacheDir, '2', 2.0f, 1400.0f, 0.5f, err ),
 		"write synthetic V2 emissive 1400 K fire cache: " + err );
-	// tau = 25 across the 3 m cube: sigma_t = 25/3 per m = 0.30 m^2/g x 27.78 g/m^3.
-	Check( WriteSyntheticV2SteamCache( denseCacheDir, '3', float( 25.0 / 3.0 / 0.30 ), 373.15f, 0.0f, err ),
+	// tau = 25 across the 3 m cube: sigma_t = 25/3 per m = k_633 x (25/3/k_633) g/m^3.
+	Check( WriteSyntheticV2SteamCache( denseCacheDir, '3', float( 25.0 / 3.0 / MistK633() ), 373.15f, 0.0f, err ),
 		"write synthetic V2 non-emissive 373.15 K tau = 25 steam cache: " + err );
 
 	const std::string exrOut = ( workDir / "out" ).string();

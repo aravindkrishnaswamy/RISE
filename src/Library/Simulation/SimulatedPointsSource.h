@@ -30,6 +30,19 @@ struct PointsSourceOptions
 	double radiusScale = 1.0;	//!< multiplies every radius (frame or default)
 	std::string temperatureAttribute; //!< optional scalar kelvin field for emissive support
 	std::string colorAttribute;	//!< a 1- or 3-component attribute exposed as the hit's vertex colour; empty = none
+	//! Phase 3 (K_i > 1 super-parcels, spec Appendix A §5.2 item 3): a scalar attribute holding
+	//! each point's multiplicity K >= 1 (dispersed.parcels publishes `multiplicity`); empty = none.
+	//! With it, each point is drawn with the cross-section and the emitting surface of its K
+	//! members: radius sqrt(K) r_member, so the radiant power of a Lambertian emitter on the
+	//! cloud (and the light it blocks when the members do not overlap) does not depend on how
+	//! the members are grouped.  `multiplicityRadius` says what the frame's radius is.
+	std::string multiplicityAttribute;
+	enum class MultiplicityRadius {
+		Area,	//!< already sqrt(K) r_member (the points.v1 contract for non-volatile parcels, char embers)
+		Volume,	//!< cbrt(K) r_member (volume-conserving liquid or ice parcels): drawn sqrt(K)/cbrt(K) larger
+		Member	//!< one member's radius r_member: drawn sqrt(K) larger
+	};
+	MultiplicityRadius multiplicityRadius = MultiplicityRadius::Area;
 };
 
 //! One render frame of points, ready to install: centres (3 per point,
@@ -46,6 +59,7 @@ struct PointsFrameSample
 	std::vector<double> open, close;	//!< centres at shutter open / close (motion only)
 	std::vector<double> radii;
 	std::vector<float> temperatures; //!< one scalar per point when requested
+	std::vector<double> multiplicities; //!< K per point when PointsSourceOptions::multiplicityAttribute is set
 	std::vector<float> colors;			//!< 3 per point when PointsSourceOptions::colorAttribute is set
 	std::string identity;
 };

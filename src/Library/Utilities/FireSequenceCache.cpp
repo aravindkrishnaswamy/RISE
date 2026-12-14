@@ -51,6 +51,8 @@ constexpr std::size_t manifestBudget = 64u * 1024 * 1024;
 constexpr char converter[] = "rise.fire.vdb-import";
 constexpr char version[] = "1";
 constexpr char volume[] = "volume";
+constexpr char kSchema3PredictiveRefusal[] =
+	"predictive qualification of a schema_version 3 fire cache is fail-closed until the owner chooses its evidence cases";
 std::mutex resolverMutex;
 FireCacheResolver registeredResolver;
 
@@ -440,6 +442,10 @@ bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::C
 	if(d.fidelity=="predictive"){
 		if(candidate.sourceQualification_!="predictive_qualified" || d.evidence.empty())
 			return Fail(error,"predictive fire solver cache lacks a predictive-qualified record or its evidence");
+		// Owner decision (2026-12-14): predictive qualification of schema 3 (V2 manifold,
+		// steam, water mist) fails closed until the owner chooses its evidence cases.
+		if(candidate.schemaVersion_>=FireSequenceSchemaMultiphase)
+			return Fail(error,kSchema3PredictiveRefusal);
 	} else candidate.sourceQualification_="preview_only";
 	// A schema 3 (grid.v1) record names no legacy VDB frame, so its receipts are frame.v2.
 	if(candidate.schemaVersion_==FireSequenceSchemaMultiphase &&
@@ -613,6 +619,7 @@ bool FireSequenceManifest::PreflightAllFrames(std::string& error) const
 bool FireSequenceManifest::PreflightPredictive(std::string& error)
 {
 	if(SourceQualification()!="predictive_qualified") return Fail(error,"fire producer is unqualified");
+	if(schemaVersion_>=FireSequenceSchemaMultiphase) return Fail(error,kSchema3PredictiveRefusal);
 	if(!native_) return PreflightAllFrames(error);
 	if(native_->Description().producer==FireMethaneSolverId){
 		// A fire solver cache has no sealed VDB preimage: its own sealed generation is the

@@ -302,6 +302,7 @@ namespace RISE
 			return value;
 		}
 
+
 		bool ExactNonnegativeLessOrEqual(
 			const ExactRational& left,
 			const ExactRational& right
@@ -319,6 +320,37 @@ namespace RISE
 			)
 		{
 			return ExactNonnegativeLessOrEqual(left,right) ? right : left;
+		}
+
+		// The binary64 nearest an exact rational (ties to even), found by comparing
+		// the exact errors of the long-double estimate and its two neighbours.  The
+		// estimate (one rounded division of rounded word sums) is within one ulp.
+		double ExactRationalToNearestBinary64( const ExactRational& value )
+		{
+			const double estimate = static_cast<double>(value.ToLongDouble());
+			if( !std::isfinite(estimate) ) return estimate;
+			auto errorOf = [&value]( const double candidate ) {
+				ExactRational negated = ExactBinary64(candidate);
+				negated.numerator.negative = !negated.IsZero() && !negated.numerator.negative;
+				return ExactAbsolute(ExactRational::Add(value,negated));
+			};
+			double best = estimate;
+			ExactRational bestError = errorOf(estimate);
+			const double neighbours[2] = {
+				std::nextafter(estimate,-std::numeric_limits<double>::infinity()),
+				std::nextafter(estimate,std::numeric_limits<double>::infinity())
+			};
+			for( const double candidate : neighbours ) {
+				const ExactRational candidateError = errorOf(candidate);
+				if( ExactRational::Equal(candidateError,bestError) ) {
+					std::uint64_t bits = 0;
+					std::memcpy(&bits,&candidate,sizeof(bits));
+					if( (bits&1u) == 0u ) best = candidate;
+				} else if( ExactNonnegativeLessOrEqual(candidateError,bestError) ) {
+					best = candidate; bestError = candidateError;
+				}
+			}
+			return best;
 		}
 
 		bool Fail( std::string* error, const std::string& message )
@@ -1459,6 +1491,24 @@ namespace RISE
 				a[6]*temperatureK*temperatureK*temperatureK*temperatureK;
 		}
 
+		// d(cp/R)/dT of a NASA-9 segment and the magnitude of its terms (for tolerances).
+		double CpOverRDerivative( const double* a, const double t )
+		{
+			return -2.0*a[0]/(t*t*t)-a[1]/(t*t)+a[3]+2.0*a[4]*t+3.0*a[5]*t*t+4.0*a[6]*t*t*t;
+		}
+
+		double CpOverRDerivativeMagnitude( const double* a, const double t )
+		{
+			return 2.0*std::fabs(a[0])/(t*t*t)+std::fabs(a[1])/(t*t)+std::fabs(a[3])+
+				2.0*std::fabs(a[4])*t+3.0*std::fabs(a[5])*t*t+4.0*std::fabs(a[6])*t*t*t;
+		}
+
+		double CpOverRMagnitude( const double* a, const double t )
+		{
+			return std::fabs(a[0])/(t*t)+std::fabs(a[1])/t+std::fabs(a[2])+std::fabs(a[3])*t+
+				std::fabs(a[4])*t*t+std::fabs(a[5])*t*t*t+std::fabs(a[6])*t*t*t*t;
+		}
+
 		double CpDerivativeBound(
 			const double* a,
 			const double minimumK,
@@ -1506,13 +1556,16 @@ namespace RISE
 			return std::nextafter(minimum,-std::numeric_limits<double>::infinity());
 		}
 
-		// Phase 3 V2 certificate (tools/generate_fire_simulation_records.py
-		// _certified_cp_lower_v2): min(65536, max(1, ceil(64*span))) subintervals
-		// (h <= 1/64 K), each bounded by cp(midpoint) minus half its width times a
-		// derivative bound taken in the centred basis (bounding absolute powers of T
-		// destroys the cancellations of the H2O(l) Hermite bridge).  `slack` returns
-		// the largest forward-error allowance of the binary64 evaluation, used by the
-		// loader to replay the generator's bound without demanding bit identity.
+		// Replay of the Phase 3 V2 cp lower bound (tools/generate_fire_simulation_records.py
+		// _certified_cp_lower_v2): min(65536, max(1, ceil(64*span))) equal subintervals,
+		// so h = span/count is 1/64 K or less only for spans up to 1024 K (the cap of
+		// 65536 subintervals widens h on longer segments, e.g. 4000/65536 K on
+		// [1000, 5000] K).  Each subinterval is bounded by cp(midpoint) minus half its
+		// width times a derivative bound taken in the centred basis (bounding absolute
+		// powers of T destroys the cancellations of the H2O(l) Hermite bridge).  The
+		// replay is a binary64 re-evaluation, not a rigorous enclosure: `slack` returns
+		// the forward-error allowance (term magnitudes) at the subinterval attaining the
+		// minimum, so the loader accepts the generator's value without bit identity.
 		std::size_t CertifiedCpLowerV2IntervalCount( const double span )
 		{
 			return static_cast<std::size_t>(std::min(65536.0,std::max(1.0,std::ceil(span*64.0))));
@@ -1563,8 +1616,10 @@ namespace RISE
 					std::fabs(a[5])*m*m*m+std::fabs(a[6])*m*m*m*m+
 					(std::fabs(a[3])+2.0*std::fabs(a[4])*m+3.0*std::fabs(a[5])*m*m+
 						4.0*std::fabs(a[6])*m*m*m+derivativeBound)*radius;
-				slack = std::max(slack,magnitude*scale);
-				minimum = std::min(minimum,bound*scale);
+				if( bound*scale < minimum ) {
+					minimum = bound*scale;
+					slack = magnitude*scale;
+				}
 			}
 			return std::nextafter(minimum,-std::numeric_limits<double>::infinity());
 		}
@@ -1828,6 +1883,29 @@ namespace RISE
 			}
 			return result;
 		}
+
+		// The embedded Phase 3 V2 records, loaded through the V2-only path.
+		template<class Record>
+		Record LoadEmbeddedV2(
+			const unsigned char* bytes,
+			const std::size_t size,
+			const char* expectedId
+			)
+		{
+			Record result;
+			std::string error;
+			const RISECBOR64::Bytes encoded(bytes,bytes+size);
+			if( !result.LoadCanonicalRecord(encoded,&error,FireRecordSchema::V2) ||
+				result.RecordId() != expectedId ) {
+				return Record();
+			}
+			return result;
+		}
+
+		bool SchemaAdmitted( const FireRecordSchema schema, const unsigned int version )
+		{
+			return schema == FireRecordSchema::Any || static_cast<unsigned int>(schema) == version;
+		}
 	}
 
 	// ==================================================================
@@ -1938,7 +2016,7 @@ namespace RISE
 				std::string subdivisionRule;
 				if( !ReadText(*model,"certificate_subdivision_rule",subdivisionRule,error) ||
 					subdivisionRule != "min(65536,max(1,ceil(span_K*64)))" ) {
-					return Fail(error,"V2 thermochemistry cp certificate rule is not the 1/64 K rule");
+					return Fail(error,"V2 thermochemistry cp lower-bound subdivision rule is not min(65536,ceil(64 span))");
 				}
 			}
 			species.segments.clear();
@@ -2018,6 +2096,47 @@ namespace RISE
 					}
 				}
 			}
+			if( isV2 ) {
+				// Appendix A §2.1: a [250, 300] K V2-only continuation below a source fit
+				// that starts at 300 K is declared, never claimed as a source fit, and C1
+				// at 300 K; the linear kind is cp = c0 + c1 T.
+				const RISECBOR64::Value* continuation = encoded.Find("v2_continuation");
+				if( continuation ) {
+					std::string continuationKind;
+					double domainMinimum = 0.0, domainMaximum = 0.0;
+					const RISECBOR64::Value* sourceFit = Required(*continuation,
+						"source_fit_below_300K",RISECBOR64::Value::Boolean,error);
+					if( continuation->GetType() != RISECBOR64::Value::Map || !sourceFit ||
+						sourceFit->GetBoolean() ||
+						!ReadText(*continuation,"kind",continuationKind,error) ||
+						(continuationKind != "linear_cp_c1_at_300K_v1" &&
+							continuationKind != "fixed_mole_mixture_of_component_continuations_v1") ||
+						!ReadDomain(*continuation,"domain_K",domainMinimum,domainMaximum,error) ||
+						domainMinimum != 250.0 || domainMaximum != 300.0 ||
+						species.segments.size() < 2u ||
+						species.segments[0].temperatureMinK != 250.0 ||
+						species.segments[0].temperatureMaxK != 300.0 ) {
+						return Fail(error,"V2 low-temperature continuation metadata is invalid");
+					}
+					const double* below = species.segments[0].coefficients;
+					const double* above = species.segments[1].coefficients;
+					if( continuationKind == "linear_cp_c1_at_300K_v1" &&
+						(below[0] != 0.0 || below[1] != 0.0 || below[4] != 0.0 ||
+							below[5] != 0.0 || below[6] != 0.0) ) {
+						return Fail(error,"V2 low-temperature continuation is not linear in T");
+					}
+					const double scale = std::max(CpOverRMagnitude(below,300.0),
+						CpOverRMagnitude(above,300.0));
+					const double slopeScale = std::max(CpOverRDerivativeMagnitude(below,300.0),
+						CpOverRDerivativeMagnitude(above,300.0));
+					if( !(std::fabs(CpOverR(below,300.0)-CpOverR(above,300.0)) <=
+							1.0e-12*std::max(1.0,scale)) ||
+						!(std::fabs(CpOverRDerivative(below,300.0)-CpOverRDerivative(above,300.0)) <=
+							1.0e-12*std::max(1.0e-6,slopeScale)) ) {
+						return Fail(error,"V2 low-temperature continuation is not C1 at 300 K");
+					}
+				}
+			}
 			const FireThermochemistrySegment* reference = FindSegment(species,referenceTemperature);
 			if( !reference ) return Fail(error,"methane reference segment is absent");
 			const double referenceH = enthalpyScale*CpAntiderivativeOverR(
@@ -2066,9 +2185,11 @@ namespace RISE
 			}
 			ExactRational one; one.numerator = ExactSigned(ExactUnsigned(1u));
 			ExactRational minusOne = one; minusOne.numerator.negative = true;
-			const double expectedFuelScale = static_cast<double>(
-				ExactMaximum(one,waterProduct).ToLongDouble());
-			if( waterProduct.numerator.negative || fuelScale != expectedFuelScale ) {
+			// One correctly rounded nu feeds the row, the scale and the descriptor (§4.1.1).
+			const double nu = ExactRationalToNearestBinary64(waterProduct);
+			const bool nuAboveOne = !ExactNonnegativeLessOrEqual(waterProduct,one);
+			const double expectedFuelScale = nuAboveOne ? nu : 1.0;
+			if( waterProduct.numerator.negative || waterProduct.IsZero() || fuelScale != expectedFuelScale ) {
 				return Fail(error,"V2 mass-block fuel scale is not max(1, nu_H2O,mass)");
 			}
 			FireAdmissibilityBoundsV2 result;
@@ -2105,7 +2226,11 @@ namespace RISE
 					if( !ExactRational::Equal(exact[column],expected[column]) ) {
 						return Fail(error,"V2 admissibility mass row is not the §4.1.1 row");
 					}
-					result.coefficients[row*columns+column] = numeric[column];
+					result.coefficients[row*columns+column] =
+						ExactRationalToNearestBinary64(exact[column]);
+				}
+				if( row == 1 && result.coefficients[row*columns] != -nu ) {
+					return Fail(error,"V2 admissibility row 1 fuel coefficient is not -nu_H2O,mass");
 				}
 				result.rowNames.push_back(name);
 			}
@@ -2139,13 +2264,17 @@ namespace RISE
 							temperature <= candidate.temperatureMaxK ) { segment = &candidate; break; }
 					}
 					if( !segment ) return Fail(error,"V2 admissibility bound temperature is outside a species");
-					const double scaleFactor = kUniversalGasConstantJPerKMolK/entry.molecularWeightKGPerKMol;
-					const double integral = scaleFactor*CpAntiderivativeOverR(segment->coefficients,temperature);
-					const double enthalpy = integral+segment->sensibleEnthalpyOffsetJPerKG;
-					const double tolerance = 64.0*std::numeric_limits<double>::epsilon()*
-						std::max(1.0,std::fabs(integral)+std::fabs(segment->sensibleEnthalpyOffsetJPerKG));
-					if( !std::isfinite(enthalpy) ||
-						!(std::fabs(coefficients[2u+species]-sign*enthalpy) <= tolerance) ) {
+					// The generator's expression, term for term and in its order:
+					// R/W*(-a0/T + a1 ln T + a2 T + a3 T^2/2 + a4 T^3/3 + a5 T^4/4 + a6 T^5/5) + offset.
+					// The powers of 250 and 5000 are exact in binary64, so the row must equal
+					// the recomputation bit for bit.
+					const double* a = segment->coefficients;
+					const double t = temperature, t2 = t*t, t3 = t2*t, t4 = t3*t, t5 = t4*t;
+					const double antiderivative = -a[0]/t+a[1]*std::log(t)+a[2]*t+a[3]*t2/2.0+
+						a[4]*t3/3.0+a[5]*t4/4.0+a[6]*t5/5.0;
+					const double enthalpy = kUniversalGasConstantJPerKMolK/entry.molecularWeightKGPerKMol*
+						antiderivative+segment->sensibleEnthalpyOffsetJPerKG;
+					if( !std::isfinite(enthalpy) || coefficients[2u+species] != sign*enthalpy ) {
 						return Fail(error,"V2 admissibility enthalpy bound does not match h_k(T)");
 					}
 				}
@@ -2186,7 +2315,7 @@ namespace RISE
 	// kernel directions, r60 feasibility envelope, and both §3.7 nullspace proofs.
 	// Phase 3 schema_version 2 records take the same path with an eighth species
 	// H2O(l) (aerosol_liquid), the (Z_f, Z_w) 10-column mass state, five physical
-	// directions, the 1/64 K cp certificate, the 13 admissibility rows and the
+	// directions, the replayed V2 cp lower bounds, the 13 admissibility rows and the
 	// clamped lookup subdomains; V1 records validate exactly as before.
 	bool FireSimulationMethaneRecord::LoadSemanticRecord(
 		const RISECBOR64::Value& record,
@@ -2483,13 +2612,35 @@ namespace RISE
 					return Fail(error,"V2 H2O(l) above 500 K is not the pinned H2O vapour cp");
 				}
 			}
+			// The [373.15, 500] K bridge is a cubic Hermite in T (a0 = a1 = a6 = 0) that
+			// is C1: cp_l with zero slope at 373.15 K, the vapour cp and slope at 500 K.
+			const double* bridge = liquid.segments[1].coefficients;
+			if( bridge[0] != 0.0 || bridge[1] != 0.0 || bridge[6] != 0.0 ) {
+				return Fail(error,"V2 H2O(l) bridge is not a cubic in T");
+			}
 			const double joints[2] = {373.15, 500.0};
 			for( std::size_t joint=0; joint<2; ++joint ) {
-				const double left = CpOverR(liquid.segments[joint].coefficients,joints[joint]);
-				const double right = CpOverR(liquid.segments[joint+1].coefficients,joints[joint]);
-				if( !(std::fabs(left-right) <= 1.0e-9*std::max(1.0,std::fabs(left))) ) {
+				const double* lowSide = liquid.segments[joint].coefficients;
+				const double* highSide = liquid.segments[joint+1].coefficients;
+				const double t = joints[joint];
+				const double left = CpOverR(lowSide,t);
+				const double right = CpOverR(highSide,t);
+				const double scale = std::max(CpOverRMagnitude(lowSide,t),CpOverRMagnitude(highSide,t));
+				if( !(std::fabs(left-right) <= 1.0e-12*std::max(1.0,scale)) ) {
 					return Fail(error,"V2 H2O(l) cp is discontinuous at its bridge");
 				}
+				const double leftSlope = CpOverRDerivative(lowSide,t);
+				const double rightSlope = CpOverRDerivative(highSide,t);
+				const double slopeScale = std::max(CpOverRDerivativeMagnitude(lowSide,t),
+					CpOverRDerivativeMagnitude(highSide,t));
+				if( !(std::fabs(left-right) <= 1.0e-12*std::max(1.0,scale)) ||
+					!(std::fabs(leftSlope-rightSlope) <= 1.0e-12*std::max(1.0e-6,slopeScale)) ) {
+					return Fail(error,"V2 H2O(l) cp slope is discontinuous at its bridge");
+				}
+			}
+			if( !(std::fabs(CpOverRDerivative(bridge,373.15)) <=
+				1.0e-12*std::max(1.0e-6,CpOverRDerivativeMagnitude(bridge,373.15))) ) {
+				return Fail(error,"V2 H2O(l) bridge slope at 373.15 K is not zero");
 			}
 			// Formation enthalpy: H2O's less the latent heat at 298.15 K, carried
 			// from L_v(300 K) by the vapour and liquid sensible enthalpies.
@@ -2723,7 +2874,7 @@ namespace RISE
 				return Fail(error,"methane reaction delta does not match its derived products");
 			}
 		}
-		m_waterProductMassPerFuelMass = static_cast<double>(productH2O.ToLongDouble());
+		m_waterProductMassPerFuelMass = ExactRationalToNearestBinary64(productH2O);
 		for( std::size_t row=0; row<4; ++row ) {
 			ExactRational residual;
 			for( std::size_t column=0; column<speciesCount; ++column ) residual = ExactRational::Add(
@@ -3115,19 +3266,24 @@ namespace RISE
 
 	bool FireSimulationMethaneRecord::LoadCanonicalRecord(
 		const RISECBOR64::Bytes& bytes,
-		std::string* error
+		std::string* error,
+		const FireRecordSchema schema
 		)
 	{
 		FireSimulationMethaneRecord candidate;
 		const std::string identity = RISECBOR64::SHA256Hex(bytes);
-		if( identity != kFireSimMethanePhysicalV1SHA256 &&
-			identity != kFireSimPropanePhysicalV1SHA256 &&
-			identity != kFireSimWoodPhysicalV1SHA256 &&
-			identity != kFireSimMethanePhysicalV2SHA256 &&
-			identity != kFireSimPropanePhysicalV2SHA256 &&
-			identity != kFireSimWoodPhysicalV2SHA256 ) {
+		const bool v1Identity = identity == kFireSimMethanePhysicalV1SHA256 ||
+			identity == kFireSimPropanePhysicalV1SHA256 ||
+			identity == kFireSimWoodPhysicalV1SHA256;
+		const bool v2Identity = identity == kFireSimMethanePhysicalV2SHA256 ||
+			identity == kFireSimPropanePhysicalV2SHA256 ||
+			identity == kFireSimWoodPhysicalV2SHA256;
+		if( !(v1Identity && SchemaAdmitted(schema,1u)) && !(v2Identity && SchemaAdmitted(schema,2u)) ) {
 			*this = FireSimulationMethaneRecord();
-			return Fail(error,"fire-simulation methane record is not the adopted physical preset");
+			return Fail(error,v2Identity ?
+				"fire-simulation fuel record is a Phase 3 V2 record; this reader admits V1 only" :
+				v1Identity ? "fire-simulation fuel record is a V1 record; this reader admits V2 only" :
+				"fire-simulation methane record is not the adopted physical preset");
 		}
 		RISECBOR64::Value decoded;
 		if( !RISECBOR64::DecodeCanonical(bytes,decoded,error) ||
@@ -3135,11 +3291,26 @@ namespace RISE
 			*this = FireSimulationMethaneRecord();
 			return false;
 		}
+		if( !SchemaAdmitted(schema,candidate.m_schemaVersion) ) {
+			*this = FireSimulationMethaneRecord();
+			return Fail(error,"fire-simulation fuel record schema is not the requested one");
+		}
 		candidate.m_recordBytes = bytes;
 		candidate.m_recordId = identity;
 		candidate.m_valid = true;
 		*this = candidate;
 		return true;
+	}
+
+	bool FireSimulationMethaneRecord::ValidateSemanticRecordForTest(
+		const RISECBOR64::Value& record,
+		const FireRecordSchema schema,
+		std::string* error )
+	{
+		FireSimulationMethaneRecord candidate;
+		if( !candidate.LoadSemanticRecord(record,error) ) return false;
+		return SchemaAdmitted(schema,candidate.m_schemaVersion) ||
+			Fail(error,"fire-simulation fuel record schema is not the requested one");
 	}
 
 	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalV1()
@@ -3190,7 +3361,7 @@ namespace RISE
 	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalMethaneV2()
 	{
 		static const FireSimulationMethaneRecord record =
-			LoadEmbedded<FireSimulationMethaneRecord>(
+			LoadEmbeddedV2<FireSimulationMethaneRecord>(
 				kFireSimMethanePhysicalV2,kFireSimMethanePhysicalV2Size,
 				kFireSimMethanePhysicalV2SHA256);
 		return record;
@@ -3199,7 +3370,7 @@ namespace RISE
 	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalPropaneV2()
 	{
 		static const FireSimulationMethaneRecord record =
-			LoadEmbedded<FireSimulationMethaneRecord>(
+			LoadEmbeddedV2<FireSimulationMethaneRecord>(
 				kFireSimPropanePhysicalV2,kFireSimPropanePhysicalV2Size,
 				kFireSimPropanePhysicalV2SHA256);
 		return record;
@@ -3208,7 +3379,7 @@ namespace RISE
 	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalWoodV2()
 	{
 		static const FireSimulationMethaneRecord record =
-			LoadEmbedded<FireSimulationMethaneRecord>(
+			LoadEmbeddedV2<FireSimulationMethaneRecord>(
 				kFireSimWoodPhysicalV2,kFireSimWoodPhysicalV2Size,
 				kFireSimWoodPhysicalV2SHA256);
 		return record;
@@ -3877,7 +4048,7 @@ namespace RISE
 
 	// The record carries a schema-2 header, the [250, 5000] K common domain and
 	// species of one phase class, each validated with the V2 fuel-record species
-	// reader (1/64 K cp certificate, C0 h_s, h_s(300 K) = 0).
+	// reader (replayed V2 cp lower bounds, C0 h_s, h_s(300 K) = 0).
 	bool FireSimulationPhaseThermochemistryRecordV2::LoadCanonicalRecord(
 		const RISECBOR64::Bytes& bytes,
 		std::string* error
@@ -3894,8 +4065,29 @@ namespace RISE
 		for( const char* digest : pinned ) known = known || identity == digest;
 		if( !known ) return Fail(error,"V2 phase thermochemistry record is not an adopted record");
 		RISECBOR64::Value record;
-		if( !RISECBOR64::DecodeCanonical(bytes,record,error) ) return false;
 		FireSimulationPhaseThermochemistryRecordV2 candidate;
+		if( !RISECBOR64::DecodeCanonical(bytes,record,error) ||
+			!candidate.LoadSemanticRecord(record,error) ) return false;
+		candidate.m_recordBytes = bytes;
+		candidate.m_recordId = identity;
+		candidate.m_valid = true;
+		*this = candidate;
+		return true;
+	}
+
+	bool FireSimulationPhaseThermochemistryRecordV2::ValidateSemanticRecordForTest(
+		const RISECBOR64::Value& record,
+		std::string* error )
+	{
+		FireSimulationPhaseThermochemistryRecordV2 candidate;
+		return candidate.LoadSemanticRecord(record,error);
+	}
+
+	bool FireSimulationPhaseThermochemistryRecordV2::LoadSemanticRecord(
+		const RISECBOR64::Value& record,
+		std::string* error )
+	{
+		FireSimulationPhaseThermochemistryRecordV2& candidate = *this;
 		std::string kind, status;
 		if( !ValidateSchemaHeader(record,error,2u) || record.GetMap().size() != 7 ||
 			!ReadText(record,"record_kind",kind,error) ||
@@ -3922,17 +4114,13 @@ namespace RISE
 			std::string id;
 			FireThermochemistrySpecies species;
 			if( !ReadText(encoded,"species_id",id,error) || !ids.insert(id).second ||
-				((candidate.m_phase == Phase::Aerosol) != (id == "C(gr)" || id == "H2O(l)")) ||
-				!ReadMethaneThermochemistrySpecies(encoded,id,candidate.m_temperatureMinK,
-					candidate.m_temperatureMaxK,300.0,species,error,2u,&certificateWork) ) {
-				return Fail(error,"V2 phase thermochemistry species is invalid or in the wrong phase");
+				((candidate.m_phase == Phase::Aerosol) != (id == "C(gr)" || id == "H2O(l)")) ) {
+				return Fail(error,"V2 phase thermochemistry species is duplicated or in the wrong phase");
 			}
+			if( !ReadMethaneThermochemistrySpecies(encoded,id,candidate.m_temperatureMinK,
+					candidate.m_temperatureMaxK,300.0,species,error,2u,&certificateWork) ) return false;
 			candidate.m_species.push_back(species);
 		}
-		candidate.m_recordBytes = bytes;
-		candidate.m_recordId = identity;
-		candidate.m_valid = true;
-		*this = candidate;
 		return true;
 	}
 
@@ -3949,6 +4137,18 @@ namespace RISE
 			if( !record.IsValid() || !fuel.IsValid() || fuel.SchemaVersion() != 2u ) {
 				return FireSimulationPhaseThermochemistryRecordV2();
 			}
+			// The record covers exactly its phase of the fuel: the six gas species, or
+			// C(gr) and H2O(l).
+			const bool gasRecord = record.RecordPhase() ==
+				FireSimulationPhaseThermochemistryRecordV2::Phase::Gas;
+			std::size_t expectedCount = 0u;
+			for( const std::string& id : fuel.SpeciesOrder() ) {
+				const bool condensed = id == "C(gr)" || id == "H2O(l)";
+				if( condensed == gasRecord ) continue;
+				++expectedCount;
+				if( !record.FindSpecies(id.c_str()) ) return FireSimulationPhaseThermochemistryRecordV2();
+			}
+			if( record.Species().size() != expectedCount ) return FireSimulationPhaseThermochemistryRecordV2();
 			for( const FireThermochemistrySpecies& species : record.Species() ) {
 				const FireThermochemistrySpecies* match = fuel.FindSpecies(species.id.c_str());
 				if( !match || match->molecularWeightKGPerKMol != species.molecularWeightKGPerKMol ||
@@ -4447,6 +4647,13 @@ namespace RISE
 					m_lowTemperatureSidecarSHA256,error) ) {
 				return Fail(error,"V2 transport domains or clamp policy are invalid");
 			}
+			// SHA-256 of the canonical CBOR of the committed sidecar
+			// docs/data/source_pulls/fire_sim_v2_low_temp_transport_v1.json (the generator's
+			// sha256(encode(sidecar)); tests/test_fire_simulation_record_generator_v2.py regenerates the .inc from it).
+			if( m_lowTemperatureSidecarSHA256 !=
+				"eec8ba6bdf973890b04309f3df7c9ecfea75fee5cdf56e1c9da3d11c4b280b06" ) {
+				return Fail(error,"V2 transport low-temperature sidecar is not the committed sidecar");
+			}
 		}
 		if( !ReadEnvelope(record,"turbulent_prandtl",m_turbulentPrandtl,error) ||
 			!ReadEnvelope(record,"turbulent_schmidt",m_turbulentSchmidt,error) ||
@@ -4492,7 +4699,8 @@ namespace RISE
 
 	bool FireSimulationTransportRecord::LoadCanonicalRecord(
 		const RISECBOR64::Bytes& bytes,
-		std::string* error
+		std::string* error,
+		const FireRecordSchema schema
 		)
 	{
 		FireSimulationTransportRecord candidate;
@@ -4501,6 +4709,12 @@ namespace RISE
 			!candidate.LoadSemanticRecord(decoded,error) ) {
 			*this = FireSimulationTransportRecord();
 			return false;
+		}
+		if( !SchemaAdmitted(schema,candidate.m_schemaVersion) ) {
+			*this = FireSimulationTransportRecord();
+			return Fail(error,candidate.m_schemaVersion == 2u ?
+				"fire-simulation transport record is a Phase 3 V2 record; this reader admits V1 only" :
+				"fire-simulation transport record is a V1 record; this reader admits V2 only");
 		}
 		candidate.m_recordBytes = bytes;
 		candidate.m_recordId = RISECBOR64::SHA256Hex(bytes);
@@ -4539,7 +4753,7 @@ namespace RISE
 	const FireSimulationTransportRecord& FireSimulationTransportRecord::OpenMethaneV2()
 	{
 		static const FireSimulationTransportRecord record =
-			LoadEmbedded<FireSimulationTransportRecord>(
+			LoadEmbeddedV2<FireSimulationTransportRecord>(
 				kFireSimTransportMethaneV2,kFireSimTransportMethaneV2Size,
 				kFireSimTransportMethaneV2SHA256);
 		return record;
@@ -4548,7 +4762,7 @@ namespace RISE
 	const FireSimulationTransportRecord& FireSimulationTransportRecord::OpenPropaneV2()
 	{
 		static const FireSimulationTransportRecord record =
-			LoadEmbedded<FireSimulationTransportRecord>(
+			LoadEmbeddedV2<FireSimulationTransportRecord>(
 				kFireSimTransportPropaneV2,kFireSimTransportPropaneV2Size,
 				kFireSimTransportPropaneV2SHA256);
 		return record;
@@ -4557,7 +4771,7 @@ namespace RISE
 	const FireSimulationTransportRecord& FireSimulationTransportRecord::OpenWoodV2()
 	{
 		static const FireSimulationTransportRecord record =
-			LoadEmbedded<FireSimulationTransportRecord>(
+			LoadEmbeddedV2<FireSimulationTransportRecord>(
 				kFireSimTransportWoodV2,kFireSimTransportWoodV2Size,
 				kFireSimTransportWoodV2SHA256);
 		return record;

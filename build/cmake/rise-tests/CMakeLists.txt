@@ -322,6 +322,8 @@ set(RISE_STRICT_FP_TESTS
     FireWindowMetadataTest
     FireManifoldDescriptorTest
     FireProductionTransportV2Test
+    FireSixFluxV2Test
+    FireV2ThermochemistryTest
 )
 
 foreach(test_src ${TEST_SOURCES})

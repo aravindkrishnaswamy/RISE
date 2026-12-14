@@ -137,6 +137,16 @@ namespace RISE
 		FireAdmissibilityBoundsV2() : massBlockFuelScale(0.0) {}
 	};
 
+	//! Which record schema a loader admits.  V1 is the default everywhere, so the
+	//! existing V1 readers never accept a Phase 3 V2 record; V2 readers ask for
+	//! V2, and a reader that binds either (schema-3 V2 caches) asks for Any.
+	enum class FireRecordSchema : unsigned char
+	{
+		V1=1u,
+		V2=2u,
+		Any=0u
+	};
+
 	//! Canonical synthetic RED inputs.  These records are deliberately not
 	//! loadable as physical fuel presets.
 	struct FireSimulationSolverFixtureRecords
@@ -216,8 +226,18 @@ namespace RISE
 
 		//! Decodes and verifies canonical CBOR64 bytes against the pinned adopted
 		//! methane preset SHA-256, exact stoichiometry, and §3.7 nullspace proofs.
+		//! Admits only the requested schema (default V1: a V2 record is refused).
 		bool LoadCanonicalRecord(
 			const RISECBOR64::Bytes& bytes,
+			std::string* error = 0,
+			FireRecordSchema schema = FireRecordSchema::V1
+			);
+		//! Test hook: the full semantic validation of a decoded record (no identity
+		//! pin), so a mutated field reaches the check that owns it.  Refuses a record
+		//! whose schema_version is not `schema`.
+		static bool ValidateSemanticRecordForTest(
+			const RISECBOR64::Value& record,
+			FireRecordSchema schema,
 			std::string* error = 0
 			);
 
@@ -543,6 +563,11 @@ namespace RISE
 			const RISECBOR64::Bytes& bytes,
 			std::string* error = 0
 			);
+		//! Test hook: the semantic validation of a decoded record without the identity pin.
+		static bool ValidateSemanticRecordForTest(
+			const RISECBOR64::Value& record,
+			std::string* error = 0
+			);
 
 		//! Embedded gas/aerosol records for "methane", "propane" or "wood"
 		//! (empty = methane); an invalid record for an unknown fuel.
@@ -570,6 +595,11 @@ namespace RISE
 		double m_temperatureMinK;
 		double m_temperatureMaxK;
 		std::vector<FireThermochemistrySpecies> m_species;
+
+		bool LoadSemanticRecord(
+			const RISECBOR64::Value& record,
+			std::string* error
+			);
 	};
 
 	//! Per-species temperature-indexed PCHIP curves for dynamic viscosity (Pa*s)
@@ -624,9 +654,11 @@ namespace RISE
 	public:
 		FireSimulationTransportRecord();
 
+		//! Admits only the requested schema (default V1: a V2 record is refused).
 		bool LoadCanonicalRecord(
 			const RISECBOR64::Bytes& bytes,
-			std::string* error = 0
+			std::string* error = 0,
+			FireRecordSchema schema = FireRecordSchema::V1
 			);
 
 		static const FireSimulationTransportRecord& OpenV1();
