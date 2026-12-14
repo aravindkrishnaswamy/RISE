@@ -67,6 +67,11 @@ namespace RISE
 		//! case's accepted bracket), returning T and the represented p/p0.
 		FireProductionV2TemperatureInversion MakeFireProductionV2AcceptedStateEOS(
 			const FireManifoldDescriptor& manifold,double lowerTemperatureK,double upperTemperatureK);
+		//! Owner-pending: the V2 records carry no accepted-state feasibility
+		//! envelope; callers fill the V2 FCT contract's feasibilityFactor and
+		//! assemblyReserveFactor with the V1 record's binary32 producer factors
+		//! (kappa 1024 eps32, remap 256 eps32), as Lane A's kFireV2AcceptedState*
+		//! constants do (recorded in the plan doc).
 		//! The V2 CPU step entry point Lane E calls: admits the step, opens the
 		//! worker scope (the result does not depend on `workers`) and runs
 		//! AdvanceFireProductionProjectedHeunV2CPU.  `manifold` must be the V2

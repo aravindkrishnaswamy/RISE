@@ -2226,7 +2226,7 @@ namespace RISE
 	//! components) under the rate dQ/dt at T: gas moles FUEL..CO (positive parts)
 	//! plus dT/T, whose heat capacity is the whole mixture's (condensed included).
 	bool FireProductionV2DivergenceFromDiscreteRate(
-		const FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
+		const RISE::FireSimulationMethaneRecord& fuel,const double* state,const double* rate,
 		double temperatureK,double& result,std::string* error=0 );
 
 	bool EvaluateFireProductionMolecularTransportV2CPU(
