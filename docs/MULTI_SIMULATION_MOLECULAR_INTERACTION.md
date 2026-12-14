@@ -571,9 +571,11 @@ Defaults taken pending the owner (record and revisit): the `2.0.0-preview.1`
 records are used as merged; the V1 wet companion stays `preview_only` and no V1
 FCT, tail-drain or Metal kernel moves; the new keyed parameters are `manifold`
 (`v1` default) and `ambient_rh` (0 default), keyed only when non-default so V1
-cache keys do not change; which evidence lets a `V2` run earn `predictive`, and the
-water-mist Mie data source, wait for the owner (predictive stays fail-closed
-until then).
+cache keys do not change; which evidence lets a `V2` run earn `predictive` waits for
+the owner (predictive stays fail-closed until then). Water-mist optics (owner,
+2026-12-14): a Mie table computed from the Hale & Querry (1973) liquid-water
+refractive index over lognormal droplets (effective radius 5 µm, σ_g 1.5),
+digest-pinned and used by `PredictiveWithWaterMistV2`.
 
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
