@@ -595,6 +595,15 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
   record; the `manifold` parameter selects the matching V2 record.
 - **V2 feasibility envelope.** Until the V2 records carry one, V2 uses the V1
   kappa values (4096 binary64, 1024 binary32) as named constants (owner-pending).
+- **Further defaults (owner may change):** saturation relaxation time floor
+  τ_sat,min = 1 ms (τ_sat = max(1 ms, 2·dx/c_amb)); 6-flux boundary emissivity =
+  the case's floor emissivity on the floor, 0 on skirt walls; molecular Schmidt
+  number 0.7 for D_mol = μ/(ρ_tot·Sc) (Appendix A gives none); the FCT and
+  projection feasibility factors are borrowed from V1 like kappa.
+- **Known limits accepted for 3a:** a wet bed below 273.15 K is a retryable
+  rejection (no ice model), so a sustained freezing case fails closed; V2
+  stages take one fixed-point pass instead of V1's Picard iteration, and each
+  V2 projection derives its own open-boundary class and head.
 
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
