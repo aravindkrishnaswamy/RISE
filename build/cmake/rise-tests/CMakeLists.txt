@@ -323,6 +323,7 @@ set(RISE_STRICT_FP_TESTS
     FireManifoldDescriptorTest
     FireRunV2Test
     FireV2IntegrationGateTest
+    FireV2ThermochemistryTest
 )
 
 foreach(test_src ${TEST_SOURCES})

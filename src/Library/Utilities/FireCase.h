@@ -189,7 +189,13 @@ namespace RISE
 		double ScheduleFlowThroughTimeS(const DerivedV1&);
 		//! Maximum step (s) keeping one pilot ramp step within pilotExpansionVolumeRatioCap (17/16).
 		double PilotCommandMaximumStepS(const DerivedV1&);
-		//! Validates authored inputs against `fuel`, computes all DerivedV1 quantities,
+		//! Appendix A §2.1 accepted-state bracket of a fuel record: V1 (schema 1)
+		//! [fuel.TemperatureMinK() = 300 K, maximumAcceptedTemperatureK]; V2 (schema 2)
+		//! the record domain [250, 5000] K.  BuildMethaneV1 fills DerivedV1 with it.
+		void AcceptedTemperatureBracket(const FireSimulationMethaneRecord& fuel,
+			double maximumAcceptedTemperatureK,double& minimumK,double& maximumK);
+		//! Validates authored inputs against `fuel` (a V1, schema 1 record; a V2 record
+		//! is refused), computes all DerivedV1 quantities,
 		//! and encodes canonical CBOR64 payload/envelope bytes and SHA-256 caseRecordId.
 		bool BuildMethaneV1(
 			const AuthoredV1&,const FireSimulationMethaneRecord&,
