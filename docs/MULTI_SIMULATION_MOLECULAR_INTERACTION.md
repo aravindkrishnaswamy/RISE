@@ -577,6 +577,25 @@ the owner (predictive stays fail-closed until then). Water-mist optics (owner,
 refractive index over lognormal droplets (effective radius 5 µm, σ_g 1.5),
 digest-pinned and used by `PredictiveWithWaterMistV2`.
 
+Integrator decisions during Phase 3a (2026-12-14; the owner may override):
+
+- **6-flux stop rule.** §4.2.2's 1e-3 sweep criterion is necessary but not
+  sufficient: sweeps continue while the change still contracts at least 4× per
+  sweep, down to 1e-14 or M_max, and acceptance is judged on the published
+  iterate. Stopping at 1e-3 leaves about 1e-3 spurious radiant exchange at
+  Second-Law equilibrium.
+- **One saturation curve.** The humid ambient and the saturation adjustment both
+  use the record-derived curve (`LiquidWaterSaturationPressurePaV2`), so
+  `ambient_rh = 1` starts exactly at equilibrium; it is tested against IAPWS
+  values.
+- **V2 bed thermochemistry.** The V2 bed takes water (vapour and liquid) from the
+  V2 records; the bed's liquid-fuel proxy stays, with its record-mismatch term
+  published separately and kept out of the cooling clamp.
+- **Case binding.** A V2 run keeps the fire-case-v1 envelope on the fuel's V1
+  record; the `manifold` parameter selects the matching V2 record.
+- **V2 feasibility envelope.** Until the V2 records carry one, V2 uses the V1
+  kappa values (4096 binary64, 1024 binary32) as named constants (owner-pending).
+
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
 
