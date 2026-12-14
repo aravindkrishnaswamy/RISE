@@ -356,11 +356,14 @@ int main(int argc, char** argv)
 	// optics records, built on first use) once, so the allocation accounting below sees the
 	// planner's own allocations only.
 	for (const FuelCase& f : fuelCases)
-		for (const bool cpu : {false, true}) {
-			ProductionTemporalWindowMetadata warm;
-			PlanProductionTemporalWindowMetadata(With(Options(f, 4.0),
-				cpu ? Settings{{"RISE_FIRE_BACKEND", "cpu"}} : Settings{}), warm);
-		}
+		for (const bool cpu : {false, true})
+			for (const bool v2 : {false, true}) {
+				// The V2 (schema-2) records are process-wide tables too (Phase 3 manifold v2).
+				ProductionTemporalWindowMetadata warm;
+				FireCapstoneOptions o = With(Options(f, 4.0), cpu ? Settings{{"RISE_FIRE_BACKEND", "cpu"}} : Settings{});
+				o.manifoldV2 = v2;
+				PlanProductionTemporalWindowMetadata(o, warm);
+			}
 	const double tiers[] = {4.0, 6.0, 8.0, 10.0};
 
 	// The schema's fuels, pools and tiers on both backends, with no option, with Configure's
