@@ -614,11 +614,11 @@ namespace
 				"1x steam: the gas gains exactly the water the inlet carries (no double count)")&&
 			Check(std::fabs(bedWater-injectedWater)<=1.0e-6*waterScale,"the bed loses exactly the water it releases")&&
 			// The whole-substep certificate bounds the exact heap peak (no slack), and the RSS peak
-			// growth within 5% + 32 MiB: measured RSS minus heap peak is 19 MiB (16^3, the
-			// process's first bed run), 45 MiB (32^3) and 35 MiB (64^3) -- the allocator's
-			// per-thread magazines and page rounding for the step's workers and the lazily built
-			// record tables, roughly constant in the grid -- and the 5% covers page rounding of
-			// the large arrays.
+			// growth within 5% + 32 MiB.  Measured over two runs: RSS peak growth / certificate
+			// 0.75-1.33 at 16^3 (11 MiB over it at most: the process's first bed run builds the
+			// record tables and the workers' allocator magazines), 0.88-1.05 at 32^3, 0.70-0.73
+			// at 64^3; heap peak / certificate 0.695, 0.707, 0.709.  32 MiB covers the one-off
+			// tables and magazines, 5% the page rounding of the large arrays.
 			Check(certified&&heapPeak<=certificate,"the V2 substep certificate bounds the exact heap peak")&&
 			Check(growth<=certificate+certificate/20u+(UINT64_C(32)<<20u),
 				"the V2 substep certificate bounds the process's RSS peak growth (5% + 32 MiB allocator slack)");
