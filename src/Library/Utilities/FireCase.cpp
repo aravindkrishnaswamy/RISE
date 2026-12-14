@@ -118,9 +118,14 @@ namespace
 	RISE_FIRECASE_NOINLINE void DeriveAcceptedTemperatureBracket(
 		const RISE::FireSimulationMethaneRecord& fuel,RISE::FireCase::DerivedV1& d)
 	{
-		d.acceptedTemperatureMinK=fuel.TemperatureMinK();
-		d.acceptedTemperatureMaxK=fuel.SchemaVersion()==2u ? fuel.TemperatureMaxK() :
-			d.maximumAcceptedTemperatureK;
+		RISE::FireCase::AcceptedTemperatureBracket(fuel,d.maximumAcceptedTemperatureK,
+			d.acceptedTemperatureMinK,d.acceptedTemperatureMaxK);
+	}
+
+	// fire-case-v1 is the V1 (schema 1) manifold's case; a Phase 3 V2 fuel record is refused.
+	RISE_FIRECASE_NOINLINE bool FuelIsV1(const RISE::FireSimulationMethaneRecord& fuel)
+	{
+		return fuel.SchemaVersion()==1u;
 	}
 
 	// r270 floor radiation stays out of line: BuildMethaneV1 is compiled with
@@ -487,6 +492,13 @@ bool RISE::FireCase::BuildPilotMask(const AuthoredV1& authored,
 // ==================================================================
 // Inert-plume diagnostics, pilot temperature ramp, and CFL timestep
 // ==================================================================
+void RISE::FireCase::AcceptedTemperatureBracket(const FireSimulationMethaneRecord& fuel,
+	const double maximumAcceptedTemperatureK,double& minimumK,double& maximumK)
+{
+	minimumK=fuel.TemperatureMinK();
+	maximumK=fuel.SchemaVersion()==2u ? fuel.TemperatureMaxK() : maximumAcceptedTemperatureK;
+}
+
 double RISE::FireCase::ScheduleFlowThroughTimeS(const DerivedV1& derived)
 {
 	return derived.matchedScheduleFlowThroughTimeS==0.0 ?
@@ -636,6 +648,8 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	RecordV1& output,std::string& error)
 {
 	output=RecordV1();
+	if(!FuelIsV1(fuel))
+		return Fail(error,"fire case v1 requires a V1 (schema 1) fuel record, not a Phase 3 V2 record");
 	if(!fuel.IsValid() || a.fuelRecordId!=fuel.RecordId() || !FinitePositive(a.durationS) ||
 		!FinitePositive(a.outputFramesPerS))
 		return Fail(error,"fire case authored fields are invalid");
@@ -886,6 +900,8 @@ bool RISE::FireCase::ValidateEnvelopeV1(const RISECBOR64::Bytes& bytes,
 bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	const FireSimulationMethaneRecord& fuel,RecordV1& output,std::string& error)
 {
+	if(!FuelIsV1(fuel))
+		return Fail(error,"fire case v1 requires a V1 (schema 1) fuel record, not a Phase 3 V2 record");
 	RecordV1 structural;
 	if(!ValidateEnvelopeV1(bytes,structural,error)) return false;
 	Value envelope;
