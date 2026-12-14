@@ -40,12 +40,14 @@ and the choices in [Phase 2 decisions](#phase-2-decisions-2026-12-13): the
 `bed_deposition`, water-mist steam optics and the steam transport changes in
 every integrator.
 
-**Next:** Phase 3 (Appendix A §7 Phase 3). It inherits the Phase 2 gaps: the
-companion's molar expansion is mostly cancelled by the V1 core's pressure target,
-the K_i > 1 ember gate needs multiplicity in `SimulatedPointsGeometry`, and
-predictive schema-3 caches stay fail-closed. The Phase 3 `V2` substance records
-exist as inert data in `/Volumes/SSD/Working/RISE-phase3-records.bundle` (ref
-`codex/phase3-records`).
+**Next:** Phase 3a, in progress (see [Phase 3 plan](#phase-3-plan-2026-12-14)): the
+`V2` 11-component manifold on the CPU backend. It inherits the Phase 2 gaps: the
+companion's molar expansion is mostly cancelled by the V1 core's pressure target
+(V2 carries all water in the conservative state, so it closes there; the V1
+companion stays `preview_only`), the K_i > 1 ember gate needs multiplicity in
+`SimulatedPointsGeometry`, and predictive schema-3 caches stay fail-closed. The
+`V2` substance records (`2.0.0-preview.1`) are merged as data (`5bacfb14d`); no C++
+reads them yet.
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
@@ -196,7 +198,7 @@ V1 MSL kernel strings, `R216KernelAccepted` and `R220KernelSHA` are unchanged.
 | 0 | Native Windows, OpenVDB-free, reentrant, rollback-capable CPU `fire.methane` v6 | **done on macOS** (slices 1–3); slice 4 and Windows-only work deferred (decision 4) |
 | 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | **done on macOS**, narrowed scope (see below) |
 | 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **done on macOS**, with gaps (see [Phase 2 audit](#phase-2-audit-2026-12-13)) |
-| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | not started |
+| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | **3a (CPU) in progress**; 3b (Metal `V2` kernels, CPU/Metal parity) not started |
 | 4 | Staggered 4-solver `liquid.mac` + PSD-sheet `cloth.shell` bridges + showcase | not started |
 
 ### Phase 0 slices
@@ -547,6 +549,51 @@ decided:
   non-staggered mode exists), so dry fires no longer make a group transactional.
   `bed_deposition` accepts water only. Parcels apply the fire bounds only when
   authored `fire_coupled`.
+
+## Phase 3 plan (2026-12-14)
+
+Owner decisions (2026-12-14):
+
+- **Split.** Phase 3a builds `V2` on the CPU backend only: `manifold v2` requires
+  `backend cpu`, and Configure refuses Metal with a reason. Phase 3b adds the five
+  `V2` MSL kernels and the CPU/Metal `V2` parity gates. The five `V1` MSL strings
+  stay byte-frozen in both.
+- **Cup burner.** The 3D cup-burner extinction gate is replaced in 3a by a 0D/1D
+  check: with the `V2` CFT and the 3-regime adiabatic temperature, the water-vapour
+  dilution at which a stoichiometric parcel stops reaching the critical flame
+  temperature must read X_H2O,ext = 0.32 ± 0.03. The 3D burner moves to Phase 4.
+- **64³ gates** run only in `--extended`, as a fixed number of steps checking the
+  working-set certificate and the steam-expansion ledger; 16³ runs with the fire
+  gates.
+- **Built here** by parallel Claude lanes with adversarial review, as Phase 0 was.
+
+Defaults taken pending the owner (record and revisit): the `2.0.0-preview.1`
+records are used as merged; the V1 wet companion stays `preview_only` and no V1
+FCT, tail-drain or Metal kernel moves; the new keyed parameters are `manifold`
+(`v1` default) and `ambient_rh` (0 default), keyed only when non-default so V1
+cache keys do not change; which evidence lets a `V2` run earn `predictive`, and the
+water-mist Mie data source, wait for the owner (predictive stays fail-closed
+until then).
+
+Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
+by name):
+
+| Lane | Scope | Owns |
+|---|---|---|
+| 0 Foundation (first) | `V2` record loaders, `FireManifoldDescriptor` (runtime descriptor and compile-time V1/V2 traits), accepted-temperature fields, `manifold`/`ambient_rh` parameters, interface skeleton | `FireSimulationRecords.*`, new descriptor header, `FireParameterSchema.cpp`, build lists |
+| A Thermochemistry | §4.1: productWitness, Z̃_f soot, 13-row EOS validation, CFT flash, saturation adjustment and ledger; §2.2.3 cone and S_div | `FireProductionSourceKernel.h`, `FireProductionSource.cpp`, the source-authority part of `FireProductionTransport.h` |
+| B Radiation and bed | §4.2.2 6-flux, §4.4 `V2` bed | new radiation and bed files, `FireWetCompanion.*` (V1 numbers frozen) |
+| C CPU transport | 13-row FCT, D=11 transport/force/projection, §4.3 escalation, mirrors | `FireProductionTransport.cpp`, `FireProductionForce.*`, `FireProductionProjection.*`, `FireProductionAdvection.*`, `FireCPUBackend.*` |
+| E Integration | `V2` path in the driver, humid ambient, checkpoint codec 14, steam frame from Q9, evidence; integration gates | `FireRunDriver.*`, `FireRun.cpp`, `FireRunCheckpoint.*`, `FireRunFrames.cpp`, `FireSolver.*`, `FireCase.*` |
+| F Coupling, schema, optics, points | implicit-coupling veto semantics and carries, schema-3 `V2` validation, water-mist optics generator, K_i multiplicity | `SimulationGroup.*`, `FireSequence*.cpp`, `FireOptics.*`, `Job.cpp` (fire medium binding), `SimulatedPoints*` |
+
+Order: Lane 0 with F in parallel; then A, B, C and E's V1-neutral work; then E
+wires the CPU `V2` run end to end; then the integration gates. Before every lane
+merge the V1 freeze suite runs: `FireSolverTest` bytes, `SimulationGoldenCacheTest`,
+`FireCachePlaybackTest`, `FireSequenceTest` (R216/R220), `AbiAndCodeInvariantsTest`,
+`BuildParityTest`, `FireProductionCalibrationTest`, `FireCPUMetalAgreementTest`,
+`FireSimulationRecordsTest`, the record generator tests, the mirror check and a
+zero-warning build.
 
 ## Windows test baseline
 
