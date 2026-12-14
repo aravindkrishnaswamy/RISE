@@ -691,7 +691,8 @@ namespace RISE
 				"scene_translation_m","scene_unit_meters",
 				"schema_version","source_kind","source_qualification","temperature_domain_K",
 				"time_map","transport_closure_record","transport_closure_record_id",
-				"velocity_halo_width_m"},{"producer_numerical_policy","producer_numerical_policy_id"}) :
+				"velocity_halo_width_m"},{"producer_numerical_policy","producer_numerical_policy_id",
+				"fuel_record_v2","fuel_record_v2_id"}) :
 				ExactKeys(*payload,{"aerosol_thermochemistry_record","aerosol_thermochemistry_record_id","case_record","case_record_id",
 				"channels","chem_record","end_policy","frames","fuel_record","fuel_record_id",
 				"chem_record_id",
@@ -705,7 +706,8 @@ namespace RISE
 				"scene_translation_m","scene_unit_meters",
 				"schema_version","source_kind","source_qualification","temperature_domain_K",
 				"time_map","transport_closure_record","transport_closure_record_id",
-				"velocity_halo_width_m"},{"producer_numerical_policy","producer_numerical_policy_id"});
+				"velocity_halo_width_m"},{"producer_numerical_policy","producer_numerical_policy_id",
+				"fuel_record_v2","fuel_record_v2_id"});
 			if( !payloadKeys ) return Fail(error,
 				"fire sequence payload is outside schema_version 1");
 			const Value* schema = payload->Find("schema_version");
@@ -822,42 +824,61 @@ namespace RISE
 				embeddedRecordIds.push_back(numericalPolicyId->GetText());
 			}
 			opticalRecord_ = payload->Find("optical_record")->GetBytes();
+			// Phase 3 V2 manifest shape (integrator decision 2026-12-14): a V2 run keeps the
+			// fire-case-v1 envelope on the fuel's V1 record.  "fuel_record" is always that V1
+			// record (the case is validated against it); a V2 manifest -- schema_version 3 with
+			// "fuel_record_v2" -- adds the fuel's V2 counterpart, and its gas thermochemistry,
+			// transport and aerosol records are the V2 ones that counterpart selects.  The case's
+			// referenced_record_ids name every embedded record, the V2 ones included.
 			FireSimulationMethaneRecord fuelRecord;
-			// Any schema here: the manifest pairing below admits V2 records only in a V2 manifest.
-			if( !fuelRecord.LoadCanonicalRecord(embeddedRecords_["fuel_record"],&error,FireRecordSchema::Any) ) {
+			if( !fuelRecord.LoadCanonicalRecord(embeddedRecords_["fuel_record"],&error,FireRecordSchema::V1) ) {
 				return Fail(error,"fire sequence fuel record is not semantically valid: "+error);
 			}
+			const Value* fuelV2Bytes=payload->Find("fuel_record_v2");
+			const Value* fuelV2Id=payload->Find("fuel_record_v2_id");
+			const bool v2Manifest = fuelV2Bytes || fuelV2Id;
+			FireSimulationMethaneRecord fuelRecordV2;
+			if( v2Manifest ) {
+				if( !multiphase ) return Fail(error,"a V2 fire sequence (fuel_record_v2) needs schema_version 3");
+				if( !fuelV2Bytes || fuelV2Bytes->GetType()!=Value::ByteString || !fuelV2Id ||
+					fuelV2Id->GetType()!=Value::Text ||
+					RISECBOR64::SHA256Hex(fuelV2Bytes->GetBytes())!=fuelV2Id->GetText() )
+					return Fail(error,"fire sequence embedded record identity is invalid: fuel_record_v2");
+				if( !fuelRecordV2.LoadCanonicalRecord(fuelV2Bytes->GetBytes(),&error,FireRecordSchema::V2) )
+					return Fail(error,"fire sequence V2 fuel record is not semantically valid: "+error);
+				const FireSimulationMethaneRecord* counterpart =
+					FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelRecord.FuelId());
+				if( !counterpart || counterpart->RecordId()!=fuelRecordV2.RecordId() ) return Fail(error,
+					"fire sequence fuel_record_v2 is not the V2 counterpart of its V1 fuel record");
+				embeddedRecords_["fuel_record_v2"]=fuelV2Bytes->GetBytes();
+				embeddedRecordIds.push_back(fuelV2Id->GetText());
+			}
+			// The thermochemistry the state lives on: the V2 record in a V2 manifest.
+			const FireSimulationMethaneRecord& thermoFuel = v2Manifest ? fuelRecordV2 : fuelRecord;
 			double ambientTemperatureK = fuelRecord.ReferenceTemperatureK();
 			double aerosolMinimumK=0.0,aerosolMaximumK=0.0;
 			bool hasCondensableStream=false, hasWaterMistPhase=false;
 			if( !ValidateAerosolThermochemistryRecord(
-				embeddedRecords_["aerosol_thermochemistry_record"],fuelRecord,multiphase,aerosolMinimumK,
+				embeddedRecords_["aerosol_thermochemistry_record"],thermoFuel,multiphase,aerosolMinimumK,
 				aerosolMaximumK,hasCondensableStream,hasWaterMistPhase,error) || !ValidateChemRecord(embeddedRecords_["chem_record"],
 				hasChemChannels_,chemNormalizationIntervalsNM_,chemBandSPDs_,exactChemQuadrature_,error) ) return false;
-			// Phase 3: V2 records (schema_version 2 fuel and transport) belong to a V2 manifest only --
-			// schema_version 3 whose aerosol record carries the water_mist_phase -- and a V2
-			// manifest embeds only V2 records.  Every other sequence (schema 1, 2, and a V1 schema 3
-			// cache such as the Phase 2 companion's) embeds V1 records.
+			// A V2 manifest carries its condensed water (the aerosol water_mist_phase); only a V2
+			// manifest can (a V1 fuel record has no H2O(l)).  Its transport is the V2 record of
+			// the fuel (clamped lookups); every other sequence embeds the V1 transport.
+			if( v2Manifest && !hasWaterMistPhase ) return Fail(error,
+				"a V2 fire sequence needs the aerosol water_mist_phase");
 			{
-				const bool v2Manifest = multiphase && hasWaterMistPhase;
-				const unsigned int expectedRecordSchema = v2Manifest ? 2u : 1u;
-				if( fuelRecord.SchemaVersion() != expectedRecordSchema ) return Fail(error, v2Manifest ?
-					"a V2 fire sequence (schema_version 3 with water_mist_phase) needs a schema_version 2 fuel record" :
-					"a V1 fire sequence embeds a schema_version 2 (V2) fuel record");
 				FireSimulationTransportRecord transport;
 				std::string transportError;
-				const bool transportLoaded =
-					transport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&transportError,
-						v2Manifest ? FireRecordSchema::V2 : FireRecordSchema::V1);
-				FireSimulationTransportRecord anyTransport;
-				std::string ignored;
-				const bool v2TransportInV1 = !v2Manifest && !transportLoaded &&
-					anyTransport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&ignored,
-						FireRecordSchema::Any) && anyTransport.SchemaVersion() >= 2u;
-				if( (transportLoaded && transport.SchemaVersion() != expectedRecordSchema) ||
-					(!transportLoaded && v2Manifest) || v2TransportInV1 ) return Fail(error, v2Manifest ?
-					"a V2 fire sequence needs a schema_version 2 transport record" :
-					"a V1 fire sequence embeds a schema_version 2 (V2) transport record");
+				if( v2Manifest ) {
+					if( !transport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&transportError,
+							FireRecordSchema::V2) ||
+						transport.RecordId()!=FireSimulationTransportRecord::ForFuel(fuelRecordV2).RecordId() )
+						return Fail(error,"a V2 fire sequence needs its fuel's V2 transport record");
+				} else if( transport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&transportError,
+						FireRecordSchema::Any) && transport.SchemaVersion()>=2u ) {
+					return Fail(error,"a V1 fire sequence embeds a schema_version 2 (V2) transport record");
+				}
 			}
 			if( schemaVersion_ != FireSequenceSchemaPremixed && (exactChemQuadrature_ || chemBandSPDs_[0].IsPopulated()) )
 				return Fail(error,"schema_version "+std::to_string(schemaVersion_)+
@@ -959,17 +980,18 @@ namespace RISE
 					FireSimulationThermochemistryRecord gas;
 					FireSimulationPhaseThermochemistryRecordV2 gasV2;
 					std::string v1Error, v2Error;
-					if( !hasWaterMistPhase && gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&v1Error) ) {
+					if( !v2Manifest && gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&v1Error) ) {
 						gasMinimumK=gas.TemperatureMinK(); gasMaximumK=gas.TemperatureMaxK();
-					} else if( hasWaterMistPhase &&
+					} else if( v2Manifest &&
 						gasV2.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&v2Error) &&
-						gasV2.RecordPhase()==FireSimulationPhaseThermochemistryRecordV2::Phase::Gas ) {
+						gasV2.RecordPhase()==FireSimulationPhaseThermochemistryRecordV2::Phase::Gas &&
+						gasV2.RecordId()==FireSimulationPhaseThermochemistryRecordV2::GasV2(fuelRecordV2.FuelId()).RecordId() ) {
 						gasMinimumK=gasV2.TemperatureMinK(); gasMaximumK=gasV2.TemperatureMaxK();
 					} else return Fail(error,"fire sequence gas thermochemistry record is not semantically valid: "+
 						v1Error+(v2Error.empty() ? std::string() : "; as a V2 gas record: "+v2Error));
 				}
-				const double stateMinimumK = std::max({fuelRecord.TemperatureMinK(),gasMinimumK,aerosolMinimumK});
-				const double stateMaximumK = std::min({fuelRecord.TemperatureMaxK(),gasMaximumK,aerosolMaximumK});
+				const double stateMinimumK = std::max({thermoFuel.TemperatureMinK(),gasMinimumK,aerosolMinimumK});
+				const double stateMaximumK = std::min({thermoFuel.TemperatureMaxK(),gasMaximumK,aerosolMaximumK});
 				if( temperatureDomainMinimumK_ != stateMinimumK || temperatureDomainMaximumK_ != stateMaximumK )
 					return Fail(error,"schema_version 3 fire sequence temperature domain is not the intersection "
 						"of its fuel, gas and aerosol thermochemistry records");

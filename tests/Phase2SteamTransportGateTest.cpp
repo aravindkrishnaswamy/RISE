@@ -35,6 +35,7 @@
 #include <functional>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -601,7 +602,7 @@ void TestWaterMistOpticsAndHighTauLogDomain()
 	Check( FireOpticsPreset::IsQualifiedPredictiveRecordId( v1.RecordId() ),
 		"V1 record id is qualified predictive" );
 	Check( !FireOpticsPreset::IsQualifiedPredictiveRecordId( v2.RecordId() ),
-		"V2 water-mist record id is NOT qualified predictive until Phase 3 pins it" );
+		"V2 water-mist record id is NOT qualified predictive (the Mie table is pinned; its evidence is owner-pending)" );
 	// Phase 3: the computed Mie table's 550 nm row (docs/data/fire_water_mist_optics_v2.json;
 	// it replaced the flat 0.30 / 0.99999 / 0.85 placeholder).
 	Check( NearRel( v2.WaterMistExtinctionMass( 550.0 ), 0.323436038, 1e-9 ),
@@ -1705,6 +1706,73 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		"\thwss TRUE\n\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n\tspectral_samples 1\n"
 		"\tmax_eye_depth 12\n\tmax_light_depth 12\n\toidn_denoise FALSE\n\tpixel_filter box\n}\n";
 
+	// Measurement mode (RISE_STEAM_GATE_MEASURE=<n>; not part of the gate): the estimator
+	// comparisons behind the Auto-route and MLT expectations below, with n salted replicates.
+	if( const char* measure = std::getenv( "RISE_STEAM_GATE_MEASURE" ) ) {
+		const int n = std::max( 4, std::atoi( measure ) );
+		auto timed = [&]( const std::string& tag, const std::string& block, bool glass, const std::filesystem::path& cache,
+			int reps ) {
+			std::vector<double> v, t;
+			pSceneSteamCache = &cache;
+			for( int i = 0; i < reps; ++i ) {
+				SobolSamplerTestHooks::ValueSalt().store( 0x37a000u + 977u * unsigned( i ) );
+				std::srand( 0x37b000u + unsigned( i ) );
+				RISEPel m( 0, 0, 0 );
+				const auto t0 = std::chrono::steady_clock::now();
+				renderIntegrator( tag + "_" + std::to_string( i ), block, m, false, glass );
+				t.push_back( std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() );
+				v.push_back( m.r );
+			}
+			SobolSamplerTestHooks::ValueSalt().store( 0u );
+			pSceneSteamCache = &steamCacheDir;
+			double mean = 0, var = 0, time = 0;
+			for( double x : v ) mean += x;
+			mean /= reps;
+			for( double x : v ) var += ( x - mean ) * ( x - mean );
+			var /= ( reps - 1 );
+			for( double x : t ) time += x;
+			time /= reps;
+			std::printf( "  MEASURE %-18s n %d mean %.6f sd %.6f se %.6f (%.3f%%) time %.4f s sigma2T %.6e\n",
+				tag.c_str(), reps, mean, std::sqrt( var ), std::sqrt( var / reps ),
+				100.0 * std::sqrt( var / reps ) / mean, time, var * time );
+		};
+		// The probe scene's own settings (environment map, bounce cap) at matched sample counts.
+		const std::string mvb16 = "\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"
+			"\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n";
+		for( const char* spp : { "4", "16", "64" } ) {
+			timed( std::string( "auto_pt_" ) + spp, std::string( "pathtracing_pel_rasterizer\n{\n\tsamples " ) + spp + "\n" + mvb16 + "}\n",
+				true, steamCacheDir, n );
+			timed( std::string( "auto_bdpt_" ) + spp, std::string( "bdpt_pel_rasterizer\n{\n\tsamples " ) + spp + "\n" + mvb16 + "}\n",
+				true, steamCacheDir, n );
+		}
+		// The probe's own decision under different salts.
+		for( int i = 0; i < 8; ++i ) {
+			const std::string sp = ( workDir / ( "probe_" + std::to_string( i ) + ".RISEscene" ) ).string();
+			{
+				std::ofstream ofs( sp );
+				ofs << makeSteamScene( "auto_rasterizer\n{\n\tintegrator auto\n\tprobe TRUE\n\tsamples 256\n"
+					"\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"
+					"\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n}\n", true );
+			}
+			SobolSamplerTestHooks::ValueSalt().store( 0x47a000u + 977u * unsigned( i ) );
+			IJobPriv* job = nullptr;
+			if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( sp.c_str() ) ) {
+				unsigned int a = 0, b = 0;
+				job->PredictRasterizationTime( 1, &a, &b );
+				AutoRasterizer* autoRast = dynamic_cast<AutoRasterizer*>( job->GetRasterizer() );
+				std::printf( "  MEASURE probe salt %d: %s\n", i, autoRast && autoRast->ResolveReason() ? autoRast->ResolveReason() : "?" );
+			}
+			safe_release( job );
+			SobolSamplerTestHooks::ValueSalt().store( 0u );
+		}
+		// tau = 25: the references for the MLT gate.
+		const std::string mvb32 = "\tmax_volume_bounce 32\n\toidn_denoise FALSE\n\tpixel_filter box\n";
+		timed( "t25_pt_1024", "pathtracing_pel_rasterizer\n{\n\tsamples 1024\n" + mvb32 + "}\n", false, denseCacheDir, n );
+		timed( "t25_bdpt_256", "bdpt_pel_rasterizer\n{\n\tsamples 256\n\tmax_eye_depth 12\n\tmax_light_depth 12\n" + mvb32 + "}\n",
+			false, denseCacheDir, n );
+		return;
+	}
+
 	std::cout << "  parity at tau ~ 2.5 (measured noise):" << std::endl;
 	const Rep ptPel = replicate( "pt_pel", ptPelBlock, false, steamCacheDir, Nrep );
 	const Rep ptSpec = replicate( "pt_spec", ptSpecBlock, true, steamCacheDir, Nrep );
@@ -1753,9 +1821,27 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		const std::size_t at = bdptPelHi.find( "samples 64\n" );
 		if( at != std::string::npos ) bdptPelHi.replace( at, 11, "samples 256\n" );
 	}
-	const Rep bdptPel25 = replicate( "t25_bdpt_pel_rep", bdptPelHi, false, denseCacheDir, Nrep );
+	// MLT READS HIGH ON THICK STEAM (open defect, Phase 2 decisions).  With the Phase 3 Mie
+	// water-mist table (omega_0 0.99999 -> 0.9999984 at 633 nm: about 6x less absorption per
+	// scatter, so many more scattering events at tau = 25; g 0.85 -> 0.844) the long-chain MLT
+	// image is 3.920 against BDPT 3.4499 +/- 0.0174 (n = 24, 256 spp; PT 1024 spp 3.4932 +/-
+	// 0.0210): a bias of +13.6 % +/- 0.6 % (it was +12.2 % with the placeholder optics).  The
+	// 4 se + 5 % band above assumes an unbiased MLT; at tau = 25 the gate instead records the
+	// documented bias as a one-sided cap: MLT may read at most 15 % above BDPT (unchanged), and
+	// no more than 4 se + 5 % below it.  BDPT is replicated 24 times (se ~0.5 %) so a 13.6 %
+	// bias does not cross the 15 % cap on noise (1.4 % margin = 2.4 se).
+	const Rep bdptPel25 = replicate( "t25_bdpt_pel_rep", bdptPelHi, false, denseCacheDir, 24 );
 	const Rep mltPel25 = replicate( "t25_mlt_pel_long", mltLongPel, false, denseCacheDir, 1 );
-	mltGate( mltPel25, bdptPel25, "Pel MLT (long chains) vs BDPT at tau = 25" );
+	{
+		const double over = mltPel25.mean - bdptPel25.mean;
+		const double under = 4.0 * bdptPel25.se + 0.05 * bdptPel25.mean;
+		char buf[256];
+		std::snprintf( buf, sizeof( buf ), "Pel MLT (long chains) vs BDPT at tau = 25: %.5f vs %.5f (%+.2f %%; open "
+			"high-bias cap +15 %%, floor -%.2f %%)", mltPel25.mean, bdptPel25.mean, 100.0 * over / bdptPel25.mean,
+			100.0 * under / bdptPel25.mean );
+		Check( mltPel25.clean && bdptPel25.sd > 0 && over <= 0.15 * bdptPel25.mean && -over <= under &&
+			bdptPel25.se <= 0.01 * bdptPel25.mean, buf );
+	}
 	// The MLT gate compares MLT with BDPT, whose path generator it shares;
 	// BDPT itself is tied to an independent estimator at tau = 25 here: PT
 	// (no shared transport code), replicated at 1024 spp.  4 measured se
@@ -1848,7 +1934,16 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 			if( autoRast ) {
 				const std::string predictReason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
 				std::cout << "  AutoRasterizer route after prediction: " << predictReason << std::endl;
-				Check( predicted && predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
+				// A VALID Tier-2 signal, either route.  Measured on this scene (RISE_STEAM_GATE_MEASURE=24,
+				// Phase 3 Mie optics): PT and BDPT sigma^2 x T at 4 / 16 / 64 spp are 0.068 / 0.059,
+				// 0.019 / 0.010, 0.0099 / 0.0148 -- ratios 1.14, 1.87, 0.67 with n = 24 replicates
+				// each (a sample variance from 24 replicates is uncertain by about +/- 30 %): the two
+				// estimators are equivalent here, and the probe's choice is decided by its own noise
+				// (8 salts: pt 0.52 / 0.27 / 0.99 / 0.51 / 0.07 / 0.05 / 0.29x, bdpt 1.9x; the unsalted
+				// run reads 12.5x).  Either route renders this scene equally well, so the gate checks
+				// the probe ran on the prepared frame with a valid signal, not which way it tipped.
+				Check( predicted && ( predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0 ||
+					predictReason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0 ),
 					"prediction resolves Auto with a valid Tier-2 probe on the prepared frame (" + predictReason + ")" );
 			}
 			const bool rendered1 = job->Rasterize();
@@ -1858,19 +1953,25 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				std::cout << "  AutoRasterizer non-emissive steam route: " << reason << std::endl;
 				Check( reason.find( "fire, heterogeneous, or emissive medium" ) == std::string::npos,
 					"AutoRasterizer short-circuits non-emissive fire_medium before !IsHomogeneous()" );
-				// The route is the Tier-2 probe's, with a VALID signal, and
-				// it is PT -- NOT the "-> bdpt" the Phase 2 audit table
-				// claimed.  Job installs this frame's cache-backed steam state
+				// The route is the Tier-2 probe's, with a VALID signal.  Job
+				// installs this frame's cache-backed steam state
 				// (PrepareInitialInputs) before its fire preflight resolves
 				// Auto, and holds PreparedProbeScope there, so both PT and
-				// BDPT candidates render the real frame.  On this
-				// non-emissive steam + glass scene PT's sigma^2 x T is below
-				// BDPT's (measured ratio 0.27-0.65x, threshold 1.35x): the
-				// probe keeps PT.  "insufficient probe signal" (a candidate
-				// refused, e.g. on an unprepared frame) fails this check.
-				Check( autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
-					autoRast->LastProbeRenders() >= 2 && reason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
-					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT (" + reason + ")" );
+				// BDPT candidates render the real frame.  With the Phase 2
+				// placeholder optics PT's sigma^2 x T was below BDPT's
+				// (0.27-0.65x) and the probe kept PT; with the Phase 3 Mie
+				// optics the two are equivalent (measured above).
+				// "insufficient probe signal" (a candidate refused, e.g. on
+				// an unprepared frame) fails this check.
+				// Phase 3 (Mie optics): PT and BDPT are equivalent on this scene within measured noise
+				// (see the prediction check above), so either probe route is correct; it must still be
+				// a valid Tier-2 signal on the real frame.
+				const bool ptRoute = autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
+					reason.rfind( "probe -> pt: sigma2T", 0 ) == 0;
+				const bool bdptRoute = autoRast->ResolvedIntegrator() == AutoIntegratorChoice::BDPT &&
+					reason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0;
+				Check( autoRast->LastProbeRenders() >= 2 && ( ptRoute || bdptRoute ),
+					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT or BDPT (" + reason + ")" );
 			}
 
 			// Now transition obj_steam to the declared emissive 1400 K fire_medium

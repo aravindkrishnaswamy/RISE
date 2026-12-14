@@ -217,22 +217,26 @@ struct TemplateEdit {
 	bool keepFrames=false;                 // a sealed frame list instead of a template
 	double domainMinimumK=0.0;             // nonzero: replaces the declared domain's minimum
 	double domainMaximumK=0.0;             // nonzero: replaces the declared domain's maximum
-	// Phase 3: a V2 run's records (V2 methane fuel, its V2 gas phase and V2 transport, the
-	// case rebuilt on them) and the aerosol record's water_mist_phase.
+	// Phase 3: the V2 manifest shape -- "fuel_record" stays the case's V1 fuel record and
+	// "fuel_record_v2" adds its V2 counterpart, with the V2 gas phase, V2 transport and an
+	// aerosol record on the V2 fuel -- and the aerosol record's water_mist_phase.
 	bool v2=false;
 	bool waterMist=false;
 	const char* mistSpecies="H2O(l)";
 	const char* mistPhase="aerosol_liquid";
 	double temperatureBackgroundK=0.0;     // nonzero: replaces the temperature channel background
+	bool v2InV1Slot=false;                 // a V2 fuel record in "fuel_record" (a V1 cache embedding V2 records)
+	const char* v2Fuel="methane";          // the V2 counterpart's fuel ("propane": not the V1 fuel's counterpart)
 };
 
-// Rebuilds the payload's records for a V2 run and/or adds the aerosol water_mist_phase,
-// then re-derives the case record over the new record IDs (FireCase::BuildMethaneV1).
+// Applies the V2 edits and re-derives the case record (on the V1 fuel record) over the new
+// record IDs (FireCase::BuildMethaneV1); a V2 record in the V1 slot keeps the V1 case.
 bool ApplyV2Records(V& payload,const TemplateEdit& edit,std::string& error)
 {
-	if(!edit.v2 && !edit.waterMist) return true;
+	if(!edit.v2 && !edit.waterMist && !edit.v2InV1Slot) return true;
 	const auto& fuelV1=FireSimulationMethaneRecord::PhysicalV1();
-	const FireSimulationMethaneRecord& fuel=edit.v2 ? FireSimulationMethaneRecord::PhysicalMethaneV2() : fuelV1;
+	const FireSimulationMethaneRecord* fuelV2=FireSimulationMethaneRecord::FindPhysicalFuelV2ById(edit.v2Fuel);
+	if(!fuelV2){error="fixture: no V2 fuel record";return false;}
 	FireCase::RecordV1 original;
 	if(!FireCase::ValidateMethaneEnvelopeV1(payload.Find("case_record")->GetBytes(),fuelV1,original,error)){
 		error="fixture case: "+error;return false;
@@ -241,41 +245,38 @@ bool ApplyV2Records(V& payload,const TemplateEdit& edit,std::string& error)
 		payload=Replace(payload,record,V::BytesValue(bytes));
 		payload=Replace(payload,id,V::String(RISECBOR64::SHA256Hex(bytes)));
 	};
+	const FireSimulationMethaneRecord& thermoFuel=edit.v2 || edit.v2InV1Slot ? *fuelV2 : fuelV1;
+	if(edit.v2InV1Slot) put("fuel_record","fuel_record_id",fuelV2->RecordBytes());
 	if(edit.v2){
-		put("fuel_record","fuel_record_id",fuel.RecordBytes());
+		put("fuel_record_v2","fuel_record_v2_id",fuelV2->RecordBytes());
 		put("gas_thermochemistry_record","gas_thermochemistry_record_id",
-			FireSimulationPhaseThermochemistryRecordV2::GasV2("methane").RecordBytes());
+			FireSimulationPhaseThermochemistryRecordV2::GasV2(fuelV2->FuelId()).RecordBytes());
 		put("transport_closure_record","transport_closure_record_id",
-			FireSimulationTransportRecord::OpenMethaneV2().RecordBytes());
+			FireSimulationTransportRecord::ForFuel(*fuelV2).RecordBytes());
 	}
 	V aerosol;
 	if(!RISECBOR64::DecodeCanonical(payload.Find("aerosol_thermochemistry_record")->GetBytes(),aerosol,&error)) return false;
 	V carbon=*aerosol.Find("carbon_phase");
-	carbon=Replace(carbon,"source_fuel_record_id",V::String(fuel.RecordId()));
-	carbon=Replace(carbon,"common_T_ref_K",V::Float(fuel.ReferenceTemperatureK()));
+	carbon=Replace(carbon,"source_fuel_record_id",V::String(thermoFuel.RecordId()));
+	carbon=Replace(carbon,"common_T_ref_K",V::Float(thermoFuel.ReferenceTemperatureK()));
 	aerosol=Replace(aerosol,"carbon_phase",carbon);
-	aerosol=Replace(aerosol,"temperature_domain_K",V::ArrayValue({V::Float(fuel.TemperatureMinK()),V::Float(fuel.TemperatureMaxK())}));
+	aerosol=Replace(aerosol,"temperature_domain_K",V::ArrayValue({V::Float(thermoFuel.TemperatureMinK()),V::Float(thermoFuel.TemperatureMaxK())}));
 	if(edit.waterMist) aerosol=Replace(aerosol,"water_mist_phase",V::MapValue({
-		{"common_T_ref_K",V::Float(fuel.ReferenceTemperatureK())},{"interpolation",V::String("nasa9_piecewise_cp_hs")},
-		{"phase",V::String(edit.mistPhase)},{"source_fuel_record_id",V::String(fuel.RecordId())},
+		{"common_T_ref_K",V::Float(thermoFuel.ReferenceTemperatureK())},{"interpolation",V::String("nasa9_piecewise_cp_hs")},
+		{"phase",V::String(edit.mistPhase)},{"source_fuel_record_id",V::String(thermoFuel.RecordId())},
 		{"species_id",V::String(edit.mistSpecies)}}));
 	Bytes aerosolBytes;
 	if(!RISECBOR64::Encode(aerosol,aerosolBytes,&error)) return false;
 	put("aerosol_thermochemistry_record","aerosol_thermochemistry_record_id",aerosolBytes);
+	if(edit.v2InV1Slot) return true;
 	std::vector<std::string> references;
 	for(const char* id:{"aerosol_thermochemistry_record_id","chem_record_id","fuel_record_id","gas_opacity_record_id",
-		"gas_thermochemistry_record_id","optical_record_id","transport_closure_record_id"})
-		references.push_back(payload.Find(id)->GetText());
+		"gas_thermochemistry_record_id","optical_record_id","transport_closure_record_id","fuel_record_v2_id"})
+		if(const V* found=payload.Find(id)) references.push_back(found->GetText());
 	std::sort(references.begin(),references.end());
 	references.erase(std::unique(references.begin(),references.end()),references.end());
-	FireCase::AuthoredV1 authored=original.authored;
-	authored.fuelRecordId=fuel.RecordId();
 	FireCase::RecordV1 rebuilt;
-	std::string caseError;
-	// No V2 case-record format exists yet (FireCase::BuildMethaneV1 refuses a V2 fuel record),
-	// so a V2 fixture keeps its V1 case: the reader refuses it at the case check, after the
-	// record checks these fixtures exercise.
-	if(!FireCase::BuildMethaneV1(authored,fuel,references,rebuilt,caseError)) return true;
+	if(!FireCase::BuildMethaneV1(original.authored,fuelV1,references,rebuilt,error)){error="fixture case: "+error;return false;}
 	payload=Replace(payload,"case_record",V::BytesValue(rebuilt.envelopeBytes));
 	payload=Replace(payload,"case_record_id",V::String(rebuilt.caseRecordId));
 	payload=Replace(payload,"qdot_ref_W",V::Float(rebuilt.derived.referenceHeatReleaseRateW));
@@ -402,7 +403,7 @@ bool WriteSolverCache(const fs::path& directory,const SolverCache& spec,std::str
 	if(!Template(spec.predictive,spec.edit,envelope,error)){error="fixture template: "+error;return false;}
 	if(!record.LoadFrameTemplate(envelope,error)){
 		Bytes v1Envelope;
-		TemplateEdit v1=spec.edit; v1.v2=false; v1.waterMist=false;
+		TemplateEdit v1=spec.edit; v1.v2=false; v1.waterMist=false; v1.v2InV1Slot=false;
 		if(!spec.refusedTemplate || !Template(spec.predictive,v1,v1Envelope,error) ||
 			!record.LoadFrameTemplate(v1Envelope,error)){
 			error="fixture template: "+error;return false;
@@ -619,28 +620,34 @@ bool CheckSchemaVersion3(std::string& error)
 		{"steam without water_mist_phase cannot qualify a predictive record",true,steam,
 			"without the aerosol water_mist_phase is the preview_only V1 wet companion"},
 		{"water_mist_phase needs schema 3",false,[]{TemplateEdit e;e.waterMist=true;return e;}(),"needs schema_version 3"},
-		{"water_mist_phase needs a fuel record with H2O(l)",false,[&]{TemplateEdit e=steam;e.waterMist=true;return e;}(),
-			"names a fuel record without H2O(l)"},
+		{"water_mist_phase needs a fuel record with H2O(l) (a V1 manifest has none)",false,
+			[&]{TemplateEdit e=steam;e.waterMist=true;return e;}(),"names a fuel record without H2O(l)"},
 		{"water_mist_phase is H2O(l)",false,[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;e.mistSpecies="H2O";return e;}(),
 			"is not H2O(l) aerosol_liquid"},
 		{"water_mist_phase is aerosol_liquid",false,[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;e.mistPhase="liquid";return e;}(),
 			"is not H2O(l) aerosol_liquid"},
-		// Phase 3: V2 records belong to a V2 manifest (schema 3 + water_mist_phase) only.
-		{"a schema 1 sequence embedding V2 records is refused",false,[]{TemplateEdit e;e.v2=true;return e;}(),
-			"a V1 fire sequence embeds a schema_version 2 (V2) fuel record"},
-		{"a V1 schema 3 (steam, no water mist) sequence embedding V2 records is refused",false,
-			[&]{TemplateEdit e=steam;e.v2=true;return e;}(),"a V1 fire sequence embeds a schema_version 2 (V2) fuel record"},
-		{"a V1 schema 3 dry sequence embedding V2 records is refused",false,
-			[&]{TemplateEdit e=e3;e.v2=true;return e;}(),"a V1 fire sequence embeds a schema_version 2 (V2) fuel record"},
+		// Phase 3 V2 manifest shape: "fuel_record" is the case's V1 record; V2 records come only
+		// with "fuel_record_v2" (schema 3), as the counterpart of that V1 record.
+		{"a schema 1 sequence embedding a V2 fuel record is refused",false,[]{TemplateEdit e;e.v2InV1Slot=true;return e;}(),
+			"this reader admits V1 only"},
+		{"a V1 schema 3 sequence embedding a V2 fuel record is refused",false,
+			[&]{TemplateEdit e=steam;e.v2InV1Slot=true;return e;}(),"this reader admits V1 only"},
+		{"a V2 manifest needs schema 3",false,[]{TemplateEdit e;e.v2=true;e.waterMist=true;return e;}(),
+			"needs schema_version 3"},
+		{"a V2 manifest carries the water_mist_phase",false,[&]{TemplateEdit e=steam;e.v2=true;return e;}(),
+			"needs the aerosol water_mist_phase"},
+		{"fuel_record_v2 is the V1 fuel's counterpart",false,
+			[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;e.v2Fuel="propane";return e;}(),
+			"is not the V2 counterpart of its V1 fuel record"},
+		{"water_mist_phase is paired with the steam channel",false,
+			[&]{TemplateEdit e=e3;e.v2=true;e.waterMist=true;return e;}(),"needs its steam channel"},
 		{"schema 3 temperature background is the case ambient",false,
-			[&]{TemplateEdit e=steam;e.temperatureBackgroundK=310.0;return e;}(),
+			[&]{TemplateEdit e=steam;e.temperatureBackgroundK=310.0;return e;}(),"not the case ambient temperature"},
+		{"a V2 schema 3 temperature background is the case ambient",false,
+			[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;e.temperatureBackgroundK=310.0;return e;}(),
 			"not the case ambient temperature"},
-		// Until a V2 case-record format exists (FireCase is V1-only), a V2 manifest whose records
-		// and water_mist_phase pass is refused at the case check.  When it lands, this row
-		// becomes an accept and the V2 rows below (pairing, domain, attach, Job) apply.
-		{"a V2 manifest waits for a V2 case record",false,
-			[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;return e;}(),
-			"case_record_id does not bind the embedded case record"},   // FireCase refuses a V2 fuel
+		{"a V2 schema 3 domain is the V2 thermochemistry intersection",false,
+			[&]{TemplateEdit e=steam;e.v2=true;e.waterMist=true;e.domainMinimumK=300.0;return e;}(),"is not the intersection"},
 		{"schema 3 domain is the thermochemistry intersection (narrower maximum)",true,
 			[&]{TemplateEdit e=e3;e.domainMaximumK=2400.0;return e;}(),"is not the intersection"},
 		{"schema 3 domain is the thermochemistry intersection (narrower minimum)",true,
@@ -688,6 +695,16 @@ bool CheckSchemaVersion3(std::string& error)
 			FireSequencePreparedFrame frame;
 			return loaded && !f.LoadFrame(4,frame,why) && Contains(why,"physical channel constraints");
 		},error)) return false;
+	// A V2 run's record (V2 manifest shape, steam paired with water_mist_phase) loads in either
+	// qualification on the [250, 5000] K V2 state domain.
+	TemplateEdit v2=steam; v2.v2=true; v2.waterMist=true;
+	for(bool predictive:{false,true}){
+		Bytes envelope; FireSequenceManifest f;
+		if(!Template(predictive,v2,envelope,error) || !f.LoadFrameTemplate(envelope,error) || f.SchemaVersion()!=3u ||
+			f.TemperatureDomainMinimumK()!=250.0 || f.TemperatureDomainMaximumK()!=5000.0 || !f.EmbeddedRecord("fuel_record_v2")){
+			error="a V2 schema 3 template with steam and water_mist_phase is refused: "+error;return false;
+		}
+	}
 	// Owner decision (2026-12-14): predictive qualification of every schema 3 cache fails
 	// closed until the owner chooses the evidence cases.  Before Phase 3 a dry predictive
 	// schema 3 cache passed the native preflight and was refused later, by Job's domain
@@ -697,6 +714,19 @@ bool CheckSchemaVersion3(std::string& error)
 	if(!WithSolverCache(dry,"a predictive schema 3 cache fails closed",
 		[&](const fs::path&,FireSequenceManifest&,bool loaded,std::string& why){
 			return !loaded && Contains(why,failClosed);
+		},error)) return false;
+	SolverCache v2Predictive; v2Predictive.edit=v2;
+	if(!WithSolverCache(v2Predictive,"a predictive V2 schema 3 cache (steam, water mist) fails closed",
+		[&](const fs::path&,FireSequenceManifest&,bool loaded,std::string& why){
+			return !loaded && Contains(why,failClosed);
+		},error)) return false;
+	SolverCache v2Preview=v2Predictive; v2Preview.fidelity="preview";
+	if(!WithSolverCache(v2Preview,"a preview cache plays a qualified V2 record as preview_only",
+		[&](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			FireSequencePreparedFrame frame;
+			if(!(loaded && f.SourceQualification()=="preview_only" && f.LoadFrame(4,frame,why) &&
+				frame.channels.at("steam").maximum==0.25)) return false;
+			return !f.PreflightPredictive(why) && Contains(why,"unqualified");
 		},error)) return false;
 	// A preview cache: a predictive schema 3 cache now fails closed before its receipts are read.
 	SolverCache oldReceipts=dry; oldReceipts.version="5"; oldReceipts.fidelity="preview";
@@ -837,17 +867,32 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 	// Phase 3: a V1 schema 3 cache that embeds V2 records (no water_mist_phase) is refused by
 	// the reader, so fire_medium refuses it in both modes, for that reason.
 	SolverCache v1WithV2; v1WithV2.predictive=false; v1WithV2.fidelity="preview";
-	v1WithV2.edit.schema=3u; v1WithV2.edit.v2=true; v1WithV2.refusedTemplate=true;
+	v1WithV2.edit.schema=3u; v1WithV2.edit.v2InV1Slot=true; v1WithV2.refusedTemplate=true;
 	ok=ok && WithSolverCache(v1WithV2,"a V1 schema 3 cache embedding V2 records is refused",
 		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string& why){
-			const char* mixed="a V1 fire sequence embeds a schema_version 2 (V2) fuel record";
+			const char* mixed="this reader admits V1 only";
 			return !loaded && Contains(why,mixed) && refused(false,directory,mixed,why) &&
 				refused(true,directory,mixed,why);
+		},error);
+	// A V2 cache (V2 manifest shape, steam paired with water_mist_phase) binds its steam in
+	// preview on the schema 3 rule (state domain = V2 fuel/gas/aerosol intersection; V2
+	// transport and the opacity record inside their clamped lookup subdomains); predictive
+	// mode refuses it (preview_only).
+	TemplateEdit v2Steam=steam; v2Steam.v2=true; v2Steam.waterMist=true;
+	SolverCache v2Wet; v2Wet.predictive=false; v2Wet.fidelity="preview"; v2Wet.edit=v2Steam;
+	ok=ok && WithSolverCache(v2Wet,"a V2 schema 3 preview cache binds its steam in preview, refuses predictive",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			std::string log;
+			if(!(loaded && f.SchemaVersion()==3u && f.TemperatureDomainMinimumK()==250.0)) return false;
+			if(!addMediumV2Steam(false,directory,log)){why="V2 steam preview bind failed: "+log;return false;}
+			if(addMediumV2Steam(true,directory,log)){why="V2 steam predictive unexpectedly bound";return false;}
+			if(!Contains(log,unqualified)){why="V2 steam predictive refused for another reason: "+log;return false;}
+			return true;
 		},error);
 	capture->release();
 	if(!ok) return false;
 	std::cout<<"fire_medium binds native solver caches (predictive via the native preflight); refusals name "
-		"their reason; V1 caches with V2 records and predictive schema 3 caches fail closed\n";
+		"their reason; V2 caches bind in preview; V1 caches with V2 records and predictive schema 3 caches fail closed\n";
 	return true;
 }
 }

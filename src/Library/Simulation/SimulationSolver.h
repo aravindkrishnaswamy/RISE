@@ -458,7 +458,10 @@ public:
 	// radiation synchronisation carry), integrated over the member's domain,
 	// signed, SI. The group adds them to its ledger after every accepted step
 	// (SimulationGroup::StepReport::carries) so a closed-inventory balance can
-	// count what is in flight. Default: none (false).
+	// count what is in flight. Ownership: a clip is banked once, by the member that applied
+	// the exchanged source and clipped it (the receiver, e.g. fire.methane for parcel
+	// evaporation); the producer that offered it reports nothing for it, so a two-sided
+	// exchange never counts one clip twice. Default: none (false).
 	struct CouplingCarries {
 		double massKG = 0;
 		double enthalpyJ = 0;

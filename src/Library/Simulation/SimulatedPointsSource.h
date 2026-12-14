@@ -17,6 +17,10 @@
 
 namespace RISE { namespace Simulation {
 
+//! The largest sqrt(K) radius scale SimulatedPointsGeometry draws (K <= 1e8): beyond it a
+//! super-parcel sphere is a modelling error, not an unresolved cluster.
+constexpr double kMaxMultiplicityRadiusScale = 1e4;
+
 struct PointsSourceOptions
 {
 	std::string output = "particles";
@@ -36,6 +40,11 @@ struct PointsSourceOptions
 	//! members: radius sqrt(K) r_member, so the radiant power of a Lambertian emitter on the
 	//! cloud (and the light it blocks when the members do not overlap) does not depend on how
 	//! the members are grouped.  `multiplicityRadius` says what the frame's radius is.
+	//! Regime: the sqrt(K) sphere stands for K members that do not shadow each other (an
+	//! unresolved, optically thin cluster seen from afar); when the drawn spheres overlap their
+	//! neighbours (PointsFrameSample::multiplicityOverlap > 1) the cloud blocks and emits less
+	//! than its members would, and the geometry warns.  A drawn radius above kMaxMultiplicityRadiusScale
+	//! times the member radius (K > 1e8) is refused.
 	std::string multiplicityAttribute;
 	enum class MultiplicityRadius {
 		Area,	//!< already sqrt(K) r_member (the points.v1 contract for non-volatile parcels, char embers)
@@ -60,6 +69,10 @@ struct PointsFrameSample
 	std::vector<double> radii;
 	std::vector<float> temperatures; //!< one scalar per point when requested
 	std::vector<double> multiplicities; //!< K per point when PointsSourceOptions::multiplicityAttribute is set
+	//! With multiplicity: the largest drawn radius over half the cloud's mean point spacing
+	//! (cbrt(bounding-box volume / points)); above 1 the super-spheres overlap their neighbours,
+	//! outside the sqrt(K) law's far-field regime (0 without multiplicity or with < 2 points).
+	double multiplicityOverlap = 0;
 	std::vector<float> colors;			//!< 3 per point when PointsSourceOptions::colorAttribute is set
 	std::string identity;
 };

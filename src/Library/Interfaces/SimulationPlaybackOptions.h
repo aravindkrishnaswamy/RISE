@@ -34,12 +34,13 @@ namespace RISE
 		// Version 2: K_i > 1 super-parcels.  A scalar attribute with each point's multiplicity
 		// K >= 1 ("" = none; dispersed.parcels publishes "multiplicity"), and what the frame's
 		// radius is: "area" (sqrt(K) times a member's radius: the points.v1 contract for char
-		// embers), "volume" (cbrt(K) times: liquid or ice parcels) or "member" (one member's).
+		// embers), "volume" (cbrt(K) times: liquid or ice parcels) or "member" (one member's);
+		// required with multiplicityAttribute (dispersed.parcels uses both laws by substance).
 		// Each point is drawn with radius sqrt(K) r_member: the cross-section and emitting
 		// surface of its K members, so a Lambertian emitter's radiant power on the cloud does
 		// not depend on how the members are grouped.
 		const char* multiplicityAttribute = "";
-		const char* multiplicityRadius = "area";
+		const char* multiplicityRadius = "";
 	};
 }
 

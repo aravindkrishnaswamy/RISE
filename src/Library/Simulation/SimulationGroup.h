@@ -152,8 +152,9 @@ public:
 		std::vector<std::pair<std::string,double>> connectionResiduals;
 		// Phase 3: coupling vetoes (HasCouplingVeto) over the macro step, and the rule that
 		// abandoned the last vetoed attempt: 'a' every link converged yet the veto remained,
-		// 'b' every input of the vetoing member was fixed (fresh and unchanged, or none),
-		// 'c' the last pass; 0 when no attempt was abandoned.
+		// 'b' every input of the vetoing member was fixed (fresh and unchanged since the
+		// previous pass, or it has none), 'c' the last pass (every single-pass step, the
+		// non-transactional one included); 0 when no attempt was abandoned.
 		unsigned vetoes = 0;
 		char vetoRule = 0;
 		// Phase 3: the carries each live member reports (CouplingCarry) after the accepted
@@ -186,8 +187,11 @@ private:
 	bool StepIntervalAttempt(double a, double b, int depth, const IntervalState& initial, std::string& error);
 	//! `continueAfterVeto`, when given, decides per vetoing member whether the pass goes on
 	//! (the other members still advance, so the iterate's residuals exist); without it, or
-	//! when it says no, the pass stops at the veto and AdvanceAll fails.
-	bool AdvanceAll(double b, bool buffered, std::string& error,
+	//! when it says no, the pass stops at the veto (VetoStop).  A member's Advance failure or
+	//! Stopped status is Failed, whatever an earlier member vetoed: it is never retried as a
+	//! veto (couplingVeto_ is cleared).
+	enum class AdvanceOutcome { Advanced, VetoStop, Failed };
+	AdvanceOutcome AdvanceAll(double b, bool buffered, std::string& error,
 		const std::function<bool(std::size_t)>* continueAfterVeto = nullptr);
 	void LedgerCarries();
 	bool Serve(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);

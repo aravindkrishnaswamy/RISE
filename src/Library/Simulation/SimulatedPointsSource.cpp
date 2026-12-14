@@ -231,11 +231,30 @@ bool PointsCacheSource::Sample( const double nominal, const double open, const d
 		if( sample.multiplicities.size() != n ) return Fail( error, "simulated points multiplicity attribute has the wrong length" );
 		for( std::size_t i = 0; i < n; ++i ) {
 			const double k = sample.multiplicities[i];
+			if( std::sqrt( k ) > kMaxMultiplicityRadiusScale )
+				return Fail( error, "simulated points multiplicity draws a sphere more than 1e4 member radii wide (K > 1e8)" );
 			switch( options_.multiplicityRadius ) {
 			case PointsSourceOptions::MultiplicityRadius::Area: break;
 			case PointsSourceOptions::MultiplicityRadius::Volume: sample.radii[i] *= std::sqrt( k ) / std::cbrt( k ); break;
 			case PointsSourceOptions::MultiplicityRadius::Member: sample.radii[i] *= std::sqrt( k ); break;
 			}
+		}
+		// Far-field check: the largest drawn radius against half the mean point spacing.
+		if( n >= 2 ) {
+			double lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
+			for( std::size_t i = 0; i < n; ++i ) for( int c = 0; c < 3; ++c ) {
+				lo[c] = std::min( lo[c], sample.nominal[3 * i + c] );
+				hi[c] = std::max( hi[c], sample.nominal[3 * i + c] );
+			}
+			double extent[3], largest = 0;
+			for( int c = 0; c < 3; ++c ) largest = std::max( largest, extent[c] = hi[c] - lo[c] );
+			// A flat or linear cloud: measure spacing in the dimensions it spans.
+			double volume = 1; int dims = 0;
+			for( int c = 0; c < 3; ++c ) if( extent[c] > 1e-9 * largest ) { volume *= extent[c]; ++dims; }
+			const double spacing = dims ? std::pow( volume / double( n ), 1.0 / dims ) : 0.0;
+			double maxRadius = 0;
+			for( const double r : sample.radii ) maxRadius = std::max( maxRadius, r );
+			sample.multiplicityOverlap = spacing > 0 ? maxRadius / ( 0.5 * spacing ) : INFINITY;
 		}
 	}
 	if( !options_.colorAttribute.empty() ) {

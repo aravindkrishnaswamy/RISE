@@ -11050,19 +11050,25 @@ bool Job::AddFireMediumBoundImpl(
 	const RISECBOR64::Bytes* thermoBytes = manifest->EmbeddedRecord("gas_thermochemistry_record");
 	const RISECBOR64::Bytes* transportBytes = manifest->EmbeddedRecord("transport_closure_record");
 	const RISECBOR64::Bytes* opacityBytes = manifest->EmbeddedRecord("gas_opacity_record");
-	FireSimulationMethaneRecord fuel;
+	// A V2 cache keeps the case's V1 fuel record in "fuel_record" and adds its V2 counterpart
+	// in "fuel_record_v2" (FireSequenceManifest checks the pairing); the state lives on the
+	// V2 record, so `fuel` below is the V2 one when present.
+	const RISECBOR64::Bytes* fuelV2Bytes = manifest->EmbeddedRecord("fuel_record_v2");
+	FireSimulationMethaneRecord caseFuel, fuel;
 	FireSimulationThermochemistryRecord thermochemistry;
 	FireSimulationPhaseThermochemistryRecordV2 gasV2;
 	FireSimulationTransportRecord transport;
 	FireSimulationGasOpacityRecord opacity;
 	if( !fuelBytes || !thermoBytes || !transportBytes || !opacityBytes ||
-		!fuel.LoadCanonicalRecord(*fuelBytes,&error,FireRecordSchema::Any) ||
+		!caseFuel.LoadCanonicalRecord(*fuelBytes,&error,FireRecordSchema::V1) ||
+		!fuel.LoadCanonicalRecord(fuelV2Bytes ? *fuelV2Bytes : *fuelBytes,&error,
+			fuelV2Bytes ? FireRecordSchema::V2 : FireRecordSchema::V1) ||
 		!transport.LoadCanonicalRecord(*transportBytes,&error,
 			fuel.SchemaVersion() == 2u ? FireRecordSchema::V2 : FireRecordSchema::V1) ||
 		!opacity.LoadCanonicalRecord(*opacityBytes,&error) ) {
 		return invalid( "embedded physical record: " + error );
 	}
-	// The gas thermochemistry: a V1 record, or (a V2 fuel record's cache) its V2 gas phase.
+	// The gas thermochemistry: a V1 record, or (a V2 cache) its V2 gas phase.
 	double thermoMinimumK = 0.0, thermoMaximumK = 0.0;
 	if( thermochemistry.LoadCanonicalRecord(*thermoBytes,&error) ) {
 		thermoMinimumK = thermochemistry.TemperatureMinK(); thermoMaximumK = thermochemistry.TemperatureMaxK();
@@ -11087,8 +11093,8 @@ bool Job::AddFireMediumBoundImpl(
 	// cache's own qualification, not the requested mode, keeps a later switch to
 	// predictive from inheriting a relaxation; predictive schema 3 caches fail closed
 	// earlier anyway (FireSequenceManifest::AttachSolverCache, PreflightPredictive).
-	// The reader admits V2 records only in a V2 manifest (schema 3 with the aerosol
-	// water_mist_phase) and only V1 records elsewhere; refuse any other mix here too.
+	// The reader admits V2 records only in a V2 manifest (schema 3 with fuel_record_v2 and
+	// the aerosol water_mist_phase) and only V1 records elsewhere; refuse any other mix here too.
 	if( fuel.SchemaVersion() != transport.SchemaVersion() ||
 		(fuel.SchemaVersion() >= 2u && manifest->SchemaVersion() < 3u) ) {
 		return invalid( "the cache mixes V1 and V2 records or embeds V2 records in a V1 sequence" );
@@ -12460,7 +12466,10 @@ bool Job::AddSimulatedPointsGeometryImpl(
 		if( law == "area" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Area;
 		else if( law == "volume" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Volume;
 		else if( law == "member" ) options.source.multiplicityRadius = Simulation::PointsSourceOptions::MultiplicityRadius::Member;
-		else return fail( "multiplicity_radius must be area, volume or member" );
+		else if( !options.source.multiplicityAttribute.empty() || !law.empty() )
+			return fail( "multiplicity_attribute needs multiplicity_radius: `volume` for liquid or ice parcels "
+				"(dispersed.parcels with a vapour phase publishes cbrt(K) r), `area` for char embers (sqrt(K) r), "
+				"`member` for one member's radius" );
 	}
 	if( areaOptions ) {
 		options.allowAreaLight = areaOptions->allowAreaLight;

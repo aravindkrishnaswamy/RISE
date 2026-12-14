@@ -39,6 +39,7 @@
 #include <atomic>
 #include <typeinfo>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -190,6 +191,7 @@ namespace RISE
 			static std::atomic<unsigned int> s_instances;
 			unsigned long long	m_installs;
 			std::int64_t		m_lastWarnedMissing;
+			std::int64_t		m_lastWarnedOverlap = std::numeric_limits<std::int64_t>::min();
 			std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot> m_preparedSnapshot;
 			RenderTimeSupport	m_preparedSupport;
 			mutable std::mutex	m_freezeMutex;

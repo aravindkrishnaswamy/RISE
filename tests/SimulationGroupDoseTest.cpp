@@ -34,13 +34,14 @@ public:
  bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string&)override {
   d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
   d.cache.count=terminal_?2:16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
-  PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
+  PortDeclaration p;p.name="dose";p.quantity=quantity_;p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
   d.capabilities.couplingVeto = veto_ || rejectFrom_ >= 0 || vetoBelow_;
   d.capabilities.externalMacroStep=true;d.capabilities.rollback=rollback_;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
  bool Advance(const AdvanceRequest& r,IFrameSink& sink,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
   stateBefore_=state_.t;++calls_;inputVeto_=false;
+  if(failFrom_>=0 && stateBefore_>=failFrom_ && r.macroEnd>state_.t){error="solver diverged (test hard failure)";return false;}
   const double end=terminal_?std::min(r.macroEnd,interval_):r.macroEnd;
   const double dt=end-state_.t;
   if(source_) {
@@ -80,6 +81,8 @@ public:
  // Phase 3: a member that vetoes an iterate whose served rate is below a threshold (a clip
  // caused by a stale input), records the coupling context, and reports a carry ledger.
  void VetoBelow(double threshold){vetoBelow_=true;vetoThreshold_=threshold;}
+ void FailFrom(double time){failFrom_=time;}
+ void Quantity(const char* q){quantity_=q;}
  void SetCouplingContext(const CouplingContext& c)override{context_=c;++contexts_;}
  const CouplingContext& Context()const{return context_;}
  int Contexts()const{return contexts_;}
@@ -100,6 +103,7 @@ private:
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
  bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false,terminal_=false;
  bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
+ double failFrom_=-1;std::string quantity_="rate";
  bool vetoBelow_=false,inputVeto_=false;double vetoThreshold_=0,carryScale_=0;CouplingContext context_;int contexts_=0;
 };
 struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
@@ -568,7 +572,7 @@ void RevCgCarryRollback(bool implicit) {
 // (fresh and unchanged, or none), or (c) the last pass.
 struct VetoGroup {std::unique_ptr<SimulationGroup> g;PulseSolver* source=nullptr;PulseSolver* sink=nullptr;bool ok=false;};
 VetoGroup MakeVetoGroup(ExchangeOrder order,unsigned passes,double relaxation,GroupPolicy::NonConvergence onFail,
- const std::function<void(PulseSolver&,PulseSolver&)>& setup,double tolerance=1e-8)
+ const std::function<void(PulseSolver&,PulseSolver&)>& setup,double tolerance=1e-8,bool sinkFirst=false)
 {
  VetoGroup v;v.g=std::make_unique<SimulationGroup>();std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,true,false);
@@ -576,6 +580,7 @@ VetoGroup MakeVetoGroup(ExchangeOrder order,unsigned passes,double relaxation,Gr
  v.source=source.get();v.sink=sink.get();setup(*v.source,*v.sink);
  GroupPolicy policy;policy.order=order;policy.subIterations=passes;policy.convergenceTolerance=tolerance;policy.absoluteTolerance=1e-30;
  policy.relaxation=relaxation;policy.onNonConvergence=onFail;policy.minimumMacroStep=1.0/256;
+ if(sinkFirst)policy.memberOrder={"sink","source"};
  v.ok=v.g->AddMember("source",std::move(source),V::MapValue({}),e)&&v.g->AddMember("sink",std::move(sink),V::MapValue({}),e)&&
   v.g->Connect({"source","dose","sink","dose"},e)&&v.g->Configure(policy,EmptySceneInputs(),e)&&v.g->Start(e);
  Check(v.ok,"configure veto-semantics group",e);
@@ -637,6 +642,18 @@ void ImplicitVetoSemantics()
    "staggered: a veto abandons the single pass; members are told the staggered policy",e);
  }
 }
+// A veto that lets the pass go on must not turn a later member's hard failure into a
+// retried veto: the step fails at once, unhalved, with the member's own error.
+void VetoThenHardFailure()
+{
+ // Sink first: its Jacobi-like input (the source steps after it) is not fresh, so its veto at
+ // pass 0 lets the pass go on; the source then fails hard.
+ auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,8,1.0,GroupPolicy::NonConvergence::Halve,
+  [](PulseSolver& source,PulseSolver& sink){sink.VetoAfter(0);source.FailFrom(0);},1e-8,true);
+ std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+ Check(!stepped&&e.find("solver diverged")!=std::string::npos&&v.g->LastStep().halvings==0&&v.g->LastStep().vetoes==1&&
+  v.source->Calls()==1+1,"a hard failure after a continued veto fails the step, not retried as a veto",e);
+}
 // Phase 3: the group ledger sums the carries each member banks, after every accepted step.
 void CarryLedger()
 {
@@ -665,7 +682,27 @@ void FireParcelsEvidence()
  }
  Evidence ev;std::string e;
  Check(!CouplingEvidence("species_source_router",ev,e)&&!CouplingEvidence("direct",ev,e),"the router alone and a plain direct coupling are not fire+parcels");
- Check(!RegisterCouplingEvidence("continuum_sources+medium_state",[](Evidence&,std::string&){return true;},e),"fire+parcels evidence cannot be replaced");
+ // The seed reaches a coupled member's description: a direct medium_state exchange names its
+ // kind, and the member's limit and scope carry the owner-pending text.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,8,1.0,GroupPolicy::NonConvergence::Fail,
+   [](PulseSolver& source,PulseSolver& sink){source.Quantity("medium_state");sink.Quantity("medium_state");},1e-8);
+  const auto* d=v.ok?v.g->Description("sink"):nullptr;
+  // (The test members are not predictive themselves, so the limit names that first; the
+  // scope still carries the coupling's own evidence text.)
+  Check(d&&v.g->MemberFidelity("sink")=="preview"&&d->evidence.scope.find("Coupled in a co-stepping group (medium_state")!=std::string::npos&&
+   d->evidence.scope.find("owner-pending")!=std::string::npos,
+   "the seeded fire+parcels evidence reaches the member's scope",d?d->evidence.scope:std::string("group"));
+ }
+ // The owner's real evidence replaces the seed (registered before the groups that need it);
+ // only a non-seed registration is final.
+ Check(RegisterCouplingEvidence("bed_deposition+medium_state",[](Evidence& ev,std::string&){
+   EvidenceCase c;c.id="owner-case";c.error=0;c.tolerance=1;c.passed=true;c.digest=EvidenceDigest(c.id,V::MapValue({}),0,1,true);
+   ev.fidelity="predictive";ev.cases={c};ev.scope="owner evidence";return true;},e)&&
+  CouplingEvidence("bed_deposition+medium_state",ev,e)&&ev.fidelity=="predictive"&&ev.scope=="owner evidence",
+  "the owner's evidence replaces the fire+parcels seed",e);
+ Check(!RegisterCouplingEvidence("bed_deposition+medium_state",[](Evidence&,std::string&){return true;},e),
+  "a real coupling registration is not replaced");
 }
 int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
@@ -673,7 +710,7 @@ int main(){
  RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
  FixedSurfaceDomain(); SurfaceDeposition(false);SurfaceDeposition(true);
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
- ImplicitVetoSemantics();CarryLedger();FireParcelsEvidence();
+ ImplicitVetoSemantics();VetoThenHardFailure();CarryLedger();FireParcelsEvidence();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
  std::string e;auto steady=Make(32,0.25,true,false,true);Check(steady.group->StepMacro(e)&&steady.group->StepMacro(e),"steady implicit steps",e);Check(steady.group->LastStep().iterations==1,"implicit steady state converges in one warm-start pass");

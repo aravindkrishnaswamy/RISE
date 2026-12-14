@@ -1961,7 +1961,10 @@ namespace RISE
 						m_waterMistPreviewExponent, error) ) {
 					return false;
 				}
-				if( m_waterMistPreviewExponent != kFireWaterMistOpticsV2PelExponent )
+				double mieExponent = 0.0;
+				if( m_waterMistPreviewExponent != kFireWaterMistOpticsV2PelExponent ||
+					!ReadFloat(*waterMist, "mie_extinction_angstrom_exponent_450_633", mieExponent, error) ||
+					mieExponent != kFireWaterMistOpticsV2Angstrom450633 )
 					return Fail(error, "fire-optics v2 water_mist exponent differs from its pinned Mie table");
 				m_hasWaterMist = true;
 			}

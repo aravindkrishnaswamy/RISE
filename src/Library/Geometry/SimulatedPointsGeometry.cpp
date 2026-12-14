@@ -299,6 +299,13 @@ bool SimulatedPointsGeometry::PrepareFrame( const RenderTimeSupport& support, st
 	} else {
 		if( sample.identity == m_identity && !m_hidden && m_openTime == support.open && m_closeTime == support.close &&
 			m_nominal == support.nominal ) return true;
+		if( sample.multiplicityOverlap > 1.0 && m_lastWarnedOverlap != sample.index ) {
+			m_lastWarnedOverlap = sample.index;
+			GlobalLog()->PrintEx( eLog_Warning,
+				"SimulatedPointsGeometry:: frame %lld: multiplicity spheres reach %.3g x half the mean point spacing; "
+				"the sqrt(K) radius assumes members that do not shadow each other, so this cloud blocks and emits less "
+				"than its members would", (long long)sample.index, sample.multiplicityOverlap );
+		}
 		ToPoints( sample.nominal, next.centre );
 		next.radius.assign( sample.radii.begin(), sample.radii.end() );
 		next.color.swap( sample.colors );next.temperature.swap(sample.temperatures);

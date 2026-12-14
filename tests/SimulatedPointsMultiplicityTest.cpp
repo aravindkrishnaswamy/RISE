@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,17 @@ double DrawnArea( const std::filesystem::path& dir, const char* law, bool bindMu
 	return area;
 }
 
+// The far-field check and the K bound, read straight from the source.
+bool SampleMember( const std::filesystem::path& dir, PointsFrameSample& out, std::string& err )
+{
+	PointsSourceOptions o;
+	o.output = "particles";
+	o.multiplicityAttribute = "multiplicity";
+	o.multiplicityRadius = PointsSourceOptions::MultiplicityRadius::Member;
+	std::unique_ptr<PointsCacheSource> source;
+	return PointsCacheSource::Open( dir, o, source, err ) && source->Sample( 0.0, 0.0, 0.0, false, out, err );
+}
+
 class MeanCapture : public virtual IRasterizerOutput, public virtual Reference
 {
 public:
@@ -290,6 +302,34 @@ int main()
 	Check( std::fabs( aVolume / closed - 1.0 ) < 1e-6, "K = 4 super-embers with a cbrt(K) r radius are drawn at sqrt(K) r" );
 	Check( std::fabs( aMemberUnbound * kK / closed - 1.0 ) < 1e-6,
 		"(red proof) without the multiplicity attribute the member-radius cloud emits from N/K of the area" );
+
+	// Regime: the test clouds are far-field (spheres within half the mean spacing); 400 members
+	// per sphere overlap their neighbours (warned); K > 1e8 is refused.
+	{
+		PointsFrameSample sample;
+		Check( SampleMember( work / "member", sample, err ) && sample.multiplicityOverlap > 0 && sample.multiplicityOverlap < 1,
+			"the grouped test cloud is in the sqrt(K) far-field regime (overlap " + std::to_string( sample.multiplicityOverlap ) + ")" );
+		std::vector<Ember> dense = Groups( 1.0 ), huge = Groups( 1.0 );
+		for( auto& e : dense ) e.multiplicity = 400.0;
+		for( auto& e : huge ) e.multiplicity = 1e9;
+		PointsFrameSample denseSample, hugeSample;
+		std::string hugeError;
+		Check( WriteCache( work / "dense", dense, true, err ) && SampleMember( work / "dense", denseSample, err ) &&
+			denseSample.multiplicityOverlap > 1, "spheres that overlap their neighbours are flagged (overlap " +
+			std::to_string( denseSample.multiplicityOverlap ) + ")" );
+		Check( WriteCache( work / "huge", huge, true, err ) && !SampleMember( work / "huge", hugeSample, hugeError ) &&
+			hugeError.find( "K > 1e8" ) != std::string::npos, "a multiplicity above 1e8 is refused: " + hugeError );
+	}
+	// multiplicity_radius is required: dispersed.parcels publishes cbrt(K) r for liquids and
+	// sqrt(K) r for embers, so no default fits both.
+	{
+		const std::filesystem::path path = work / "no_law.RISEscene";
+		{ std::ofstream o( path ); o << Scene( work / "area", "\tmultiplicity_attribute multiplicity\n" ); }
+		IJobPriv* job = nullptr;
+		const bool loaded = RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( path.string().c_str() );
+		if( job ) job->release();
+		Check( !loaded, "multiplicity_attribute without multiplicity_radius is refused" );
+	}
 
 	// 2. Render ratio over salted Sobol' replicates.
 	const int n = 16;
