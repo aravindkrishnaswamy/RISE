@@ -4992,6 +4992,8 @@ fire_medium
 	channel_chem_c2		chem_C2
 	channel_chem_co2	chem_CO2
 	channel_velocity	velocity			# optional, enables motion blur (§8)
+	channel_steam		steam			# optional condensed water-mist channel (V2 API)
+	thermal_cutoff_kelvin	500			# optional, V2 API only; default 500
 	# Optional overrides replace WHOLE versioned metadata records. Loose
 	# per-parameter soot/smoke/phase tuning is intentionally unsupported.
 	optical_preset_override	presets/fire_optics_v1.cbor
@@ -5024,6 +5026,20 @@ time sequence and contains the ordered frame paths/digests; it does not infer
 siblings from a printf pattern. Legacy `volume_pattern`'s slot remains the
 Z-slice index — raw-slice *sequences* would need per-frame manifests/directories
 and are out of scope.
+
+`channel_steam` (exactly `steam`) binds the cache's optional condensed
+water-mist channel. The cache must carry `steam` if and only if the medium binds
+it. Giving `channel_steam` or `thermal_cutoff_kelvin` selects the V2 job API
+(`AddFireMediumBoundV2`/`AddFireMediumFromSimulationV2`); V2 alone enables the
+visible-band thermal-emission cutoff for the Pel path. A cache whose optical
+record is `PredictiveV1` is rendered with the water-mist record when steam is
+bound (the substitution is written to the sequence-installer provenance as
+`cache_optical_record_id` and `optical_substitution`); any other record without
+water-mist optics is refused. The water-mist record is not a qualified
+predictive record before Phase 3, so a steam medium is preview only.
+`thermal_cutoff_kelvin` is the temperature in Kelvin below which volumetric
+thermal emission is dropped (a finite value >= 0, default 500; 0 disables the
+cutoff); it is refused otherwise.
 
 `fire_medium` creates a **named medium manager entry**; it is inert until bound.
 The example installs it as the scene's `global_medium`. A bounded fire volume

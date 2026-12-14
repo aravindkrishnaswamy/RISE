@@ -11,9 +11,8 @@ so this file is enough to resume the work. If the two ever disagree, change
 this file, not the outside copy.
 
 - Branch: `multi-simulation-molecular-interaction`
-- Status below is as of 2026-12-12: Phase 0 (commits `e7baeac56` onward, on
-  top of master `bc962e0d2`), Phase 1 and the first Phase 2 pieces (bed column,
-  light) merged on top of `ac7b3786a`.
+- Status below is as of 2026-12-13: Phase 0 (commits `e7baeac56` onward, on
+  top of master `bc962e0d2`), Phase 1 and Phase 2 are done on macOS.
 - Phases run in order: 0 → 1 → 2 → 3 → 4. Do **not** start Phase 1
   (`dispersed.parcels`) until every Phase 0 gate passes cleanly.
 
@@ -33,24 +32,26 @@ checks (about 20 minutes on Metal): every result-affecting fire option but
 certified fuels run concurrently past the EOS table bound. (`pilot_duration` first
 acts after about 2.1 s; `FireCaseTest` checks its setpoint.)
 
-**Phase 1 is done on macOS** with the narrowed scope below, and Phase 2 has
-started: the standalone char-bed column and the light work (`BlackBodyPainter`
-V2, simulated-points V2 geometry, power-grid sampling) are merged; the companion
-adapter, Mie steam and the wiring of the bed into a group are not. See
-[Phases 1 and 2 decisions](#phases-1-and-2-decisions-2026-12-12).
+**Phase 1 is done on macOS** with the narrowed scope below (see
+[Phases 1 and 2 decisions](#phases-1-and-2-decisions-2026-12-12)). **Phase 2 is
+done on macOS** with the gaps listed in [Phase 2 audit](#phase-2-audit-2026-12-13)
+and the choices in [Phase 2 decisions](#phase-2-decisions-2026-12-13): the
+`preview_only` wet companion, the char bed wired into `fire.methane`, parcel
+`bed_deposition`, water-mist steam optics and the steam transport changes in
+every integrator.
 
-**Next:** the rest of Phase 2 (Appendix A §7 Phase 2): the `preview_only`
-staggered companion adapter, which is also where the fire-specific carrier
-bounds and the `|Δt S_div| ≤ 0.45` check start to apply, then wiring the bed
-column into it. The Phase 3 `V2` substance records exist as inert data on a
-local Codex branch (`codex/phase3-records`) and wait for Phase 3.
+**Next:** Phase 3 (Appendix A §7 Phase 3). It inherits the Phase 2 gaps: the
+companion's molar expansion is mostly cancelled by the V1 core's pressure target,
+the K_i > 1 ember gate needs multiplicity in `SimulatedPointsGeometry`, and
+predictive schema-3 caches stay fail-closed. The Phase 3 `V2` substance records
+exist as inert data in `/Volumes/SSD/Working/RISE-phase3-records.bundle` (ref
+`codex/phase3-records`).
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
 - Slice 4 (Win32 `SimulationProcess` / `SimulationBakeManager` parity) and the
   Windows-only parts of slice 3 (decision 4).
-- The 7 other `IJob` slots, `PredictiveWithWaterMistV2`, the `"bed"` output and
-  the steam plumbing, each to the phase that builds it (decisions 5 and 6).
+- The remaining `IJob` slots, each to the phase that builds it (decisions 5 and 6).
 - Android and Windows keep 12 and 6 non-strict fire TUs (decision 7).
 - `FireProductionSolverTest` stays out of `STRICT_FP_TESTS` (decision 8).
 
@@ -90,7 +91,8 @@ local Codex branch (`codex/phase3-records`) and wait for Phase 3.
   in one process will need a per-run budget.
 - `Job::SetFireSequencePreflightPolicy` has no scene or CLI option yet (it needs a
   chunk or `scene_options` field); hosts set it through `Job`.
-- A schema 3 record loads but does not bind a `fire_medium` until Phase 3 relaxes
+- A schema 3 record binds a `fire_medium` only as a `preview_only` steam cache that
+  binds its steam (Phase 2); every other schema 3 record waits for Phase 3 to relax
   `Job::AddFireMedium`'s domain check (see [slice 2](#slice-2-schema_version-3-provenance-and-ijob-spec-51-item-2-decision-2)).
 - `fire.methane`'s `scalar_slope central` (an unlimited diagnostic slope) is accepted
   by `Configure`, but the Metal step validation refuses the first step of the default
@@ -187,13 +189,13 @@ pre-existing `CstDeriveGoldenTest` coverage gap above); the 16 heavy fire and
 simulation gates pass. `tests/TestChildProcess.h` compiles and runs on POSIX; the
 V1 MSL kernel strings, `R216KernelAccepted` and `R220KernelSHA` are unchanged.
 
-## Status by phase (2026-12-12)
+## Status by phase (2026-12-13)
 
 | Phase | Scope (spec §7) | Status |
 |---|---|---|
 | 0 | Native Windows, OpenVDB-free, reentrant, rollback-capable CPU `fire.methane` v6 | **done on macOS** (slices 1–3); slice 4 and Windows-only work deferred (decision 4) |
 | 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | **done on macOS**, narrowed scope (see below) |
-| 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **done on macOS** (see [Phase 2 audit](#phase-2-audit-2026-12-12)): `preview_only` staggered wet companion adapter + Phase 1 fire deferrals (`d3b2ba663`), 2D char-bed column & parcel `bed_deposition` wiring (`0032dfaf1`), water-mist Mie optics / `"steam"` transport / BDPT+VCM+MLT+`AutoRasterizer` & PT parity (`1d6114e21`), and full Phase 2 acceptance & showcase gates |
+| 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **done on macOS**, with gaps (see [Phase 2 audit](#phase-2-audit-2026-12-13)) |
 | 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | not started |
 | 4 | Staggered 4-solver `liquid.mac` + PSD-sheet `cloth.shell` bridges + showcase | not started |
 
@@ -284,13 +286,16 @@ The `FireSolverTest` work:
 
 Schema 3 gaps and behaviour changes (2026-12-10):
 
-- **A schema 3 record loads but does not bind a `fire_medium` yet.**
-  `Job::AddFireMedium` still requires the declared domain to equal the intersection
+- **A schema 3 record binds a `fire_medium` only as a preview steam cache.**
+  `Job::AddFireMedium` requires the declared domain to equal the intersection
   of all embedded records, transport and opacity included (with today's V1 records
-  [300, 2500] K against schema 3's [300, 5000] K). Phase 3 relaxes that check for
-  clamped V2 records, together with the steam plumbing: once relaxed,
-  `MultichannelHeterogeneousMedium` would accept a steam frame and ignore the steam
-  channel silently. `FireCachePlaybackTest` pins the refusal reason.
+  [300, 2500] K against schema 3's [300, 5000] K). Since Phase 2 the one exception
+  is a `preview_only` schema 3 cache that binds its `steam` channel: its reader
+  already pins the domain to the fuel/gas/aerosol intersection, and the exception
+  keys on the cache's own qualification, so switching to predictive later is still
+  refused. A steam frame bound without `channel_steam` is refused, never ignored.
+  Phase 3 relaxes the check for clamped V2 records. `FireCachePlaybackTest` pins
+  every refusal reason.
 - **Provisional until Phase 3:** a `"steam"` channel refuses `predictive_qualified`.
   The refusal runs in `LoadFrameTemplate`, before the host ceiling, so such a record
   is refused even in a preview cache rather than downgraded.
@@ -375,37 +380,32 @@ only (decision 4).
 | Clean warning-free build | **pass**: `make` clean rebuild; Xcode `RISE-GUI` Deployment and `RISE-GUI-Opto` | slice 1a only; the merged branch has not been compiled with MSVC |
 | `schema_version: 1` dry v5 caches bit-identical | **pass**: no V1 data, snapshot or cache file changed; bakes byte-identical through slices 1b/1c; `FireCachePlaybackTest` and `SimulationGoldenCacheTest` pass | **partial** (slice 1a) |
 
-### Phase 2 audit (2026-12-12)
+### Phase 2 audit (2026-12-13)
 
-Item-by-item audit of Appendix A §7 Phase 2 scope and gates (initial gap audit at `3003dd7ed`, completed through Steps 1–4 on `multi-simulation-molecular-interaction`). No spec conflict was found; every Phase 2 item was completed as written while keeping V1 fire bake bytes, V1 cache keys, `kSolverContractVersion = 1`, V1 MSL kernel strings (`R216KernelAccepted`, `R220KernelSHA`), and `RISE_BLENDER_API_VERSION 28` untouched.
+Gemini built Phase 2; an independent review found two sampling biases in
+ordinary volume renders, a V1 fire Pel bias, dry fires forcing transactional
+groups, energy and mass leaks in the companion, and gates that printed numbers
+without asserting them. All were fixed and re-reviewed. Each row names the test
+that proves it.
 
-#### Phase 2 scope
-
-| Spec §7 item | Status | Evidence |
+| Spec §7 Phase 2 gate | Status | Proved by |
 |---|---|---|
-| `BlackBodyPainter` V2 (`"per_nm"` $10^{-9}$, full Pel/Spectral `cutoffKelvin`, `PlanckExitance2019SI`, 192 KiB `/ ySum` + D65 4096-entry LUTs, DL-165/DL-292/Part-0, `AddBlackBodyPainterV2`, scene/API preflight, non-negative gamut clamp in `Project2019`) | **done** | `src/Library/Painters/BlackBodyPainter.{h,cpp}`, `src/Library/Interfaces/BlackBodyPainterV2Options.h`; proved by `PlanckRadianceTest`, `SimulatedPointsGeometryTest`, `Phase2SteamTransportGateTest`, `AbiAndCodeInvariantsTest` |
-| `IEmitter::ReadsWorldPosition()`, 32×32 luminary power grid, $O(1)$ unit-sphere `Object::BuildGeometryData`, DL-448 `Object::SampleAreaLightPoint`, `SimulatedPointsGeometry` V2 (`CanBeAreaLight`, `areaLightMinTemperatureK`, `ShutterFraction`, `outBuried` zeroed exitance & `SampleLight` `return false`, bounded `SMSPhotonMap::Build`, full SMS caster exclusion, `LightSample`/`BDPTVertex::LIGHT` `vColor`) | **done** | `src/Library/Geometry/SimulatedPointsGeometry.{h,cpp}`, `src/Library/Objects/Object.cpp`, `src/Library/Lights/LightSampler.{h,cpp}`, `src/Library/Utilities/SMSPhotonMap.cpp`, `src/Library/Utilities/ManifoldSolver.cpp`; proved by `SimulatedPointsGeometryTest`, `PlanckRadianceTest`, `EmitterSamplingSuiteTest`, `UnlistedEmitterWeightTest`, `SimulatedPointsMultiscaleTest`, `Phase2CampfireShowcaseGateTest` |
-| `SimulatedGridScalarPainter` (`GradedIndexDemand`, `IsWorldPositionField`, `ReadsWorldPosition`, `IsPositionIndependent == false`, `GetPathDependence == 0`, composite `ExpressionScalarPainter::IsWorldPositionProgram`, `AddSimulatedGridScalarPainter*`, `ActiveTimeVaryingAssets`/`DescribeTimeVaryingAssets`, `m_portGeneration`, `SceneEditController::RefreshSimulationFrames`, `LiveSimulation`, `BumpLightTopologyGeneration`, `PrepareAndFreeze`, `28+9` `ProducesScalarPainter`, 5-DSL `DocRename`, `MLTRasterizer`/`HyperspectralRadiometricRasterizer` prepared overrides) | **done** | `src/Library/Painters/SimulatedGridScalarPainter.{h,cpp}`, `src/Library/Painters/ExpressionPainter.h`, `src/Library/SceneEditor/`, `src/Library/Cst/Cst.cpp`; proved by `SimulationAssetLifecycleTest`, `SimulationCstHygieneTest`, `TextureExpressionVMTest`, `ConnectionLegalityTest`, `EntityTemplatesTest`, `Phase2CampfireShowcaseGateTest`, `AbiAndCodeInvariantsTest` |
-| `MultichannelHeterogeneousMedium::IsFireMedium() { return IsBound(); }` + `RebindSequence`/`UnbindSequence` | **done** | `src/Library/Materials/HeterogeneousMedium.{h,cpp}`; proved by `SimulationAssetLifecycleTest`, `Phase2CampfireShowcaseGateTest` |
-| JANAF-exact 2D char-bed column (§4.4 item 2) wired into `FireSolver` + optional `bed_plane_z`/`bed_deposition` on `ParcelSolver` | **done** | `src/Library/Simulation/Bed/CharBedColumn.{h,cpp}`, `src/Library/Simulation/Fire/{FireWetCompanion,FireRunDriver,FireSolver,FireParameterSchema,FireRunCheckpoint}.{h,cpp}`, `src/Library/Simulation/Parcels/ParcelSolver.cpp` (`0032dfaf1`); proved by `CharBedColumnTest`, `FireCharBedCouplingTest`, `Phase2CampfireShowcaseGateTest` |
-| Phase 2 (`V1`) wet companion adapter (`preview_only`, §4.4 item 1) + Phase 1 fire deferrals (`[16, 45]` kg/kmol carrier bounds, `\|Δt_macro S_div\| <= 0.45`) | **done** | `src/Library/Simulation/Fire/{FireWetCompanion,FireRunDriver,FireSolver,FireParameterSchema,FireRunFrames,FireRunCheckpoint}.{h,cpp}`, `src/Library/Simulation/Parcels/{ParcelDeposition,ParcelSolver}.{h,cpp}`, `src/Library/Utilities/FireProduction*.{h,cpp,mm}` (`d3b2ba663`); proved by `FireWetCompanionTest`, `FireCharBedCouplingTest`, `Phase2CampfireShowcaseGateTest` |
-| `PredictiveWithWaterMistV2()` + 8-site `"steam"` `MultichannelHeterogeneousMedium` + `m_thermalCutoffKelvin` (`500 K` V2 default) + V2 Kirchhoff-exact Pel thermal emission + `AddFireMedium{Bound,FromSimulation}V2` (`IJob` tail) | **done** | `src/Library/Utilities/{FireOptics,FireSimulationRecords}.{h,cpp}`, `src/Library/Materials/HeterogeneousMedium.{h,cpp}`, `src/Library/Interfaces/{FireMediumV2Options.h,IJob.h}`, `src/Library/Job.{h,cpp}`, `src/Library/Parsers/ChunkParserRegistry.cpp`, `tests/IJobVtableManifest.txt` (`1d6114e21`); proved by `FireOpticsPresetTest`, `MultichannelHeterogeneousMediumTest`, `PathTracingThermalEmissionTest`, `Phase2SteamTransportGateTest`, `AbiAndCodeInvariantsTest` |
-| `IMedium::HasActiveVolumeEmission`, `Rasterizer::SupportsFireMediaTransport(const IScene&)`, `Job.cpp` BDPT/VCM/MLT & `vcm_spectral_rasterizer` `pel_transport` gating, `AutoRasterizer` short-circuit + `InternalProbe` (`DisplayOnly`) + animation re-resolution | **done** | `src/Library/Interfaces/IMedium.h`, `src/Library/Materials/HeterogeneousMedium.{h,cpp}`, `src/Library/Job.cpp`, `src/Library/Rendering/{Rasterizer,BidirectionalRasterizerBase,MLTRasterizer,AutoRasterizer,FrameStore}.{h,cpp}` (`1d6114e21`); proved by `AutoRasterizerTest`, `Phase2SteamTransportGateTest`, `AbiAndCodeInvariantsTest` |
-| Log-domain `<PelTag>` (`IMedium::EvalLogDistancePdf`, `PelProposalExtinction`, `PTEventThermalEmissionPel`, `ComputeMediumScatterWeight<PelTag>`, `BDPTNoScatterSurvivalWeight<Tag>`), underflow-free `<NMTag>`/native-HWSS scatter weights, 4-part BDPT/VCM/MLT volumetric integration + exact null-boundary pass-through in `BDPTIntegrator` | **done** | `src/Library/Interfaces/IMedium.h`, `src/Library/Materials/HeterogeneousMedium.{h,cpp}`, `src/Library/Shaders/{MediumTransport,PathVertexEval,PathTracingIntegrator,BDPTIntegrator,VCMIntegrator}.{h,cpp}`, `src/Library/Rendering/{BDPT,VCM,MLT}*Rasterizer.cpp` (`1d6114e21` + null-boundary fix); proved by `Phase2SteamTransportGateTest`, `PathTracingThermalEmissionTest`, `BDPTContractSuiteTest`, `VCMVolumeMergeSuiteTest` |
-| Pel/NM/native-HWSS camera-inside/outside volume-depth parity (`startDepth = 0`, `walkDepth = depth`, DL-247 `HasActiveVolumeEmission` gating, `max_volume_bounce <= 1024`) & end-to-end Pel/NM/native-HWSS `pDirectResult` `Direct + Indirect == Full` | **done** | `src/Library/Shaders/PathTracingIntegrator.{h,cpp}` (`1d6114e21`); proved by `Phase2SteamTransportGateTest`, `PathTracingThermalEmissionTest` |
-
-#### Phase 2 gates
-
-| Spec §7 gate | Status | Evidence |
-|---|---|---|
-| Standalone char-bed isothermal zero-drift, conservation, saturation, cooling bank | **done** | `CharBedColumnTest` |
-| Non-uniformly scaled & super-parcel $K_i > 1$ motion-blurred embers + `BlackBodyPainter` V2 Pel/Spectral/BDPT/VCM/MLT/SMS parity | **done** | `SimulatedPointsGeometryTest`, `PlanckRadianceTest`, `SimulatedPointsMultiscaleTest`, `Phase2CampfireShowcaseGateTest` |
-| Unbaked preview -> live rebind -> timeline scrub asset lifecycle & CST hygiene | **done** | `SimulationAssetLifecycleTest`, `SimulationCstHygieneTest`, `Phase2CampfireShowcaseGateTest` |
-| Thick white steam & mixed `carbon + condensed` slab ($\tau = 25, \omega_0 = 0.99999, T = 373.15\text{ K}$, camera-inside/outside, null-boundary/global, `max_volume_bounce` 0 & 256, glowing bed & env) across Pel/NM/native-HWSS + BDPT/VCM/MLT + `AutoRasterizer` (`probe TRUE`) + `Direct + Indirect == Full` + DL-247 parity | **done** | `Phase2SteamTransportGateTest` (72/72 pass) |
-| Isothermal $1200\text{ K}$ flame-over-bed Kirchhoff cavity radiance parity ($< 10^{-4}$ Pel & Spectral, zero negative Pel blue) | **done** | `Phase2SteamTransportGateTest` (72/72 pass) |
-| $300\text{ K}$ & $373.15\text{ K}$ isothermal wet-bed zero-drift wired in `FireSolver` | **done** | `FireCharBedCouplingTest` (54/54 pass) |
-| Rainstorm dousing $50\text{ kW}$ wood campfire into white steam & cooling quenched char bed (full unbaked -> bake rebind -> scrub -> render showcase) | **done** | `Phase2CampfireShowcaseGateTest` (`479.87 K -> 326.31 K`, `1.65 g/m^3` steam, in-place live rebind, scrub + animation render) |
-| `heptane` & `propane` spray flare-up coupled to `FireSolver` via `species_source_router` | **done** | `Phase2CampfireShowcaseGateTest` (extended/standalone: `heptane` `dSumT=+998 K`, `dRxn=+7.8e6 W/m^3`; `propane` `dSumT=+944 K`, `dRxn=+8.6e6 W/m^3`; `fidelity=preview`; 42/42 pass) |
+| Thick white steam slab (τ = 25, ω0 = 0.99999), camera inside/outside, null boundary and global, Pel/NM/HWSS | **done** | `Phase2SteamTransportGateTest`: PT against an independent adding-doubling slab solver (itself checked by analog Monte Carlo), within 0.2%; inside/outside parity within measured noise |
+| Mixed carbon + condensed + steam slab | **done** | same test, against the adding-doubling reference |
+| DL-247 `max_volume_bounce` 0 parity | **done** | same test, bed × exp(−τ) closed form |
+| BDPT/VCM/MLT parity | **done**, MLT loosely | BDPT/VCM against PT within measured noise at τ ≈ 2.5, and BDPT against PT at τ = 25; MLT against BDPT within 4 BDPT standard errors plus 5%, capped at 15% (MLT reads ~12% high at τ = 25, open) |
+| `AutoRasterizer` probe | **done** | the probe runs on the prepared frame and routes non-emissive steam to PT with a valid σ²T signal (asserted) |
+| `MediumInsideOutsideInvariantTest` | **done** | 41/41; the DL-346 coverage check sampled too few env roots (it failed at `3003dd7ed` too) and now samples until 128 are inspected |
+| `Direct + Indirect == Full` | **done** | same steam test, 1e-11, Pel/NM/HWSS |
+| 1200 K Kirchhoff cavity | **done** | Pel at 1e-4; Spectral rendered result within 4 measured standard errors (it is not zero-variance) |
+| 300 K / 373.15 K wet-bed zero drift | **done** | `FireCharBedCouplingTest`, with positive controls: closed-form boil rate, and a wired wet bed that cools by the ODE amount |
+| Rain-doused campfire | **partial** | `Phase2CampfireShowcaseGateTest` asserts the bed enthalpy change against an independent ledger and zero steam in the dry control; it covers 0.0625 s after ignition, not an established fire |
+| Unbaked preview → bake → live rebind → scrub | **done** | same test |
+| K_i > 1 super-parcel embers | **not covered** | `SimulatedPointsGeometry` has no multiplicity; Phase 3 |
+| Heptane/propane flare-up | **done** | same test (extended), against water-spray and no-spray controls |
+| Wet companion wired into the core | **done** | `FireWetCompanionTest`: vapor reaches the companion, Q[8] heating scaled, core density responds; conservation, Galilean invariance, carry energy and resume refusals each tested |
+| Phase 1 fire deferrals ([16, 45] kg/kmol, `|Δt S_div| ≤ 0.45`) | **done** | `ParcelDepositionTest`: both bounds refused, the coupled budget lands on 0.45 against a ledger, and a violation fails closed |
+| Sobol streams after volume scatter and null passes | **done** | `VolumeWalkStreamReuseTest` audits every (stream, dimension) a path draws |
 
 ## Decisions and review notes
 
@@ -500,6 +500,53 @@ decided:
   noise. Direct C++ callers of `BlackBodyPainterV2Options` get
   `normalize = false` (absolute per-nm radiance); scene files keep V1's
   `normalize = true` default.
+
+## Phase 2 decisions (2026-12-13)
+
+- **Steam renders in Phase 2 as preview only.** `Job::AddFireMedium` relaxes its
+  four-record domain rule only for a `preview_only` schema 3 cache that binds its
+  steam; predictive schema 3 caches stay fail-closed until Phase 3. Binding steam
+  replaces a cache's `PredictiveV1` optics with `PredictiveWithWaterMistV2` and
+  records the substitution in provenance; any other optics record is refused.
+  `PredictiveWithWaterMistV2` is an uncertified placeholder (flat table, no pinned
+  digest) and is not a qualified predictive record.
+- **Volume depth model (spec §6.2, corrected).** A volume scatter consumes no
+  surface depth; walks are bounded by `max_volume_bounce`. A scatter at depth d is
+  a vertex only while d + 1 < `max_depth`, the same in Pel, NM and HWSS, so
+  `max_depth` 1 renders no volume scattering. §6.2's reset of the Sobol stream to
+  `16 + depth` on the next surface hit replayed the scatter's random numbers; the
+  surface vertex keeps its walk stream instead, and BDPT keys its medium-distance
+  stream on null passes too. These change pixels in ordinary volume scenes.
+  `max_volume_bounce` is capped at 1023 (not §6.2's 1024) so walk streams never
+  wrap, and a BDPT walk that would exceed 1024 iterations ends instead of reusing
+  a stream.
+- **MLT on thick steam reads high.** At τ = 25, long-chain MLT is about 12% above
+  BDPT, which matches PT there; on non-fire fog scratch scenes it is within ±3%.
+  The gate allows it (cap 15% of the mean); the cause is open.
+- **Pel fire media sample distance by the channel mean.** Per spec §6.1 every
+  fire medium, V1 included, now proposes distances with
+  `PelProposalExtinction(σt) = (σR + σG + σB) / 3` instead of the channel maximum,
+  with log-domain weights `exp(τ_prop − τ_c)`; V1 fire Pel renders change in noise,
+  not in expectation. The fast optical depth and the Pel majorant use the same hot-soot
+  extinction as `GetCoefficients`; mixing the 633 nm and 550 nm hot albedos biased
+  emissive hot-soot media.
+- **PT and BDPT still differ at the depth cap.** BDPT samples medium vertices on
+  the segment after its last surface vertex; PT forbids a scatter at its last
+  level. Matching them touches BDPT/VCM MIS admissibility and MLT, so it is
+  documented at the eye-walk cap and left for a later change.
+- **Preview energy model, accepted for `preview_only`.** The companion's molar
+  expansion is about 93% cancelled by the V1 core's pressure target (p_core = p0),
+  chemistry heat goes fully into the core, and core molar expansion is divided by
+  core moles rather than total moles. Fixing these changes the frozen V1 core and
+  belongs to Phase 3's implicit predictive coupling. The cancellation comes from
+  `DivergenceFromDiscreteIncrement` pulling the core back to its own p0 manifold
+  each step; a wet-only target of p0·(1 − X_v) fails the V1 scalar FCT envelope
+  once X_v passes about 6%, so the envelope, the tail drain and the matching Metal
+  FCT kernels must move to the shared-volume manifold first.
+- **Coupling.** `fire.methane` declares `rollback` but not `couplingVeto` (no
+  non-staggered mode exists), so dry fires no longer make a group transactional.
+  `bed_deposition` accepts water only. Parcels apply the fire bounds only when
+  authored `fire_coupled`.
 
 ## Windows test baseline
 
@@ -745,6 +792,11 @@ For vapor molar mass $W_v$, gas density $\rho_g$, gas mean molar mass $\overline
   4. *`LightSampler::SceneHasFireMedia()`-gated `swl.TerminateSecondary()`* right after `SampleEquidistant` in `BDPTSpectralRasterizer.cpp:273`, `VCMSpectralRasterizer.cpp:309`, and `MLTSpectralRasterizer.cpp:421`.
 
 ### 6.2 Camera-Inside/Outside Volume-Depth Parity (`startDepth = 0`), DL-247 `max_volume_bounce` & `Direct + Indirect == Full`
+> **Correction (2026-12-13):** resetting `sampler.StartStream(16 + depth)` on the
+> next non-null surface hit replays the scatter vertex's random numbers once depth
+> stops advancing; the implementation keeps the walk stream, the gating rule is
+> d + 1 < `max_depth`, and `max_volume_bounce` is capped at 1023. See [Phase 2 decisions](#phase-2-decisions-2026-12-13).
+
 * **Null-Boundary & Camera-In-Medium Volume-Depth Parity (`MediumInsideOutsideInvariantTest`, Pel/NM/Native HWSS):**
   * Set `depthIncrement = 0; continueSameTransportSegment = true; enteredFromVolumeScatter = true;` on in-loop volume scatters (`PathTracingIntegrator.cpp:2550, 2991`), **keep `walkDepth = depth` constant across volume scatters in native HWSS `IntegrateFromHitHWSS` (`8160-8340`: RR on `depth + walkVolumeBounces` at `8235`, removing `walkDepth++` at `8249` and `walkDepth >= maxDepth` at `8253`, passing `depth` to `IntegrateFromHitNM` at `8327`)**, and pass `startDepth = 0` at all primary camera-ray volume-scatter continuation hand-offs (`lines 6817, 7168, 7189, 10014`, with `enteredFromVolumeScatter_initial = true` / `PTVolumeWalkStream` across `6815`) so camera-inside/global and camera-outside null-boundary media share identical `depth` budgets, RR schedules, and Sobol streams across Pel, NM, and native HWSS!
   * Pass `pathDepthAllowsContinuation` (`depth < maxDepth`) into `ResolveMediumContinuationAvailability` at `2551` (`0 < maxDepth` at `6586`), gate `PTEvaluateInScattering<Tag>` (`2719, 6672`) on `mediumAvailability.vertexAllowed`, **gate `PathTracingIntegrator.cpp:2472-2473`, `line 6462`, and HWSS `line 9771` (`bScatterAllowed`) on `HasActiveVolumeEmission(!Traits::is_pel)` (`true` in HWSS)** so non-emissive steam takes deterministic DL-247 `Tr` at `volumeBounces >= maxVolumeBounce` (including `max_volume_bounce == 0`), reset `sampler.StartStream(16 + depth); enteredFromVolumeScatter = false;` on non-null surface hits past `line 3043`, and clamp `max_volume_bounce <= 1024`.

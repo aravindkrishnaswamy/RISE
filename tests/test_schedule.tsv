@@ -145,6 +145,7 @@ VCMVolumeMergeSuiteTest	pool	62
 ViewportPaneSchedulerTest	exclusive	28	timing windows (130 ms settle waits)
 VolumeAbsorptionAttenuationTest	pool	19
 VolumeEnvFurnaceTest	pool	10
+VolumeWalkStreamReuseTest	wide:4	60	salted Sobol'/independent render rows (32x32 renders, ~4 cores)
 WeaveGapShadowTransmittanceTest	pool	34
 WetTextureDetailRenderTest	wide:2	1	1.9 cores (measured)
 SubstanceRecordTest	pool	1
@@ -160,5 +161,5 @@ ConnectionLegalityTest	pool	1
 CharBedColumnTest	pool	1
 FireWetCompanionTest	pool	1
 FireCharBedCouplingTest	exclusive	35	Char-bed + wet-companion coupled fire solves (isothermal 300K/373.15K zero-drift and rain dousing)
-Phase2SteamTransportGateTest	pool	25
+Phase2SteamTransportGateTest	wide:4	150	MLT long-chain and replicated BDPT renders (~4 cores)
 Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dousing, scaled ember/bed integrator parity, and heptane/propane spray flare-up
