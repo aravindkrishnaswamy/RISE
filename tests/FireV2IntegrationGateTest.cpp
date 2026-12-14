@@ -43,13 +43,46 @@
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <string>
 #include <vector>
+
+// Exact heap accounting for the working-set certificate: every operator new records its size
+// in a 16-byte header; the live total and its peak are tracked while a gate measures.
+namespace
+{
+	std::atomic<std::uint64_t> g_liveHeap{0u},g_peakHeap{0u};
+	void* CountedNew(const std::size_t size)
+	{
+		void* raw=std::malloc(size+16u);
+		if(!raw)throw std::bad_alloc();
+		*static_cast<std::size_t*>(raw)=size;
+		const std::uint64_t live=g_liveHeap.fetch_add(size)+size;
+		std::uint64_t peak=g_peakHeap.load();
+		while(live>peak&&!g_peakHeap.compare_exchange_weak(peak,live)){}
+		return static_cast<char*>(raw)+16;
+	}
+	void CountedDelete(void* p)
+	{
+		if(!p)return;
+		void* raw=static_cast<char*>(p)-16;
+		g_liveHeap.fetch_sub(*static_cast<std::size_t*>(raw));
+		std::free(raw);
+	}
+}
+void* operator new(std::size_t size){ return CountedNew(size); }
+void* operator new[](std::size_t size){ return CountedNew(size); }
+void operator delete(void* p) noexcept { CountedDelete(p); }
+void operator delete[](void* p) noexcept { CountedDelete(p); }
+void operator delete(void* p,std::size_t) noexcept { CountedDelete(p); }
+void operator delete[](void* p,std::size_t) noexcept { CountedDelete(p); }
 
 using namespace RISE;
 using namespace RISE::FireRun;
@@ -318,7 +351,7 @@ namespace
 
 	void FirstSecondLaw(const bool periodic)
 	{
-		const char* gate=periodic?"periodic thin/transparent 3D First/Second Law (8x8x4; radiation periodic in x, y)":
+		const char* gate=periodic?"periodic thin/transparent 3D First/Second Law (8x8x4, periodic on all six sides)":
 			"closed reflective 3D First/Second Law (8^3)";
 		std::string error;
 		const std::size_t nx=8u,ny=8u,nz=periodic?4u:8u;
@@ -326,13 +359,12 @@ namespace
 		std::array<double,D> air{};
 		if(!AirAt(300.0,xw,air,error)){Report(gate,false,error);return;}
 		Box box;
-		const std::array<Side,6> sides={{Wall,Wall,Wall,Wall,Wall,Wall}};
+		// Periodic: every side, in transport and in the 6-flux (thin, transparent columns).
+		// (Lane C's momentum carrier admits all-periodic topology; a hybrid of periodic and
+		// non-periodic axes it refuses.)
+		const std::array<Side,6> sides=periodic?std::array<Side,6>{{Periodic,Periodic,Periodic,Periodic,Periodic,Periodic}}:
+			std::array<Side,6>{{Wall,Wall,Wall,Wall,Wall,Wall}};
 		if(!box.Init(nx,ny,nz,0.05,sides,air,300.0,error)){Report(gate,false,error);return;}
-		// Lane C's V2 momentum carrier has no periodic topology yet ("compatible FCT momentum
-		// hybrid periodic topology has no authoritative oracle"), so the periodic box is
-		// periodic in the 6-flux (thin, transparent columns) and closed for transport.
-		if(periodic)for(unsigned int side=0u;side<4u;++side)
-			box.domain.radiationBoundary[side]=FireSim::FireSixFluxBoundaryV2::Periodic;
 		// A hot region at the same mole fractions and pressure: a 2^2 x 2 core (closed) or a
 		// sinusoidal band in x (periodic).
 		for(std::size_t z=0u;z<nz;++z)for(std::size_t y=0u;y<ny;++y)for(std::size_t x=0u;x<nx;++x){
@@ -371,6 +403,54 @@ namespace
 			Check(energy<=1.0e-5,"First Law: sum H_s V is conserved (closed, adiabatic, reflective)")&&
 			Check(monotone&&sPrevious>s0,"Second Law: the mixture entropy rises step by step")&&
 			Check(maximum,"no new temperature extremum (maximum principle)");
+		Report(gate,ok,text);
+	}
+
+	// ------------------------------------------------------------------ 3b. translating periodic fog
+
+	// A uniform saturated fog (humid air at rh 1 on the record curve plus H2O(l)) translating
+	// at a uniform velocity through a box periodic on every side, with no buoyancy (the force
+	// contract's ambient is the fog): every cell must stay bit-identical to every other, the
+	// velocity uniform, and mass and energy conserved.
+	void TranslatingFog()
+	{
+		const char* gate="uniformly translating periodic fog box (stays exactly uniform; mass and energy)";
+		std::string error;
+		double ps=0.0;FireSim::LiquidWaterSaturationPressurePaV2(Fuel(),300.0,ps,&error);
+		std::array<double,D> fog{};
+		if(!AirAt(300.0,ps/Fuel().ThermodynamicPressurePa(),fog,error)){Report(gate,false,error);return;}
+		fog[9]=3.0e-4;fog[1]+=fog[9];
+		{std::array<double,8> h{};Fuel().SensibleEnthalpiesBySpeciesOrderJPerKG(300.0,h.data(),8u);fog[10]+=fog[9]*h[7];}
+		Box box;
+		if(!box.Init(8u,8u,8u,0.05,{{Periodic,Periodic,Periodic,Periodic,Periodic,Periodic}},fog,300.0,error)||
+			!box.Invert(error)){Report(gate,false,error);return;}
+		double total=0.0;for(std::size_t k=2u;k<10u;++k)total+=box.Q(k,0u);
+		const std::array<double,3> u={{1.0,0.5,-0.25}};
+		for(unsigned int axis=0u;axis<3u;++axis){
+			const double v=static_cast<double>(static_cast<float>(u[axis]));
+			std::fill(box.velocity.component[axis].begin(),box.velocity.component[axis].end(),v);
+			std::fill(box.momentum.component[axis].begin(),box.momentum.component[axis].end(),
+				static_cast<double>(static_cast<float>(total*v)));
+		}
+		std::array<double,D> start{},scale{};
+		for(std::size_t k=0u;k<D;++k){start[k]=box.Total(k);scale[k]=Magnitude(box,k);}
+		bool ok=true,uniform=true,steady=true;
+		for(int step=0;step<6&&ok;++step){
+			ok=box.Step(2.0e-3,error);
+			for(std::size_t k=0u;ok&&k<D;++k)
+				for(std::size_t cell=1u;cell<box.Cells();++cell)uniform=uniform&&box.Q(k,cell)==box.Q(k,0u);
+			for(unsigned int axis=0u;ok&&axis<3u;++axis)
+				for(const double v:box.velocity.component[axis])
+					steady=steady&&v==box.velocity.component[axis][0];
+		}
+		double worst=0.0;
+		for(std::size_t k=0u;k<D;++k)if(scale[k]>0.0)worst=std::max(worst,std::fabs(box.Total(k)-start[k])/scale[k]);
+		char text[300];
+		std::snprintf(text,sizeof(text),"%llu steps, cells %s, velocity %s (u_x %.6f), worst ledger %.2e, H2O(l) %.6e",
+			static_cast<unsigned long long>(box.steps),uniform?"identical":"differ",steady?"uniform":"varies",
+			box.velocity.component[0].empty()?0.0:box.velocity.component[0][0],worst,box.Q(9u,0u));
+		ok=Check(ok,"the fog box steps: "+error)&&Check(uniform,"every cell stays bit-identical")&&
+			Check(steady,"the velocity stays uniform")&&Check(worst<=1.0e-5,"mass and energy are conserved");
 		Report(gate,ok,text);
 	}
 
@@ -475,6 +555,10 @@ namespace
 		// Hot dry air over the bed: it heats the bed (convection, radiation) and carries no water.
 		std::array<double,D> air{};
 		if(!AirAt(900.0,0.0,air,error)){Report(gate,false,error);return;}
+		// The whole-substep certificate (descriptor-driven) and the measured peaks: the exact
+		// heap (every allocation from before the box exists) and the process RSS.
+		const std::uint64_t heapBefore=g_liveHeap.load();g_peakHeap.store(heapBefore);
+		const FireRunHostMemory::Sample before=FireRunHostMemory::Read();
 		Box box;
 		const double dx=0.4/static_cast<double>(n);
 		// Walled sides and an open top: nothing leaves before the plume reaches the top.
@@ -484,16 +568,17 @@ namespace
 		config.enabled=true;config.initialTemperatureK=bedTemperatureK;config.initialCharKGPerM2=4.0;
 		config.initialWaterKGPerM2=0.5;config.initialFuelKGPerM2=fuelKGPerM2;
 		box.state.bedState.Reset(n,n,dx,config);
-		// The working-set certificate (Lane C's V2 bytes) against the host ceiling and the
-		// process's growth over the run.
 		FireProductionProjectionShape shape;shape.nx=shape.ny=shape.nz=n;shape.cellWidthM=static_cast<float>(dx);
-		std::uint64_t certificate=0u;
-		const bool certified=FireCPUBackendWorkingSetBytesV2(shape,box.manifold,certificate)&&
-			certificate<=FireCPUBackendHostCeilingBytes();
-		const FireRunHostMemory::Sample before=FireRunHostMemory::Read();
+		FireRunV2WorkingSet workingSet;
+		const bool certified=FireRunV2SubstepWorkingSetBytes(shape,box.manifold,true,workingSet)&&
+			workingSet.totalBytes<=FireCPUBackendHostCeilingBytes();
+		const std::uint64_t certificate=workingSet.totalBytes;
+		std::uint64_t peakRSS=before.valid?before.rss:0u;
 		const double area=dx*dx;
 		double injectedWater=0.0,injectedFuel=0.0;
 		box.observe=[&](const FireRunV2CheckpointState&,const FireRunV2SubstepResult& r,const double dt){
+			const FireRunHostMemory::Sample now=FireRunHostMemory::Read();
+			if(now.valid)peakRSS=std::max(peakRSS,now.rss);
 			for(std::size_t face=0u;face<r.inlet.waterMassFluxKGPerM2S.size();++face){
 				injectedWater+=static_cast<double>(r.inlet.waterMassFluxKGPerM2S[face])*area*dt;
 				injectedFuel+=static_cast<double>(r.inlet.fuelMassFluxKGPerM2S[face])*area*dt;
@@ -503,15 +588,24 @@ namespace
 		const double bedWater0=box.state.bedState.TotalWaterMassKG(),bedFuel0=box.state.bedState.TotalFuelMassKG();
 		bool ok=true;
 		for(int step=0;step<stepCount&&ok;++step)ok=box.Step(2.0e-3,error);
+		const std::uint64_t heapPeak=g_peakHeap.load()-heapBefore;
 		const FireRunHostMemory::Sample after=FireRunHostMemory::Read();
+		if(after.valid)peakRSS=std::max(peakRSS,after.rss);
 		const double gasWater=box.Total(1u)-water0,gasFuel=box.Total(0u)-fuel0;
 		const double bedWater=bedWater0-box.state.bedState.TotalWaterMassKG();
 		const double bedFuel=bedFuel0-box.state.bedState.TotalFuelMassKG();
-		const std::uint64_t growth=after.valid&&before.valid&&after.rss>before.rss?after.rss-before.rss:0u;
-		char text[400];
+		const std::uint64_t growth=before.valid&&peakRSS>before.rss?peakRSS-before.rss:0u;
+		char text[600];
 		std::snprintf(text,sizeof(text),"%llu steps, water: bed %.6e gas %.6e inlet %.6e kg; fuel: bed %.6e gas %.6e "
-			"inlet %.6e kg; certificate %.1f MiB, RSS growth %.1f MiB",static_cast<unsigned long long>(box.steps),
-			bedWater,gasWater,injectedWater,bedFuel,gasFuel,injectedFuel,certificate/1048576.0,growth/1048576.0);
+			"inlet %.6e kg; certificate %.1f MiB (state %.1f, controls %.1f, authority %.1f + %.1f, 6-flux %.1f, bed %.1f, "
+			"transport %.1f + %.1f), heap peak %.1f MiB (%.3f of it), RSS peak growth %.1f MiB (%.3f)",
+			static_cast<unsigned long long>(box.steps),bedWater,gasWater,injectedWater,bedFuel,gasFuel,injectedFuel,
+			certificate/1048576.0,workingSet.stateBytes/1048576.0,workingSet.controlBytes/1048576.0,
+			workingSet.authorityPublicationBytes/1048576.0,workingSet.authorityInternalBytes/1048576.0,
+			workingSet.radiationBytes/1048576.0,workingSet.bedBytes/1048576.0,workingSet.transportWrapperBytes/1048576.0,
+			workingSet.transportStepBytes/1048576.0,heapPeak/1048576.0,
+			certificate?static_cast<double>(heapPeak)/certificate:0.0,growth/1048576.0,
+			certificate?static_cast<double>(growth)/certificate:0.0);
 		// A bed that releases no water (the mixed case's first stage) is held to the run's
 		// injected mass: the gas water may only differ by rounding.
 		const double waterScale=std::max(injectedWater,injectedFuel);
@@ -519,13 +613,15 @@ namespace
 			Check(std::fabs(gasWater-injectedWater)<=1.0e-5*waterScale,
 				"1x steam: the gas gains exactly the water the inlet carries (no double count)")&&
 			Check(std::fabs(bedWater-injectedWater)<=1.0e-6*waterScale,"the bed loses exactly the water it releases")&&
-			// The admission (FireCPUBackendAdmitsV2) holds certificate + the 2 GiB scratch reserve
-			// under the host ceiling; the certificate itself covers Lane C's step only (the
-			// authority's and the 6-flux's arrays and the box's own state copies ride in the
-			// reserve), so the run's growth must fit certificate + reserve.
-			Check(certified&&certificate+(std::uint64_t(2u)<<30u)<=FireCPUBackendHostCeilingBytes()&&
-				growth<=certificate+(std::uint64_t(2u)<<30u),
-				"the V2 working-set certificate (with the admission's 2 GiB reserve) bounds the run's host memory growth");
+			// The whole-substep certificate bounds the exact heap peak (no slack), and the RSS peak
+			// growth within 5% + 32 MiB: measured RSS minus heap peak is 19 MiB (16^3, the
+			// process's first bed run), 45 MiB (32^3) and 35 MiB (64^3) -- the allocator's
+			// per-thread magazines and page rounding for the step's workers and the lazily built
+			// record tables, roughly constant in the grid -- and the 5% covers page rounding of
+			// the large arrays.
+			Check(certified&&heapPeak<=certificate,"the V2 substep certificate bounds the exact heap peak")&&
+			Check(growth<=certificate+certificate/20u+(UINT64_C(32)<<20u),
+				"the V2 substep certificate bounds the process's RSS peak growth (5% + 32 MiB allocator slack)");
 		if(fuelKGPerM2>0.0)
 			ok=ok&&Check(injectedFuel>0.0&&std::fabs(gasFuel-injectedFuel)<=1.0e-5*injectedFuel&&
 				std::fabs(bedFuel-injectedFuel)<=1.0e-6*injectedFuel,
@@ -545,6 +641,7 @@ int main()
 	IsobaricCV();
 	FirstSecondLaw(false);
 	FirstSecondLaw(true);
+	TranslatingFog();
 	MovingPlume();
 	CondenseReevaporate();
 	WetBed("16^3 fuel-free wet bed (1x steam ledger, working-set certificate)",16u,6,0.0,373.15);
@@ -554,7 +651,11 @@ int main()
 		Simulation::Parcels::FindSubstance("heptane",heptane,error);
 		WetBed("16^3 mixed pyrolysis + wet char",16u,6,0.5,heptane.boilingTemperature);
 	}
-	if(extendedTier)WetBed("64^3 wet bed, 32 steps (working-set certificate, steam ledger)",64u,32,0.0,373.15);
+	if(extendedTier){
+		// 32^3 first: the certificate's calibration point between 16^3 and 64^3.
+		WetBed("32^3 wet bed, 8 steps (working-set certificate calibration)",32u,8,0.0,373.15);
+		WetBed("64^3 wet bed, 32 steps (working-set certificate, steam ledger)",64u,32,0.0,373.15);
+	}
 	else{++skipped;std::printf("SKIP: 64^3 wet bed, 32 steps: extended tier only (RISE_TEST_EXTENDED=1)\n");}
 	std::printf("FireV2IntegrationGateTest: %d passed, %d skipped, %d failed (%d of %d checks failed)\n",
 		passed,skipped,failed,failures,checks);

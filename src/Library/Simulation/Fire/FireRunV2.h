@@ -308,6 +308,26 @@ namespace RISE
 			std::function<bool(const FireSim::FireSixFluxRadiationV2Input&,FireSim::FireSixFluxRadiationV2Result&,
 				std::string*)> radiationSolver;
 		};
+		//! The host working set of one whole V2 substep at its peak (Appendix A §2.2.4),
+		//! descriptor-driven byte counts: the run's state and MAC copies, the substep's
+		//! controls and inputs, Lane A's authority arrays and publication, Lane B's 6-flux
+		//! working arrays and the bed, and Lane C's transport step (its own certificate,
+		//! FireCPUBackendWorkingSetBytesV2) with the driver's request and result copies.
+		//! The authority's internals and the 6-flux are live together; the transport runs
+		//! after them, beside the authority's publication.
+		struct FireRunV2WorkingSet
+		{
+			std::uint64_t stateBytes=0u,controlBytes=0u,authorityPublicationBytes=0u;
+			std::uint64_t authorityInternalBytes=0u,radiationBytes=0u,bedBytes=0u;
+			std::uint64_t transportWrapperBytes=0u,transportStepBytes=0u;
+			std::uint64_t totalBytes=0u;
+		};
+		bool FireRunV2SubstepWorkingSetBytes(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,bool bed,FireRunV2WorkingSet& workingSet);
+		//! Admission of a V2 run: the whole-substep working set plus the CPU backend's 2 GiB
+		//! scratch reserve under FireCPUBackendHostCeilingBytes (a clear refusal otherwise).
+		bool FireRunV2AdmitsSubstep(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,bool bed,std::string& reason);
 		//! tau_sat = max(1 ms, 2 dt_acoustic) (§4.1.3; tau_sat,min = 1 ms, integrator default),
 		//! dt_acoustic the ambient sound crossing time of one cell (gamma 1.4).
 		double FireRunV2SaturationTimeScaleS(double cellWidthM,double pressurePa,double ambientGasDensityKGPerM3);

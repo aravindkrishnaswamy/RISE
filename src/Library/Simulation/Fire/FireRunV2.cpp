@@ -779,6 +779,74 @@ namespace RISE
 			return Fail(error,stepError.empty()?std::string("the V2 transport step did not accept"):stepError);
 		}
 
+		bool FireRunV2SubstepWorkingSetBytes(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,const bool bed,FireRunV2WorkingSet& w)
+		{
+			w=FireRunV2WorkingSet();
+			if(!FireCPUBackendWorkingSetBytesV2(shape,manifold,w.transportStepBytes))return false;
+			const std::uint64_t cells=shape.CellCount(),floor=static_cast<std::uint64_t>(shape.nx)*shape.ny;
+			const std::uint64_t faces=FireProductionProjectionFaceCount(shape,0u)+
+				FireProductionProjectionFaceCount(shape,1u)+FireProductionProjectionFaceCount(shape,2u);
+			const std::uint64_t d=manifold.componentCount,f32=4u,f64=8u;
+			const std::uint64_t str=sizeof(std::string);
+			// The run's state (tuple, T, interphase carry [D], radiation sync carry) and the
+			// substep's accepted copy; the binary64 MAC momentum and velocity, both copies.
+			w.stateBytes=2u*cells*(2u*d*f64+2u*f64)+2u*2u*faces*f64;
+			// Controls (mixing time, rho_g^n, each also copied into the request), the cell
+			// velocity, the binary32 beginning tuple, the requested interphase delta (ports +
+			// carry) and its copy, the pilot masks, Lane C's molecular transport result.
+			w.controlBytes=cells*(4u*f64+3u*f32+d*f32+2u*d*f64+2u+(3u*f32+3u*f64));
+			// Lane A's publication (live through the transport): source [D], S_div, chem rate,
+			// condensed, two clips, admitted delta [D], thermal excess, four diagnostics, G,
+			// radiation-sync carry, binary32 T, packets; the clip refunds per MAC face.
+			w.authorityPublicationBytes=cells*(d*f32+2u*f32+f32+3u*f64+d*f64+f64+4u*f64+2u*f64+
+				sizeof(FireSim::MethaneSourcePacketV2))+faces*f32;
+			// Lane A's internals at the radiation stage: beginning, interphase, cone and plus
+			// tuples [4D], T (binary64 and binary32), masks, the reaction steps, chem/plus T,
+			// clips and admitted excess, cell momentum refunds, retry flags and messages, the
+			// radiation increment and the 6-flux cell inputs (kappa, T*, H*), the expansion
+			// pass's scaled target, flags and messages.
+			w.authorityInternalBytes=cells*(4u*d*f64+f64+f32+4u+sizeof(FireSim::FireReactionStepV2)+
+				2u*f64+3u*f64+3u*f64+1u+str+f64+3u*f64+f64+1u+str);
+			// Lane B's sweep: 14 per-cell fields, the iterate (e, T_rad, residual, source,
+			// lower bracket), the six directional fluxes, the final pass (residual, delta),
+			// the cone totals, the publication (delta, G, e_E, T_rad, sync rate and clip,
+			// carry) and two flag fields.
+			w.radiationBytes=cells*(14u*f64+5u*f64+6u*f64+2u*f64+2u*f64+7u*f64+2u);
+			// The bed per floor face: the column results (the sweep's, the published and the
+			// clamped copy), the bed state (run, accepted and the sweep's view), the floor gas
+			// inputs, the clamp's headroom, excess, banking and scale, the packed faces and
+			// inlet, rho_inj, the column closures and messages.
+			if(bed)w.bedBytes=floor*(3u*sizeof(FireSim::FireCharBedV2ColumnResult)+
+				3u*sizeof(Simulation::CharBed::CellState)+2u*f64+4u*f64+sizeof(FireCharBedV2Face)+
+				sizeof(FireCharBedV2InletFace)+4u*f32+1u+f32+128u+2u*str);
+			// The driver's transport request and the inner step request (tuples [2D], T,
+			// S_div, momentum and refund per face, each twice) and the result copies (tuple,
+			// T, p/p0, momentum and velocity per face).
+			w.transportWrapperBytes=2u*(cells*(2u*d*f32+2u*f32)+faces*2u*f32)+cells*(d*f32+2u*f32)+faces*2u*f32;
+			const std::uint64_t before=w.stateBytes+w.controlBytes+w.authorityPublicationBytes+w.bedBytes;
+			w.totalBytes=before+std::max(w.authorityInternalBytes+w.radiationBytes,
+				w.transportWrapperBytes+w.transportStepBytes);
+			return true;
+		}
+
+		bool FireRunV2AdmitsSubstep(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,const bool bed,std::string& reason)
+		{
+			FireRunV2WorkingSet w;
+			if(!FireRunV2SubstepWorkingSetBytes(shape,manifold,bed,w)){
+				reason="the V2 substep working set cannot be computed for this grid and manifold";return false;}
+			const std::uint64_t ceiling=FireCPUBackendHostCeilingBytes();
+			if(ceiling==0u){reason="the CPU fire backend needs the host memory size, unknown here";return false;}
+			if(w.totalBytes>ceiling||ceiling-w.totalBytes<(UINT64_C(2)<<30u)){
+				char text[256];
+				std::snprintf(text,sizeof(text),"the V2 fire substep needs %.3g GiB plus 2 GiB of scratch, above this "
+					"host's %.3g GiB ceiling (half of physical memory, at most 32 GiB)",
+					static_cast<double>(w.totalBytes)/1073741824.0,static_cast<double>(ceiling)/1073741824.0);
+				reason=text;return false;}
+			reason.clear();return true;
+		}
+
 		double FireRunV2SaturationTimeScaleS(const double dx,const double pressurePa,const double ambientGasDensity)
 		{
 			return std::max(1.0e-3,2.0*dx/std::sqrt(1.4*pressurePa/ambientGasDensity));
@@ -1149,7 +1217,8 @@ namespace RISE
 				FireProductionProjectionShape cpuShape;
 				cpuShape.nx=shape.nx;cpuShape.ny=shape.ny;cpuShape.nz=shape.nz;
 				cpuShape.cellWidthM=static_cast<float>(shape.cellWidthM);
-				if(!FireCPUBackendAdmitsV2(cpuShape,manifold,reason)){
+				// With the bed's floor arrays, as the planner (which cannot know the bed) admits.
+				if(!FireRunV2AdmitsSubstep(cpuShape,manifold,true,reason)){
 					values.structuredError="host_memory_preflight_refused:"+reason;return values;}
 			}
 			// The runtime ambient (§4.1.1): the case's ambient temperature (the record's

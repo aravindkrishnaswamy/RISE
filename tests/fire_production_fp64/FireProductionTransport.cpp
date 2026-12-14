@@ -3737,7 +3737,7 @@ namespace RISEFireProductionFP64
 			// M8b: r264 centred interior carrier, the same expression and summation
 			// order as the Metal owner's fct_centered_momentum_carrier.
 			if( !request.centeredCellGasDensityKGPerM3.empty() ) {
-				if( allPeriodic||request.centeredCellGasDensityKGPerM3.size()!=shape.CellCount() )
+				if( request.centeredCellGasDensityKGPerM3.size()!=shape.CellCount() )
 					return Fail(error,"compatible FCT momentum centred carrier operand is invalid");
 				for( unsigned int axis=0u;axis<3u;++axis ) {
 					const std::size_t extent=AxisCoordinateExtent(shape,axis);
@@ -3746,8 +3746,11 @@ namespace RISEFireProductionFP64
 					for( std::size_t z=0u;z<zEnd;++z ) for( std::size_t y=0u;y<yEnd;++y )
 						for( std::size_t x=0u;x<xEnd;++x ) {
 							const std::size_t normal=AxisCoordinate(axis,x,y,z);
-							if( normal==0u||normal==extent ) continue;
-							std::size_t lx=x,ly=y,lz=z;SetAxisCoordinate(axis,normal-1u,lx,ly,lz);
+							// Domain faces keep the accepted flux; in an all-periodic box the seam
+							// face 0 is interior (its left cell wraps) and face `extent` copies it.
+							if( normal==extent||(normal==0u&&!allPeriodic) ) continue;
+							std::size_t lx=x,ly=y,lz=z;
+							SetAxisCoordinate(axis,normal==0u?extent-1u:normal-1u,lx,ly,lz);
 							const std::size_t face=FaceIndex(shape,axis,x,y,z);
 							const double rhoL=request.centeredCellGasDensityKGPerM3[CellIndex(shape,lx,ly,lz)];
 							const double rhoR=request.centeredCellGasDensityKGPerM3[CellIndex(shape,x,y,z)];
@@ -3757,6 +3760,10 @@ namespace RISEFireProductionFP64
 							if( !std::isfinite(centered) ) return Fail(error,
 								"compatible FCT momentum centred carrier is nonfinite");
 							computed.acceptedGasFluxKGPerM2S[axis][face]=centered;
+							if( allPeriodic&&normal==0u ) {
+								std::size_t hx=x,hy=y,hz=z;SetAxisCoordinate(axis,extent,hx,hy,hz);
+								computed.acceptedGasFluxKGPerM2S[axis][FaceIndex(shape,axis,hx,hy,hz)]=centered;
+							}
 						}
 				}
 			}

@@ -320,7 +320,9 @@ namespace RISE
 				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
 				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
 				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
-				if(!FireCPUBackendAdmitsV2(shape,manifold,reason)){
+				// The planner has no coupling: the bed is the solver's char_bed, unknown here, so
+				// it admits the larger (bed) working set the driver may need.
+				if(!FireRunV2AdmitsSubstep(shape,manifold,true,reason)){
 					structuredError="host_memory_preflight_refused:"+reason;return false;}
 				return true;
 			}
