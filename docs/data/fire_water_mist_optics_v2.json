@@ -1,0 +1,179 @@
+{
+  "extinction_angstrom_exponent_450_633": -0.0479691507,
+  "method": "Bohren-Huffman BHMIE Mie series, midpoint rule in ln r",
+  "record_name": "fire-water-mist-optics-mie-v2",
+  "refractive_index_interpolation": "n linear, k log-linear in wavelength between table rows",
+  "refractive_index_rows_um_n_k": [
+    [
+      0.35,
+      1.343,
+      2.32e-09
+    ],
+    [
+      0.375,
+      1.341,
+      1.94e-09
+    ],
+    [
+      0.4,
+      1.339,
+      1.86e-09
+    ],
+    [
+      0.425,
+      1.338,
+      1.3e-09
+    ],
+    [
+      0.45,
+      1.337,
+      1.02e-09
+    ],
+    [
+      0.475,
+      1.336,
+      9.35e-10
+    ],
+    [
+      0.5,
+      1.335,
+      1e-09
+    ],
+    [
+      0.525,
+      1.334,
+      1.32e-09
+    ],
+    [
+      0.55,
+      1.333,
+      1.96e-09
+    ],
+    [
+      0.575,
+      1.333,
+      3.6e-09
+    ],
+    [
+      0.6,
+      1.332,
+      1.09e-08
+    ],
+    [
+      0.625,
+      1.332,
+      1.39e-08
+    ],
+    [
+      0.65,
+      1.331,
+      1.64e-08
+    ],
+    [
+      0.675,
+      1.331,
+      2.23e-08
+    ],
+    [
+      0.7,
+      1.331,
+      3.35e-08
+    ],
+    [
+      0.725,
+      1.33,
+      9.15e-08
+    ],
+    [
+      0.75,
+      1.33,
+      1.56e-07
+    ],
+    [
+      0.775,
+      1.33,
+      1.48e-07
+    ],
+    [
+      0.8,
+      1.329,
+      1.25e-07
+    ]
+  ],
+  "refractive_index_source": "Hale, G. M. and Querry, M. R. (1973) Applied Optics 12(3):555-563, Table I (25 C)",
+  "row_columns": [
+    "wavelength_nm",
+    "k_ext_m2_per_g",
+    "omega",
+    "g",
+    "n",
+    "k"
+  ],
+  "rows": [
+    [
+      380.0,
+      0.318312621,
+      0.999999668,
+      0.854198313,
+      1.3406,
+      1.92372936e-09
+    ],
+    [
+      450.0,
+      0.320460411,
+      0.999999859,
+      0.851491175,
+      1.337,
+      1.02e-09
+    ],
+    [
+      550.0,
+      0.323436038,
+      0.999999771,
+      0.847423923,
+      1.333,
+      1.96e-09
+    ],
+    [
+      633.0,
+      0.325748925,
+      0.999998434,
+      0.843725837,
+      1.33168,
+      1.46554816e-08
+    ],
+    [
+      700.0,
+      0.327602968,
+      0.999996929,
+      0.840601915,
+      1.331,
+      3.35e-08
+    ],
+    [
+      780.0,
+      0.329696426,
+      0.999988547,
+      0.837226539,
+      1.3298,
+      1.430841e-07
+    ]
+  ],
+  "significant_digits": 9,
+  "size_distribution": {
+    "effective_radius_m": 5e-06,
+    "geometric_radius_m": 3.31491847e-06,
+    "geometric_standard_deviation": 1.5,
+    "kind": "lognormal_number",
+    "quadrature": {
+      "half_width_ln_sigma": 6.0,
+      "points": 6400,
+      "rule": "midpoint",
+      "variable": "ln r"
+    }
+  },
+  "status": "owner_approved_2026-12-14",
+  "status_note": "Water-mist data source owner-approved 2026-12-14: Hale & Querry (1973) liquid-water index, lognormal droplets r_eff = 5 um, sigma_g = 1.5. Wired into FireOptics PredictiveWithWaterMistV2, which is not a qualified predictive record (evidence owner-pending).",
+  "table_sha256": "9928edbf06fd43711546731166fc7ef1d1b97961d8c05015575c08ea65c299ea",
+  "water_density_kg_per_m3": 997.05
+}

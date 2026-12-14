@@ -158,6 +158,7 @@ ParcelSolverTest	pool	1
 ParcelPortsTest	pool	1
 SimulationGroupDoseTest	pool	1
 SimulatedPointsMultiscaleTest	pool	1
+SimulatedPointsMultiplicityTest	pool	1
 SimulationCstHygieneTest	pool	1
 SimulationAssetLifecycleTest	pool	1
 ConnectionLegalityTest	pool	1

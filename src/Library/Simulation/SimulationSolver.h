@@ -437,7 +437,35 @@ public:
 	virtual bool RestoreFrom(ICheckpointSource& source, std::string& error);
 	// A rejected coupling attempt must be rolled back before retry. Declare
 	// Capabilities::couplingVeto even when the first step need not veto.
+	// Cleared on each Advance entry; raised when the attempt clipped an
+	// exchanged quantity (spec Appendix A §2.2.3). Under `policy implicit` the
+	// group never accepts a vetoed iterate (SimulationGroup.h); a staggered
+	// member banks the clip as a carry instead (CouplingCarry) and does not veto.
 	virtual bool HasCouplingVeto() const { return false; }
+	// Phase 3, additive: the group tells each live member, before its
+	// Configure, how the group resolves the coupling, so a solver can choose
+	// between vetoing a clipped iterate (implicit) and banking it (staggered),
+	// and declare Capabilities::couplingVeto only when it can veto. A solver
+	// outside a group is never told (the defaults: not grouped, staggered).
+	struct CouplingContext {
+		bool grouped = false;    // a live member of a SimulationGroup
+		bool implicit = false;   // policy implicit: sub-iterated, a clipped iterate is vetoed and retried
+	};
+	virtual void SetCouplingContext(const CouplingContext& context) { (void)context; }
+	// Phase 3, additive: interphase quantities a staggered member has clipped
+	// and banked, still waiting to be applied (spec §2.2.3: the interphase
+	// mass, enthalpy and Galilean-invariant carrier-momentum carries, and the
+	// radiation synchronisation carry), integrated over the member's domain,
+	// signed, SI. The group adds them to its ledger after every accepted step
+	// (SimulationGroup::StepReport::carries) so a closed-inventory balance can
+	// count what is in flight. Default: none (false).
+	struct CouplingCarries {
+		double massKG = 0;
+		double enthalpyJ = 0;
+		double momentumKGMPerS[3] = {0, 0, 0};
+		double radiationJ = 0;
+	};
+	virtual bool CouplingCarry(CouplingCarries& carries) const { (void)carries; return false; }
 };
 
 // ---------------------------------------------------------------- registry

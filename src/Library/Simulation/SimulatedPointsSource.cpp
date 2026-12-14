@@ -129,6 +129,19 @@ bool PointsCacheSource::CheckFrame( const PointsFrame& frame, std::string& error
 		if(a==frame.attributes.end() || a->components!=1 || a->units!="K")
 			return Fail(error,"simulated points area temperature requires a scalar Kelvin attribute `"+options_.temperatureAttribute+"`");
 	}
+	if( !options_.multiplicityAttribute.empty() && frame.Count() ) {
+		const auto a = std::find_if( frame.attributes.begin(), frame.attributes.end(),
+			[&]( const PointAttribute& x ) { return x.name == options_.multiplicityAttribute; } );
+		if( a == frame.attributes.end() || a->components != 1 || a->units != "1" )
+			return Fail( error, "simulated points multiplicity requires a dimensionless scalar attribute `" +
+				options_.multiplicityAttribute + "`" );
+		// ParcelSolver's checkpoint bound: 1 <= K <= 1e12.
+		for( const std::uint32_t bits : a->values ) {
+			const double k = FromBits( bits );
+			if( !( k >= 1.0 && k <= 1e12 ) )
+				return Fail( error, "simulated points multiplicity is outside [1, 1e12]" );
+		}
+	}
 	return true;
 }
 
@@ -213,6 +226,18 @@ bool PointsCacheSource::Sample( const double nominal, const double open, const d
 	if( !frame.radii.empty() ) ToDoubles( frame.radii, sample.radii );
 	else if( frame.hasUniformRadius ) sample.radii.assign( n, FromBits( frame.uniformRadius ) );
 	if( options_.radiusScale != 1.0 ) for( double& r : sample.radii ) r *= options_.radiusScale;
+	if( !options_.multiplicityAttribute.empty() ) {
+		for( const PointAttribute& a : frame.attributes ) if( a.name == options_.multiplicityAttribute ) ToDoubles( a.values, sample.multiplicities );
+		if( sample.multiplicities.size() != n ) return Fail( error, "simulated points multiplicity attribute has the wrong length" );
+		for( std::size_t i = 0; i < n; ++i ) {
+			const double k = sample.multiplicities[i];
+			switch( options_.multiplicityRadius ) {
+			case PointsSourceOptions::MultiplicityRadius::Area: break;
+			case PointsSourceOptions::MultiplicityRadius::Volume: sample.radii[i] *= std::sqrt( k ) / std::cbrt( k ); break;
+			case PointsSourceOptions::MultiplicityRadius::Member: sample.radii[i] *= std::sqrt( k ); break;
+			}
+		}
+	}
 	if( !options_.colorAttribute.empty() ) {
 		for( const PointAttribute& a : frame.attributes ) {
 			if( a.name != options_.colorAttribute ) continue;

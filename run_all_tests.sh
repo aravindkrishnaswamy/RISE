@@ -274,6 +274,10 @@ if [ "$run_fire_record_gates" -eq 1 ]; then
 	printf 'Testing V2 thermochemistry and frozen V1 parity ... '
 	"$python_bin" "$REPO_ROOT/tests/test_fire_simulation_record_generator_v2.py"
 	echo "pass"
+	printf 'Checking water-mist Mie optics table ... '
+	"$python_bin" "$REPO_ROOT/tools/generate_water_mist_optics.py" --check
+	"$python_bin" "$REPO_ROOT/tests/test_generate_water_mist_optics.py"
+	echo "pass"
 	printf 'Checking production HITEMP Planck-mean record ... '
 	"$python_bin" "$FIRE_GAS_PLANCK_GENERATOR" --check \
 		"$FIRE_GAS_PLANCK_MANIFEST" "$FIRE_GAS_PLANCK_EMBEDDED" \

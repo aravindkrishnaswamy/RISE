@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <functional>
 #include <memory>
 using namespace RISE::Simulation;
 namespace RISECBOR64=RISE::RISECBOR64;
@@ -34,12 +35,12 @@ public:
   d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
   d.cache.count=terminal_?2:16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
   PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
-  d.capabilities.couplingVeto = veto_ || rejectFrom_ >= 0;
+  d.capabilities.couplingVeto = veto_ || rejectFrom_ >= 0 || vetoBelow_;
   d.capabilities.externalMacroStep=true;d.capabilities.rollback=rollback_;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
  bool Advance(const AdvanceRequest& r,IFrameSink& sink,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
-  stateBefore_=state_.t;++calls_;
+  stateBefore_=state_.t;++calls_;inputVeto_=false;
   const double end=terminal_?std::min(r.macroEnd,interval_):r.macroEnd;
   const double dt=end-state_.t;
   if(source_) {
@@ -48,6 +49,7 @@ public:
   } else if(dt>0) {
    std::shared_ptr<const Bytes> b;auto status=ports->Accept("dose",state_.t,b,error);if(status!=PortStatus::Ready)return false;
    state_.lastRate=Rate(*b,"rate");state_.dose+=state_.lastRate*dt;state_.momentum+=Rate(*b,"momentum")*dt;
+   if(vetoBelow_ && state_.lastRate<vetoThreshold_)inputVeto_=true;
    if(state_.lastRate==0 && std::signbit(state_.lastRate)){error="negative-zero served rate";return false;}
   }
   state_.t=end;
@@ -74,7 +76,19 @@ public:
  void FinishAtFirstOutput(){terminal_=true;}
  double Momentum()const{return state_.momentum;}
  double Dose()const{return state_.dose;} double LastRate()const{return state_.lastRate;}
- bool HasCouplingVeto()const override{return (veto_ && state_.t-stateBefore_>vetoLimit_) || (rejectFrom_>=0 && stateBefore_>=rejectFrom_);}
+ bool HasCouplingVeto()const override{return (veto_ && state_.t-stateBefore_>vetoLimit_) || (rejectFrom_>=0 && stateBefore_>=rejectFrom_) || inputVeto_;}
+ // Phase 3: a member that vetoes an iterate whose served rate is below a threshold (a clip
+ // caused by a stale input), records the coupling context, and reports a carry ledger.
+ void VetoBelow(double threshold){vetoBelow_=true;vetoThreshold_=threshold;}
+ void SetCouplingContext(const CouplingContext& c)override{context_=c;++contexts_;}
+ const CouplingContext& Context()const{return context_;}
+ int Contexts()const{return contexts_;}
+ void ReportCarry(double scale){carryScale_=scale;}
+ bool CouplingCarry(CouplingCarries& c)const override{
+  if(carryScale_==0)return false;
+  c.massKG=carryScale_*state_.t;c.enthalpyJ=-2*carryScale_*state_.t;c.momentumKGMPerS[2]=3*carryScale_*state_.t;c.radiationJ=carryScale_;
+  return true;
+ }
  void VetoAfter(double limit){veto_=true;vetoLimit_=limit;}
  void RejectFrom(double time){rejectFrom_=time;}
  double Time()const{return state_.t;}
@@ -86,6 +100,7 @@ private:
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
  bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false,terminal_=false;
  bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
+ bool vetoBelow_=false,inputVeto_=false;double vetoThreshold_=0,carryScale_=0;CouplingContext context_;int contexts_=0;
 };
 struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
 Pair Make(double fps,double amplitude,bool implicit,bool fresh,bool steady=false,bool start=true,bool conserved=true,bool transfer=false,bool terminal=false) {
@@ -546,12 +561,119 @@ void RevCgCarryRollback(bool implicit) {
 }
 
 }
+
+// Phase 3 (spec Appendix A §2.2.3): a coupling veto forces converged = false but
+// an implicit step keeps iterating; the attempt is abandoned only under (a) every
+// link converged yet the veto remains, (b) the vetoing member's inputs are fixed
+// (fresh and unchanged, or none), or (c) the last pass.
+struct VetoGroup {std::unique_ptr<SimulationGroup> g;PulseSolver* source=nullptr;PulseSolver* sink=nullptr;bool ok=false;};
+VetoGroup MakeVetoGroup(ExchangeOrder order,unsigned passes,double relaxation,GroupPolicy::NonConvergence onFail,
+ const std::function<void(PulseSolver&,PulseSolver&)>& setup,double tolerance=1e-8)
+{
+ VetoGroup v;v.g=std::make_unique<SimulationGroup>();std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,true,false);
+ auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,true,false);
+ v.source=source.get();v.sink=sink.get();setup(*v.source,*v.sink);
+ GroupPolicy policy;policy.order=order;policy.subIterations=passes;policy.convergenceTolerance=tolerance;policy.absoluteTolerance=1e-30;
+ policy.relaxation=relaxation;policy.onNonConvergence=onFail;policy.minimumMacroStep=1.0/256;
+ v.ok=v.g->AddMember("source",std::move(source),V::MapValue({}),e)&&v.g->AddMember("sink",std::move(sink),V::MapValue({}),e)&&
+  v.g->Connect({"source","dose","sink","dose"},e)&&v.g->Configure(policy,EmptySceneInputs(),e)&&v.g->Start(e);
+ Check(v.ok,"configure veto-semantics group",e);
+ return v;
+}
+void ImplicitVetoSemantics()
+{
+ const auto fail=GroupPolicy::NonConvergence::Fail;
+ // Pass 1 replaces pass 0's stale warm start.  Jacobi serves the source's start-of-step
+ // offer (rate 0 from Start's zero-length advance) in pass 0, which the sink vetoes; pass 1
+ // serves the end-of-step offer (0.25, relaxation 1) and is accepted without halving.
+ // The old rule (break and halve at the first veto) fails this step: every half again
+ // starts from the same stale warm start until the floor.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::Jacobi,4,1.0,GroupPolicy::NonConvergence::Halve,[](PulseSolver&,PulseSolver& sink){sink.VetoBelow(0.1);});
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(stepped&&v.g->LastStep().vetoes==1&&v.g->LastStep().halvings==0&&v.g->LastStep().iterations==2,
+   "a vetoed stale pass-0 warm start is replaced by pass 1 and accepted",e+" vetoes="+std::to_string(v.g->LastStep().vetoes)+
+   " halvings="+std::to_string(v.g->LastStep().halvings)+" iterations="+std::to_string(v.g->LastStep().iterations));
+  Check(stepped&&v.sink->LastRate()==0.25&&v.sink->Dose()==0.25/32,"the accepted iterate is the unclipped one");
+  Check(v.sink->Context().grouped&&v.sink->Context().implicit&&v.sink->Contexts()==1&&v.source->Context().implicit,
+   "members are told the implicit policy once, before Configure");
+ }
+ // (a): the link converges (pass 1 serves what pass 2 would) but the sink always vetoes.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::Jacobi,8,1.0,fail,[](PulseSolver&,PulseSolver& sink){sink.VetoAfter(0);});
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(!stepped&&v.g->LastStep().vetoRule=='a'&&v.sink->Calls()==1+2&&e.find("rule a")!=std::string::npos,
+   "rule (a): a veto that remains once every link converged abandons the attempt",e+" calls="+std::to_string(v.sink->Calls()));
+ }
+ // (b): Gauss-Seidel (fresh) inputs: pass 1 serves the same bytes as pass 0, so pass 2 would
+ // repeat it.  The sink advances twice in the attempt, not subIterations times.
+ {
+  // A fixed pass count (tolerance 0) never converges a link, so (a) cannot end it first.
+  auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,8,1.0,fail,[](PulseSolver&,PulseSolver& sink){sink.VetoAfter(0);},0.0);
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(!stepped&&v.g->LastStep().vetoRule=='b'&&v.sink->Calls()==1+2&&e.find("rule b")!=std::string::npos,
+   "rule (b): fresh, unchanged inputs abandon the attempt at pass 1",e+" calls="+std::to_string(v.sink->Calls()));
+ }
+ // (b) at pass 0: a vetoing member with no inputs stops the pass before the next member advances.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,8,1.0,fail,[](PulseSolver& source,PulseSolver&){source.VetoAfter(0);});
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(!stepped&&v.g->LastStep().vetoRule=='b'&&v.source->Calls()==1+1&&v.sink->Calls()==1,
+   "rule (b): a vetoing member without inputs abandons the attempt at once",e);
+ }
+ // (c): under-relaxed Jacobi never converges in two passes; the veto lasts to the last pass.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::Jacobi,2,0.5,fail,[](PulseSolver&,PulseSolver& sink){sink.VetoAfter(0);});
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(!stepped&&v.g->LastStep().vetoRule=='c'&&v.sink->Calls()==1+2&&e.find("rule c")!=std::string::npos,
+   "rule (c): the last pass abandons a vetoed attempt",e);
+ }
+ // Staggered: one pass, so a veto is rule (c) at once; members are told the policy.
+ {
+  auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,1,1.0,fail,[](PulseSolver&,PulseSolver& sink){sink.VetoAfter(0);});
+  std::string e;const bool stepped=v.ok&&v.g->StepMacro(e);
+  Check(!stepped&&v.g->LastStep().vetoRule=='c'&&v.sink->Calls()==2&&v.sink->Context().grouped&&!v.sink->Context().implicit,
+   "staggered: a veto abandons the single pass; members are told the staggered policy",e);
+ }
+}
+// Phase 3: the group ledger sums the carries each member banks, after every accepted step.
+void CarryLedger()
+{
+ auto v=MakeVetoGroup(ExchangeOrder::GaussSeidel,1,1.0,GroupPolicy::NonConvergence::Fail,[](PulseSolver& source,PulseSolver& sink){source.ReportCarry(0.5);sink.ReportCarry(2.0);});
+ std::string e;
+ for(int step=1;step<=3;++step){
+  const bool stepped=v.ok&&v.g->StepMacro(e);
+  const auto& r=v.g->LastStep();
+  const double t=step/32.0;
+  Check(stepped&&r.carries.size()==2&&r.carries[0].first=="source"&&r.carries[1].first=="sink"&&
+   r.carryTotal.massKG==2.5*t&&r.carryTotal.enthalpyJ==-5.0*t&&r.carryTotal.momentumKGMPerS[2]==7.5*t&&
+   r.carryTotal.momentumKGMPerS[0]==0&&r.carryTotal.radiationJ==2.5,"the group ledger sums every member's banked carries after each step",e);
+ }
+ auto none=MakeVetoGroup(ExchangeOrder::GaussSeidel,1,1.0,GroupPolicy::NonConvergence::Fail,[](PulseSolver&,PulseSolver&){});
+ Check(none.ok&&none.g->StepMacro(e)&&none.g->LastStep().carries.empty()&&none.g->LastStep().carryTotal.massKG==0,"members without carries leave the ledger empty",e);
+}
+// Phase 3: fire+parcels coupling evidence is registered for every multiphase kind and stays
+// preview (no owner-chosen case); a plain direct coupling still has none.
+void FireParcelsEvidence()
+{
+ for(const char* kind:{"continuum_sources+medium_state","bed_deposition+continuum_sources+medium_state",
+  "medium_state+species_source_router","bed_deposition+medium_state+species_source_router","continuum_sources"}){
+  Evidence ev;std::string e;
+  Check(CouplingEvidence(kind,ev,e)&&ev.fidelity=="preview"&&ev.cases.empty()&&ev.scope.find("owner-pending")!=std::string::npos,
+   std::string("fire+parcels coupling evidence is registered and preview: ")+kind,e);
+ }
+ Evidence ev;std::string e;
+ Check(!CouplingEvidence("species_source_router",ev,e)&&!CouplingEvidence("direct",ev,e),"the router alone and a plain direct coupling are not fire+parcels");
+ Check(!RegisterCouplingEvidence("continuum_sources+medium_state",[](Evidence&,std::string&){return true;},e),"fire+parcels evidence cannot be replaced");
+}
 int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
 	StrandedCarry();
  RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
  FixedSurfaceDomain(); SurfaceDeposition(false);SurfaceDeposition(true);
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
+ ImplicitVetoSemantics();CarryLedger();FireParcelsEvidence();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
  std::string e;auto steady=Make(32,0.25,true,false,true);Check(steady.group->StepMacro(e)&&steady.group->StepMacro(e),"steady implicit steps",e);Check(steady.group->LastStep().iterations==1,"implicit steady state converges in one warm-start pass");

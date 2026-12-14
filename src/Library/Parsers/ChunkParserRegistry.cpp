@@ -6902,7 +6902,8 @@ namespace RISE
 			{
 				bool Finalize( const ParseStateBag& bag, IJob& pJob ) const override
 				{
-					if( bag.Has("allow_area_light") || bag.Has("area_light_min_temperature_k") || bag.Has("temperature_attribute") ) {
+					if( bag.Has("allow_area_light") || bag.Has("area_light_min_temperature_k") || bag.Has("temperature_attribute") ||
+						bag.Has("multiplicity_attribute") || bag.Has("multiplicity_radius") ) {
 						SimulatedPointsGeometryV2Options options;
 						const std::string cache = bag.GetString("cache", ""), source = bag.GetString("source", "");
 						if( cache.empty() == source.empty() ) return false;
@@ -6915,6 +6916,8 @@ namespace RISE
 						options.radius = bag.GetDouble("radius", .01); options.radiusScale = bag.GetDouble("radius_scale", 1);
 						options.motionBlur = bag.GetBool("motion_blur", true); options.allowAreaLight = bag.GetBool("allow_area_light", false);
 						options.areaLightMinTemperatureK = bag.GetDouble("area_light_min_temperature_k", 500);
+						const std::string multiplicity = bag.GetString("multiplicity_attribute", ""), law = bag.GetString("multiplicity_radius", "area");
+						options.multiplicityAttribute = multiplicity.c_str(); options.multiplicityRadius = law.c_str();
 						const std::string name = bag.GetString("name", "noname");
 						return source.empty() ? pJob.AddSimulatedPointsGeometryV2(name.c_str(),cache.c_str(),options) :
 							pJob.AddSimulatedPointsGeometryFromSimulationV2(name.c_str(),source.c_str(),options);
@@ -6975,6 +6978,8 @@ namespace RISE
 						{ auto& p = P(); p.name = "allow_area_light"; p.kind = ValueKind::Bool; p.description = "Opt in to exact sphere area-light sampling"; p.defaultValueHint = "FALSE"; }
 						{ auto& p = P(); p.name = "area_light_min_temperature_k"; p.kind = ValueKind::Double; p.description = "Minimum eligible sphere temperature, matching the blackbody cutoff"; p.defaultValueHint = "500"; }
 						{ auto& p = P(); p.name = "temperature_attribute"; p.kind = ValueKind::String; p.description = "Kelvin scalar attribute used for area-light eligibility"; p.defaultValueHint = "temperature"; }
+						{ auto& p = P(); p.name = "multiplicity_attribute"; p.kind = ValueKind::String; p.description = "Scalar attribute with each point's multiplicity K >= 1 (dispersed.parcels: multiplicity); each point is drawn with the cross-section and emitting surface of its K members (radius sqrt(K) times a member's), so radiant power does not depend on how members are grouped"; }
+						{ auto& p = P(); p.name = "multiplicity_radius"; p.kind = ValueKind::Enum; p.enumValues = { "area", "volume", "member" }; p.description = "What the frame's radius is: sqrt(K) times a member's (area: char embers), cbrt(K) times (volume: liquid or ice parcels), or one member's (member)"; p.defaultValueHint = "area"; }
 						return cd;
 					}();
 					return d;

@@ -191,6 +191,16 @@ if ($runFireRecordGates) {
         Write-Host 'FAILED' -ForegroundColor Red
         exit $LASTEXITCODE
     }
+    & $python (Join-Path $RepoRoot 'tools\generate_water_mist_optics.py') --check
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    & $python (Join-Path $RepoRoot 'tests\test_generate_water_mist_optics.py')
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
     Write-Host 'pass'
     Write-Host -NoNewline 'Checking production HITEMP Planck-mean record ... '
     & $python $FireGasPlanckGenerator --check $FireGasPlanckManifest `

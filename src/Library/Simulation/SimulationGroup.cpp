@@ -78,10 +78,52 @@ struct EvidenceRegistry {
 	std::mutex mutex;
 	std::vector<std::shared_ptr<EvidenceEntry>> entries;
 };
+// Phase 3 (spec Appendix A §7 Phase 3, RegisterCouplingEvidence): the fire
+// (fire.methane) and dispersed.parcels exchange runs over the canonical
+// multiphase port schemas (§5.2 item 3), which name the coupling kind of a
+// direct connection (DirectCouplingKind).  Its evidence is registered here so
+// every such group reports it.  No computed, digest-bound coupling case has
+// been chosen by the owner yet, so the evidence carries no case and the
+// coupling stays preview: predictive qualification fails closed.
+const char* const kMultiphasePortKinds[] = {"bed_deposition", "continuum_sources", "medium_state"};
+bool FireParcelsCouplingEvidence(Evidence& e, std::string&)
+{
+	e = Evidence();
+	e.fidelity = "preview";
+	e.conditions = {{"exchange", {"bed_deposition", "continuum_sources", "medium_state"}}};
+	e.scope = "fire.methane with dispersed.parcels over medium_state, continuum_sources and bed_deposition; "
+		"the evidence cases that let this coupling earn predictive are owner-pending (no computed, digest-bound "
+		"case exists), so it stays preview";
+	return true;
+}
 EvidenceRegistry& Registry()
 {
 	static EvidenceRegistry r;
+	static std::once_flag seeded;
+	std::call_once(seeded, [] {
+		// Every non-empty set of the multiphase kinds, with or without the species router on
+		// continuum_sources (the kind a member's closure reads, sorted and joined by '+').
+		const std::vector<std::string> tokens = {"bed_deposition", "continuum_sources", "medium_state",
+			"species_source_router"};
+		for (unsigned mask = 1; mask < (1u << tokens.size()); ++mask) {
+			if (mask == 8u) continue;   // the router alone is not this coupling
+			std::string kind;
+			for (std::size_t t = 0; t < tokens.size(); ++t)
+				if (mask & (1u << t)) kind += (kind.empty() ? "" : "+") + tokens[t];
+			auto entry = std::make_shared<EvidenceEntry>();
+			entry->kind = kind;
+			entry->compute = FireParcelsCouplingEvidence;
+			r.entries.push_back(entry);
+		}
+	});
 	return r;
+}
+// A direct connection's coupling kind: the canonical multiphase port quantity it
+// carries, else "direct".
+std::string DirectCouplingKind(const PortDeclaration& accept)
+{
+	for (const char* q : kMultiphasePortKinds) if (accept.quantity == q) return q;
+	return "direct";
 }
 
 // ------------------------------------------------------------------ payload vectors (residuals, relaxation)
@@ -807,6 +849,11 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 	for (auto& m : members_) {
 		if (m->cached) continue;
 		if (!m->inputs) m->inputs = &inputs;
+		ISimulationSolver::CouplingContext context;
+		context.grouped = true;
+		// An owned exchange is solved once, inside its owner (one pass): not a sub-iterated step.
+		context.implicit = implicit && policy.ownedExchanges.empty();
+		m->solver->SetCouplingContext(context);
 		if (!m->solver->Configure(m->parameters, *m->inputs, m->description, error))
 			return Fail(error, "member " + m->name + ": " + error);
 		const auto& caps = m->description.capabilities;
@@ -1075,7 +1122,7 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		std::set<std::string> kinds;
 		bool exact = true;
 		for (const Link* l : into) {
-			kinds.insert(l->adapter ? (l->c.adapter.empty() ? std::string("auto") : l->c.adapter) : std::string("direct"));
+			kinds.insert(l->adapter ? (l->c.adapter.empty() ? std::string("auto") : l->c.adapter) : DirectCouplingKind(l->accept));
 			if (l->adapter && l->adapter->Fidelity() != "predictive") exact = false;
 		}
 		std::string kind;
@@ -1486,8 +1533,11 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
 	return true;
 }
 
-bool SimulationGroup::AdvanceAll(double b, bool buffered, std::string& error)
+bool SimulationGroup::AdvanceAll(double b, bool buffered, std::string& error,
+	const std::function<bool(std::size_t)>* continueAfterVeto)
 {
+	bool vetoed = false;
+	std::string vetoError;
 	for (std::size_t i : order_) {
 		Member& m = *members_[i];
 		if (m.Finished()) continue;
@@ -1501,11 +1551,36 @@ bool SimulationGroup::AdvanceAll(double b, bool buffered, std::string& error)
 			return Fail(error, "member " + m.name + " at t = " + std::to_string(b) + ": " + error);
 		if (m.solver->HasCouplingVeto()) {
 			couplingVeto_ = true;
-			return Fail(error, "member " + m.name + " vetoed the coupling attempt");
+			++report_.vetoes;
+			if (!continueAfterVeto || !(*continueAfterVeto)(i))
+				return Fail(error, "member " + m.name + " vetoed the coupling attempt");
+			if (!vetoed) vetoError = "member " + m.name + " vetoed the coupling attempt";
+			vetoed = true;
 		}
 		if (result.status == AdvanceResult::Status::Stopped) return Fail(error, "member " + m.name + " stopped inside a macro step");
 	}
+	// A vetoed pass that went on is complete but not acceptable; the caller reads couplingVeto_.
+	if (vetoed) error = vetoError;
 	return true;
+}
+
+// Phase 3: the group ledger of banked staggered interphase quantities, read
+// after every accepted (sub)step from the members that report one.
+void SimulationGroup::LedgerCarries()
+{
+	report_.carries.clear();
+	report_.carryTotal = ISimulationSolver::CouplingCarries();
+	for (std::size_t i : order_) {
+		const Member& m = *members_[i];
+		if (!m.solver) continue;
+		ISimulationSolver::CouplingCarries c;
+		if (!m.solver->CouplingCarry(c)) continue;
+		report_.carries.emplace_back(m.name, c);
+		report_.carryTotal.massKG += c.massKG;
+		report_.carryTotal.enthalpyJ += c.enthalpyJ;
+		for (int a = 0; a < 3; ++a) report_.carryTotal.momentumKGMPerS[a] += c.momentumKGMPerS[a];
+		report_.carryTotal.radiationJ += c.radiationJ;
+	}
 }
 
 void SimulationGroup::DropAfter(double t)
@@ -1550,6 +1625,7 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 		report_.iterations = 1;
 		++report_.totalIterations;
 		report_.residual = 0;
+		LedgerCarries();
 		ObserveAcceptedStep(b);
 		return true;
 	}
@@ -1669,15 +1745,38 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 	std::map<const Link*, std::string> lastLayout;
 	std::map<const Link*, std::vector<double>> lastR;
 	const unsigned maxPasses = multiPass ? policy_.subIterations : 1;
-	for (unsigned k = 0; k < maxPasses; ++k) {
+	// Spec Appendix A §2.2.3 veto rules.  What each link served in the previous pass:
+	// rule (b) asks whether another pass could change a vetoing member's inputs.
+	std::map<const Link*, std::shared_ptr<const Bytes>> previousServed;
+	std::string vetoDiagnostic;
+	unsigned k = 0;
+	auto sameServed = [](const std::shared_ptr<const Bytes>& x, const std::shared_ptr<const Bytes>& y) {
+		return x == y || (x && y && *x == *y);
+	};
+	// (b), and (c) at the veto itself: stop the pass now (members after it need not advance).
+	const std::function<bool(std::size_t)> continueAfterVeto = [&](std::size_t member) {
+		if (k + 1 >= maxPasses) { report_.vetoRule = 'c'; return false; }
+		bool fixed = true;
+		for (const auto& l : links_) {
+			if (l->to != member) continue;
+			const auto previous = previousServed.find(l.get());
+			fixed = fixed && k >= 1 && l->fresh && previous != previousServed.end() &&
+			        sameServed(previous->second, l->served);
+		}
+		if (fixed) { report_.vetoRule = 'b'; return false; }
+		return true;
+	};
+	for (; k < maxPasses; ++k) {
 		iteration_ = k;
 		if (k > 0 && !restore()) return false;
 		for (auto& l : links_) l->served.reset();
 		couplingVeto_ = false;
-		if (!AdvanceAll(b, true, error)) {
-			if (couplingVeto_) break;
+		if (!AdvanceAll(b, true, error, &continueAfterVeto)) {
+			if (couplingVeto_) { vetoDiagnostic = error; break; }
 			return false;
 		}
+		if (couplingVeto_) { vetoDiagnostic = error; error.clear(); }
+		for (const auto& l : links_) previousServed[l.get()] = l->served;
 		++report_.totalIterations;
 		// Residuals: what each connection would serve now (the end-of-step offers) against what it served.
 		bool converged = true;
@@ -1823,6 +1922,13 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 		}
 		pending.clear();
 		if (policy_.convergenceTolerance == 0 && k + 1 == policy_.subIterations) converged = true;
+		if (couplingVeto_) {
+			// A clipped iterate is never accepted.  (a): every link has converged, so another
+			// pass would serve the same values and clip again.  (c): this was the last pass.
+			if (converged) { report_.vetoRule = 'a'; break; }
+			if (k + 1 >= maxPasses) { report_.vetoRule = 'c'; break; }
+			continue;
+		}
 		if (converged) {
 			if (quantized_ && !CommitCarryDose(error)) return false;
 			if (!transactional_) {
@@ -1833,6 +1939,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 			report_.iterations = k + 1;
 			report_.residual = worst;
 			report_.connectionResiduals = residuals;
+			LedgerCarries();
 			ObserveAcceptedStep(b);
 			return true;
 		}
@@ -1849,8 +1956,15 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 		return StepInterval(a, m, depth + 1, error) && StepInterval(m, b, depth + 1, error);
 	}
 	std::ostringstream out;
-	out << "coupling did not converge in " << policy_.subIterations << " iterations on [" << a << ", " << b << "] s"
-		<< (depth ? " (after halving)" : "") << ": residuals" << diagnostic.str();
+	if (couplingVeto_)
+		out << vetoDiagnostic << " on [" << a << ", " << b << "] s" << (depth ? " (after halving)" : "") << " (rule "
+			<< (report_.vetoRule ? report_.vetoRule : '?') << ": "
+			<< (report_.vetoRule == 'a' ? "every link converged and the veto remained"
+			    : report_.vetoRule == 'b' ? "the vetoing member's inputs cannot change in another pass"
+			                              : "no pass left") << ")";
+	else
+		out << "coupling did not converge in " << policy_.subIterations << " iterations on [" << a << ", " << b << "] s"
+			<< (depth ? " (after halving)" : "") << ": residuals" << diagnostic.str();
 	return Fail(error, out.str());
 }
 

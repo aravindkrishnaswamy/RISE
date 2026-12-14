@@ -18,6 +18,17 @@
 //     step is accepted.  Without convergence after subIterations the step
 //     fails with a diagnostic, or (NonConvergence::Halve) is retried as two
 //     half steps down to minimumMacroStep.
+//   * coupling vetoes (ISimulationSolver::HasCouplingVeto, spec Appendix A
+//     §2.2.3): a vetoed iterate is never accepted (it is not converged), but
+//     an implicit step keeps iterating, so pass k = 1 can replace pass 0's
+//     stale warm-start inputs.  The attempt is abandoned (restored, then
+//     halved or failed as above) only when (a) every link converged and the
+//     veto remains, (b) every input of the vetoing member is fixed -- all its
+//     connections fresh and serving what they served in the previous pass,
+//     or it has none -- so another pass would repeat it, or (c) it was the
+//     last pass (always, for a staggered step).  Members are told the policy
+//     (SetCouplingContext); a staggered member banks clips as carries instead
+//     of vetoing, and the group ledgers them (StepReport::carries).
 // Deterministic.  Checkpoint/Restore cover the whole group at a macro
 // boundary (member checkpoints plus the exchanged values in flight).  Every
 // member publishes to its own cache (memory, optionally recorded to disk),
@@ -42,6 +53,7 @@
 
 #include "SimulationHost.h"
 #include <atomic>
+#include <functional>
 #include <future>
 #include <map>
 
@@ -138,6 +150,16 @@ public:
 		unsigned halvings = 0;
 		double residual = 0;            // largest relative residual of the accepted iterate
 		std::vector<std::pair<std::string,double>> connectionResiduals;
+		// Phase 3: coupling vetoes (HasCouplingVeto) over the macro step, and the rule that
+		// abandoned the last vetoed attempt: 'a' every link converged yet the veto remained,
+		// 'b' every input of the vetoing member was fixed (fresh and unchanged, or none),
+		// 'c' the last pass; 0 when no attempt was abandoned.
+		unsigned vetoes = 0;
+		char vetoRule = 0;
+		// Phase 3: the carries each live member reports (CouplingCarry) after the accepted
+		// (sub)step, and their sum: the group ledger of banked staggered interphase quantities.
+		std::vector<std::pair<std::string, ISimulationSolver::CouplingCarries>> carries;
+		ISimulationSolver::CouplingCarries carryTotal;
 	};
 	const StepReport& LastStep() const { return report_; }
 	//! Integral dose still in flight to a receiver that has finished.  The producer outlived the
@@ -162,7 +184,12 @@ private:
 	bool StepInterval(double a, double b, int depth, std::string& error);
 	struct IntervalState;
 	bool StepIntervalAttempt(double a, double b, int depth, const IntervalState& initial, std::string& error);
-	bool AdvanceAll(double b, bool buffered, std::string& error);
+	//! `continueAfterVeto`, when given, decides per vetoing member whether the pass goes on
+	//! (the other members still advance, so the iterate's residuals exist); without it, or
+	//! when it says no, the pass stops at the veto and AdvanceAll fails.
+	bool AdvanceAll(double b, bool buffered, std::string& error,
+		const std::function<bool(std::size_t)>* continueAfterVeto = nullptr);
+	void LedgerCarries();
 	bool Serve(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);
  bool ServeRawAdapted(Link& link, std::shared_ptr<const Bytes>& value, std::string& error, bool producerEndOfStep = false);
  bool ApplyCarryDose(Link& link, const std::shared_ptr<const Bytes>& raw, std::shared_ptr<const Bytes>& value, std::string& error);

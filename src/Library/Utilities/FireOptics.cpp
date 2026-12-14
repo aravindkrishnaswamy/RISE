@@ -29,6 +29,7 @@ namespace RISE
 	namespace
 	{
 #include "FireOpticsRecordData.inc"
+#include "FireWaterMistOpticsV2Data.inc"
 
 		// ------------------------------------------------------------------
 		// Frozen SS8 policy strings, provenance schema SHA-256, and CBOR readers
@@ -1928,6 +1929,16 @@ namespace RISE
 					!ReadRows(*waterMist, 4, mistRows, error) ) {
 					return Fail(error, "fire-optics v2 water_mist domain or rows are invalid");
 				}
+				// Digest pin: the rows are the generated Mie table (FireWaterMistOpticsV2Data.inc).
+				std::string mistDigest, mistSource;
+				const std::size_t pinnedRows = sizeof(kFireWaterMistOpticsV2Rows)/sizeof(kFireWaterMistOpticsV2Rows[0]);
+				bool pinned = ReadText(*waterMist, "table_sha256", mistDigest, error) &&
+					ReadText(*waterMist, "source", mistSource, error) &&
+					mistDigest == kFireWaterMistOpticsV2TableSHA256 && mistSource == kFireWaterMistOpticsV2Source &&
+					mistRows.size() == pinnedRows;
+				for( std::size_t i = 0; pinned && i < pinnedRows; ++i )
+					for( int c = 0; c < 4; ++c ) pinned = pinned && mistRows[i][c] == kFireWaterMistOpticsV2Rows[i][c];
+				if( !pinned ) return Fail(error, "fire-optics v2 water_mist table differs from its pinned Mie table");
 				std::vector<double> mistWavelengths, mistKm, mistOmega, mistG;
 				for( std::size_t i = 0; i < mistRows.size(); ++i ) {
 					mistWavelengths.push_back(mistRows[i][0]);
@@ -1950,6 +1961,8 @@ namespace RISE
 						m_waterMistPreviewExponent, error) ) {
 					return false;
 				}
+				if( m_waterMistPreviewExponent != kFireWaterMistOpticsV2PelExponent )
+					return Fail(error, "fire-optics v2 water_mist exponent differs from its pinned Mie table");
 				m_hasWaterMist = true;
 			}
 			return true;
@@ -2222,44 +2235,49 @@ namespace RISE
 				v1.GetType() != Value::Map ) {
 				return FireOpticsPreset();
 			}
-			// Uncertified placeholder water-mist table over [380, 780] nm: six identical
-			// rows (k_ext = 0.30 m^2/g, omega_0 = 0.99999, g = 0.85, nominal r_eff ~ 5 um
-			// cloud droplets).  It carries no pinned digest and no Mie computation; Phase 3
-			// replaces it with a computed, digest-pinned table.  Not qualified for predictive.
-			const double wavelengths[6] = { 380.0, 450.0, 550.0, 633.0, 700.0, 780.0 };
+			// The computed, digest-pinned water-mist table (tools/generate_water_mist_optics.py,
+			// owner-approved 2026-12-14): liquid water (Hale & Querry 1973) lognormal droplets,
+			// r_eff = 5 um, sigma_g = 1.5, Bohren-Huffman Mie, at the six table wavelengths.
+			// PCHIP slopes and exact per-segment derivative extrema as the loader checks them.
+			// Not a qualified predictive record (IsQualifiedPredictiveRecordId): which evidence
+			// lets a V2 run earn predictive is owner-pending.
+			const std::size_t count = sizeof(kFireWaterMistOpticsV2Rows)/sizeof(kFireWaterMistOpticsV2Rows[0]);
+			std::vector<double> wavelengths, columns[3];
 			Value::Values rows;
-			Value::Values zeroSlopes;
-			Value::Values zeroEnclosures;
-			for( int i = 0; i < 6; ++i ) {
+			for( std::size_t i = 0; i < count; ++i ) {
+				wavelengths.push_back(kFireWaterMistOpticsV2Rows[i][0]);
+				for( int c = 0; c < 3; ++c ) columns[c].push_back(kFireWaterMistOpticsV2Rows[i][c+1]);
 				rows.push_back(Value::ArrayValue({
-					Value::Float(wavelengths[i]),
-					Value::Float(0.30),
-					Value::Float(0.99999),
-					Value::Float(0.85)
-				}));
-				zeroSlopes.push_back(Value::Float(0.0));
-				if( i < 5 ) {
-					zeroEnclosures.push_back(Value::ArrayValue({
-						Value::Float(wavelengths[i]),
-						Value::Float(wavelengths[i+1]),
-						Value::Float(-1.0e-12),
-						Value::Float(1.0e-12)
-					}));
-				}
+					Value::Float(kFireWaterMistOpticsV2Rows[i][0]), Value::Float(kFireWaterMistOpticsV2Rows[i][1]),
+					Value::Float(kFireWaterMistOpticsV2Rows[i][2]), Value::Float(kFireWaterMistOpticsV2Rows[i][3]) }));
 			}
-			auto interpMap = [&]() {
+			auto interpMap = [&]( const std::vector<double>& values ) {
+				const std::vector<double> slopes = PCHIPSlopes(wavelengths, values);
+				Value::Values encodedSlopes, enclosures;
+				for( const double slope : slopes ) encodedSlopes.push_back(Value::Float(slope));
+				for( std::size_t i = 0; i+1 < count; ++i ) {
+					double minimum = 0.0, maximum = 0.0;
+					DerivativeExtrema(wavelengths[i], wavelengths[i+1], values[i], values[i+1],
+						slopes[i], slopes[i+1], minimum, maximum);
+					enclosures.push_back(Value::ArrayValue({ Value::Float(wavelengths[i]),
+						Value::Float(wavelengths[i+1]), Value::Float(minimum), Value::Float(maximum) }));
+				}
 				return Value::MapValue({
-					{ "derivative_enclosures", Value::ArrayValue(zeroEnclosures) },
-					{ "slopes", Value::ArrayValue(zeroSlopes) }
+					{ "derivative_enclosures", Value::ArrayValue(enclosures) },
+					{ "slopes", Value::ArrayValue(encodedSlopes) }
 				});
 			};
 			const Value waterMist = Value::MapValue({
-				{ "domain_nm", Value::ArrayValue({ Value::Float(380.0), Value::Float(780.0) }) },
-				{ "extinction_angstrom_exponent_450_633", Value::Float(0.0) },
-				{ "g_interpolation", interpMap() },
-				{ "k_ext_interpolation", interpMap() },
-				{ "omega_interpolation", interpMap() },
-				{ "rows", Value::ArrayValue(rows) }
+				{ "domain_nm", Value::ArrayValue({ Value::Float(wavelengths.front()), Value::Float(wavelengths.back()) }) },
+				// The Pel proxy's exponent (max(0, n); FireWaterMistOpticsV2Data.inc), not the Mie fit.
+				{ "extinction_angstrom_exponent_450_633", Value::Float(kFireWaterMistOpticsV2PelExponent) },
+				{ "g_interpolation", interpMap(columns[2]) },
+				{ "k_ext_interpolation", interpMap(columns[0]) },
+				{ "mie_extinction_angstrom_exponent_450_633", Value::Float(kFireWaterMistOpticsV2Angstrom450633) },
+				{ "omega_interpolation", interpMap(columns[1]) },
+				{ "rows", Value::ArrayValue(rows) },
+				{ "source", Value::String(kFireWaterMistOpticsV2Source) },
+				{ "table_sha256", Value::String(kFireWaterMistOpticsV2TableSHA256) }
 			});
 			Value::Members members;
 			for( const auto& kv : v1.GetMap() ) {
@@ -2777,8 +2795,8 @@ namespace RISE
 
 	bool FireOpticsPreset::IsQualifiedPredictiveRecordId( const std::string& recordId )
 	{
-		// PredictiveWithWaterMistV2() is deliberately absent until Phase 3 pins
-		// a computed table and its digest.
+		// PredictiveWithWaterMistV2() (the computed, digest-pinned Mie table since Phase 3)
+		// is deliberately absent: which evidence lets a V2 run earn predictive is owner-pending.
 		return !recordId.empty() && recordId == PredictiveV1().RecordId();
 	}
 
