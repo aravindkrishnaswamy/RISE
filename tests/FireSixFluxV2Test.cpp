@@ -418,6 +418,38 @@ namespace
 		Check(r.spraySyncRateWPerM3[0] != 0.0, "cryogenic interface: a stale (zero) served rate leaves a sync residual");
 	}
 
+	// A cryogenic-spray cell facing a 3 K open sky: the gas would radiate itself
+	// below T_min,adm; it must stop at 250 K and emit only what it holds.
+	void CryogenicFloor()
+	{
+		Case k;
+		k.Resize(1u, 1u, 1u);
+		k.tStar = {250.5};
+		k.kE = {8.0};
+		k.kS = {0.1};
+		k.eS = {4.0 * 0.1 * kSigma * std::pow(251.0, 4)};
+		k.capacity = {2.0};
+		k.curvature = {0.0};
+		k.input.boundary = {{FireSixFluxBoundaryV2::Open, FireSixFluxBoundaryV2::Wall,
+			FireSixFluxBoundaryV2::Periodic, FireSixFluxBoundaryV2::Periodic,
+			FireSixFluxBoundaryV2::Periodic, FireSixFluxBoundaryV2::Periodic}};
+		k.input.ambientTemperatureK = 3.0;
+		k.input.timeStepS = 0.05;
+		k.Finish();
+		FireSixFluxRadiationV2Result r;
+		if( !Solve(k, r, "cryogenic floor") || r.retryableRejection ) {
+			Check(false, "cryogenic floor rejected: " + r.rejectionReason);
+			return;
+		}
+		const double t0 = r.radiationTemperatureK[0];
+		const double own = 4.0 * k.kE[0] * kSigma * t0 * t0 * t0 * t0;
+		Check(t0 == 250.0, "cryogenic floor: T_0^rad stops at 250 K: " + Num(t0));
+		Check(r.eulerEmissionWPerM3[0] <= own && r.eulerEmissionWPerM3[0] < 4.0 * k.kE[0] * kSigma * std::pow(250.5, 4),
+			"cryogenic floor: energy-limited emission (no phantom emission): " + Num(r.eulerEmissionWPerM3[0]) + " vs " + Num(own));
+		Check(k.hStar[0] + r.radiationEnthalpyDeltaJPerM3[0] >= k.H(0, 250.0) - 1e-12 * std::fabs(k.H(0, 250.0)),
+			"cryogenic floor: the gas stays at or above H(250 K)");
+	}
+
 	// ------------------------------------------------------------------
 	void SpraySyncClampVetoAndCarry()
 	{
@@ -602,6 +634,16 @@ namespace
 		const double scale = std::fabs(FireCharBedV2EnthalpyJPerM2(s)) + std::fabs(FireCharBedV2EnthalpyJPerM2(c.next)) +
 			dt * (std::fabs(c.netRadiationWPerM2) + std::fabs(c.conductionWPerM2) + std::fabs(qDep) + std::fabs(vap));
 		Check(std::fabs(lhs - rhs) <= 1e-13 * scale, name + ": bed enthalpy ledger closes: " + Num(lhs - rhs) + " of " + Num(scale));
+		// The published conduction is h (T_bed - T_g) up to the root's round-off (the
+		// residual fold must not hide a wrong rate).
+		// Round-off of the root: one binary64 step of T times an upper bound on the
+		// bed heat capacity (char cp < 2500 J/(kg K) on the bed domain), over dt.
+		const double conv = b.state.convectionWPerM2K * (t - b.gasT[face]);
+		const double rootRoundoff = 64.0 * 2.220446049250313e-16 * t *
+			(2500.0 * s.charMassKGPerM2 + 4180.0 * s.waterMassKGPerM2 + 2240.0 * s.fuelMassKGPerM2) / dt;
+		Check(std::fabs(c.conductionWPerM2 - conv) <= rootRoundoff +
+			1e-12 * (std::fabs(conv) + std::fabs(c.netRadiationWPerM2) + std::fabs(vap) + std::fabs(qDep)),
+			name + ": conduction = h (T_bed - T_g): " + Num(c.conductionWPerM2) + " vs " + Num(conv));
 		// Mass ledgers and non-negative outgassing.
 		const double depW = b.deposition.active ? b.deposition.waterMassRateKGPerM2S[face] : 0.0;
 		const double depF = b.deposition.active ? b.deposition.fuelMassRateKGPerM2S[face] : 0.0;
@@ -891,6 +933,7 @@ int main()
 	ClosedAndPeriodicFirstLaw();
 	PeriodicColumns();
 	CryogenicSprayInterface();
+	CryogenicFloor();
 	SpraySyncClampVetoAndCarry();
 	MonotonicityAndRejection();
 	BedSecondLaw(300.0, 0.0);
