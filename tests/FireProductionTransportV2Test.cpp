@@ -893,6 +893,36 @@ namespace
 		bad.sourceIdentity=FireProductionV2SourceIdentity(bad);
 		Check(!AdvanceFireProductionProjectedHeunV2CPU(bad,eos,result,&error)&&
 			error.find("EOS")!=std::string::npos,"a stage candidate outside the V2 rows fails the EOS gate: "+error);
+		// S2: the step types its size-dependent rejections; the caller classifies on the code,
+		// never on the message.  An EOS refusal of a finite, well-formed candidate is retryable;
+		// a malformed request, a non-finite state and a broken source binding are hard.
+		Check(result.retryableRejection==FireProductionV2StepRejection::StateRefused,
+			"an EOS-refused stage candidate is a typed retryable rejection (StateRefused)");
+		{
+			auto good=StepRequest(6u,FireProductionProjectionWall,0.004f);
+			for(std::size_t cell=0u;cell<cells;++cell)SetStepCell(good,cell,air,300.0);
+			good.forceContract.ambientDensityKGPerM3=TotalOf(air);
+			good.sourceIdentity=FireProductionV2SourceIdentity(good);
+			const FireProductionV2TemperatureInversion refuseAll=[](const std::vector<float>&,std::vector<float>&,
+				std::vector<float>&,std::string* e){if(e)*e="refused";return false;};
+			Check(!AdvanceFireProductionProjectedHeunV2CPU(good,refuseAll,result,&error)&&
+				result.retryableRejection==FireProductionV2StepRejection::StateRefused,
+				"an EOS that refuses a well-formed candidate gives StateRefused");
+			auto unbound=good;unbound.sourceDelta[6u*cells]=-1.0e-6f;
+			Check(!AdvanceFireProductionProjectedHeunV2CPU(unbound,eos,result,&error)&&
+				result.retryableRejection==FireProductionV2StepRejection::None,
+				"a broken source binding is hard (no retryable code): "+error);
+			auto malformed=good;malformed.divergenceTargetPerS.push_back(0.0f);
+			malformed.sourceIdentity=FireProductionV2SourceIdentity(malformed);
+			Check(!AdvanceFireProductionProjectedHeunV2CPU(malformed,eos,result,&error)&&
+				result.retryableRejection==FireProductionV2StepRejection::None,
+				"a malformed request is hard (no retryable code): "+error);
+			auto nonFinite=good;nonFinite.beginningConservativeValues[10u*cells+5u]=std::numeric_limits<float>::quiet_NaN();
+			nonFinite.sourceIdentity=FireProductionV2SourceIdentity(nonFinite);
+			Check(!AdvanceFireProductionProjectedHeunV2CPU(nonFinite,eos,result,&error)&&
+				result.retryableRejection==FireProductionV2StepRejection::None,
+				"a non-finite state is hard (no retryable code): "+error);
+		}
 		// Admission covers the measured peak of a 16^3 step.
 		auto big=StepRequest(16u,FireProductionProjectionWall,0.004f);
 		big.scalarContract.boundary[5]=FireProductionProjectionPressureOpen;

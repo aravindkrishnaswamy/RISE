@@ -1777,7 +1777,8 @@ namespace RISE
 		std::vector<float> sourceDelta;
 		std::vector<float> divergenceTargetPerS;
 		std::array<std::vector<float>,3> beginningMomentumKGPerM2S;   // total-mixture m_f
-		//! Optional MAC-face external momentum rate (interphase refunds); empty: none.
+		//! Optional MAC-face external momentum rate (the interphase exchange, Lane A:
+		//! the parcels' momentum less the unadmitted mass at the cell velocity); empty: none.
 		std::array<std::vector<float>,3> externalMomentumRateKGPerM2S2;
 		//! §4.4.2 per-face injection density rho_inj of the masked bed faces
 		//! (nx*ny; zero on unmasked faces); empty when the bed has no inlet.
@@ -1804,6 +1805,17 @@ namespace RISE
 	//! divergenceTargetPerS, the bottom bed and rho_inj (never zero).
 	std::uint64_t FireProductionV2SourceIdentity(const FireProductionProjectedHeunV2Request& request);
 
+	//! Why a V2 step was rejected for its size (the caller halves its substep);
+	//! None with a false return is a hard failure (malformed input, a non-finite
+	//! candidate, an inconsistent request).
+	enum class FireProductionV2StepRejection : unsigned char
+	{
+		None=0u,
+		StateRefused=1u,       // a finite, well-formed stage candidate the EOS refuses
+		ProjectionBand=2u,     // a projection missed its residual band after 64 V-cycles
+		LowStateEnvelope=3u    // the FCT low (donor) state left the r60 envelope
+	};
+
 	struct FireProductionProjectedHeunV2Result
 	{
 		std::vector<float> acceptedConservativeValues;    // Q^{n+1}, [11][cells]
@@ -1829,6 +1841,7 @@ namespace RISE
 		float maximumCarrierMismatchRatio=0.0f;
 		bool carrierIdentityPassed=false;
 		bool accepted=false;
+		FireProductionV2StepRejection retryableRejection=FireProductionV2StepRejection::None;
 	};
 
 	//! R0 (projection, V2 transport, flux stage, base target + r70 correction,
