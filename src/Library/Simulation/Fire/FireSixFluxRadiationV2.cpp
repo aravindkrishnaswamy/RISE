@@ -390,13 +390,15 @@ namespace RISE
 					}
 				});
 				if(bedAxis) {
-					for(std::size_t col=0u;col<g.columns;++col) {
-						if(columnStatus[col]!=0u) {
-							bedFailure=columnError[col];
-							bedFailureRetryable=columnStatus[col]==1u;
-							return false;
+					// A hard column failure (code 2) outranks a retryable one on any column.
+					for(const unsigned char code:{static_cast<unsigned char>(2u),static_cast<unsigned char>(1u)})
+						for(std::size_t col=0u;col<g.columns;++col) {
+							if(columnStatus[col]==code) {
+								bedFailure=columnError[col];
+								bedFailureRetryable=code==1u;
+								return false;
+							}
 						}
-					}
 				}
 				return true;
 			};
@@ -573,10 +575,12 @@ namespace RISE
 						bedError[face]="the bed root differs from the radiation sweep's";
 					}
 				});
-				for(std::size_t face=0u;face<faces;++face) {
-					if(bedFailed[face]==1u)return reject("V2 bed rejected at the converged closure: "+bedError[face]);
+				// A hard failure on any face outranks a retryable one: scan every face for codes
+				// 2/3 first, so a halving can never mask a refusal on a later face.
+				for(std::size_t face=0u;face<faces;++face)
 					if(bedFailed[face]>=2u)return Fail(error,"V2 6-flux: bed: "+bedError[face]);
-				}
+				for(std::size_t face=0u;face<faces;++face)
+					if(bedFailed[face]==1u)return reject("V2 bed rejected at the converged closure: "+bedError[face]);
 			}
 			// Spray sync: clamp so the cell's total change stays in its admissible range
 			// (strictly below H(T_max), at or above H(T_min,adm), inside the cone).
