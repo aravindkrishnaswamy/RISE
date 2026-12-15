@@ -153,7 +153,7 @@ is_extended_test() {
 # (RISE_TEST_EXTENDED=1).
 has_extended_mode() {
 	case "$1" in
-		AgentSkillsTest|ClothSuiteTest|FireSolverTest|LightExitanceTest|LiquidCoreSuiteTest|LiquidPhysicsAndRigidSuiteTest|Phase2CampfireShowcaseGateTest|SPFPdfConsistencyTest|SignalIntegratorConsistencyTest|TimeIndexedMotionBlurTest)
+		AgentSkillsTest|ClothSuiteTest|FireSolverTest|FireV2CachePTRenderGateTest|LightExitanceTest|LiquidCoreSuiteTest|LiquidPhysicsAndRigidSuiteTest|Phase2CampfireShowcaseGateTest|SPFPdfConsistencyTest|SignalIntegratorConsistencyTest|TimeIndexedMotionBlurTest)
 			return 0
 			;;
 		*)

@@ -637,12 +637,37 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
 | Cup-burner extinction (0D/1D, owner narrowing) | `FireV2ThermochemistryTest` | X_ext 0.331 (vapour), 0.219 (mist), model-consistency |
 | Interphase momentum and coupling ports (staggered carry, implicit veto) | `FireV2IntegrationGateTest`, `FireSolverTest` | passes; Galilean invariance checked |
 | V2 stop/resume byte identity | `FireRunV2Test` | passes |
+| A real V2 cache through PT against physics (mist box via the production writer; rise-sim methane fire), Pel and spectral HWSS | `FireV2CachePTRenderGateTest` | transmittance within 5 measured se (+ reference error), furnace, provenance, mist ×1000 red-proven; see below |
 | CPU vs Metal parity | — | Phase 3b |
 | Dry V1 bit-identical | the V1 freeze suite | passes |
 
 Open items: predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
 model for the bed; hybrid periodic topology.
+
+Found by `FireV2CachePTRenderGateTest` (2026-12-15), not fixed:
+
+- Spectral (NM and HWSS) PT adds the volume-emission NEE at a collision past
+  `max_volume_bounce` (`PathTracingIntegrator`, "the collision exists, and
+  therefore emits"; `EvaluateVolumeDirectLightingFromPhaseClosureNM` counts it
+  direct-only when `marchAllowed` is false), so at the cap it carries one more
+  scattering order of thermal light than DL-247 allows and than Pel does: at
+  `max_volume_bounce 0` the 0.25 s sooty V2 flame (rows that see mostly
+  scattered flame light) reads +16 % to +23 % above ∫κB(T)e^(−τ)ds (6–7 se);
+  Pel matches.  The excess is scene-dependent (0.0 % ± 0.8 % at 0.5 s, where
+  direct emission dominates).
+- The fire medium's trilinear lookup takes 0 for every channel outside the
+  lattice (`Volume::GetValue`), so across the outer half-voxel temperature
+  falls towards 0 K rather than the channel's declared background (300 K) or
+  the edge value: a burner flame loses most of its floor-layer emission.
+- A V2 frame publishes `reaction` (and so `chem_*`) as 0 (`FireRunV2.cpp`
+  frame capture), so V2 renders carry no chemiluminescence.
+- FireSolver cannot run a V2 bed: `char_bed` needs `char_bed_isothermal_init`
+  (the burner must be off), which needs `inert_plume`, which `manifold v2`
+  refuses.
+- A V2 methane fire in the 300 K saturated ambient makes no mist (physically
+  right: the products' mixing line stays below saturation), so FireSolver has
+  no case that renders mist until the ambient temperature is a parameter.
 
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):

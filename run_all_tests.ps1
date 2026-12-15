@@ -108,7 +108,7 @@ $ExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
 # (RISE_TEST_EXTENDED=1).
 $DualModeExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
-        'AgentSkillsTest', 'ClothSuiteTest', 'FireSolverTest', 'LightExitanceTest', 'LiquidCoreSuiteTest', 'LiquidPhysicsAndRigidSuiteTest',
+        'AgentSkillsTest', 'ClothSuiteTest', 'FireSolverTest', 'FireV2CachePTRenderGateTest', 'LightExitanceTest', 'LiquidCoreSuiteTest', 'LiquidPhysicsAndRigidSuiteTest',
         'Phase2CampfireShowcaseGateTest', 'SPFPdfConsistencyTest', 'SignalIntegratorConsistencyTest', 'TimeIndexedMotionBlurTest'
     ),
     [System.StringComparer]::Ordinal

@@ -169,3 +169,4 @@ Phase2SteamTransportGateTest	wide:4	150	MLT long-chain and replicated BDPT rende
 Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dousing, scaled ember/bed integrator parity, and heptane/propane spray flare-up
 FireSixFluxV2Test	pool	1
 FireV2ThermochemistryTest	pool	5
+FireV2CachePTRenderGateTest	exclusive	141	CPU V2 fire bake (rise-sim, tier 4, 8 workers) and PT renders of two V2 caches
