@@ -643,7 +643,8 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
 
 Open items: predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
-model for the bed; hybrid periodic topology.
+model for the bed; hybrid periodic topology; a V2 bed beside an active burner;
+the 250 K start (below).
 
 Found by `FireV2CachePTRenderGateTest` (2026-12-15):
 
@@ -685,14 +686,27 @@ Found by `FireV2CachePTRenderGateTest` (2026-12-15):
   cases: soot thermal emission reads −0.7 % with 8 nodes (0.0 % with 64); the
   chem bands' sharp edges read −18 % to −19 % with 8 (+0.7 % with 64). Not a
   defect; the gate samples continuously (10000), which costs no more than 8.
-- A V2 frame publishes `reaction` (and so `chem_*`) as 0 (`FireRunV2.cpp`
-  frame capture), so V2 renders carry no chemiluminescence.
-- FireSolver cannot run a V2 bed: `char_bed` needs `char_bed_isothermal_init`
-  (the burner must be off), which needs `inert_plume`, which `manifold v2`
-  refuses.
-- A V2 methane fire in the 300 K saturated ambient makes no mist (physically
-  right: the products' mixing line stays below saturation), so FireSolver has
-  no case that renders mist until the ambient temperature is a parameter.
+- **Fixed (2026-12-15): V2 chemiluminescence, bed-only V2, ambient
+  temperature.** V2 frames publish `reaction` (the last accepted substep's
+  gas heat release, W/m³, as V1; checkpointed). With `manifold v2`,
+  `char_bed` replaces the burner and pilot (a bed-only case; the burner's
+  always-defaulted parameters only size the domain and key the case; no
+  ignition source; the bed boils water at 373.15 K); a V2 bed beside an
+  active burner is not supported. New keyed V2 parameter
+  `ambient_temperature_k` ([255, 500] K, default 300, keyed only when not
+  300, refused with v1; an optional case-record field), feeding the humid
+  ambient, boundaries, force density, walls, run binding and the schema-3
+  temperature background; Configure refuses any ambient/humidity pair the run
+  would refuse. Cold humid air plus a warm vapour source forms mist through
+  FireSolver (0.68 g/m³ at 270 K, rh 0.9); a methane fire alone makes only
+  trace mist.
+- **Open:** a V2 start at 250–250.25 K fails the 6-flux `H*`/`cellEnthalpy(T*)`
+  consistency check on the first substep (251 K and above step), so the
+  ambient minimum is 255 K; the cause is in the radiation / source-authority
+  enthalpy handoff near the record floor.
+- **Open (small):** the V2 driver can take a ~1e-10 s final step to land on
+  its target time, and the frame step limiter restarts from a tiny step after
+  every frame cut (many extra steps for finely framed runs).
 
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
