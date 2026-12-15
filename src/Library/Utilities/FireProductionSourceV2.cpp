@@ -1138,6 +1138,12 @@ namespace RISE
 					inputs.cellVelocityMPerS[0].size()!=cells||inputs.cellVelocityMPerS[1].size()!=cells||
 					inputs.cellVelocityMPerS[2].size()!=cells)))
 				return refuse("V2 canonical source request is malformed");
+			for(const std::vector<double>& axis:inputs.interphaseMomentumKGPerM2S){
+				if(!axis.empty()&&(!hasInterphase||axis.size()!=cells))
+					return refuse("V2 canonical source interphase momentum does not match its increment");
+				for(const double value:axis)
+					if(!std::isfinite(value))return refuse("V2 canonical source interphase momentum is non-finite");
+			}
 			// The case stays fire-case-v1 (its geometry, pilot and identity), validated
 			// against its own V1 (schema 1) fuel record: FireCase refuses a V2 fuel.  The
 			// V2 record of the same fuel id carries the thermochemistry, selected by the
@@ -1335,10 +1341,18 @@ namespace RISE
 						isothermal+=effective[c]*chemEnthalpy[species];
 					}
 					massClip[cell]=CanonicalDouble(clipTotal);
-					if(clipTotal>0.0){
-						const double rate=clipTotal/dt;
-						for(std::size_t axis=0u;axis<3u;++axis)
-							cellMomentum[axis][cell]=rate*static_cast<double>(inputs.cellVelocityMPerS[axis][cell]);
+					// The interphase momentum (§2.2.3, as the V1 companion): the requested momentum
+					// increment (the parcels' exchange, whose exchanged mass moves at the parcel
+					// velocity, plus the staggered carry) less what the unadmitted mass would have
+					// taken: the clipped part of a withdrawal stays in the gas at the cell velocity
+					// u_c (refunded here) and is carried, with that momentum, into the next substep.
+					// The admitted mass so enters at u_c (Galilean invariant: a frame shift U adds
+					// admitted U), and gas + carry momentum is conserved exactly.
+					for(std::size_t axis=0u;axis<3u;++axis){
+						const double momentum=inputs.interphaseMomentumKGPerM2S[axis].empty()?0.0:
+							inputs.interphaseMomentumKGPerM2S[axis][cell];
+						cellMomentum[axis][cell]=(momentum+clipTotal*
+							static_cast<double>(inputs.cellVelocityMPerS[axis][cell]))/dt;
 					}
 					// Shrink only the thermal excess by lambda in [0, 1] (rows 11..12 are linear in H_s).
 					const double thermal=effective[kH]-isothermal;
@@ -1412,9 +1426,18 @@ namespace RISE
 			if(inputs.radiation){
 				FireSixFluxRadiationV2Input sweep=*inputs.radiation;
 				std::vector<double> kappa(cells,0.0),startT(cells,0.0),startH(cells,0.0);
+				// §2.2.3 step 3: the alpha_sub cone headroom left after chem + interphase +
+				// saturation (rows 11/12 of the cone state, linear in H_s), so the 6-flux and its
+				// spray sync clip (and carry, or veto) against the cone, not only the bracket.
+				std::vector<double> coneLower(cells,0.0),coneUpper(cells,0.0);
 				auto radiationCell=[&](const std::size_t cell,std::string* cellError)->bool{
 					startT[cell]=plusT[cell];
 					startH[cell]=plus[cell][kH];
+					double rows[FireAdmissibilityBoundsV2::RowCount]={};
+					if(!fuel.AdmissibilityRowValuesV2(cone[cell].data(),kD,rows,FireAdmissibilityBoundsV2::RowCount,cellError))
+						return false;
+					coneLower[cell]=std::max(0.0,-rows[11]);
+					coneUpper[cell]=std::max(0.0,-rows[12]);
 					return EulerianAbsorptionPerMV2(fuel,opacity,plus[cell],startT[cell],kappa[cell],cellError);
 				};
 				if(!ParallelCells(cells,request.workerCount,radiationCell,&stageError))return refuse(stageError);
@@ -1424,6 +1447,7 @@ namespace RISE
 				sweep.acceptedTemperatureMinK=tMin;sweep.acceptedTemperatureMaxK=tMax;
 				sweep.eulerAbsorptionPerM=&kappa;sweep.startTemperatureK=&startT;
 				sweep.startSensibleEnthalpyJPerM3=&startH;
+				sweep.coneLowerHeadroomJPerM3=&coneLower;sweep.coneUpperHeadroomJPerM3=&coneUpper;
 				sweep.workerCount=request.workerCount;
 				sweep.cellEnthalpy=[&](const std::size_t cell,const double temperature,double& enthalpy){
 					return cell<cells&&SignedEnergy(fuel,plus[cell].data(),temperature,enthalpy,0);
@@ -1478,6 +1502,20 @@ namespace RISE
 					for(std::size_t component=0u;component<kD;++component)
 						published.interphaseAppliedDelta[component*cells+cell]=
 							CanonicalDouble(interphase[cell][component]);
+				// The requested-but-clipped mass keeps its momentum in the gas until the staggered
+				// carry repays it: carry (requested - admitted) * u_c.
+				for(std::vector<double>& axis:published.interphaseMomentumCarryKGPerM2S)axis.assign(cells,0.0);
+				for(std::size_t cell=0u;cell<cells;++cell){
+					double requestedMass=0.0,appliedMass=0.0;
+					for(std::size_t species=0u;species<kS;++species){
+						requestedMass+=inputs.interphaseDelta[Comp(species)*cells+cell];
+						appliedMass+=interphase[cell][Comp(species)];
+					}
+					const double unadmitted=requestedMass-appliedMass;
+					if(unadmitted!=0.0)for(std::size_t axis=0u;axis<3u;++axis)
+						published.interphaseMomentumCarryKGPerM2S[axis][cell]=CanonicalDouble(
+							unadmitted*static_cast<double>(inputs.cellVelocityMPerS[axis][cell]));
+				}
 			}
 			published.reactedFuelKGPerM3.assign(cells,0.0);
 			published.gasHeatReleaseWPerM3.assign(cells,0.0);
@@ -1556,10 +1594,32 @@ namespace RISE
 			published.maximumAbsScaledDivergence=maximum;
 			RestrictCellMomentumRateToMACFaces({{nx,ny,nz}},inputs.boundary,inputs.sideWallMinZ,cellMomentum,
 				published.externalMomentumRateKGPerM2S2);
-			bool clipped=radiationVeto;
+			// A periodic axis: the seam face is interior (mean of the last and first cells), and the
+			// face at the extent is its image.
+			for(unsigned int axis=0u;axis<3u;++axis){
+				if(!inputs.periodicAxes[axis])continue;
+				const std::size_t n[3]={nx,ny,nz};
+				const unsigned int a1=(axis+1u)%3u,a2=(axis+2u)%3u;
+				for(std::size_t j=0u;j<n[a2];++j)for(std::size_t i=0u;i<n[a1];++i){
+					std::size_t c[3]={0u,0u,0u};c[a1]=i;c[a2]=j;
+					c[axis]=0u;const std::size_t first=(c[2]*ny+c[1])*nx+c[0];
+					c[axis]=n[axis]-1u;const std::size_t last=(c[2]*ny+c[1])*nx+c[0];
+					const float value=CanonicalFloat(0.5*(cellMomentum[axis][last]+cellMomentum[axis][first]));
+					for(const std::size_t normal:{std::size_t(0u),n[axis]}){
+						std::size_t f[3]={c[0],c[1],c[2]};f[axis]=normal;
+						const std::size_t face=axis==0u?(f[2]*ny+f[1])*(nx+1u)+f[0]:
+							axis==1u?(f[2]*(ny+1u)+f[1])*nx+f[0]:(f[2]*ny+f[1])*nx+f[0];
+						published.externalMomentumRateKGPerM2S2[axis][face]=value;
+					}
+				}
+			}
+			// The veto follows the group's policy (§2.2.3): a staggered group banks every clip in
+			// the carries and never vetoes; an implicit group vetoes a clipped iterate.  The
+			// 6-flux applies the same rule to its spray-sync clip (radiationVeto).
+			bool clipped=false;
 			for(std::size_t cell=0u;cell<cells;++cell)
 				if(massClip[cell]!=0.0||enthalpyClip[cell]!=0.0)clipped=true;
-			published.couplingVeto=clipped;
+			published.couplingVeto=radiationVeto||(!inputs.staggeredPolicy&&clipped);
 			published.packets=std::move(packets);
 			published.outcome=FireSourceAuthorityV2Outcome::Accepted;
 			result=std::move(published);

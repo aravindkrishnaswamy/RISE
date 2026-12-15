@@ -310,10 +310,21 @@ namespace RISE
 			std::vector<float> beginningConservativeValues;
 			//! Delta_interphase from the coupling ports, [11][cells]; empty = none.
 			std::vector<double> interphaseDelta;
+			//! The interphase momentum increment over the substep (kg/(m^2 s): the parcels'
+			//! exchange rate times dt plus the staggered momentum carry), per axis [cells];
+			//! empty = none.  Needs interphaseDelta.  The authority publishes (this plus the
+			//! clipped mass at the cell velocity)/dt on the MAC faces: the admitted mass enters
+			//! at u_c and the clipped mass's momentum stays in the gas until its carry.
+			std::array<std::vector<double>,3> interphaseMomentumKGPerM2S;
+			//! The group's coupling policy: staggered banks clips (no veto), implicit vetoes.
+			bool staggeredPolicy=true;
+			//! Axes periodic in the transport (x, y, z): their seam face (and its image at the
+			//! extent) restricts the interphase momentum from both neighbours.
+			std::array<bool,3> periodicAxes{{false,false,false}};
 			//! (A_{f->c} u_f^m)_c per axis, [cells] each; required with interphaseDelta
-			//! (the Galilean-invariant clip refunds).
+			//! (the Galilean-invariant interphase momentum and the momentum carry).
 			std::array<std::vector<float>,3> cellVelocityMPerS;
-			//! Face classification for the R_{c->f} restriction of the refunds.
+			//! Face classification for the R_{c->f} restriction of the interphase momentum.
 			std::array<FireCondensableBoundaryKind,6> boundary{{
 				FireCondensableBoundaryPressureOpen,FireCondensableBoundaryPressureOpen,
 				FireCondensableBoundaryPressureOpen,FireCondensableBoundaryPressureOpen,
@@ -355,13 +366,16 @@ namespace RISE
 			//! Gas-phase (FUEL..CO) chemistry + saturation mass rate; the V2 total-mixture
 			//! chemical rate is identically zero.
 			std::vector<float> chemGasSourceRateKGPerM3S;
-			std::array<std::vector<float>,3> externalMomentumRateKGPerM2S2; // MAC faces x,y,z; clip refunds
+			std::array<std::vector<float>,3> externalMomentumRateKGPerM2S2; // MAC faces x,y,z; interphase momentum
 			std::vector<double> condensedWaterPhaseDeltaKGPerM3; // per cell
 			std::vector<double> interphaseMassClipKGPerM3;       // delta_rho_clip >= 0
 			std::vector<double> interphaseEnthalpyClipJPerM3;
 			//! The admitted Delta_interphase [11][cells] (binary64; empty without one):
 			//! the driver carries requested - admitted into the next substep (Lane E).
 			std::vector<double> interphaseAppliedDelta;
+			//! (requested - admitted interphase mass) * u_c per axis [cells] (empty without
+			//! interphase): the staggered momentum carry, repaid with the mass carry.
+			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S;
 			//! The admitted interphase thermal excess (H_s beyond the isothermal vapour
 			//! enthalpy) per cell (empty without interphase): the bed clamp's input (Lane E).
 			std::vector<double> interphaseThermalExcessJPerM3;

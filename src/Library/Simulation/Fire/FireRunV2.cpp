@@ -97,6 +97,7 @@ namespace RISE
 					!state.interphaseMomentumCarryKGPerM2S[1].empty()||!state.interphaseMomentumCarryKGPerM2S[2].empty();
 				for(const auto& axis:state.interphaseMomentumCarryKGPerM2S){
 					if(anyMomentum&&axis.empty())return Fail(error,"V2 checkpoint momentum carry is incomplete");
+					if(!perCell(axis))return Fail(error,"V2 checkpoint momentum carry does not match the cells");
 					if(!FiniteVector(axis))return Fail(error,"V2 checkpoint momentum carry is not finite");
 				}
 				if(state.bedState.enabled&&!state.bedState.Active())
@@ -239,11 +240,6 @@ namespace RISE
 				const std::size_t cells=run.dimensions[0]*run.dimensions[1]*run.dimensions[2];
 				if(cells==0u||checkpoint.v2.CellCount()!=cells||!std::isfinite(run.cellWidthM)||!(run.cellWidthM>0.0)){
 					error="V2 checkpoint dimensions do not match its tuple";return false;}
-				for(unsigned int axis=0u;axis<3u;++axis){
-					const auto& carry=checkpoint.v2.interphaseMomentumCarryKGPerM2S[axis];
-					if(!carry.empty()&&carry.size()!=run.momentum.component[axis].size()){
-						error="V2 checkpoint momentum carry does not match the MAC faces";return false;}
-				}
 				const FireSim::FireCharBedState& bed=checkpoint.v2.bedState;
 				if(bed.Active()&&(bed.nx!=run.dimensions[0]||bed.ny!=run.dimensions[1])){
 					error="V2 checkpoint bed does not cover the floor";return false;}
@@ -320,7 +316,7 @@ namespace RISE
 				!ReadArithmeticVector(reader,decoded.temperatureK,cells)||
 				!ReadArithmeticVector(reader,decoded.interphaseCarry,V2Components*cells))return false;
 			for(auto& axis:decoded.interphaseMomentumCarryKGPerM2S)
-				if(!ReadArithmeticVector(reader,axis,4u*cells+(std::uint64_t(1u)<<20u)))return false;
+				if(!ReadArithmeticVector(reader,axis,cells))return false;
 			if(!ReadArithmeticVector(reader,decoded.radSyncCarryJPerM3,cells)||!ReadBed(reader,decoded.bedState)||
 				!ValidV2CheckpointState(decoded,nullptr))return false;
 			state=std::move(decoded);
@@ -613,6 +609,19 @@ namespace RISE
 			return std::isfinite(bound)&&bound>0.0?bound:0.0;
 		}
 
+		bool FireRunV2CellHasPendingCarry(const FireRunV2CheckpointState& state,const std::size_t cell)
+		{
+			const std::size_t cells=state.CellCount();
+			if(cell>=cells)return false;
+			if(state.radSyncCarryJPerM3.size()==cells&&state.radSyncCarryJPerM3[cell]!=0.0)return true;
+			if(state.interphaseCarry.size()==V2Components*cells)
+				for(std::size_t component=0u;component<V2Components;++component)
+					if(state.interphaseCarry[component*cells+cell]!=0.0)return true;
+			for(const std::vector<double>& axis:state.interphaseMomentumCarryKGPerM2S)
+				if(axis.size()==cells&&axis[cell]!=0.0)return true;
+			return false;
+		}
+
 		float FireRunV2SteamFrameValue(const double liquidWaterKGPerM3)
 		{
 			const float q=static_cast<float>(liquidWaterKGPerM3);
@@ -745,17 +754,9 @@ namespace RISE
 			step.fuelRecordId=request.fuel->RecordId();
 			// Binds Lane A's increment, its target and the bed operands to this step.
 			step.sourceIdentity=FireProductionV2SourceIdentity(step);
-			// The production EOS (Lane C over Lane A's predicate), instrumented: a refused stage
-			// candidate is a physical, retryable rejection.
-			const FireProductionV2TemperatureInversion production=MakeFireProductionV2AcceptedStateEOS(
+			// The production EOS (Lane C over Lane A's predicate).
+			const FireProductionV2TemperatureInversion eos=MakeFireProductionV2AcceptedStateEOS(
 				*request.manifold,request.acceptedTemperatureMinK,request.acceptedTemperatureMaxK);
-			bool eosRefused=false;
-			const FireProductionV2TemperatureInversion eos=[&](const std::vector<float>& q,
-				std::vector<float>& t,std::vector<float>& p,std::string* eosError)->bool{
-				const bool ok=production(q,t,p,eosError);
-				if(!ok)eosRefused=true;
-				return ok;
-			};
 			std::string stepError;
 			const bool ok=AttemptFireProductionProjectedHeunV2StepCPU(step,*request.manifold,eos,result.step,
 				request.workerCount,&stepError);
@@ -768,10 +769,9 @@ namespace RISE
 				result.velocityMPerS=result.step.acceptedVelocityMPerS;
 				return true;
 			}
-			// Physical, step-size dependent rejections: a stage candidate the EOS refuses, a
-			// projection missing its band, an FCT low (donor) state leaving the r60 envelope.
-			if(!ok&&(eosRefused||stepError.find("missed its residual band")!=std::string::npos||
-				stepError.find("low state exceeds its r60 envelope")!=std::string::npos)){
+			// Lane C's typed, step-size dependent rejections (FireProductionV2StepRejection);
+			// any other failure, malformed or non-finite input included, is hard.
+			if(!ok&&result.step.retryableRejection!=FireProductionV2StepRejection::None){
 				result.retryable=true;
 				if(error)*error="retryable V2 transport rejection: "+stepError;
 				return true;
@@ -942,6 +942,25 @@ namespace RISE
 			if(ports&&!BuildFireRunV2InterphaseDelta(*ports,cells,dt,inputs.interphaseDelta,error))return false;
 			if(!AddFireRunV2InterphaseCarry(state.interphaseCarry,cells,inputs.interphaseDelta,error))return false;
 			result.requestedInterphase=inputs.interphaseDelta;
+			// The interphase momentum increment (§2.2.3): the ports' exchange over dt plus the
+			// momentum the withheld mass kept in the gas (its carry, repaid with the mass).
+			for(unsigned int axis=0u;axis<3u;++axis){
+				const std::vector<double>& carry=state.interphaseMomentumCarryKGPerM2S[axis];
+				if(!carry.empty()&&(carry.size()!=cells||inputs.interphaseDelta.empty()))
+					return Fail(error,"interphase_failure:the momentum carry has no matching mass carry");
+				if(inputs.interphaseDelta.empty())continue;
+				std::vector<double>& increment=inputs.interphaseMomentumKGPerM2S[axis];
+				increment.assign(cells,0.0);
+				for(std::size_t cell=0u;cell<cells;++cell){
+					const double value=(ports?ports->momentumRateKGPerM2S2[axis][cell]*dt:0.0)+
+						(carry.empty()?0.0:carry[cell]);
+					if(!std::isfinite(value))return Fail(error,"interphase_failure:the interphase momentum is not finite");
+					increment[cell]=value;
+				}
+			}
+			inputs.staggeredPolicy=domain.staggeredPolicy;
+			for(unsigned int axis=0u;axis<3u;++axis)
+				inputs.periodicAxes[axis]=domain.projectionBoundary[2u*axis]==FireProductionProjectionPeriodic;
 			inputs.boundary=domain.interphaseBoundary;
 			inputs.sideWallMinZ=domain.sideWallMinZ;
 			inputs.macroStepGasDensityKGPerM3=controls.macroStepGasDensityKGPerM3;
@@ -1027,7 +1046,7 @@ namespace RISE
 					step.beginningMomentumKGPerM2S[axis][face]=m==0.0f?0.0f:m;
 				}
 			}
-			// The clip refunds: all three MAC axes or none, each exactly the axis's faces.
+			// The interphase momentum: all three MAC axes or none, each exactly the axis's faces.
 			{
 				const auto& rate=authority.externalMomentumRateKGPerM2S2;
 				const bool none=rate[0].empty()&&rate[1].empty()&&rate[2].empty();
@@ -1087,7 +1106,12 @@ namespace RISE
 				result.velocity.component[axis].assign(transport.velocityMPerS[axis].begin(),
 					transport.velocityMPerS[axis].end());
 			}
-			next.interphaseMomentumCarryKGPerM2S=state.interphaseMomentumCarryKGPerM2S;
+			// The momentum carry travels with the mass carry: kept only while a mass carry is.
+			if(!next.interphaseCarry.empty())for(unsigned int axis=0u;axis<3u;++axis){
+				const std::vector<double>& carry=authority.interphaseMomentumCarryKGPerM2S[axis];
+				if(carry.size()!=cells)return Fail(error,"interphase_failure:the momentum carry does not match the cells");
+				next.interphaseMomentumCarryKGPerM2S[axis]=carry;
+			}
 			next.bedState=state.bedState;
 			for(std::size_t face=0u;face<result.bedColumns.size();++face)next.bedState.cells[face]=result.bedColumns[face].next;
 			return true;
@@ -1578,11 +1602,15 @@ namespace RISE
 					enthalpy+=v2.interphaseCarry[FireManifoldV2::EnergyComponent*cells+cell];
 				}
 				for(const double carry:v2.radSyncCarryJPerM3)radiation+=carry;
+				std::array<double,3> momentumCarry{{0.0,0.0,0.0}};
+				for(unsigned int axis=0u;axis<3u;++axis)
+					for(const double carry:v2.interphaseMomentumCarryKGPerM2S[axis])momentumCarry[axis]+=carry;
 				persistence.coupling->carriesValid=true;
 				persistence.coupling->carryMassKG=mass*volume;
 				persistence.coupling->carryEnthalpyJ=enthalpy*volume;
 				persistence.coupling->carryRadiationJ=radiation*volume;
-				persistence.coupling->carryMomentumKGMPerS={{0.0,0.0,0.0}};
+				persistence.coupling->carryMomentumKGMPerS={{momentumCarry[0]*volume,momentumCarry[1]*volume,
+					momentumCarry[2]*volume}};
 			};
 			publishCarries();
 
@@ -1647,7 +1675,10 @@ namespace RISE
 					const bool liquid=v2.conservativeV2[FireManifoldV2::LiquidWaterComponent*cells+cell]>0.0;
 					const bool interphase=persistence.coupling&&persistence.coupling->interphase.HasAnySource();
 					const bool bed=v2.bedState.Active()&&z==0u;
-					if(liquid||interphase||bed){
+					// A cell with only a pending carry (interphase mass/enthalpy or the radiation
+					// sync) is repaid in this substep, so it is active too.
+					const bool pendingCarry=FireRunV2CellHasPendingCarry(v2,cell);
+					if(liquid||interphase||bed||pendingCarry){
 						double outflow=0.0;
 						for(unsigned int axis=0u;axis<3u;++axis){
 							outflow+=std::max(0.0,-velocity.component[axis][OpenLowerFaceForCell3D(shape,cell,axis)]);
@@ -1723,7 +1754,9 @@ namespace RISE
 				v2=std::move(substep.next);
 				momentum=std::move(substep.momentum);velocity=std::move(substep.velocity);
 				publishCarries();
-				if(persistence.coupling&&authority.couplingVeto)persistence.coupling->couplingVeto=true;
+				// The veto follows the group's policy: a staggered group banks the clip in the carries.
+				if(persistence.coupling&&!persistence.coupling->staggeredPolicy&&authority.couplingVeto)
+					persistence.coupling->couplingVeto=true;
 				simulationTimeS+=trialStep;previousStepS=trialStep;lastAcceptedStepS=trialStep;++acceptedSteps;
 				values.acceptedTimeStepHistoryS.push_back(trialStep);
 				values.acceptedTimeStepS=trialStep;values.selectedTimeStepS=representedStep;

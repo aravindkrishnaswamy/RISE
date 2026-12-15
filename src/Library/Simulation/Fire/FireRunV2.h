@@ -46,7 +46,7 @@ namespace RISE
 		//! V2 state a checkpoint carries beside the V1 run prefix (§2.2.3, §4.2.2,
 		//! §4.4.2): the 11-component tuple, the accepted temperatures, the staggered
 		//! interphase carry (the coupling ports' increments the source authority could
-		//! not admit yet, fed back into the next substep's Delta_interphase), the MAC
+		//! not admit yet, fed back into the next substep's Delta_interphase), its cell
 		//! momentum carry, the radiation sync carry and the V2 bed.
 		struct FireRunV2CheckpointState
 		{
@@ -56,7 +56,9 @@ namespace RISE
 			//! [11][cells] requested - applied Delta_interphase; empty = none.  Its
 			//! constituent and Q0/Q1 components are <= 0 (an unadmitted withdrawal).
 			std::vector<double> interphaseCarry;
-			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S; // MAC faces x, y, z; empty = none
+			//! Per axis [cells]: (requested - admitted interphase mass) * u_c, the momentum the
+			//! withheld mass keeps in the gas until the mass carry is repaid; empty = none.
+			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S;
 			std::vector<double> radSyncCarryJPerM3;              // per cell; empty = none
 			FireSim::FireCharBedState bedState;                  // V2 bed (hasBottomBed)
 
@@ -178,6 +180,11 @@ namespace RISE
 		//! §2.2.3 two-sided gravity-wave reduced gravity on rho_tot:
 		//! 9.80665 |rho_amb,tot - rho_tot| / rho_tot (0 for rho_tot <= 0).
 		double FireRunV2ReducedGravity(double ambientTotalDensityKGPerM3,double totalDensityKGPerM3);
+
+		//! True when `cell` has a pending staggered carry (interphase mass, enthalpy or
+		//! momentum, or the radiation sync): it is repaid in the next substep, so it bounds
+		//! that substep like an interphase-active cell (§2.2.3).
+		bool FireRunV2CellHasPendingCarry(const FireRunV2CheckpointState& state,std::size_t cell);
 
 		//! Appendix A §2.2.3 substep bound of one interphase-, bed- or saturation-active
 		//! cell: the largest dt_sub with dt_sub (outflow/dx + 6 D/dx^2 + h_conv/(rho_g cp_g dx))

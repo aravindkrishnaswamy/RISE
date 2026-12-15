@@ -36,6 +36,7 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireCase.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
 #include "TestTempDir.h"
 
 #include <array>
@@ -134,7 +135,7 @@ namespace
 		c.binding.fuelRecordIdV2=FireSimulationMethaneRecord::PhysicalMethaneV2().RecordId();
 		c.binding.ambientTemperatureK=300.0;c.binding.ambientRelativeHumidity=0.5;
 		for(unsigned int axis=0u;axis<3u;++axis)
-			c.v2.interphaseMomentumCarryKGPerM2S[axis].assign(c.run.momentum.component[axis].size(),1.0e-3*(axis+1));
+			c.v2.interphaseMomentumCarryKGPerM2S[axis].assign(cells,1.0e-3*(axis+1));
 		c.v2.radSyncCarryJPerM3.assign(cells,-0.75);
 		if(withBed){
 			FireSim::FireCharBedConfig bed;bed.enabled=true;bed.initialTemperatureK=310.0;
@@ -252,7 +253,7 @@ namespace
 			bad=SampleV2Checkpoint(false);bad.run.dimensions[2]=3u;
 			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"dimensions that do not match the tuple are refused");
 			bad=SampleV2Checkpoint(false);bad.v2.interphaseMomentumCarryKGPerM2S[1].pop_back();
-			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"a momentum carry off the MAC faces is refused");
+			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"a momentum carry that is not one value per cell is refused");
 			bad=SampleV2Checkpoint(false);bad.run.values.acceptedTimeStepHistoryS.back()=0.5;
 			Check(!SerializeFireRunV2Checkpoint(bad,bytes,error),"an inconsistent accepted timeline is refused");
 			bad=SampleV2Checkpoint(false);bad.run.states.resize(1u);
@@ -332,6 +333,19 @@ namespace
 				FireSim::LiquidWaterSaturationPressurePaV2(v2,row[0],p,&error)&&std::fabs(p/row[1]-1.0)<=2.0e-2,
 				"p_sat,l("+std::to_string(row[0])+" K): record "+std::to_string(p)+" Pa, IAPWS table "+
 				std::to_string(row[1])+" Pa");
+		}
+		// N4 (an accepted limit, reported, not asserted): the parcels' own Clausius-Clapeyron
+		// p_sat (SubstanceRecord "water") against the record curve and IAPWS-95.
+		{
+			Simulation::Parcels::SubstanceRecord water;
+			if(Simulation::Parcels::FindSubstance("water",water,error))
+				for(const double t:{300.0,350.0}){
+					double p=0.0;FireSim::LiquidWaterSaturationPressurePaV2(v2,t,p,&error);
+					const double parcel=water.SaturationPressure(t);
+					std::printf("N4 p_sat at %.0f K: parcels %.6g Pa, record %.6g Pa (parcels/record - 1 = %+.4f), "
+						"IAPWS %.6g Pa (parcels/IAPWS - 1 = %+.4f)\n",t,parcel,p,parcel/p-1.0,IAPWSLiquidSaturationPa(t),
+						parcel/IAPWSLiquidSaturationPa(t)-1.0);
+				}
 		}
 		for(double t=255.0;t<=320.0;t+=5.0){
 			double p=0.0;
@@ -437,6 +451,22 @@ namespace
 
 	void SmallPieces()
 	{
+		// N3: a cell with only a pending carry bounds the next substep.
+		{
+			FireRunV2CheckpointState st;
+			const std::size_t cells=8u;
+			st.conservativeV2.assign(11u*cells,0.0);st.temperatureK.assign(cells,300.0);
+			bool none=true;
+			for(std::size_t cell=0u;cell<cells;++cell)none=none&&!FireRunV2CellHasPendingCarry(st,cell);
+			st.interphaseCarry.assign(11u*cells,0.0);st.interphaseCarry[6u*cells+2u]=-1.0e-9;
+			st.radSyncCarryJPerM3.assign(cells,0.0);st.radSyncCarryJPerM3[4u]=-3.0;
+			st.interphaseMomentumCarryKGPerM2S[1].assign(cells,0.0);st.interphaseMomentumCarryKGPerM2S[1][6u]=1.0e-12;
+			for(auto& axis:st.interphaseMomentumCarryKGPerM2S)if(axis.empty())axis.assign(cells,0.0);
+			Check(none&&FireRunV2CellHasPendingCarry(st,2u)&&FireRunV2CellHasPendingCarry(st,4u)&&
+				FireRunV2CellHasPendingCarry(st,6u)&&!FireRunV2CellHasPendingCarry(st,0u)&&
+				!FireRunV2CellHasPendingCarry(st,7u)&&!FireRunV2CellHasPendingCarry(st,8u),
+				"a pending mass, radiation or momentum carry marks exactly its cell active");
+		}
 		std::string error;
 		FireRunManifoldPath path=FireRunManifoldPath::V2CPU;
 		Check(SelectFireRunManifoldPath(false,false,path,&error)&&path==FireRunManifoldPath::V1&&
@@ -751,6 +781,50 @@ namespace
 		}
 		Check(ok&&clipSeen&&!carry.empty()&&carryMatchesClip,
 			"the authority clips the withdrawal and the H2O carry is minus its clip: "+error);
+		// B1: the veto follows the policy.  The same clipped withdrawal under the staggered
+		// policy (the default) is banked without a veto; under the implicit policy it vetoes.
+		{
+			FireSim::FireSourceAuthorityV2Inputs policy=inputs;
+			policy.interphaseDelta=ports;
+			FireSim::FireSourceAuthorityV2Result staggered,implicit;
+			policy.staggeredPolicy=true;
+			const bool a=FireSim::BuildCanonicalSourceAuthorityV2(request,policy,staggered,&error);
+			policy.staggeredPolicy=false;
+			const bool b=FireSim::BuildCanonicalSourceAuthorityV2(request,policy,implicit,&error);
+			Check(a&&b&&staggered.interphaseMassClipKGPerM3[target]>0.0&&!staggered.couplingVeto&&
+				implicit.interphaseMassClipKGPerM3[target]>0.0&&implicit.couplingVeto,
+				"a clipped withdrawal vetoes only under the implicit policy (staggered banks it): "+error);
+		}
+		// B2: the interphase momentum and the momentum carry.  The gas moves at u_c; the
+		// parcels' exchange is m_dot u_p plus a drag.  The authority publishes (exchange + clipped
+		// mass u_c)/dt on the faces (the clipped withdrawal's momentum stays in the gas) and
+		// carries (requested - admitted) u_c.
+		{
+			FireSim::FireSourceAuthorityV2Inputs moving=inputs;
+			moving.interphaseDelta=ports;
+			const float uc=0.75f;
+			moving.cellVelocityMPerS[0].assign(cells,uc);
+			for(auto& axis:moving.interphaseMomentumKGPerM2S)axis.assign(cells,0.0);
+			const double requested=-0.9*rv,drag=2.0e-6;
+			moving.interphaseMomentumKGPerM2S[0][target]=requested*1.5+drag;   // u_p = 1.5 m/s
+			FireSim::FireSourceAuthorityV2Result result;
+			const bool built=FireSim::BuildCanonicalSourceAuthorityV2(request,moving,result,&error);
+			const double dt=static_cast<double>(request.timeStepS);
+			const double clip=built?result.interphaseMassClipKGPerM3[target]:0.0;
+			const double admitted=requested+clip;
+			// Independent of the restriction: an interior x face's rate is the mean of its two
+			// cells' rates (cell 21 = (1,1,1) on the 4^3 grid; its lower x face is (1,1,1)).
+			const double cellRate=(requested*1.5+drag+clip*uc)/dt;
+			const std::size_t lowerFace=(1u*4u+1u)*5u+1u,upperFace=lowerFace+1u;
+			const bool faces=built&&result.externalMomentumRateKGPerM2S2[0].size()==5u*4u*4u&&
+				std::fabs(result.externalMomentumRateKGPerM2S2[0][lowerFace]-0.5*cellRate)<=1.0e-6*std::fabs(cellRate)&&
+				std::fabs(result.externalMomentumRateKGPerM2S2[0][upperFace]-0.5*cellRate)<=1.0e-6*std::fabs(cellRate);
+			const bool carry=built&&result.interphaseMomentumCarryKGPerM2S[0].size()==cells&&
+				std::fabs(result.interphaseMomentumCarryKGPerM2S[0][target]-(requested-admitted)*uc)<=
+					1.0e-12*std::fabs(requested*uc)&&clip>0.0;
+			Check(faces&&carry,"the faces carry the exchange plus the clipped mass at u_c, and (requested - admitted) u_c "
+				"is carried: "+error);
+		}
 		double worst=0.0;
 		for(std::size_t i=0u;i<portSum.size()&&!carry.empty();++i){
 			const double scale=std::max(1.0e-30,std::fabs(portSum[i]));
@@ -763,6 +837,34 @@ namespace
 		Check(NextFireRunV2InterphaseCarry({},{},cells,none,&error)&&none.empty()&&
 			NextFireRunV2InterphaseCarry(ports,ports,cells,none,&error)&&none.empty(),
 			"a fully admitted (or absent) increment clears the carry");
+		// S3: a large served spray rate (the spray takes far more radiation than reaches it) cools
+		// one cell by dt q = 45 kJ/m^3: inside the [T_min,adm, T_max] bracket (about 58 kJ/m^3 of
+		// headroom) but beyond the alpha_sub cone (about half of it).  With the cone headroom passed
+		// to the 6-flux, the spray sync clips at the cone: staggered carries the clip, implicit
+		// vetoes; the substep is accepted either way (no halving).
+		{
+			std::vector<double> served(cells,0.0);
+			served[target]=45.0e3/static_cast<double>(request.timeStepS);
+			FireSim::FireSixFluxRadiationV2Input radiation;
+			radiation.ambientTemperatureK=300.0;
+			for(auto& side:radiation.boundary)side=FireSim::FireSixFluxBoundaryV2::Wall;
+			radiation.sprayRadNetRateWPerM3=&served;
+			FireSim::FireSourceAuthorityV2Inputs spray=inputs;
+			spray.interphaseDelta.clear();spray.radiation=&radiation;
+			FireSim::FireSourceAuthorityV2Result staggered,implicit;
+			radiation.staggeredPolicy=true;spray.staggeredPolicy=true;
+			std::string e1,e2;
+			const bool a=FireSim::BuildCanonicalSourceAuthorityV2(request,spray,staggered,&e1);
+			radiation.staggeredPolicy=false;spray.staggeredPolicy=false;
+			const bool b=FireSim::BuildCanonicalSourceAuthorityV2(request,spray,implicit,&e2);
+			const double carry=a&&staggered.radSyncCarryJPerM3.size()==cells?staggered.radSyncCarryJPerM3[target]:0.0;
+			std::printf("spray sync at the cone: staggered %s carry %.6g J/m^3 veto %d; implicit %s veto %d\n",
+				a?"accepted":e1.c_str(),carry,staggered.couplingVeto?1:0,b?"accepted":e2.c_str(),implicit.couplingVeto?1:0);
+			Check(a&&!staggered.couplingVeto&&carry<-1.0e3,
+				"staggered: a large served spray clips at the alpha_sub cone and carries the rest (no halving, no veto): "+e1);
+			Check(b&&implicit.couplingVeto&&(implicit.radSyncCarryJPerM3.empty()||implicit.radSyncCarryJPerM3[target]==0.0),
+				"implicit: the same spray clip vetoes (no halving, no carry): "+e2);
+		}
 		std::vector<double> requestedAddition(11u*cells,0.0),admittedMore(11u*cells,0.0);
 		admittedMore[6u*cells]=1.0;
 		Check(!NextFireRunV2InterphaseCarry(requestedAddition,admittedMore,cells,none,&error),
