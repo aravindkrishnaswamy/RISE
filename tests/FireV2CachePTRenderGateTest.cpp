@@ -26,7 +26,10 @@
 //      carries no light in any variant (Phase 2 volume depth model; spectral
 //      PT used to add one more scattering order there), and the medium's
 //      lookup across the floor's outer half-voxel must blend temperature to
-//      the declared T_inf (it used to fall towards 0 K).
+//      the declared T_inf (it used to fall towards 0 K).  The core's heat
+//      release makes the frame builder publish chem bands, so C checks the
+//      chemiluminescence reference against PT whatever the V2 solver
+//      publishes (B carries chem only where FireRunV2 publishes reaction).
 //  Each cache is bound in a Job scene (simulation_cache + fire_medium with
 //  channel_steam and thermal_cutoff_kelvin 500, the global medium) and
 //  rendered by PT in Pel and in spectral HWSS.
@@ -408,6 +411,36 @@ namespace
 		return s;
 	}
 
+	// The spectral rasterizers' discrete rule for num_wavelengths N < 10000 (DL-391): every
+	// lane snapped to the left endpoints 380 + k 400/N, i.e. the N-node left-endpoint
+	// quadrature (weight 400/N each), and point values of the chem SPDs.
+	Spectral BuildSpectralNodes( const FireOpticsPreset& o, const double t0, const unsigned nodes,
+		const std::array<std::array<double,2>,3>& chemIntervals )
+	{
+		Spectral s;
+		for( unsigned k = 0; k < nodes; ++k ) {
+			const double nm = 380.0 + 400.0*k/nodes;
+			s.nm.push_back( nm ); s.w.push_back( 400.0/nodes );
+			const Response r = ResponseAt( nm );
+			s.ybar.push_back( r.y ); s.rgb.push_back( {{r.rgb[0], r.rgb[1], r.rgb[2]}} );
+			XYZPel xyz; ColorUtils::XYZFromNM( xyz, nm );
+			s.xbar.push_back( xyz.X ); s.zbar.push_back( xyz.Z );
+			s.mistK.push_back( o.WaterMistExtinctionMass( nm ) );
+			s.mistA.push_back( o.WaterMistExtinctionMass( nm )*( 1.0 - o.WaterMistAlbedo( nm ) ) );
+			s.hotAbs.push_back( o.HotAbsorptionMass( nm ) );
+			s.hotExt.push_back( o.HotAbsorptionMass( nm )/( 1.0 - o.HotAlbedo( nm ) ) );
+			s.coolExt.push_back( o.CoolExtinctionMass( nm ) );
+			s.coolAbs.push_back( o.CoolExtinctionMass( nm )*( 1.0 - o.CoolAlbedo( nm ) ) );
+			s.bb0.push_back( PlanckSpectralRadianceNM( nm, t0 ) );
+			for( unsigned b = 0; b < 3; ++b ) {
+				const double width = chemIntervals[b][1] - chemIntervals[b][0];
+				const bool inside = nm >= chemIntervals[b][0] && nm <= chemIntervals[b][1];
+				s.chemW[b].push_back( inside && width > 0.0 ? 1.0/( width*4.0*kPi ) : 0.0 );
+			}
+		}
+		return s;
+	}
+
 	// The Pel model of MultichannelHeterogeneousMedium, re-derived here: each constituent's
 	// 633 nm mass coefficient times the Rec.709-response mean of (633/lambda)^n over 380-780 nm.
 	struct PelModel { double mistExt[3], mistAbs[3], hotExt[3], hotAbs[3], coolExt[3], coolAbs[3]; };
@@ -459,6 +492,7 @@ namespace
 		const FireOpticsPreset& o;
 		double cutoff = 500.0;
 		bool emission = false;
+		bool thermal = true, chemistry = true;   // which emission terms (for the quadrature diagnostic)
 		double stepFraction = 1.0/16.0;
 
 		RayRef March( const Point3& origin, const Vector3& dir ) const
@@ -497,7 +531,7 @@ namespace
 					shellTau += h*( st*s.mistK[42] + cHot*s.hotExt[42] + cCool*s.coolExt[42] );   // 548 nm
 					if( shellTau > 1.0e-5 ) r.shell = true;
 				}
-				if( emission && te >= cutoff ) {
+				if( emission && thermal && te >= cutoff ) {
 					// Collision-free emission of the segment at its midpoint, attenuated by
 					// the optical depth in front of it.
 					for( std::size_t l = 0; l < L; ++l ) {
@@ -512,7 +546,7 @@ namespace
 						r.emitPel[c] += h*sigmaA*std::max( 0.0, double( bb[c] ) )*std::exp( -( tauPel[c] + 0.5*h*sigmaT ) );
 					}
 				}
-				if( emission && ( ch[0] > 0.0 || ch[1] > 0.0 || ch[2] > 0.0 ) ) {
+				if( emission && chemistry && ( ch[0] > 0.0 || ch[1] > 0.0 || ch[2] > 0.0 ) ) {
 					// Chemiluminescence (spectral only; Pel carries none), no temperature cutoff.
 					for( std::size_t l = 0; l < L; ++l ) {
 						const double sigmaT = st*s.mistK[l] + cHot*s.hotExt[l] + cCool*s.coolExt[l];
@@ -613,8 +647,11 @@ namespace
 			"\n\toidn_denoise FALSE\n\tpixel_filter box\n" +
 			( r.furnace ? std::string( "\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n" ) : std::string() );
 		// num_wavelengths 10000: continuous wavelength sampling.  Below 10000 the rasterizer uses
-		// a left-endpoint quadrature on that many nodes (DL-391), which a narrow chem band (CH*
-		// on 390-440 nm) falls between: 8 nodes read the image 16 % low against the integral.
+		// a left-endpoint quadrature on that many nodes (DL-391).  Measured here (the "N-node"
+		// line each emissive case prints): the thermal (smooth Planck x soot) emission reads
+		// -0.7 % with 8 nodes and 0.0 % with 64; the chem bands' sharp edges (CH* 390-440 nm,
+		// C2* 450-570 nm) read -18 % to -19 % with 8 nodes, -3 % with 16, +5 % with 32, +0.7 % with
+		// 64.  Continuous sampling costs no more than 8 nodes (gate 167-176 s against 164 s).
 		if( r.spectral )
 			s << "pathtracing_spectral_rasterizer\n{\n" << common
 			  << "\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 10000\n\tspectral_samples 1\n\thwss TRUE\n}\n\n";
@@ -890,6 +927,38 @@ namespace
 			if( !red && sc.minShellPixels > 0 )
 				Check( out.compared >= sc.minShellPixels, sc.name + ": the view has pixels whose rays cross the lattice's outer half-voxel",
 					std::to_string( out.compared ) + " of " + std::to_string( P ) );
+			if( spectralMode && sc.emissive && !red ) {
+				// Why the spectral renders sample wavelengths continuously: the image an N-node
+				// rule (num_wavelengths N < 10000) would read against the integral, for the thermal
+				// and the chem emission separately (image sums over each pixel's first sub-ray),
+				// each relative to the backlight that calibrates it.  Reported, not gated.
+				const Spectral full = BuildSpectral( Mist(), kBacklightT, sc.chemIntervals );
+				double bl = 0.0;
+				for( std::size_t l = 0; l < full.nm.size(); ++l ) bl += full.w[l]*full.ybar[l]*full.bb0[l];
+				double integral[2] = {0,0};
+				for( unsigned term = 0; term < 2; ++term ) {
+					Marcher m{ *sc.physics, full, pel, Mist() }; m.emission = true; m.thermal = term == 0; m.chemistry = term == 1;
+					for( std::size_t p = 0; p < P; ++p ) integral[term] += m.March( rays[p][0].first, rays[p][0].second ).emitY;
+				}
+				std::string line;
+				for( const unsigned nodes : { 8u, 16u, 32u, 64u } ) {
+					const Spectral q = BuildSpectralNodes( Mist(), kBacklightT, nodes, sc.chemIntervals );
+					double qbl = 0.0;
+					for( std::size_t l = 0; l < q.nm.size(); ++l ) qbl += q.w[l]*q.ybar[l]*q.bb0[l];
+					char part[160];
+					double rel[2] = {0,0};
+					for( unsigned term = 0; term < 2; ++term ) {
+						Marcher m{ *sc.physics, q, pel, Mist() }; m.emission = true; m.thermal = term == 0; m.chemistry = term == 1;
+						double sum = 0.0;
+						for( std::size_t p = 0; p < P; ++p ) sum += m.March( rays[p][0].first, rays[p][0].second ).emitY;
+						rel[term] = integral[term] > 0.0 ? 100.0*( ( sum/qbl )/( integral[term]/bl ) - 1.0 ) : 0.0;
+					}
+					std::snprintf( part, sizeof part, "%s %u nodes: thermal %+.2f %%, chem %+.2f %%", line.empty() ? "" : ";", nodes, rel[0], rel[1] );
+					line += part;
+				}
+				std::printf( "  %s: emission an N-node wavelength rule reads against the integral (thermal %.4g, chem %.4g of the image sum)%s\n",
+					sc.name.c_str(), integral[0], integral[1], line.c_str() );
+			}
 			const std::string source = sc.name == "A" ? "solver state" : "cache grid";
 			const GateResult gt = Compare( sc.name + " T, PT " + mode, tPT, refT, refTErr, 1e-6, use );
 			if( !red ) Check( gt.pass, sc.name + ": PT " + mode + " transmittance matches exp(-int sigma_t ds) over the " + source, gt.detail );
@@ -1291,8 +1360,9 @@ int main( int argc, char** argv )
 	}
 
 	// ---------------------------------------------------------------- C: Pel/NM/HWSS parity at the volume cap
-	// A prescribed soot field on the box's lattice through the same writer (no chem: reaction
-	// 0): a 1400 K sooty core inside a 400 K smoke shell (hot soot omega 0.1, smoke more),
+	// A prescribed soot field on the box's lattice through the same writer: a 1400 K sooty
+	// core (heat release 1e7 W/m3, so the frame builder publishes chem bands: about 20 % of the
+	// spectral image) inside a 400 K smoke shell (hot soot omega 0.1, smoke more),
 	// both hemispheres resting on the floor.  At max_volume_bounce 0 no collision may scatter,
 	// so a ray that sees only the cool shell carries no light; one more order (in-scattered
 	// core emission) shows there.  The hot core fills the floor's outer half-voxel, where the
@@ -1308,6 +1378,9 @@ int main( int argc, char** argv )
 				const double soot = r < 0.8 ? 0.4e-3*( 1.0 - r/0.8 ) : 0.0;          // kg/m3 (0.4 g/m3 at the centre)
 				v.carbon[cell] = static_cast<float>( soot );
 				v.temperature[cell] = static_cast<float>( r < 0.35 ? 1400.0 : 400.0 );
+				// Heat release in the hot core: the frame builder publishes the chem_* bands from it
+				// (CH* 3e-6 of it), so case C's spectral image carries chemiluminescence too.
+				v.reaction[cell] = static_cast<float>( r < 0.35 ? 1.0e7 : 0.0 );
 				v.steam[cell] = 0.0f;
 			}
 		} );
@@ -1324,8 +1397,9 @@ int main( int argc, char** argv )
 			TransmittanceAndEmission( work, C );
 			// The bound medium's own lookup across the floor's outer half-voxel (z below the
 			// first voxel centre) against the declared-background blend: the hot core's floor
-			// cells read 1400 K, so half-way to the bbox face the medium must read
-			// (1400 + T_inf)/2, not 700 K (the old 0 K corners).
+			// cells read 1400 K, so a quarter voxel below the floor cells' centres (half-way to the
+			// bbox face) the medium must read 0.75 x 1400 + 0.25 x T_inf = 1125 K, not the old
+			// 0 K corners' 0.75 x 1400 = 1050 K.
 			Render r; r.cache = cacheC; r.spectral = true; r.spp = 1;
 			const fs::path scene = work/"c_lookup.RISEscene";
 			{ std::ofstream o( scene ); o << SceneText( C.view, r, work/"c_lookup" ); }

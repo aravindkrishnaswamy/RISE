@@ -2823,6 +2823,9 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					// last depth level no NEE, volume-emission NEE or
 					// continuation follows.
 					if( !mediumAvailability.vertexAllowed ) break;
+					// From here on the collision is a vertex: every availability
+					// test below this point would read true.
+					assert( mediumAvailability.vertexAllowed && mediumAvailability.marchAllowed );
 
 					// Volume scatter event
 					const Vector3 wo = currentRay.Dir();
@@ -2880,17 +2883,15 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						if( volumeNEECompetes && pPhase ) {
 							mCompetingMediumVertexCount.fetch_add(
 								1,std::memory_order_relaxed);
-							if( mediumAvailability.vertexAllowed ) {
-								if( counterfactualRRSurvival == 0.0 ) {
-									mCompetingMediumZeroSurvivalObserved.store(
-										true,std::memory_order_relaxed);
-								} else if( counterfactualRRSurvival == 1.0 ) {
-									mCompetingMediumUnitSurvivalObserved.store(
-										true,std::memory_order_relaxed);
-								} else {
-									mCompetingMediumIntermediateSurvivalObserved.store(
-										true,std::memory_order_relaxed);
-								}
+							if( counterfactualRRSurvival == 0.0 ) {
+								mCompetingMediumZeroSurvivalObserved.store(
+									true,std::memory_order_relaxed);
+							} else if( counterfactualRRSurvival == 1.0 ) {
+								mCompetingMediumUnitSurvivalObserved.store(
+									true,std::memory_order_relaxed);
+							} else {
+								mCompetingMediumIntermediateSurvivalObserved.store(
+									true,std::memory_order_relaxed);
 							}
 						}
 						if( volumeNEECompetes && pPhase ) {
@@ -2918,7 +2919,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					}
 
 					// NEE at scatter point
-					if( pLS && pPhase && mediumAvailability.vertexAllowed )
+					if( pLS && pPhase )
 					{
 						// DL-09: `&iorStack` -- this walk Advances through
 						// graded media, so volume NEE prices its connection
@@ -2947,12 +2948,6 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					if( !pPhase ) {
 						break;
 					}
-					if constexpr ( !Traits::is_pel ) {
-						if( !mediumAvailability.marchAllowed ) {
-							break;
-						}
-					}
-
 					Vector3 wi = pPhase->Sample( wo, sampler );
 					Scalar phasePdf = Traits::is_pel ?
 						pPhase->PdfProposal( wo, wi ) : pPhase->Pdf( wo, wi );
@@ -3062,9 +3057,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					Scalar volRrSurvivalProb = 1.0;
 					throughput = throughput * volScatterThroughput;
 
-					// Total/path terminal vertices launch a source-only segment and
-					// therefore have no ordinary continuation roulette event.
-					if( Traits::is_pel || mediumAvailability.vertexAllowed ) {
+					{
 						const PathTransportUtilities::RussianRouletteResult rr =
 							PathTransportUtilities::EvaluateRussianRoulette(
 								depth + volumeBounces,
@@ -3100,13 +3093,10 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 #endif
 
 					currentRay = Ray( scatterPt, wi );
-					const Scalar marchDirectionPdf =
-						mediumAvailability.vertexAllowed ?
-							phasePdf*counterfactualRRSurvival : phasePdf;
+					const Scalar marchDirectionPdf = phasePdf*counterfactualRRSurvival;
 					if( volumeNEECompetes ) {
 						const Scalar retainedPhasePdf = pPhase->Pdf(wo,wi);
-						const Scalar expectedReachPdf = mediumAvailability.vertexAllowed ?
-							retainedPhasePdf*counterfactualRRSurvival : retainedPhasePdf;
+						const Scalar expectedReachPdf = retainedPhasePdf*counterfactualRRSurvival;
 						if( retainedPhasePdf != phasePdf ||
 							marchDirectionPdf != expectedReachPdf ) {
 							mCompetingMediumReachPdfMismatch.store(
@@ -3196,9 +3186,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					}
 					lastScatterWasCameraDirect = ( depth == 0 && volumeBounces == 0 );
 					// VOLUME-DEPTH RULE (see `mediumAvailability`): an allowed
-					// scatter keeps `depth`; a terminal-level collision whose
-					// continuation only scores sources advances to the
-					// transport-only pass.  SAMPLER STREAMS (Phase 2 review
+					// scatter keeps `depth` (only a vertex reaches here, so
+					// depth + 1 < maxDepth and the increment is 0).  SAMPLER STREAMS (Phase 2 review
 					// B1): this vertex drew its NEE, phase and roulette
 					// numbers from the stream already open (`16 + depth` for
 					// the walk's first scatter, PTVolumeWalkStream( 0, k-1 )
@@ -3210,7 +3199,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					// this walk's first scatter vertex.  Every walk stream
 					// therefore serves exactly one vertex (`volumeBounces`
 					// only grows along a path, so the index never repeats).
-					depthIncrement = ( depth + 1 < maxDepth ) ? 0u : 1u;
+					assert( depth + 1 < maxDepth );
+					depthIncrement = 0u;
 					continueSameTransportSegment = true;
 					enteredFromVolumeScatter = true;
 					volumeBounces++;
@@ -6837,6 +6827,9 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			if( !mediumAvailability.vertexAllowed ) {
 				return result;
 			}
+			// From here on the camera collision is a vertex (1 < max_depth, inside
+			// the volume cap); no availability test below could read false.
+			assert( mediumAvailability.vertexAllowed && mediumAvailability.marchAllowed );
 
 			Scalar phaseNM = 0.0;
 			if constexpr ( !Traits::is_pel ) {
@@ -6865,17 +6858,15 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				if( volumeNEECompetes && pPhase ) {
 					mCompetingMediumVertexCount.fetch_add(
 						1,std::memory_order_relaxed);
-					if( mediumAvailability.vertexAllowed ) {
-						if( counterfactualRRSurvival == 0.0 ) {
-							mCompetingMediumZeroSurvivalObserved.store(
-								true,std::memory_order_relaxed);
-						} else if( counterfactualRRSurvival == 1.0 ) {
-							mCompetingMediumUnitSurvivalObserved.store(
-								true,std::memory_order_relaxed);
-						} else {
-							mCompetingMediumIntermediateSurvivalObserved.store(
-								true,std::memory_order_relaxed);
-						}
+					if( counterfactualRRSurvival == 0.0 ) {
+						mCompetingMediumZeroSurvivalObserved.store(
+							true,std::memory_order_relaxed);
+					} else if( counterfactualRRSurvival == 1.0 ) {
+						mCompetingMediumUnitSurvivalObserved.store(
+							true,std::memory_order_relaxed);
+					} else {
+						mCompetingMediumIntermediateSurvivalObserved.store(
+							true,std::memory_order_relaxed);
 					}
 				}
 				if( volumeNEECompetes && pPhase ) {
@@ -6915,7 +6906,7 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			// as every other mode, matching the surface site's lockstep
 			// contract) so the sampler stream stays in lockstep across
 			// modes; the contribution goes to `pDirectResult` instead.
-			if( pLS && pPhase && mediumAvailability.vertexAllowed )
+			if( pLS && pPhase )
 			{
 				Value Ld = PTEvaluateInScattering<Tag>(
 					scatterPt, wo, pCurrentMedium, pPhase, caster, pLS,
@@ -6937,11 +6928,6 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			// Sample phase function for continuation
 			if( !pPhase ) {
 				return result;
-			}
-			if constexpr ( !Traits::is_pel ) {
-				if( !mediumAvailability.marchAllowed ) {
-					return result;
-				}
 			}
 
 			Vector3 wi = pPhase->Sample( wo, sampler );
@@ -7013,19 +6999,17 @@ PathTracingIntegrator::IntegrateRayTemplated(
 				volThroughput = medWeight * pPhase->Evaluate(wo,wi) / effectivePdf;
 			}
 			if constexpr ( !Traits::is_pel ) {
-				if( mediumAvailability.vertexAllowed ) {
-					// Sample the exact survival mass already recorded in the
-					// NEE-vs-march density. Recomputing it from volThroughput
-					// would use the separately rounded
-					// (medWeight*phaseVal)/phasePdf value and can differ by an
-					// ULP even for a normalized phase closure.
-					if( sampler.Get1D() >= counterfactualRRSurvival ) {
-						return result;
-					}
-					if( counterfactualRRSurvival < 1.0 ) {
-						volThroughput = PTDivByScalar(
-							volThroughput,counterfactualRRSurvival);
-					}
+				// Sample the exact survival mass already recorded in the
+				// NEE-vs-march density. Recomputing it from volThroughput
+				// would use the separately rounded
+				// (medWeight*phaseVal)/phasePdf value and can differ by an
+				// ULP even for a normalized phase closure.
+				if( sampler.Get1D() >= counterfactualRRSurvival ) {
+					return result;
+				}
+				if( counterfactualRRSurvival < 1.0 ) {
+					volThroughput = PTDivByScalar(
+						volThroughput,counterfactualRRSurvival);
 				}
 			}
 
@@ -7036,13 +7020,10 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			// for Pel as well as NM: direct-intersecting the Pel ray would silently
 			// skip every downstream collision and source event.
 			RayIntersection continuation( scatteredRay, rast );
-			const Scalar marchDirectionPdf =
-				mediumAvailability.vertexAllowed ?
-					phasePdf*counterfactualRRSurvival : phasePdf;
+			const Scalar marchDirectionPdf = phasePdf*counterfactualRRSurvival;
 			if( volumeNEECompetes ) {
 				const Scalar retainedPhasePdf = pPhase->Pdf(wo,wi);
-				const Scalar expectedReachPdf = mediumAvailability.vertexAllowed ?
-					retainedPhasePdf*counterfactualRRSurvival : retainedPhasePdf;
+				const Scalar expectedReachPdf = retainedPhasePdf*counterfactualRRSurvival;
 				if( retainedPhasePdf != phasePdf ||
 					marchDirectionPdf != expectedReachPdf ) {
 					mCompetingMediumReachPdfMismatch.store(
@@ -7064,11 +7045,11 @@ PathTracingIntegrator::IntegrateRayTemplated(
 					sampler, pRadianceMap,
 					// VOLUME-DEPTH RULE: an allowed camera scatter consumed no
 					// depth, so the continuation's first surface is depth 0
-					// (a terminal one at maxDepth 1 only marches sources, at
-					// depth 1).  Its stream: `enteredFromVolumeScatter` opens
+					// (only a vertex reaches here, so 1 < maxDepth).  Its
+					// stream: `enteredFromVolumeScatter` opens
 					// PTVolumeWalkStream( 0, 1 ) -- stream 16 holds this
 					// camera vertex's own NEE/phase/roulette draws.
-					( 1 < effectiveMaxDepth ) ? 0u : 1u,
+					0u,
 					iorStack, effectivePdf,
 					Traits::zero(), true, 1.0,
 					IRayCaster::RAY_STATE::eRayDiffuse,

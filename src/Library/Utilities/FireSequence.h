@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -163,8 +164,9 @@ namespace RISE
 			//! The channel's declared background (first component): the value a
 			//! renderer's trilinear lookup takes beyond the lattice's outer voxel
 			//! centres (FIRE_SMOKE_DESIGN.md §7.2.3: T_inf for temperature, 0 for
-			//! the mass and source channels).
-			double background = 0.0;
+			//! the mass and source channels).  NaN until a loader fills it, so a dense
+			//! channel built without one is refused by the medium (not read as 0).
+			double background = std::numeric_limits<double>::quiet_NaN();
 		};
 
 		//! Validated dense frame state ready for medium installation.

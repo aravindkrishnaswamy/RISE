@@ -1832,10 +1832,12 @@ namespace
 	public:
 		explicit TwoEventFireMedium(
 			IPhaseFunction& phase,
-			const bool chemOnlyContinuation = false ) :
+			const bool chemOnlyContinuation = false,
+			const bool terminalSource = false ) :
 		  chemSegmentCalls( 0 ),
 		  pPhase( &phase ),
-		  chemOnlyContinuation_( chemOnlyContinuation )
+		  chemOnlyContinuation_( chemOnlyContinuation ),
+		  terminalSource_( terminalSource )
 		{
 			pPhase->addref();
 		}
@@ -1954,10 +1956,14 @@ namespace
 		bool IsFireMedium() const override { return true; }
 		Scalar GetThermalEmissionNM( const Point3& pt, const Scalar ) const override
 		{
+			// terminalSource: the FIRST NM event (z = 0.25) emits 0.3 as well.
+			if( terminalSource_ && pt.z < 0.5 ) return 0.3;
 			return !chemOnlyContinuation_ && pt.z > 0.5 ? 1.0 : 0.0;
 		}
 		RISEPel GetThermalEmissionPel( const Point3& pt ) const override
 		{
+			// terminalSource: the FIRST Pel event (z = 0.75) emits (0.2, 0.3, 0.4) as well.
+			if( terminalSource_ && pt.z > 0.5 && pt.z <= 0.8 ) return RISEPel(0.2,0.3,0.4);
 			if( chemOnlyContinuation_ || pt.z <= 0.8 ) return RISEPel(0.0);
 			const Scalar densityOverTr = 3.0*std::exp(-0.2);
 			return RISEPel(2.0,3.0,5.0)*densityOverTr;
@@ -1985,6 +1991,7 @@ namespace
 	private:
 		IPhaseFunction* pPhase;
 		const bool chemOnlyContinuation_;
+		const bool terminalSource_;
 	};
 
 	class DelayedDensityAccessor :
@@ -6846,6 +6853,96 @@ namespace
 		std::filesystem::remove( scenePath );
 	}
 
+
+	// The collision that ENDS a path still scores its own thermal source (Phase 2 volume
+	// depth model: it is not a vertex, but it exists and emits), at both terminations:
+	//  * the depth limit (max_depth 1: the camera collision is terminal), and
+	//  * the volume cap (max_volume_bounce 1: the continuation's collision is terminal).
+	// The TwoEventFireMedium terminalSource variant emits at its FIRST event too
+	// (NM 0.3 at z = 0.25; Pel (0.2,0.3,0.4) at z = 0.75), so the pinned values are
+	// exactly the terminal events' contributions, in NM and Pel.
+	void TestTerminalCollisionScoresItsThermal()
+	{
+		std::cout << "TestTerminalCollisionScoresItsThermal" << std::endl;
+		const std::filesystem::path scenePath = std::filesystem::temp_directory_path() /
+			( "rise_pt_terminal_source_" + std::to_string( static_cast<int>( ::getpid() ) ) + ".RISEscene" );
+		{
+			std::ofstream output( scenePath );
+			output << "RISE ASCII SCENE 7\nstandard_shader\n{\nname global\n}\n";
+		}
+		IJobPriv* job = nullptr;
+		IRayCaster* caster = nullptr;
+		ForwardPhase* phase = new ForwardPhase();
+		TwoEventFireMedium* medium = new TwoEventFireMedium( *phase, false, true );
+		const bool ready = RISE_CreateJobPriv( &job ) && job &&
+			job->LoadAsciiSceneViaCst( scenePath.string().c_str() );
+		if( ready ) {
+			job->GetScene()->SetGlobalMedium( medium );
+			IShader* shader = job->GetShaders()->GetItem( "global" );
+			if( shader && RISE_API_CreateRayCaster( &caster, false, 4, *shader, true ) && caster )
+				caster->AttachScene( job->GetScene() );
+		}
+		Check( ready && caster, "terminal-source fixture initializes" );
+		if( ready && caster ) {
+			const RasterizerState rast = { 0, 0 };
+			const Ray ray( Point3( 0, 0, 0 ), Vector3( 0, 0, 1 ) );
+			auto make = []( const unsigned int maxDepth, const unsigned int maxVolumeBounce ) {
+				StabilityConfig stability;
+				stability.rrMinDepth = 100;		// no roulette: every value below is exact
+				stability.rrThreshold = 2.0;
+				stability.maxVolumeBounce = maxVolumeBounce;
+				PathTracingIntegrator* integrator = new PathTracingIntegrator( ManifoldSolverConfig(), stability );
+				integrator->SetMaxPathDepth( maxDepth );
+				return integrator;
+			};
+			auto nm = [&]( PathTracingIntegrator* integrator, const unsigned int seed ) {
+				RandomNumberGenerator rng( seed );
+				RuntimeContext rc( rng, RuntimeContext::PASS_NORMAL, false );
+				IndependentSampler sampler( rng );
+				return integrator->IntegrateRayNM( rc, rast, ray, 500.0, *job->GetScene(), *caster, sampler, nullptr, nullptr );
+			};
+			auto pel = [&]( PathTracingIntegrator* integrator, const unsigned int seed ) {
+				RandomNumberGenerator rng( seed );
+				RuntimeContext rc( rng, RuntimeContext::PASS_NORMAL, false );
+				IndependentSampler sampler( rng );
+				return integrator->IntegrateRay( rc, rast, ray, *job->GetScene(), *caster, sampler, nullptr, nullptr );
+			};
+			// NM delta tracking scores epsilon/sigma_t (sigma_t = 1); the scatter weight
+			// sigma_s/sigma_t and the forward phase are 1, so the continuation adds 1.0.
+			PathTracingIntegrator* depthCapped = make( 1, 2 );
+			PathTracingIntegrator* volumeCapped = make( 4, 1 );
+			const Scalar nmDepth = nm( depthCapped, 0x7e51u );
+			const Scalar nmCap = nm( volumeCapped, 0x7e52u );
+			// Pel: T_det(0.75) * epsilon / p(0.75) with p = 3 exp(-2.25) and the fixture's
+			// chromatic T_det(0.75) = (exp(-1.75), exp(-1.25), exp(-1.5)); the cap row adds the
+			// second event's (exp(0.5)/3, 1.5 e, (5/3) exp(0.75)) (TestPostScatterSegment...).
+			const RISEPel firstPel( 0.2*std::exp(0.5)/3.0, 0.3*std::exp(1.0)/3.0, 0.4*std::exp(0.75)/3.0 );
+			const RISEPel secondPel( std::exp(0.5)/3.0, 1.5*std::exp(1.0), (5.0/3.0)*std::exp(0.75) );
+			const RISEPel pelDepth = pel( depthCapped, 0x7e53u );
+			const RISEPel pelCap = pel( volumeCapped, 0x7e54u );
+			auto near = []( const RISEPel& a, const RISEPel& b ) {
+				return NearRelative( a.r, b.r, 1e-12 ) && NearRelative( a.g, b.g, 1e-12 ) && NearRelative( a.b, b.b, 1e-12 );
+			};
+			std::cout << "  terminal source NM depth/cap " << nmDepth << "/" << nmCap << ", Pel depth (" << pelDepth.r << ","
+				<< pelDepth.g << "," << pelDepth.b << ") cap (" << pelCap.r << "," << pelCap.g << "," << pelCap.b << ")" << std::endl;
+			Check( NearRelative( nmDepth, 0.3, 1e-13 ),
+				"NM max_depth 1: the terminal camera collision scores exactly its own thermal (0.3), nothing after it" );
+			Check( NearRelative( nmCap, 1.3, 1e-13 ),
+				"NM max_volume_bounce 1: the vertex scores 0.3 and the cap-terminal collision its own 1.0" );
+			Check( near( pelDepth, firstPel ),
+				"Pel max_depth 1: the terminal camera collision scores exactly its own thermal, nothing after it" );
+			Check( near( pelCap, firstPel + secondPel ),
+				"Pel max_volume_bounce 1: the vertex and the cap-terminal collision each score their own thermal" );
+			safe_release( depthCapped );
+			safe_release( volumeCapped );
+		}
+		safe_release( caster );
+		safe_release( job );
+		safe_release( medium );
+		safe_release( phase );
+		std::filesystem::remove( scenePath );
+	}
+
 	void TestPostScatterSegmentRunsMediumTransport()
 	{
 		std::cout << "TestPostScatterSegmentRunsMediumTransport" << std::endl;
@@ -10084,6 +10181,7 @@ int main( const int argc, const char* const argv[] )
 	TestPelTerminalSegmentsCollectThermalSourceBeforeContinuationGates();
 	TestBoundedObjectFireAllowsShaderDispatchPel();
 	TestPostScatterSegmentRunsMediumTransport();
+	TestTerminalCollisionScoresItsThermal();
 	TestTerminalSurfaceChemSegmentSkipsRoulette();
 	TestForcedNullProposalsThroughPathTracing();
 	TestOpticallyThickMixedDensityUsesLogDomain();

@@ -544,6 +544,7 @@ namespace RISE
 					"fire sequence dense velocity lattice exceeds the supported voxel count");
 				output.name = descriptor.name;
 				output.vectorValues = true;
+				output.background = static_cast<double>(background[0]);
 				output.dimensions = descriptor.dimensions;
 				if( dense ) output.values.resize(static_cast<std::size_t>(count64)*3u);
 				if( dense ) for( std::size_t i=0; i<static_cast<std::size_t>(count64); ++i ) {

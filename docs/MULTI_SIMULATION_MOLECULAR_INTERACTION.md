@@ -655,7 +655,8 @@ Found by `FireV2CachePTRenderGateTest` (2026-12-15):
   DL-247 and the Phase 2 volume depth model allow, and than Pel. Every
   variant now ends at such a collision after scoring its own thermal (and
   chem) source (`PathTracingIntegrator.cpp`, the camera collision and the
-  main loop); the legacy shader-dispatch `RayCaster` path keeps its own rule.
+  main loop). Tracked divergence: the legacy shader-dispatch `RayCaster` path
+  (`RayCaster.cpp`, its own 64-bounce cap) still adds that extra order.
   Pixels change in spectral PT renders at the volume cap or the depth limit
   (light reaching a non-vertex collision through the source-only march), mostly
   media with thermal emission. `PathTracingThermalEmissionTest`'s two
@@ -680,9 +681,10 @@ Found by `FireV2CachePTRenderGateTest` (2026-12-15):
   voxel under a 1400 K floor cell where T_inf blending gives 1125 K. Painter-
   authored media (no declared background) keep reading 0 there.
 - The spectral rasterizers' `num_wavelengths` below 10000 is a left-endpoint
-  quadrature on that many nodes (DL-391), not sampling: with 8 nodes a V2
-  flame's narrow CH* band (390-440 nm) reads 16 % low against the spectral
-  integral. Not a defect; the gate renders with 10000 (continuous).
+  quadrature on that many nodes (DL-391), not sampling. Measured on the gate's
+  cases: soot thermal emission reads −0.7 % with 8 nodes (0.0 % with 64); the
+  chem bands' sharp edges read −18 % to −19 % with 8 (+0.7 % with 64). Not a
+  defect; the gate samples continuously (10000), which costs no more than 8.
 - A V2 frame publishes `reaction` (and so `chem_*`) as 0 (`FireRunV2.cpp`
   frame capture), so V2 renders carry no chemiluminescence.
 - FireSolver cannot run a V2 bed: `char_bed` needs `char_bed_isothermal_init`

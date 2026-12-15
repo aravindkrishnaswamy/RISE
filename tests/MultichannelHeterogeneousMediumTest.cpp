@@ -3218,6 +3218,8 @@ namespace
 			dense.values.assign(8u,value);
 			dense.minimum = value;
 			dense.maximum = value;
+			// The declared background a loader fills in (T_inf for temperature, 0 otherwise).
+			dense.background = std::string(name) == "temperature" ? 300.0 : 0.0;
 			frame.channels[name] = dense;
 		};
 		channel("carbon",0.05);
