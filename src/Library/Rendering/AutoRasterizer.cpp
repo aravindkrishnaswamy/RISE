@@ -15,6 +15,7 @@
 #include "AutoRasterizer.h"
 #include "FrameStore.h"
 #include "VCMRasterizerBase.h"
+#include "PixelBasedRasterizerHelper.h"
 #include "../RISE_API.h"
 #include "../Interfaces/IRayCaster.h"
 #include "../Interfaces/IPixelFilter.h"
@@ -449,6 +450,121 @@ namespace
 		}
 		return counted ? accum / double( counted ) : 0.0;
 	}
+
+	//! Per-pixel sample variance (ddof=1) across K independent probe
+	//! sub-renders; -1 marks a pixel with a non-finite sample (excluded from
+	//! the ratio bound).  Empty when fewer than 2 frames.
+	std::vector<double> PerPixelVariance( const std::vector<std::vector<double>>& frames )
+	{
+		std::vector<double> out;
+		const size_t K = frames.size();
+		if( K < 2 || frames[0].empty() ) {
+			return out;
+		}
+		const size_t N = frames[0].size();
+		out.assign( N, -1.0 );
+		for( size_t i = 0; i < N; ++i ) {
+			double mean = 0.0;
+			bool   ok = true;
+			for( size_t k = 0; k < K; ++k ) {
+				if( frames[k].size() != N || !RISE::IsFiniteDouble( frames[k][i] ) ) { ok = false; break; }
+				mean += frames[k][i];
+			}
+			if( !ok ) {
+				continue;
+			}
+			mean /= double( K );
+			double ss = 0.0;
+			for( size_t k = 0; k < K; ++k ) {
+				const double d = frames[k][i] - mean;
+				ss += d * d;
+			}
+			out[i] = ss / double( K - 1 );
+		}
+		return out;
+	}
+}
+
+AutoRasterizer::VarianceRatioBound AutoRasterizer::GroupedVarianceRatioBound(
+	const std::vector<double>& a, const std::vector<double>& b,
+	double scaleA, double scaleB, double confidence, unsigned int groups )
+{
+	VarianceRatioBound out;
+	out.valid = false;
+	out.ratio = 0.0;
+	out.lower = 0.0;
+	out.meanRatio = 0.0;
+	out.pixels = 0;
+	out.groups = 0;
+	if( a.size() != b.size() || a.empty() || groups == 0 ||
+		!( scaleA > 0.0 ) || !( scaleB > 0.0 ) ) {
+		return out;
+	}
+	// Interleaved groups (pixel j -> group j mod G over the paired finite
+	// pixels): every group samples the whole frame, so all G group ratios
+	// estimate the same frame-wide σ²·T ratio.
+	const size_t G = groups;
+	std::vector<double> ga( G, 0.0 ), gb( G, 0.0 );
+	double sa = 0.0, sb = 0.0;
+	size_t n = 0;
+	for( size_t i = 0; i < a.size(); ++i ) {
+		if( a[i] < 0.0 || b[i] < 0.0 ) {
+			continue;	// non-finite sample in either candidate
+		}
+		ga[n % G] += a[i];
+		gb[n % G] += b[i];
+		sa += a[i];
+		sb += b[i];
+		++n;
+	}
+	out.pixels = n;
+	if( n < G ) {
+		return out;
+	}
+	// A group noise-free only in B has an unbounded ratio; it sorts last, so
+	// a large finite stand-in keeps the order statistics exact without
+	// forming an infinity (fast-math convention, see RunProbe).  A group
+	// noise-free in both carries no evidence and is dropped.
+	const double kUnbounded = 1.0e300;
+	std::vector<double> r;
+	r.reserve( G );
+	for( size_t g = 0; g < G; ++g ) {
+		const double x = scaleA * ga[g], y = scaleB * gb[g];
+		if( !( x > 0.0 ) && !( y > 0.0 ) ) {
+			continue;
+		}
+		r.push_back( y > 0.0 ? x / y : kUnbounded );
+	}
+	const size_t m = r.size();
+	if( m == 0 ) {
+		return out;
+	}
+	std::sort( r.begin(), r.end() );
+	out.valid = true;
+	out.groups = m;
+	out.ratio = ( m & 1 ) ? r[m / 2] : 0.5 * ( r[m / 2 - 1] + r[m / 2] );
+	out.meanRatio = ( sb > 0.0 ) ? ( scaleA * sa ) / ( scaleB * sb ) : 0.0;
+	// Sign-test bound on the median μ of the group ratios: the k-th smallest
+	// exceeds μ only if at most k-1 of the m ratios fall below it, so with
+	// P(Bin(m, 1/2) <= k-1) <= alpha, r_(k) <= μ holds with confidence
+	// 1 - alpha (exact, distribution-free; m = 16 at 95%: k = 5).
+	double alpha = 1.0 - confidence;
+	if( alpha < 0.0 ) alpha = 0.0;
+	if( alpha > 1.0 ) alpha = 1.0;
+	const double lgM = std::lgamma( double( m ) + 1.0 );
+	const double ln2M = double( m ) * std::log( 2.0 );
+	double cdf = 0.0;
+	size_t k = 0;	// 1-based rank of the bound; 0 = no bound at this m
+	for( size_t j = 0; j < m; ++j ) {
+		cdf += std::exp( lgM - std::lgamma( double( j ) + 1.0 ) -
+			std::lgamma( double( m - j ) + 1.0 ) - ln2M );
+		if( cdf > alpha ) {
+			break;
+		}
+		k = j + 1;
+	}
+	out.lower = ( k > 0 ) ? r[k - 1] : 0.0;
+	return out;
 }
 
 // Resolved concrete integrator name ("pt"/"bdpt"/"vcm", or "auto" pre-resolve)
@@ -712,6 +828,13 @@ AutoRasterizer::ProbeConfig AutoRasterizer::ReadProbeConfig() const
 	cfg.tauBdpt         = opt.ReadDouble( "auto_probe_tau_bdpt", 1.35 );
 	cfg.varianceRenders = static_cast<unsigned int>( std::max( 2, opt.ReadInt( "auto_probe_variance_renders", 2 ) ) );
 	cfg.activationSpp   = static_cast<unsigned int>( std::max( 1, opt.ReadInt( "auto_probe_activation_spp", 256 ) ) );
+	// The σ²·T decision is a ratio of two noisy variance estimates, so it is
+	// taken on a lower confidence bound (RunProbe), which needs enough
+	// independent pixels: a probe film below `min_pixels` is enlarged to it
+	// (an 8x8 film at quarter scale used to decide from 4 pixels; §6.2.3).
+	cfg.minPixels       = static_cast<unsigned int>( std::max( 1, opt.ReadInt( "auto_probe_min_pixels", 1024 ) ) );
+	cfg.bdptConfidence  = opt.ReadDouble( "auto_probe_bdpt_confidence", 0.95 );
+	cfg.varianceGroups  = static_cast<unsigned int>( std::max( 1, opt.ReadInt( "auto_probe_variance_groups", 16 ) ) );
 	return cfg;
 }
 
@@ -753,8 +876,18 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 	const unsigned int origW  = film->GetWidth();
 	const unsigned int origH  = film->GetHeight();
 	const Scalar       origAR = film->GetPixelAR();
-	const unsigned int probeW = std::max( 1u, origW / cfg.scale );
-	const unsigned int probeH = std::max( 1u, origH / cfg.scale );
+	unsigned int probeW = std::max( 1u, origW / std::max( 1u, cfg.scale ) );
+	unsigned int probeH = std::max( 1u, origH / std::max( 1u, cfg.scale ) );
+	// Pixel floor (§6.2.3): the median-of-means bound behind the BDPT
+	// decision needs enough independent pixels per group (1024 px = 64 per
+	// group; an 8x8 film at quarter scale gave 4 px in all).  Below the
+	// floor, grow both axes by one factor (aspect kept to rounding) -- past
+	// the production size if the film itself is smaller than the floor.
+	if( double( probeW ) * double( probeH ) < double( cfg.minPixels ) && origW > 0 && origH > 0 ) {
+		const double f = std::sqrt( double( cfg.minPixels ) / ( double( origW ) * double( origH ) ) );
+		probeW = std::max( probeW, static_cast<unsigned int>( std::ceil( double( origW ) * f ) ) );
+		probeH = std::max( probeH, static_cast<unsigned int>( std::ceil( double( origH ) * f ) ) );
+	}
 
 	// A low-spp probe sampler cloned off the canonical one — never mutate
 	// the shared sampler the real delegate will use.
@@ -869,6 +1002,20 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 			~ProbeOutputGuard() { safe_release(output); }
 		} probeOutputGuard{ cap };
 		d->AddRasterizerOutput( cap );
+		// Independent sub-renders (§6.2.3).  A still render's Sobol' pattern
+		// is a pure function of the pixel, so two unsalted renders differ only
+		// in their libc-seeded medium/light streams and thread order: their
+		// "variance" omits every Sobol'-driven dimension and is not the
+		// estimator's variance (the steam scene read a stable 12x PT/BDPT
+		// that matched replicates do not show).  Each sub-render after the
+		// first gets its own sample-pattern salt, making it an independent
+		// randomized-QMC replicate; the first keeps the historical pattern,
+		// so single-render (caustic) statistics are unchanged.
+		if( r > 0 ) {
+			if( const PixelBasedRasterizerHelper* helper = dynamic_cast<const PixelBasedRasterizerHelper*>( d ) ) {
+				helper->SetStillSampleSeedSalt( 0x9E3779B9u * r );
+			}
+		}
 		if( SceneHasFireMedium( *scene ) ) {
 			AuthorizeInternalFireDelegate( *d, *scene, FireRenderPreflightAuthorization::InternalProbe );
 		}
@@ -916,6 +1063,9 @@ AutoRasterizer::ProbeResult AutoRasterizer::ProbeCandidate(
 		out.meanLum    = MeanLuminance( frames.front() );
 		out.robustMeanLum = WinsorizedMeanLuminance( frames.front(), cfg.reachWinsorPct );
 		out.meanVar    = MeanPerPixelVariance( frames );
+		if( frames.size() >= 2 ) {
+			out.pixelVar = PerPixelVariance( frames );
+		}
 		out.rasSeconds = totalSeconds;
 		out.lum        = frames.front();
 	}
@@ -1080,51 +1230,73 @@ AutoIntegratorChoice AutoRasterizer::RunProbe(
 		}
 	}
 
-	// --- BDPT check (σ²·T).  Big-margin only: τ_bdpt is set between the
-	// near-tie PT band (~1.1×) and the smallest cheaply-detectable BDPT win
-	// (gi_spheres 90×+).  Marginal ~1.5× BDPT wins are NOT cheaply separable
-	// (they collapse to ~1.1× at probe spp) and correctly stay PT — a ~1.5×
-	// mis-route is low-stakes vs the 90× caught here.  σ² is the mean
-	// per-pixel cross-sub-render variance from `cfg.varianceRenders`
-	// multi-threaded renders; T is the summed probe wall time. ---
+	// --- BDPT check (σ²·T), statistically guarded (§6.2.3).  PT is the
+	// default and the important path; the probe leaves it only when the
+	// evidence clearly favours BDPT.  σ² is the per-pixel variance across
+	// `cfg.varianceRenders` INDEPENDENT sub-renders (salted, see
+	// ProbeCandidate); T is the summed probe wall time.  Per-pixel σ² at
+	// probe spp is extremely heavy-tailed (on the steam scene 1 % of pixels
+	// hold 60-90 % of it), so the pooled ratio of means swings with whichever
+	// fireflies one sample happened to draw (0.25-3.0x across salts at 1024
+	// px on a measured tie) and a pixel bootstrap cannot see the fireflies a
+	// sample lacks.  The statistic is a MEDIAN OF MEANS: `varianceGroups`
+	// interleaved pixel groups each give a σ²·T ratio of sums, and the
+	// one-sided `bdptConfidence` LOWER bound on their median is an exact
+	// sign-test order statistic (16 groups at 95%: the 5th smallest).  BDPT
+	// iff that bound clears τ_bdpt; a tie keeps PT.  Unlike a per-pixel
+	// median it still sees a BDPT win that lives in PT's fireflies
+	// (gi_spheres: per-pixel median 0.6x, median of means 5x).  τ_bdpt still
+	// sits between the near-tie band and the big cheaply-detectable wins. ---
 	const ProbeResult pt   = ProbeCandidate( scene, AutoIntegratorChoice::PT,   cfg, /*needVariance*/ true );
 	const ProbeResult bdpt = ProbeCandidate( scene, AutoIntegratorChoice::BDPT, cfg, /*needVariance*/ true );
 	account( pt, true );
 	account( bdpt, true );
 	if( pt.valid && bdpt.valid ) {
 		// Equal fixed pixel-sample budgets cancel in the test metric. Keep
-        // the real measured seconds for cost instrumentation.
-        const double pe = pt.meanVar * (mForTestFixedProbeWork ? 1.0 : pt.rasSeconds);
-        const double be = bdpt.meanVar * (mForTestFixedProbeWork ? 1.0 : bdpt.rasSeconds);
-		// σ²·T(PT) / σ²·T(BDPT) > τ_bdpt -> BDPT.  When BDPT reads
-		// noise-free at probe spp (be <= 0) it wins iff PT still carries
-		// noise — handled without forming an (UB under bare -ffast-math; fixed 2026-07-29, convention retained)
-		// infinity by deciding the be<=0 branch directly.
-		bool   chooseBdpt;
-		double ratio = 0.0;
+		// the real measured seconds for cost instrumentation.
+		const double ptT = mForTestFixedProbeWork ? 1.0 : pt.rasSeconds;
+		const double bdT = mForTestFixedProbeWork ? 1.0 : bdpt.rasSeconds;
+		const double pe = pt.meanVar * ptT;
+		const double be = bdpt.meanVar * bdT;
+		const char* const metric = mForTestFixedProbeWork ? "variance ratio" : "sigma2T";
+		const char* const prefix = mForTestFixedProbeWork ? "test probe" : "probe";
+		const int confPct = static_cast<int>( std::lround( cfg.bdptConfidence * 100.0 ) );
+		// When BDPT reads noise-free across independent sub-renders it wins
+		// iff PT still carries noise -- decided directly, without forming an
+		// infinity (UB under bare -ffast-math; fixed 2026-07-29, convention
+		// retained).
 		if( be <= 0.0 ) {
-			chooseBdpt = ( pe > 0.0 );
-		} else {
-			ratio = pe / be;
-			chooseBdpt = ( ratio > cfg.tauBdpt );
-		}
-		if( chooseBdpt ) {
-			if( be <= 0.0 ) {
+			if( pe > 0.0 ) {
 				std::snprintf( reason, sizeof(reason),
-					"probe -> bdpt: BDPT noise-free, PT sigma2T %.3g > 0", pe );
-			} else {
-				std::snprintf( reason, sizeof(reason),
-					mForTestFixedProbeWork ? "test probe -> bdpt: variance ratio %.3fx > %.2f" :
-					"probe -> bdpt: sigma2T %.1fx > %.2f", ratio, cfg.tauBdpt );
+					"%s -> bdpt: BDPT noise-free, PT %s %.3g > 0", prefix, metric, pe );
+				SetResolveReason(reason);
+				return finish( AutoIntegratorChoice::BDPT );
 			}
+			std::snprintf( reason, sizeof(reason),
+				"%s -> pt: %s 0.00x <= %.2f (both noise-free)", prefix, metric, cfg.tauBdpt );
 			SetResolveReason(reason);
-			return finish( AutoIntegratorChoice::BDPT );
+			return finish( AutoIntegratorChoice::PT );
 		}
-		std::snprintf( reason, sizeof(reason),
-			mForTestFixedProbeWork ? "test probe -> pt: variance ratio %.3fx <= %.2f" :
-			"probe -> pt: sigma2T %.2fx <= %.2f", ratio, cfg.tauBdpt );
-		SetResolveReason(reason);
-		return finish( AutoIntegratorChoice::PT );
+		const VarianceRatioBound bound = GroupedVarianceRatioBound(
+			pt.pixelVar, bdpt.pixelVar, ptT, bdT, cfg.bdptConfidence, cfg.varianceGroups );
+		if( bound.valid ) {
+			GlobalLog()->PrintEx( eLog_Event,
+				"AutoRasterizer:: probe %s PT/BDPT median-of-%zu-groups %.3fx, %d%% lower bound %.3fx (tau %.2f; pooled %.3fx, sigma2 %.4g/%.4g, T %.4gs/%.4gs; %zu px, %u sub-renders)",
+				metric, bound.groups, bound.ratio, confPct, bound.lower, cfg.tauBdpt, bound.meanRatio,
+				pt.meanVar, bdpt.meanVar, ptT, bdT, bound.pixels, cfg.varianceRenders );
+			if( bound.lower > cfg.tauBdpt ) {
+				std::snprintf( reason, sizeof(reason),
+					"%s -> bdpt: %s %.1fx, %d%% lower bound %.2fx > %.2f",
+					prefix, metric, bound.ratio, confPct, bound.lower, cfg.tauBdpt );
+				SetResolveReason(reason);
+				return finish( AutoIntegratorChoice::BDPT );
+			}
+			std::snprintf( reason, sizeof(reason),
+				"%s -> pt: %s %.2fx, %d%% lower bound %.2fx <= %.2f",
+				prefix, metric, bound.ratio, confPct, bound.lower, cfg.tauBdpt );
+			SetResolveReason(reason);
+			return finish( AutoIntegratorChoice::PT );
+		}
 	}
 
 	SetResolveReason("probe -> pt (insufficient probe signal)");

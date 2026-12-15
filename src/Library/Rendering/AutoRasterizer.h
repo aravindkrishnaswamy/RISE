@@ -250,10 +250,36 @@ namespace RISE
 				double       tauCaustic;		///< median-lum VCM/PT ratio gate 1/2 -> caustic candidate (default 1.30)
 				double       tauReach;			///< VCM merge flux share (transport-reach) gate 2/2 -> VCM (default 0.10; DL-167)
 				double       reachWinsorPct;	///< upper-tail winsorize pct for the reach mean (default 0.99; clips VCM merge fireflies so the gate sees broad caustic energy, not sparse spikes)
-				double       tauBdpt;			///< σ²·T PT/BDPT ratio -> BDPT (default 1.35)
-				unsigned int varianceRenders;	///< sub-renders for the per-pixel σ² estimate (default 2)
+				double       tauBdpt;			///< σ²·T PT/BDPT ratio -> BDPT (default 1.35); the LOWER confidence bound must clear it
+				unsigned int varianceRenders;	///< independent sub-renders for the per-pixel σ² estimate (default 2)
 				unsigned int activationSpp;		///< production spp at/above which the probe runs (default from §6.2 sweep)
+				unsigned int minPixels;			///< probe-film pixel floor (default 1024): the film is enlarged to reach it
+				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.95)
+				unsigned int varianceGroups;	///< interleaved pixel groups for the median-of-means ratio (default 16)
 			};
+
+			//! The PT/BDPT σ²·T ratio as a median of means with a
+			//! distribution-free one-sided lower confidence bound (§6.2.3).
+			//! Pixels are split into G interleaved groups; each group gives a
+			//! ratio of summed per-pixel σ² (cost-scaled); `ratio` is the
+			//! median of the G group ratios and `lower` the order statistic
+			//! that bounds it from below at `confidence` (exact sign test).
+			struct VarianceRatioBound
+			{
+				bool   valid;
+				double ratio;		///< median of the group σ²·T ratios A/B
+				double lower;		///< `confidence` one-sided lower bound of `ratio`
+				double meanRatio;	///< pooled ratio of mean per-pixel σ²·T (the old point statistic; diagnostic only)
+				size_t pixels;		///< paired finite pixels
+				size_t groups;		///< groups carrying evidence (not noise-free in both)
+			};
+
+			//! `a`, `b`: per-pixel σ² of the same probe film (negative =
+			//! excluded), scaled by `scaleA`, `scaleB` (the T of σ²·T).
+			//! Invalid when fewer paired pixels than groups.  Exposed for tests.
+			static VarianceRatioBound GroupedVarianceRatioBound(
+				const std::vector<double>& a, const std::vector<double>& b,
+				double scaleA, double scaleB, double confidence, unsigned int groups );
 
 			//! One candidate's probe outcome.  `medianLum` is the
 			//! firefly-robust caustic signal (single render); `meanVar`
@@ -270,6 +296,7 @@ namespace RISE
 				double rasSeconds;
 				double vcmMergeShare;	///< Fraction of VCM flux contributed by VM merges (candidate a)
 				std::vector<double> lum; ///< per-pixel luminance array (row-major)
+				std::vector<double> pixelVar; ///< per-pixel σ² across the independent sub-renders (-1 = non-finite pixel); empty without variance
 			};
 
 			//! Caustic transport-reach candidate signals evaluated between

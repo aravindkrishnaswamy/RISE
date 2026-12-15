@@ -640,9 +640,7 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
 | CPU vs Metal parity | — | Phase 3b |
 | Dry V1 bit-identical | the V1 freeze suite | passes |
 
-Open items: the Auto probe flips between PT and BDPT on noise for the steam scene
-(it decides from ~4 pixels; `Phase2SteamTransportGateTest` accepts either);
-predictive
+Open items: predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
 model for the bed; hybrid periodic topology.
 

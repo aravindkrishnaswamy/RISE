@@ -467,6 +467,12 @@ namespace RISE
 			//! stills, a frame-derived sequence for animation frames.
 			unsigned int NextTileSeedBase() const;
 			unsigned int SampleSeedSalt() const { return mSampleSeedSalt; }
+			//! Sample-pattern salt for a STILL render (0 = the historical
+			//! pattern).  Only the Auto Tier-2 probe sets it, on its own
+			//! throwaway candidate delegates, so its variance sub-renders are
+			//! independent randomized-QMC replicates (AutoRasterizer.cpp,
+			//! "independent sub-renders").  RasterizeSceneAnimation overwrites it.
+			void SetStillSampleSeedSalt( unsigned int salt ) const { mSampleSeedSalt = salt; }
 			virtual unsigned int GetProgressiveTotalSPP() const;
 
 			/// True when ProgressiveFilm::Resolve should emit the adaptive sample-count heatmap.

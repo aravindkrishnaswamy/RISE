@@ -23,7 +23,8 @@
 //       `thermal_cutoff_kelvin 500`) + PT/BDPT/VCM parity within 4 measured
 //       se (tau ~ 2.5; tau = 25 renders admitted & clean -- see the block's
 //       comment) + MLT admission + VCM `vm_enabled true` `"pel_transport"`
-//       provenance + AutoRasterizer Tier-2 probe route (PT) + animation
+//       provenance + AutoRasterizer Tier-2 probe route (PT, stable across
+//       8 salts) + animation
 //       `HasActiveVolumeEmission` false -> true re-resolution to PT
 //
 //  License Information: Please see the attached LICENSE.TXT file
@@ -1906,6 +1907,53 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		std::remove( ( exrOut + ".exr" ).c_str() );
 	}
 
+	// Auto probe STABILITY: the same scene under 8 sample salts (Sobol' value salt
+	// and libc seed, so every probe sub-render draws a different pattern) must
+	// resolve to the same route, PT.  With the old rule (mean sigma^2 from 2
+	// correlated sub-renders of a 2x2 probe film, point ratio > 1.35) the route
+	// tipped with the salt.
+	{
+		const std::string autoBlock =
+			"auto_rasterizer\n{\n\tintegrator auto\n\tprobe TRUE\n\tsamples 256\n"
+			"\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"
+			"\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n}\n";
+		const int kSalts = 8;
+		int ptRoutes = 0, bdptRoutes = 0, otherRoutes = 0;
+		for( int i = 0; i < kSalts; ++i ) {
+			const std::string sp = ( workDir / ( "auto_probe_salt_" + std::to_string( i ) + ".RISEscene" ) ).string();
+			{
+				std::ofstream ofs( sp );
+				ofs << makeSteamScene( autoBlock, /*addCausticGlass=*/true );
+			}
+			SobolSamplerTestHooks::ValueSalt().store( 0x47a000u + 977u * unsigned( i ) );
+			std::srand( 0x47b000u + unsigned( i ) );
+			IJobPriv* job = nullptr;
+			std::string reason = "(load failed)";
+			AutoIntegratorChoice route = AutoIntegratorChoice::Auto;
+			if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( sp.c_str() ) ) {
+				unsigned int a = 0, b = 0;
+				const bool predicted = job->PredictRasterizationTime( 1, &a, &b );
+				if( AutoRasterizer* autoRast = dynamic_cast<AutoRasterizer*>( job->GetRasterizer() ) ) {
+					reason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
+					const bool validProbe = predicted && ( reason.rfind( "probe -> pt: sigma2T", 0 ) == 0 ||
+						reason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0 );
+					route = validProbe ? autoRast->ResolvedIntegrator() : AutoIntegratorChoice::Auto;
+				}
+			}
+			safe_release( job );
+			SobolSamplerTestHooks::ValueSalt().store( 0u );
+			std::remove( sp.c_str() );
+			std::printf( "  probe salt %d: %s\n", i, reason.c_str() );
+			if( route == AutoIntegratorChoice::PT ) ++ptRoutes;
+			else if( route == AutoIntegratorChoice::BDPT ) ++bdptRoutes;
+			else ++otherRoutes;
+		}
+		Check( ptRoutes == kSalts,
+			"Auto probe route is stable across " + std::to_string( kSalts ) + " salts and is PT (pt " +
+			std::to_string( ptRoutes ) + ", bdpt " + std::to_string( bdptRoutes ) + ", invalid " +
+			std::to_string( otherRoutes ) + ")" );
+	}
+
 	// AutoRasterizer (>= 256 SPP probe TRUE) on non-emissive 373.15 K steam + glass caustic
 	// followed by transition to emissive 1400 K medium (HasActiveVolumeEmission false -> true -> PT).
 	{
@@ -1934,17 +1982,17 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 			if( autoRast ) {
 				const std::string predictReason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
 				std::cout << "  AutoRasterizer route after prediction: " << predictReason << std::endl;
-				// A VALID Tier-2 signal, either route.  Measured on this scene (RISE_STEAM_GATE_MEASURE=24,
+				// PT, from a VALID Tier-2 signal.  Measured on this scene (RISE_STEAM_GATE_MEASURE=24,
 				// Phase 3 Mie optics): PT and BDPT sigma^2 x T at 4 / 16 / 64 spp are 0.068 / 0.059,
 				// 0.019 / 0.010, 0.0099 / 0.0148 -- ratios 1.14, 1.87, 0.67 with n = 24 replicates
-				// each (a sample variance from 24 replicates is uncertain by about +/- 30 %): the two
-				// estimators are equivalent here, and the probe's choice is decided by its own noise
-				// (8 salts: pt 0.52 / 0.27 / 0.99 / 0.51 / 0.07 / 0.05 / 0.29x, bdpt 1.9x; the unsalted
-				// run reads 12.5x).  Either route renders this scene equally well, so the gate checks
-				// the probe ran on the prepared frame with a valid signal, not which way it tipped.
-				Check( predicted && ( predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0 ||
-					predictReason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0 ),
-					"prediction resolves Auto with a valid Tier-2 probe on the prepared frame (" + predictReason + ")" );
+				// each: the two estimators tie here, and a tie must keep the default PT.  The probe
+				// used to decide from 4 pixels and 2 correlated sub-renders and tipped on its own
+				// noise (8 salts: 7 x pt, 1 x bdpt 1.9x; unsalted 12.5x); it now decides on the
+				// 95 % lower bound of the ratio from independent sub-renders over >= 1024 pixels
+				// (AUTO_RASTERIZER_DESIGN.md §6.2.3), and the stability check below holds it there.
+				Check( predicted && predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0 &&
+					autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT,
+					"prediction resolves Auto to PT with a valid Tier-2 probe on the prepared frame (" + predictReason + ")" );
 			}
 			const bool rendered1 = job->Rasterize();
 			Check( rendered1, "AutoRasterizer (probe TRUE, 256 SPP) renders non-emissive steam without preflight failure" );
@@ -1953,25 +2001,18 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				std::cout << "  AutoRasterizer non-emissive steam route: " << reason << std::endl;
 				Check( reason.find( "fire, heterogeneous, or emissive medium" ) == std::string::npos,
 					"AutoRasterizer short-circuits non-emissive fire_medium before !IsHomogeneous()" );
-				// The route is the Tier-2 probe's, with a VALID signal.  Job
+				// The route is the Tier-2 probe's PT, with a VALID signal.  Job
 				// installs this frame's cache-backed steam state
 				// (PrepareInitialInputs) before its fire preflight resolves
 				// Auto, and holds PreparedProbeScope there, so both PT and
-				// BDPT candidates render the real frame.  With the Phase 2
-				// placeholder optics PT's sigma^2 x T was below BDPT's
-				// (0.27-0.65x) and the probe kept PT; with the Phase 3 Mie
-				// optics the two are equivalent (measured above).
-				// "insufficient probe signal" (a candidate refused, e.g. on
-				// an unprepared frame) fails this check.
-				// Phase 3 (Mie optics): PT and BDPT are equivalent on this scene within measured noise
-				// (see the prediction check above), so either probe route is correct; it must still be
-				// a valid Tier-2 signal on the real frame.
-				const bool ptRoute = autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
-					reason.rfind( "probe -> pt: sigma2T", 0 ) == 0;
-				const bool bdptRoute = autoRast->ResolvedIntegrator() == AutoIntegratorChoice::BDPT &&
-					reason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0;
-				Check( autoRast->LastProbeRenders() >= 2 && ( ptRoute || bdptRoute ),
-					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT or BDPT (" + reason + ")" );
+				// BDPT candidates render the real frame.  PT and BDPT tie on
+				// this scene (measured above), so the statistically guarded
+				// probe keeps PT.  "insufficient probe signal" (a candidate
+				// refused, e.g. on an unprepared frame) fails this check.
+				Check( autoRast->LastProbeRenders() >= 2 &&
+					autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
+					reason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
+					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT (" + reason + ")" );
 			}
 
 			// Now transition obj_steam to the declared emissive 1400 K fire_medium

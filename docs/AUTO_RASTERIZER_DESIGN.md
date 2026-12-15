@@ -898,6 +898,50 @@ light-side value), so the gate's inputs and its 0.10 threshold are unchanged.
 
 ---
 
+### 6.2.3 Statistically guarded BDPT decision (2026-12-15)
+
+**Problem.** The Phase 2 steam scene (`Phase2SteamTransportGateTest`, 8x8 film) flipped between
+PT and BDPT on noise: matched replicates show the two tie (PT/BDPT σ²·T 1.14 / 1.87 / 0.67 at
+4 / 16 / 64 spp), yet the probe read 0.03-21.7x across 8 salts. Three causes:
+
+1. **Correlated sub-renders.** A still render's Sobol' pattern is a pure function of the pixel,
+   so the two "variance" sub-renders differed only in their libc-seeded medium/light streams and
+   thread order. Their σ² omitted every Sobol'-driven dimension (the steam scene read a stable
+   12x; `pt_homogeneous_fog` 2000-2700x).
+2. **Too few pixels.** Quarter scale of 8x8 is 4 pixels.
+3. **No uncertainty.** A point ratio of two heavy-tailed estimates was compared with τ_bdpt.
+   At probe spp 1 % of the pixels hold 60-90 % of the per-pixel σ² on steam, so even with 1024
+   independent pixels the pooled ratio ranged 0.25-3.0x across salts, and a pixel bootstrap
+   (which cannot see fireflies a sample lacks) put its 95 % lower bound above 1.35 on 1 salt of 9.
+
+**Rule (`RunProbe`).** (a) Each variance sub-render after the first gets its own sample-pattern
+salt (`PixelBasedRasterizerHelper::SetStillSampleSeedSalt` on the throwaway probe delegate),
+making it an independent randomized-QMC replicate; the first keeps the historical pattern, so
+the single-render caustic statistics are unchanged. (b) The probe film is enlarged to at least
+`auto_probe_min_pixels` (default 1024), past the production size for tiny films. (c) The
+statistic is a median of means: the paired finite pixels are split into
+`auto_probe_variance_groups` (default 16) interleaved groups, each giving
+Σσ²(PT)·T(PT) / Σσ²(BDPT)·T(BDPT); the decision uses the exact one-sided sign-test lower bound
+on the median of the group ratios at `auto_probe_bdpt_confidence` (default 0.95; the 5th
+smallest of 16). **BDPT iff that bound > τ_bdpt (1.35)**; otherwise PT. A per-pixel median was
+tried and rejected: it ignores a BDPT win that lives in PT's fireflies (`gi_spheres` per-pixel
+median 0.6x, median of means 5-6x). The noise-free-BDPT branch is unchanged.
+
+**Cost.** Unchanged for films with ≥ 1024 px at the probe scale (≥ 128x128 at scale 4); smaller
+films probe 1024 px instead of W·H/16: at most 1024 px x 4 spp x 2 sub-renders x 2 candidates =
+16 k pixel-samples (+ a caustic pair of 8 k when that check runs). The steam 8x8 probe costs
+0.07 s (4 renders) against a 256-spp final of 16 k pixel-samples. The statistic itself is O(N).
+
+**Routes (production metric, 256x256 film, scale 4, 3 runs each; old -> new).** `gi_spheres`
+bdpt (28-34x) -> bdpt (bound 4.3-5.9x); `ggx_showcase` bdpt (2.0-2.5x) -> **pt** (median 0.59-0.69x,
+bound ≤ 0.54x; its matrix winner is PT, §6.2); `corridor_100lights_bvh` bdpt (2.7-4.7x) -> **pt**
+(0.02x; DL-546 expected PT); `glass_pavilion`, `envmap_nee_test_pt` pt -> pt;
+`pt_homogeneous_fog` bdpt (1900-2700x, artifact) -> bdpt (8-10x, bound 1.6-5.7x). Steam: old
+7 pt / 1 bdpt over 8 salts (0.03-21.7x), unsalted 1.5x bdpt; new 9/9 pt (median of means
+0.58-1.70x, bound ≤ 0.80x). `AutoRasterizerTest` (fixed-work metric): gi_spheres -> BDPT (14.6x,
+bound 8.6x), teapot -> VCM, env -> PT unchanged; the opt-in `--dl546-only` `ggx_showcase` case
+moves BDPT (1.76x point) -> PT (1.19x, bound 0.93x).
+
 ## 7. UI integration (to design with the GUI bridges)
 
 - An **"Auto" mode** as the default in the integrator selector; manual override to

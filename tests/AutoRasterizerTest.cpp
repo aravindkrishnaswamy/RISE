@@ -3526,8 +3526,11 @@ int main( const int argc, const char* const argv[] )
 	std::cout << "=== AutoRasterizerTest ===" << std::endl;
 	std::cout << std::endl;
     if( dl546Only ) {
-        CheckProbeRoute("ggx_showcase -> BDPT (fixed-work variance policy)",
-            "scenes/FeatureBased/Materials/ggx_showcase.RISEscene", "p4_ggx", AutoIntegratorChoice::BDPT);
+        // ggx_showcase's matrix winner is PT; under the statistically guarded
+        // rule (AUTO_RASTERIZER_DESIGN.md §6.2.3) its median-of-means ratio is
+        // ~1.2x with a 95% lower bound under 1.35, so it stays on PT.
+        CheckProbeRoute("ggx_showcase -> PT (fixed-work variance policy, guarded rule)",
+            "scenes/FeatureBased/Materials/ggx_showcase.RISEscene", "p4_ggx", AutoIntegratorChoice::PT);
         CheckProbeRoute("corridor_100lights -> PT (fixed-work variance policy)",
             "scenes/Tests/LightBVH/corridor_100lights_bvh.RISEscene", "p4_corridor", AutoIntegratorChoice::PT);
         std::cout << "Passed: " << passCount << " Failed: " << failCount << std::endl;
