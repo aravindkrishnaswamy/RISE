@@ -675,11 +675,17 @@ namespace
 			a.inputs.cellVelocityMPerS[0][contact] = 1.0f;
 			a.inputs.cellVelocityMPerS[2][contact] = 3.0f;
 			FireSourceAuthorityV2Result r; std::string error;
+			// Lane E (B1): the staggered policy (the default) banks the clip without a veto.
+			const bool staggered = a.Run(r,error);
+			Check(staggered && r.outcome == FireSourceAuthorityV2Outcome::Accepted && !r.couplingVeto &&
+				r.interphaseMassClipKGPerM3[contact] > 0.0,
+				"staggered: a withdrawal beyond alpha_sub rho_v is clipped without a veto: "+error);
+			a.inputs.staggeredPolicy = false;
 			const bool ok = a.Run(r,error);
 			const double clip = withdraw-0.5*static_cast<double>(static_cast<float>(rv));
 			Check(ok && r.outcome == FireSourceAuthorityV2Outcome::Accepted && r.couplingVeto &&
 				std::fabs(r.interphaseMassClipKGPerM3[contact]-clip) <= 1.0e-6*clip,
-				"withdrawal beyond alpha_sub rho_v is clipped and raises the coupling veto: "+error);
+				"implicit: withdrawal beyond alpha_sub rho_v is clipped and raises the coupling veto: "+error);
 			const float applied = ok ? r.sourceDelta[(2+FireSpeciesV2H2O)*a.cells+contact] : 0.0f;
 			Check(ok && std::fabs(applied+0.5f*static_cast<float>(rv)) <= 1.0e-6f*static_cast<float>(rv),
 				"the applied vapour withdrawal is alpha_sub rho_v");
@@ -740,6 +746,7 @@ namespace
 			SignedSensibleEnergyV2(Fuel(),hotState,5000.0,e5000);
 			const double heat = e5000-e4900;
 			a.inputs.interphaseDelta[10*a.cells+hot] = heat;
+			a.inputs.staggeredPolicy = false;   // implicit: the thermal clip vetoes (Lane E, B1)
 			FireSourceAuthorityV2Result r; std::string error;
 			const bool ok = a.Run(r,error);
 			Check(ok && r.packets[supersaturated].condensedWaterPhaseDeltaKGPerM3 > 0.0 &&
