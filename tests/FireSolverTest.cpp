@@ -34,6 +34,8 @@
 #include "../src/Library/Simulation/SimulationHost.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
+#include "../src/Library/Simulation/Parcels/ParcelPorts.h"
+#include "../src/Library/Simulation/SimulationPortAdapters.h"
 #include "../src/Library/Simulation/Fire/FireParameterSchema.h"
 #include "../src/Library/Utilities/FireEOSPrefixTableCache.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
@@ -652,6 +654,106 @@ void ThreeCertifiedFuels(const fs::path& root)
 	std::cout << "three-fuel checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s\n";
 }
 
+// A continuum_sources payload on the fire lattice (dims, dx): every cell carries `rates`
+// (channel name -> value; the rest zero), packed as the declaration's channels.
+bool EncodeUniformContinuumSources(const std::array<std::uint32_t,3>& dims, const std::array<double,16>& xform,
+	const std::map<std::string, float>& rates, Bytes& bytes, std::string& error)
+{
+	GridFrame frame;
+	for (const PortChannel& pc : Parcels::ContinuumSourcesPort(true).channels) {
+		GridChannel ch;
+		ch.name = pc.name; ch.units = pc.units; ch.components = 1u;
+		ch.origin = {{0, 0, 0}}; ch.dimensions = dims; ch.indexToWorld = xform;
+		const auto found = rates.find(pc.name);
+		if (found != rates.end() && found->second != 0.0f) {
+			std::uint32_t word = 0u;
+			std::memcpy(&word, &found->second, sizeof word);
+			for (std::uint32_t z = 0u; z < dims[2]; z += 8u)
+				for (std::uint32_t y = 0u; y < dims[1]; y += 8u)
+					for (std::uint32_t x = 0u; x < dims[0]; x += 8u) {
+						GridBlock b;
+						b.origin = {{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), static_cast<std::int32_t>(z)}};
+						b.dimensions = {{std::min(8u, dims[0] - x), std::min(8u, dims[1] - y), std::min(8u, dims[2] - z)}};
+						b.constant = true; b.active = {1u}; b.values = {word};
+						ch.blocks.push_back(std::move(b));
+					}
+			std::sort(ch.blocks.begin(), ch.blocks.end(),
+				[](const GridBlock& l, const GridBlock& r) { return l.origin < r.origin; });
+		}
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeGrid(frame, SimulationGridCodecBudget(), bytes, error);
+}
+
+struct NullSink final : IFrameSink {
+	bool Publish(std::int64_t, const std::string&, double, std::shared_ptr<const Bytes>, const Bytes&, std::string&) override
+		{ return true; }
+};
+
+// Phase 3a (Lane E): a configured V2 fire in a staggered and in an implicit group, fed a
+// condensing continuum_sources port (water withdrawn from dry air, with a drag momentum):
+// the authority clips the withdrawal.  Staggered: the step succeeds, banks the clip in the
+// carries CouplingCarry reports, and never vetoes (capabilities.couplingVeto false, as
+// HasCouplingVeto).  Implicit: capabilities.couplingVeto is declared and the clip vetoes.
+void V2CouplingPolicy()
+{
+	std::string error;
+	Check(RegisterFireSolver(error), "fire solver registered", error);
+	struct Outcome { bool ran = false, declared = false, veto = false, carried = false; ISimulationSolver::CouplingCarries carries; std::string error; };
+	auto run = [&](const bool grouped, const bool implicit) {
+		Outcome o;
+		auto solver = CreateSolver("fire.methane", o.error);
+		if (!solver) return o;
+		ISimulationSolver::CouplingContext context;
+		context.grouped = grouped; context.implicit = implicit;
+		solver->SetCouplingContext(context);
+		SolverDescription d;
+		NoSceneInputs inputs;
+		const V parameters = V::MapValue({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"tier", V::Unsigned(4)}, {"workers", V::Unsigned(4)}, {"frame_origin_s", V::Float(0.0)},
+			{"end_time_s", V::Float(0.0625)}});
+		if (!solver->Configure(parameters, inputs, d, o.error) || !solver->Start(o.error)) return o;
+		o.declared = d.capabilities.couplingVeto;
+		PortRelay relay;
+		NullSink sink;
+		AdvanceRequest request;
+		request.mode = AdvanceRequest::Mode::MacroStep;
+		request.macroEnd = 0.0;
+		AdvanceResult result;
+		if (!solver->Advance(request, sink, &relay, nullptr, result, o.error)) return o;
+		// The fire lattice from its own medium_state offer.
+		std::shared_ptr<const Bytes> medium;
+		if (relay.Accept("medium_state", 0.0, medium, o.error) != PortStatus::Ready || !medium) {
+			o.error = "no medium_state offer: " + o.error; return o; }
+		GridFrame frame;
+		if (!DecodeGrid(*medium, SimulationGridCodecBudget(), frame, o.error) || frame.channels.empty()) return o;
+		Bytes sources;
+		if (!EncodeUniformContinuumSources(frame.channels[0].dimensions, frame.channels[0].indexToWorld,
+			{{"mass_rate_h2o", -2.0e-3f}, {"momentum_rate_x", 0.05f}}, sources, o.error)) return o;
+		if (!relay.Offer("continuum_sources", 0.0, std::make_shared<const Bytes>(std::move(sources)), o.error)) return o;
+		request.macroEnd = 0.0078125;
+		if (!solver->Advance(request, sink, &relay, nullptr, result, o.error)) return o;
+		o.ran = true;
+		o.veto = solver->HasCouplingVeto();
+		o.carried = solver->CouplingCarry(o.carries);
+		return o;
+	};
+	const Outcome staggered = run(true, false), implicit = run(true, true);
+	auto text = [](const Outcome& o) {
+		std::ostringstream out;
+		out << (o.ran ? "ran" : "failed: " + o.error) << ", declared " << o.declared << ", veto " << o.veto << ", carries "
+			<< o.carried << " (mass " << o.carries.massKG << " kg, H " << o.carries.enthalpyJ << " J, p_x "
+			<< o.carries.momentumKGMPerS[0] << " kg m/s)";
+		return out.str();
+	};
+	std::cout << "V2 staggered: " << text(staggered) << "\nV2 implicit: " << text(implicit) << "\n";
+	Check(staggered.ran && !staggered.declared && !staggered.veto && staggered.carried && staggered.carries.massKG < 0.0 &&
+		std::isfinite(staggered.carries.momentumKGMPerS[0]),
+		"a staggered V2 fire banks a clipped port withdrawal in CouplingCarry and never vetoes", text(staggered));
+	Check(implicit.ran && implicit.declared && implicit.veto,
+		"an implicit V2 fire declares the coupling veto and raises it on a clipped port withdrawal", text(implicit));
+}
+
 void Configuration(const fs::path& root, bool metal)
 {
 	EOSTableCachePolicy();
@@ -745,8 +847,9 @@ void Configuration(const fs::path& root, bool metal)
 		"manifold v1 and ambient_rh 0 (the defaults) key like leaving them out", manifoldDefaults.output);
 	Check(manifoldV2Cpu.code == 0 && humidV2.code == 0 && cpuV1.code == 0 && manifoldV2Cpu.key.size() == 64u &&
 		manifoldV2Cpu.key != cpuV1.key && humidV2.key != manifoldV2Cpu.key &&
-		manifoldV2Cpu.effective.find("manifold") != std::string::npos &&
-		humidV2.effective.find("ambient_rh") != std::string::npos &&
+		// effective is the CBOR effective parameters in hex: "manifold" and "ambient_rh" keys.
+		manifoldV2Cpu.effective.find("6d616e69666f6c64") != std::string::npos &&
+		humidV2.effective.find("616d6269656e745f7268") != std::string::npos &&
 		manifoldV2Metal.code != 0 && manifoldV2Metal.output.find("needs backend cpu until Phase 3b") != std::string::npos &&
 		humidV1.code != 0 && humidV1.output.find("ambient_rh > 0 requires manifold v2") != std::string::npos &&
 		badManifold.code != 0 && badHumidity.code != 0,
@@ -1860,6 +1963,7 @@ int main(int argc, char** argv)
 	try {
 		fs::create_directories(root);
 		Configuration(root, capability.available);
+		V2CouplingPolicy();
 		if (argc == 2 && std::strcmp(argv[1], "--configuration-only") == 0) {
 			std::cout << "configuration only: bakes skipped\n";
 			if (!failures) fs::remove_all(root);

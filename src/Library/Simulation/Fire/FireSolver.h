@@ -117,8 +117,16 @@ struct FireSootOptionResolution {
 	std::string sootRadiativeFractionCap;
 	bool hasSootSelfAbsorption = false;
 	std::uint64_t sootSelfAbsorption = 0;
+	//! Manifold v2: the 6-flux transport replaces the escape factor the radiative cap and
+	//! soot self-absorption act on, so both default off (and, with the LSP fallback, off).
+	bool manifoldV2 = false;
 };
 bool ResolveFireSootDefaults(FireSootOptionResolution& resolution);
+//! Manifold v2 refuses the V1-only settings its source authority does not carry (inert
+//! plume, floor emissivity, soot sheet oxidation, an active radiative cap, soot
+//! self-absorption), at Configure and in the schema's completion alike.
+bool FireSolverAdmitManifoldSoot(bool manifoldV2, const FireSootOptionResolution& soot,
+	const std::string& floorEmissivity, std::string& error);
 
 //! Validates the authored (fuel, pool_diameter_m, heat_release_rate_kw) triple.
 //! Shared by FireParameterSchema::Complete (scene parse and status) and FireSolver::Configure.
