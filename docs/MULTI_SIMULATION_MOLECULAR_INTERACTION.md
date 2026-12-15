@@ -613,6 +613,10 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
   the Pel steam proxy keeps a non-negative Ångström exponent (the Mie table's is
   −0.048, a ~1.6 % blue overestimate); the parcels' and fire's saturation curves
   agree at 300 K and 350 K (both ~1.4 % / 0.6 % above IAPWS).
+- **MLT on thick steam (owner, 2026-12-15: accepted limitation, revisit
+  later):** MLT reads +13.6 % ± 0.6 % above BDPT at τ = 25 with the Mie optics
+  (+12 % before); `Phase2SteamTransportGateTest` caps it one-sided at 15 %. PT is
+  the path that matters for steam and fire.
 - **Integrator calls during integration (2026-12-14):** a V2 run defaults soot
   radiative cap and self-absorption off and refuses V1-only options at Configure
   (V2 cache keys only); admitted interphase mass enters at the cell velocity
@@ -638,7 +642,7 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
 
 Open items: the Auto probe flips between PT and BDPT on noise for the steam scene
 (it decides from ~4 pixels; `Phase2SteamTransportGateTest` accepts either);
-MLT reads +13.6 % ± 0.6 % high on τ = 25 steam (open since Phase 2); predictive
+predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
 model for the bed; hybrid periodic topology.
 
