@@ -5085,8 +5085,10 @@ namespace RISEFireProductionTrace
 				for(std::size_t row=0u;row<kV2Rows;++row){
 					const FireProductionRoundoffTrace::TraceFloat excess=rowValue(low.data(),row);
 					const FireProductionRoundoffTrace::TraceFloat envelope=rowScale(low.data(),row);
-					if(!std::isfinite(excess)||excess>request.feasibilityFactor*envelope)
+					if(!std::isfinite(excess)||excess>request.feasibilityFactor*envelope){
+						result.lowStateEnvelopeRefusal=std::isfinite(excess);
 						return V2FCTRefusal(error,"low",row,cell,excess,envelope);
+					}
 				}
 			}
 			computed.limiterRatio.assign(kV2Rows*cells,1.0f);

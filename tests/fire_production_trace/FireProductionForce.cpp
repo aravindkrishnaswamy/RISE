@@ -4012,6 +4012,24 @@ namespace RISEFireProductionTrace
 			// The source increment, its S_div and the bed operands belong to this step.
 			if(request.sourceIdentity==0u||request.sourceIdentity!=FireProductionV2SourceIdentity(request))
 				return Fail(error,"V2 step source, divergence target and bed do not belong together");
+			// A typed rejection (the driver halves on it, never on message text): a finite,
+			// well-formed candidate the EOS refuses, a projection missing its band, an FCT
+			// low (donor) state leaving the r60 envelope.  Everything else is hard, including
+			// a malformed or non-finite EOS candidate.
+			auto stateEOS=[&](const std::vector<FireProductionRoundoffTrace::TraceFloat>& candidate,std::vector<FireProductionRoundoffTrace::TraceFloat>& temperature,
+				std::vector<FireProductionRoundoffTrace::TraceFloat>& pressure)->bool{
+				if(candidate.size()!=components*cells)return Fail(error,"V2 step EOS candidate is malformed");
+				for(const FireProductionRoundoffTrace::TraceFloat value:candidate)
+					if(!std::isfinite(value))return Fail(error,"V2 step EOS candidate is non-finite");
+				if(eos(candidate,temperature,pressure,error))return true;
+				result.retryableRejection=FireProductionV2StepRejection::StateRefused;
+				return false;
+			};
+			auto envelopeRejection=[&](const FireProductionScalarFCTV2Result& solve)->bool{
+				if(solve.lowStateEnvelopeRefusal)
+					result.retryableRejection=FireProductionV2StepRejection::LowStateEnvelope;
+				return false;
+			};
 			const FireProductionBottomBedV2& bed=contract.bottomBed;
 			bool bedInlet=false;
 			for(const unsigned char value:bed.inletMask)bedInlet=bedInlet||value!=0u;
@@ -4046,8 +4064,10 @@ namespace RISEFireProductionTrace
 				input.projectionTolerancePerS=request.projectionTolerancePerS;
 				if(!ProjectFireProductionCPU(input,projection,error))return false;
 				if(cycles)*cycles=projection.executedVCycleCount;
-				if(!projection.validationPassed)return Fail(error,
-					"V2 step projection missed its residual band after 64 V-cycles");
+				if(!projection.validationPassed){
+					result.retryableRejection=FireProductionV2StepRejection::ProjectionBand;
+					return Fail(error,"V2 step projection missed its residual band after 64 V-cycles");
+				}
 				return true;
 			};
 			struct Stage
@@ -4086,7 +4106,8 @@ namespace RISEFireProductionTrace
 				physical.bottomBed=bed;physical.fuelRecordId=request.fuelRecordId;
 				return ComposeFireProductionScalarHeunFluxStageV2CPU(role,stage.scalar,physical,
 					stage.flux,error)&&
-					SolveFireProductionScalarHeunFluxStageV2CPU(stage.scalar,stage.flux,stage.solve,error);
+					(SolveFireProductionScalarHeunFluxStageV2CPU(stage.scalar,stage.flux,stage.solve,error)||
+						envelopeRejection(stage.solve));
 			};
 			// One stage with one fixed-point pass of the §2.2.3 target authority:
 			// project on S_src, compose the stage's f_N and its base target
@@ -4110,7 +4131,7 @@ namespace RISEFireProductionTrace
 				std::vector<FireProductionRoundoffTrace::TraceFloat> base,candidateTemperature,candidatePressure;
 				if(!ComposeFireProductionBaseDivergenceTargetV2CPU(stage.flux,state,temperature,
 					request.divergenceTargetPerS,base,error)||
-					!eos(stage.solve.accepted,candidateTemperature,candidatePressure,error)||
+					!stateEOS(stage.solve.accepted,candidateTemperature,candidatePressure)||
 					!CorrectFireProductionDivergenceTargetV2CPU(base,candidatePressure,dt,
 						contract.boundary,stage.target,error))return false;
 				if(!project(state,provisional,stage.target,stage.projection,&cycles)||
@@ -4122,7 +4143,8 @@ namespace RISEFireProductionTrace
 				force.force.shape=shape;force.force.timeStepS=dt;force.force.boundary=contract.boundary;
 				// §2.2.3: buoyancy (rho_tot,f - rho_amb) g and inertia on rho_tot; the
 				// V2 chemistry and saturation conserve the total mixture, so the
-				// mixture phase-source rate is identically zero.
+				// mixture phase-source rate is identically zero.  The interphase mass's
+				// momentum (at the cell velocity) is in Lane A's external rate.
 				force.force.cellGasDensityKGPerM3=stage.totalDensity;
 				force.force.molecularKinematicViscosityM2PerS=stage.transport.molecularKinematicViscosityM2PerS;
 				force.force.faceDensityKGPerM3=stage.projection.faceDensityKGPerM3;
@@ -4155,7 +4177,7 @@ namespace RISEFireProductionTrace
 				request.beginningTemperatureK,request.beginningMomentumKGPerM2S,r0,
 				result.projectionVCycles[0]))return false;
 			std::vector<FireProductionRoundoffTrace::TraceFloat> predictorTemperature,predictorPressure;
-			if(!eos(r0.solve.accepted,predictorTemperature,predictorPressure,error))return false;
+			if(!stateEOS(r0.solve.accepted,predictorTemperature,predictorPressure))return false;
 			if(predictorTemperature.size()!=cells||predictorPressure.size()!=cells)
 				return Fail(error,"V2 step predictor EOS is malformed");
 			FireProductionCompatibleFCTMomentumResult advection0;
@@ -4175,9 +4197,10 @@ namespace RISEFireProductionTrace
 			FireProductionScalarHeunFluxStageV2 averaged;
 			if(!AverageFireProductionScalarHeunFluxStagesV2CPU(r0.flux,r1.flux,averaged,error))return false;
 			FireProductionScalarFCTV2Result heun;
-			if(!SolveFireProductionScalarHeunFluxStageV2CPU(r0.scalar,averaged,heun,error))return false;
+			if(!SolveFireProductionScalarHeunFluxStageV2CPU(r0.scalar,averaged,heun,error))
+				return envelopeRejection(heun);
 			std::vector<FireProductionRoundoffTrace::TraceFloat> committedTemperature,committedPressure;
-			if(!eos(heun.accepted,committedTemperature,committedPressure,error))return false;
+			if(!stateEOS(heun.accepted,committedTemperature,committedPressure))return false;
 			if(committedTemperature.size()!=cells||committedPressure.size()!=cells)
 				return Fail(error,"V2 step committed EOS is malformed");
 			FireProductionCompatibleFCTMomentumResult heunAdvection0,heunAdvection1;

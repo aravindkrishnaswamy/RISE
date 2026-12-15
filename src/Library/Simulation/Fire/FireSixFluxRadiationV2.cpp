@@ -246,15 +246,21 @@ namespace RISE
 			std::vector<double> bedT;
 			if(in.bed) {
 				bedT.assign(faces,0.0);
+				// Every face is seeded before deciding: a hard failure on any face outranks a
+				// retryable one (S1).
+				std::string seedRetry;
+				bool seedRetryable=false;
 				for(std::size_t face=0u;face<faces;++face) {
 					std::string bedError;
 					bool retry=false;
 					if(!FireCharBedV2ZeroIrradianceTemperatureK(*in.bed,face,bedT[face],&bedError,&retry)) {
-						if(retry)return reject("V2 bed seed has no root: "+bedError);
-						return Fail(error,"V2 6-flux: bed seed failed: "+bedError);
+						if(!retry)return Fail(error,"V2 6-flux: bed seed failed: "+bedError);
+						if(!seedRetryable){seedRetryable=true;seedRetry=bedError;}
+						continue;
 					}
 					if(in.bed->state->emissivity>0.0)tFloor=std::min(tFloor,bedT[face]);
 				}
+				if(seedRetryable)return reject("V2 bed seed has no root: "+seedRetry);
 			}
 			tFloor=std::max(0.0,tFloor);
 			double phiFloor=kSigma*((tFloor*tFloor)*(tFloor*tFloor));
@@ -390,13 +396,15 @@ namespace RISE
 					}
 				});
 				if(bedAxis) {
-					for(std::size_t col=0u;col<g.columns;++col) {
-						if(columnStatus[col]!=0u) {
-							bedFailure=columnError[col];
-							bedFailureRetryable=columnStatus[col]==1u;
-							return false;
+					// A hard column failure (code 2) outranks a retryable one on any column.
+					for(const unsigned char code:{static_cast<unsigned char>(2u),static_cast<unsigned char>(1u)})
+						for(std::size_t col=0u;col<g.columns;++col) {
+							if(columnStatus[col]==code) {
+								bedFailure=columnError[col];
+								bedFailureRetryable=code==1u;
+								return false;
+							}
 						}
-					}
 				}
 				return true;
 			};
@@ -573,10 +581,12 @@ namespace RISE
 						bedError[face]="the bed root differs from the radiation sweep's";
 					}
 				});
-				for(std::size_t face=0u;face<faces;++face) {
-					if(bedFailed[face]==1u)return reject("V2 bed rejected at the converged closure: "+bedError[face]);
+				// A hard failure on any face outranks a retryable one: scan every face for codes
+				// 2/3 first, so a halving can never mask a refusal on a later face.
+				for(std::size_t face=0u;face<faces;++face)
 					if(bedFailed[face]>=2u)return Fail(error,"V2 6-flux: bed: "+bedError[face]);
-				}
+				for(std::size_t face=0u;face<faces;++face)
+					if(bedFailed[face]==1u)return reject("V2 bed rejected at the converged closure: "+bedError[face]);
 			}
 			// Spray sync: clamp so the cell's total change stays in its admissible range
 			// (strictly below H(T_max), at or above H(T_min,adm), inside the cone).

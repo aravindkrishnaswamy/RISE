@@ -1037,6 +1037,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	std::vector<std::string> notes;
 	FireSootOptionResolution soot;
 	soot.fuelId=fuelId;
+	soot.manifoldV2=manifoldV2;
 	for (const auto& o : Options()) {
 		V value;
 		bool explicitValue=false;
@@ -1085,6 +1086,11 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	}
 	if (!ResolveFireSootDefaults(soot))
 		return Fail(error,"parameter fuel must be \"methane\", \"propane\", or \"wood\"");
+	{
+		std::string floorEmissivity;
+		for (const auto& m : options) if (m.first=="floor_emissivity") floorEmissivity=m.second.GetText();
+		if (!FireSolverAdmitManifoldSoot(manifoldV2,soot,floorEmissivity,error)) return false;
+	}
 	for (auto& m : options) {
 		if (m.first=="soot_lsp_prefactor") m.second=V::String(soot.sootLspPrefactor);
 		else if (m.first=="soot_ltb_mixing_cap") m.second=V::String(soot.sootLtbMixingCap);
@@ -1729,7 +1735,8 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 			}
 			lock.lock();
 			if (!decoded) return failed(why);
-			if (!wetCompanion_ && !charBedConfig_.enabled && accepted.HasAnySource())
+			// V2 carries water vapour and H2O(l) in its own state: its ports feed the authority.
+			if (!wetCompanion_ && !charBedConfig_.enabled && !manifoldV2_ && accepted.HasAnySource())
 				return failed("fire.methane received nonzero continuum_sources without wet_companion TRUE");
 			coupling_.interphase=std::move(accepted);
 			coupling_.bedDeposition=std::move(acceptedBed);
@@ -1978,6 +1985,8 @@ void FireSolver::SetCouplingContext(const CouplingContext& context)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	couplingContext_=context;
+	// A context set after Configure applies too: V2 follows the group's policy.
+	coupling_.staggeredPolicy=!V2Implicit();
 }
 
 bool FireSolver::CouplingCarry(CouplingCarries& carries) const
@@ -1995,7 +2004,9 @@ bool FireSolver::CouplingCarry(CouplingCarries& carries) const
 bool FireSolver::HasCouplingVeto() const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return coupling_.couplingVeto;
+	// Consistent with capabilities.couplingVeto: only a V2 run in an implicit group vetoes;
+	// a staggered run banks every clip in its carries.
+	return V2Implicit() && coupling_.couplingVeto;
 }
 
 SolverPosition FireSolver::Position() const
@@ -2172,7 +2183,7 @@ bool ResolveFireSootDefaults(FireSootOptionResolution& r)
 	const std::string defaultDp=ShortestText(fuel.DefaultSootLtbDiameterNM());
 
 	if (!r.hasSootRadiativeFractionCap)
-		r.sootRadiativeFractionCap=r.inertPlume ? "off" : "0.45";
+		r.sootRadiativeFractionCap=(r.inertPlume || r.manifoldV2) ? "off" : "0.45";
 	const bool radCapOff=r.sootRadiativeFractionCap.empty() || r.sootRadiativeFractionCap=="off";
 
 	if (!r.hasSootSelfAbsorption)
@@ -2188,6 +2199,21 @@ bool ResolveFireSootDefaults(FireSootOptionResolution& r)
 		r.sootLtbMixingCap=lspActive ? "1" : "";
 	if (!r.hasSootLtbDiameterNM)
 		r.sootLtbDiameterNM=lspActive ? defaultDp : "";
+	return true;
+}
+
+bool FireSolverAdmitManifoldSoot(bool manifoldV2, const FireSootOptionResolution& soot,
+	const std::string& floorEmissivity, std::string& error)
+{
+	if (!manifoldV2) return true;
+	double floor=0.0;
+	const bool floorOn=!floorEmissivity.empty() && floorEmissivity!="off" &&
+		!(ParseDouble(floorEmissivity,floor) && floor==0.0);
+	const bool radCapOn=!soot.sootRadiativeFractionCap.empty() && soot.sootRadiativeFractionCap!="off";
+	if (soot.inertPlume || soot.sootSheetOxidation || floorOn || radCapOn || soot.sootSelfAbsorption!=0u)
+		return Fail(error,"parameter manifold v2 cannot be combined with the V1-only inert_plume, floor_emissivity, "
+			"soot_sheet_oxidation, soot_radiative_fraction_cap or soot_self_absorption (the 6-flux radiation "
+			"and the V2 bed replace them)");
 	return true;
 }
 

@@ -1270,6 +1270,47 @@ namespace
 			"wet bed start state below 273.15 K fails closed (not retryable)");
 	}
 
+	// S1: a hard bed failure on any face outranks a retryable one on another face, in either
+	// order (a halving must never mask invalid input).  Face 0 or 1 cools a wet bed below
+	// 273.15 K (retryable); the other face's floor gas lies outside the accepted bracket (invalid).
+	void BedHardFailureOutranksRetry()
+	{
+		const auto run = [&]( const int invalidFace, FireSixFluxRadiationV2Result& r, std::string& err ) {
+			BedCase b;
+			FireCharBedConfig cfg;
+			cfg.enabled = true;
+			cfg.initialTemperatureK = 290.0;
+			cfg.initialCharKGPerM2 = 0.1;
+			cfg.initialWaterKGPerM2 = 0.2;
+			cfg.emissivity = 1.0;
+			cfg.convectionWPerM2K = 0.0;
+			b.Make(2u, 1u, 0.1, cfg, 250.0, 1.4, 150.0);
+			if( invalidFace >= 0 ) b.gasT[static_cast<std::size_t>(invalidFace)] = 100.0;
+			Case k;
+			k.Resize(2u, 1u, 2u);
+			k.tStar.assign(k.N(), 250.0);
+			AllSides(k, FireSixFluxBoundaryV2::Periodic, 0.0, 0.0);
+			k.input.boundary[4] = FireSixFluxBoundaryV2::Wall;
+			k.input.boundary[5] = FireSixFluxBoundaryV2::Open;
+			k.input.ambientTemperatureK = 3.0;
+			k.input.bed = &b.input;
+			k.input.timeStepS = 150.0;
+			k.Finish();
+			err.clear();
+			return SolveFireSixFluxRadiationV2(k.input, r, &err);
+		};
+		FireSixFluxRadiationV2Result r;
+		std::string err;
+		Check(run(-1, r, err) && r.retryableRejection, "two freezing faces: a retryable rejection: " + err);
+		for( const int face : {1, 0} ) {
+			FireSixFluxRadiationV2Result hard;
+			const bool solved = run(face, hard, err);
+			Check(!solved && !hard.retryableRejection && err.find("gas temperature") != std::string::npos,
+				"invalid floor gas on face " + std::to_string(face) + " beside a retryable face fails closed: " + err +
+				(solved ? " (returned a " + std::string(hard.retryableRejection ? "retryable rejection" : "result") + ")" : ""));
+		}
+	}
+
 	// Review item 5: the bed's water thermo is the V2 record's (independent
 	// evaluation from the record: h_l = h_s,H2O(l) - L_v(T_ref), h_v = h_s,H2O).
 	void BedWaterThermoIsV2()
@@ -1475,6 +1516,7 @@ int main()
 	DenseReferences();
 	IsothermalLowSeed();
 	WetBedFreezing();
+	BedHardFailureOutranksRetry();
 	BedAndRadiationInvalidInputs();
 	BedWaterThermoIsV2();
 	SyncRespectsCone();

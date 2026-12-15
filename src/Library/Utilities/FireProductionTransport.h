@@ -2088,6 +2088,9 @@ namespace RISE
 	struct FireProductionScalarFCTV2Result : FireProductionScalarFCTResult
 	{
 		std::array<std::vector<float>,3> acceptedTotalMassFluxKGPerM2S;
+		//! Set (with a false return) only when the low (donor) state left the r60
+		//! envelope: a step-size dependent rejection, not malformed input.
+		bool lowStateEnvelopeRefusal=false;
 	};
 
 	//! Builds the advective donor/MC pair (11 components; masked bed faces carry

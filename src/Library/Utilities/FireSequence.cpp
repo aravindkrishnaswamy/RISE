@@ -1091,12 +1091,14 @@ namespace RISE
 			}
 			const std::set<std::string> allowedChannels = {"carbon","temperature","condensed",
 				"reaction","chem_CH","chem_C2","chem_CO2","velocity"};
-			// Schema 3 adds the optional "steam" channel (water vapour beyond the core gas, g/m3).
+			// Schema 3 adds the optional "steam" channel: for a V1 wet companion run the water
+			// vapour beyond the core gas; for a V2 run the H2O(l) mist (its Eulerian liquid water,
+			// the aerosol record's water_mist_phase), not its vapour.
 			for( const std::string& name : channelNames ) if( !allowedChannels.count(name) &&
 				!(multiphase && name == "steam") ) return Fail(error,
 				"fire sequence declares an unknown channel");
 			// Schema 3 pairs the steam channel with the aerosol record's water_mist_phase
-			// (H2O(l), aerosol_liquid): a V2 run carries both its vapour and its liquid water.
+			// (H2O(l), aerosol_liquid): a V2 run's steam channel is that liquid mist.
 			// Steam without it is the V1 wet companion's (Phase 2), which stays preview_only
 			// (owner decision 2026-12-14).  Predictive qualification of any schema 3 cache
 			// fails closed in AttachSolverCache, not here, so a qualified record inside a

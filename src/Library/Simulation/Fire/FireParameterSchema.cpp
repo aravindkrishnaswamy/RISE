@@ -113,8 +113,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		return Fail(error, "parameter heat_release_rate_kw must be a finite number");
 	if (!FireFuelPoolCaseSupported(fuelId, diameter, hrr, error)) return false;
 	// Phase 3a admission, exactly as FireSolver::Configure refuses it.
+	bool manifoldV2 = false;
 	{
-		bool manifoldV2 = false;
 		double ambientRelativeHumidity = 0.0;
 		for (const char* name : {"manifold", "ambient_rh"}) {
 			const V* v = authored.Find(name);
@@ -164,6 +164,7 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	// Resolve v5 soot-closure defaults with the exact same rule FireSolver::Configure uses.
 	FireSootOptionResolution soot;
 	soot.fuelId = fuelId;
+	soot.manifoldV2 = manifoldV2;
 	if (const V* v = authored.Find("inert_plume"); v && v->GetType() == V::Boolean)
 		soot.inertPlume = v->GetBoolean();
 	if (const V* v = authored.Find("soot_sheet_oxidation"); v && v->GetType() == V::Boolean)
@@ -190,6 +191,11 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	}
 	if (!ResolveFireSootDefaults(soot))
 		return Fail(error, "parameter fuel must be \"methane\", \"propane\", or \"wood\"");
+	{
+		std::string floorEmissivity;
+		if (const V* v = authored.Find("floor_emissivity"); v && v->GetType() == V::Text) floorEmissivity = v->GetText();
+		if (!FireSolverAdmitManifoldSoot(manifoldV2, soot, floorEmissivity, error)) return false;
+	}
 	for (const auto& p : schema.parameters) {
 		if (p.name == "backend" || p.name == "fuel" || p.name == "wet_companion" ||
 			FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
