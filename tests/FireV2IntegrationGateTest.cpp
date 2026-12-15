@@ -35,12 +35,16 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Simulation/Fire/FireRunV2.h"
+#include "../src/Library/Simulation/Fire/FireRunDriver.h"
+#include "../src/Library/Simulation/Fire/FireCharBedV2.h"
+#include "../src/Library/Simulation/Fire/FireSixFluxRadiationV2.h"
 #include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Simulation/Fire/FireRunHostMemory.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
 #include "../src/Library/Utilities/FireCase.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "TestTempDir.h"
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +53,7 @@
 #include <new>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <string>
@@ -115,6 +120,7 @@ namespace
 		double timeS=0.0;
 		std::uint64_t steps=0u,halvings=0u;
 		std::function<void(const FireRunV2CheckpointState&,const FireRunV2SubstepResult&,double)> observe;
+		const FireSim::FireWetInterphaseInput* ports=nullptr;   // coupling ports, or null
 
 		std::size_t Cells() const { return domain.shape.CellCount(); }
 		double Volume() const { return domain.shape.cellWidthM*domain.shape.cellWidthM*domain.shape.cellWidthM; }
@@ -203,7 +209,7 @@ namespace
 		{
 			const std::size_t cells=Cells();
 			FireRunV2SubstepControls controls;
-			controls.beginningTimeS=timeS;controls.mixingTimeS.assign(cells,1.0e-3);
+			controls.beginningTimeS=timeS;controls.mixingTimeS.assign(cells,1.0e-3);controls.ports=ports;
 			controls.macroStepGasDensityKGPerM3.assign(cells,0.0);
 			for(std::size_t cell=0u;cell<cells;++cell)
 				for(std::size_t k=FireManifoldV2::GasBegin;k<FireManifoldV2::GasEnd;++k)
@@ -400,7 +406,8 @@ namespace
 		std::snprintf(text,sizeof(text),"%llu steps, mass %.2e, energy %.2e (of the H_s magnitude), entropy %+.3e J/K",
 			static_cast<unsigned long long>(box.steps),worstMass,energy,sPrevious-s0);
 		ok=Check(ok,"the box steps: "+error)&&Check(worstMass<=1.0e-5,"every constituent's mass is conserved")&&
-			Check(energy<=1.0e-5,"First Law: sum H_s V is conserved (closed, adiabatic, reflective)")&&
+			Check(energy<=1.0e-5,periodic?"First Law: sum H_s V is conserved (periodic on all six sides, adiabatic)":
+				"First Law: sum H_s V is conserved (closed, adiabatic, reflective)")&&
 			Check(monotone&&sPrevious>s0,"Second Law: the mixture entropy rises step by step")&&
 			Check(maximum,"no new temperature extremum (maximum principle)");
 		Report(gate,ok,text);
@@ -548,6 +555,282 @@ namespace
 
 	// ------------------------------------------------------------------ 6-8. wet bed
 
+	// ------------------------------------------------------------------ 9. interphase momentum
+
+	// A periodic humid box fed by parcel ports: drag plus phase change (two condensing substeps
+	// the authority clips, then evaporation repaying the carry).  The parcels' exchange
+	// m_dot (u_p + U) + drag is reported per substep; the gas momentum (MAC faces) plus the
+	// momentum carry must equal the start plus the reported exchange (x and y: z also feels
+	// buoyancy).  In a uniformly moving frame (U, ports transformed as parcels do) the same
+	// physics must follow: with uniform ports every face's u - U equals the rest frame's u.
+	struct MomentumRun
+	{
+		bool ok=false,clipped=false;std::string error;
+		std::array<double,2> residual{{0.0,0.0}},bound{{0.0,0.0}},exchanged{{0.0,0.0}};
+		double carryMass=0.0;
+		std::array<double,2> carryMomentum{{0.0,0.0}};
+		std::vector<double> ux;std::vector<double> state,temperature;
+		std::uint64_t steps=0u;
+	};
+
+	double MACTotal(const Box& box,const unsigned int axis)
+	{
+		double total=0.0;
+		for(std::size_t cell=0u;cell<box.Cells();++cell)
+			total+=box.momentum.component[axis][OpenLowerFaceForCell3D(box.domain.shape,cell,axis)];
+		return total*box.Volume();
+	}
+
+	MomentumRun RunMomentumBox(const double frameU,const bool uniform,const int stepCount)
+	{
+		MomentumRun run;std::string& error=run.error;
+		std::array<double,D> air{};
+		if(!AirAt(300.0,0.01,air,error))return run;
+		const std::size_t nx=6u,ny=6u,nz=4u;
+		Box box;
+		if(!box.Init(nx,ny,nz,0.05,{{Periodic,Periodic,Periodic,Periodic,Periodic,Periodic}},air,300.0,error)||
+			!box.Invert(error))return run;
+		const std::size_t cells=box.Cells();const double volume=box.Volume();
+		double total=0.0;for(std::size_t k=2u;k<10u;++k)total+=box.Q(k,0u);
+		const double u=static_cast<double>(static_cast<float>(frameU));
+		std::fill(box.velocity.component[0].begin(),box.velocity.component[0].end(),u);
+		std::fill(box.momentum.component[0].begin(),box.momentum.component[0].end(),
+			static_cast<double>(static_cast<float>(total*u)));
+		FireSim::FireWetInterphaseInput ports;
+		ports.active=true;ports.dimensions={{nx,ny,nz}};ports.cellWidthM=0.05;
+		ports.enthalpyRateWPerM3.assign(cells,0.0);ports.massRateFuelKGPerM3S.assign(cells,0.0);
+		ports.massRateH2OKGPerM3S.assign(cells,0.0);
+		for(auto& axis:ports.momentumRateKGPerM2S2)axis.assign(cells,0.0);
+		double hv=0.0;Fuel().SensibleEnthalpyBySpeciesOrderJPerKG(4u,300.0,hv,&error);
+		const double pi=3.141592653589793;
+		auto phase=[&](const bool condensing){
+			for(std::size_t cell=0u;cell<cells;++cell){
+				const std::size_t x=cell%nx,y=(cell/nx)%ny;
+				const double shape=uniform?1.0:1.0+0.5*std::sin(2.0*pi*(x+0.5)/nx)*std::cos(2.0*pi*(y+0.5)/ny);
+				const double rate=(condensing?-4.0:2.0e-2)*shape;
+				ports.massRateH2OKGPerM3S[cell]=rate;ports.enthalpyRateWPerM3[cell]=rate*hv;
+				// Drag plus the exchanged mass at the parcel velocity (0.8, -0.3, 0) + U.
+				ports.momentumRateKGPerM2S2[0][cell]=0.05*shape+rate*(0.8+u);
+				ports.momentumRateKGPerM2S2[1][cell]=-0.02*shape+rate*(-0.3);
+			}
+		};
+		box.ports=&ports;
+		const std::array<double,2> start{{MACTotal(box,0u),MACTotal(box,1u)}};
+		const double eps=1.1920928955078125e-07;
+		box.observe=[&](const FireRunV2CheckpointState&,const FireRunV2SubstepResult& r,const double dt){
+			for(unsigned int axis=0u;axis<2u;++axis){
+				double exchange=0.0,magnitude=0.0;
+				for(std::size_t cell=0u;cell<cells;++cell){
+					exchange+=ports.momentumRateKGPerM2S2[axis][cell]*dt*volume;
+					magnitude+=std::fabs(ports.momentumRateKGPerM2S2[axis][cell])*dt*volume;
+				}
+				for(std::size_t face=0u;face<r.momentum.component[axis].size();++face)
+					magnitude+=(std::fabs(r.momentum.component[axis][face])+
+						std::fabs(r.momentum.component[axis][face]-box.momentum.component[axis][face]))*volume;
+				run.exchanged[axis]+=exchange;
+				// 16 eps32 of the face momenta, their change and the exchange per substep (the Heun
+				// update's binary32 roundings; the pressure and stress sums telescope on the
+				// periodic box only up to the rounding of each face's increment).
+				run.bound[axis]+=16.0*eps*magnitude;
+			}
+			run.clipped=run.clipped||!r.next.interphaseCarry.empty();
+		};
+		bool ok=true;
+		for(int step=0;step<stepCount&&ok;++step){
+			phase(step<2);
+			ok=box.Step(2.0e-3,error);
+		}
+		run.steps=box.steps;
+		if(!ok)return run;
+		for(std::size_t cell=0u;cell<cells&&!box.state.interphaseCarry.empty();++cell)
+			run.carryMass+=box.state.interphaseCarry[6u*cells+cell]*volume;
+		for(unsigned int axis=0u;axis<2u;++axis){
+			double carry=0.0;
+			for(const double c:box.state.interphaseMomentumCarryKGPerM2S[axis])carry+=c*volume;
+			run.carryMomentum[axis]=carry;
+			run.residual[axis]=MACTotal(box,axis)+carry-start[axis]-run.exchanged[axis];
+		}
+		run.ux=box.velocity.component[0];
+		run.state=box.state.conservativeV2;run.temperature=box.state.temperatureK;
+		run.ok=true;
+		return run;
+	}
+
+	void MomentumLedger()
+	{
+		const char* gate="interphase momentum ledger (drag + phase change, clip carry; periodic, rest and moving frame)";
+		const MomentumRun rest=RunMomentumBox(0.0,false,8),moving=RunMomentumBox(1.0,false,8);
+		char text[600];
+		std::snprintf(text,sizeof(text),"rest: residual (%.3e, %.3e) bound (%.3e, %.3e) exchanged (%.4e, %.4e) carry m %.3e p_x %.3e; "
+			"moving: residual (%.3e, %.3e) bound (%.3e, %.3e) carry m %.3e p_x %.3e kg m/s",
+			rest.residual[0],rest.residual[1],rest.bound[0],rest.bound[1],rest.exchanged[0],rest.exchanged[1],
+			rest.carryMass,rest.carryMomentum[0],moving.residual[0],moving.residual[1],moving.bound[0],moving.bound[1],
+			moving.carryMass,moving.carryMomentum[0]);
+		const bool ok=Check(rest.ok&&moving.ok,"the momentum boxes step: "+rest.error+moving.error)&&
+			Check(rest.clipped&&moving.clipped&&rest.carryMass<0.0,"the condensing ports are clipped and carried")&&
+			Check(std::fabs(rest.residual[0])<=rest.bound[0]&&std::fabs(rest.residual[1])<=rest.bound[1],
+				"gas + carry momentum = start + the parcels' exchange (rest frame)")&&
+			Check(std::fabs(moving.residual[0])<=moving.bound[0]&&std::fabs(moving.residual[1])<=moving.bound[1],
+				"gas + carry momentum = start + the parcels' exchange (moving frame)");
+		Report(gate,ok,text);
+	}
+
+	void GalileanInvariance()
+	{
+		const char* gate="interphase Galilean invariance (uniform ports, frame U = 1 m/s vs rest)";
+		const MomentumRun rest=RunMomentumBox(0.0,true,8),moving=RunMomentumBox(1.0,true,8);
+		bool ok=Check(rest.ok&&moving.ok&&rest.ux.size()==moving.ux.size()&&rest.state.size()==moving.state.size(),
+			"the uniform boxes step: "+rest.error+moving.error);
+		double worstU=0.0,worstQ=0.0,peakU=0.0;
+		for(std::size_t face=0u;ok&&face<rest.ux.size();++face){
+			worstU=std::max(worstU,std::fabs((moving.ux[face]-1.0)-rest.ux[face]));
+			peakU=std::max(peakU,std::fabs(rest.ux[face]));
+		}
+		// Masses against the cell's total density, the energy through the temperature (H_s is
+		// near zero at the 300 K reference).
+		const std::size_t cells=rest.temperature.size();
+		for(std::size_t cell=0u;ok&&cell<cells;++cell){
+			double total=0.0;for(std::size_t k=2u;k<10u;++k)total+=rest.state[k*cells+cell];
+			for(std::size_t k=0u;k<10u;++k)
+				worstQ=std::max(worstQ,std::fabs(moving.state[k*cells+cell]-rest.state[k*cells+cell])/total);
+			worstQ=std::max(worstQ,std::fabs(moving.temperature[cell]-rest.temperature[cell])/rest.temperature[cell]);
+		}
+		// 16 eps32 of |u| + U per substep: the moving frame's binary32 momentum and its roundings.
+		const double bound=16.0*1.1920928955078125e-07*(1.0+peakU)*static_cast<double>(rest.steps);
+		char text[300];
+		std::snprintf(text,sizeof(text),"%llu steps, max |(u'-U) - u| %.3e m/s (bound %.3e; rest-frame |u| up to %.3e), "
+			"max tuple/temperature difference %.3e (of rho_tot, T)",static_cast<unsigned long long>(rest.steps),worstU,bound,peakU,worstQ);
+		ok=ok&&Check(rest.clipped&&moving.clipped,"the uniform condensing ports are clipped too")&&
+			Check(worstU<=bound,"u' - U = u on every face (the exchanged mass carries its momentum)")&&
+			Check(worstQ<=1.0e-6,"the scalar state is frame independent");
+		Report(gate,ok,text);
+	}
+
+	// ------------------------------------------------------------------ 10. driver: ports, policy, checkpoint
+
+	// Through the driver's own loop (timestep control with the active-cell bound, the halving
+	// loop, carry publication, the rendezvous checkpoint): a tier-4 pool fire fed a condensing
+	// port with a drag momentum.  Staggered: no veto, the clip is banked and reported (mass and
+	// momentum carry, CouplingCarry's bridge fields equal the checkpointed carries), and a run
+	// stopped at step 2 with carries pending resumes byte-identical to the uninterrupted run at
+	// step 4.  Implicit: the clip vetoes (and the run still steps).
+	void DriverPortsGate(const char* scratch)
+	{
+		const char* gate="driver ports gate (tier-4 fire, condensing port + drag; staggered carry, implicit veto, resume)";
+		FireRunPersistenceOptions p;
+		p.cpuBackend=true;p.productionMetal=true;p.portedProductionTransport=true;
+		p.manifoldV2=true;p.fuelId="methane";
+		const double tier=4.0,pool=0.3,hrr=33.0;
+		const SolverFrameValues probe=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,p);
+		if(!probe.succeeded){Report(gate,false,"probe: "+probe.structuredError);return;}
+		const std::size_t cells=probe.dimensions[0]*probe.dimensions[1]*probe.dimensions[2];
+		auto bridgeFor=[&](const bool staggered){
+			FireCouplingBridge bridge;bridge.staggeredPolicy=staggered;
+			FireSim::FireWetInterphaseInput& ports=bridge.interphase;
+			ports.active=true;ports.dimensions=probe.dimensions;ports.cellWidthM=probe.cellWidthM;
+			ports.enthalpyRateWPerM3.assign(cells,0.0);ports.massRateFuelKGPerM3S.assign(cells,0.0);
+			ports.massRateH2OKGPerM3S.assign(cells,-2.0e-3);
+			for(auto& axis:ports.momentumRateKGPerM2S2)axis.assign(cells,0.0);
+			ports.momentumRateKGPerM2S2[0].assign(cells,0.05);
+			return bridge;
+		};
+		const double volume=probe.cellWidthM*probe.cellWidthM*probe.cellWidthM;
+		// Staggered, 4 steps, checkpoints at 2 and 4.
+		std::vector<std::vector<unsigned char>> checkpoints(5u);
+		bool reportMatches=true,momentumCarried=false;
+		auto run=[&](FireCouplingBridge& bridge,const std::string* resumeFrom,const unsigned int steps,
+			const bool keep)->SolverFrameValues{
+			FireRunPersistenceOptions q=p;q.coupling=&bridge;
+			q.acceptedStepRendezvous=[&](const FireRunStepRendezvous& step)->bool{
+				if(!step.checkpoint)return true;
+				RISECBOR64::Bytes bytes;std::string e;
+				if(!(*step.checkpoint)(bytes,e))return false;
+				if(keep&&step.acceptedSteps<checkpoints.size())checkpoints[step.acceptedSteps]=bytes;
+				// The reported carries are the checkpointed state's integrals.
+				const std::string path=std::string(scratch)+"/driver_ports_probe.checkpoint";
+				{std::FILE* f=std::fopen(path.c_str(),"wb");if(!f)return false;
+					std::fwrite(bytes.data(),1u,bytes.size(),f);std::fclose(f);}
+				FireRunV2Checkpoint c;
+				if(!LoadFireRunV2Checkpoint(path,c,e))return false;
+				double mass=0.0,px=0.0;
+				if(!c.v2.interphaseCarry.empty())for(std::size_t cell=0u;cell<cells;++cell)
+					for(std::size_t k=2u;k<10u;++k)mass+=c.v2.interphaseCarry[k*cells+cell];
+				for(const double v:c.v2.interphaseMomentumCarryKGPerM2S[0])px+=v;
+				momentumCarried=momentumCarried||px!=0.0;
+				reportMatches=reportMatches&&bridge.carriesValid&&
+					std::fabs(bridge.carryMassKG-mass*volume)<=1.0e-12*std::max(1.0e-30,std::fabs(mass*volume))&&
+					std::fabs(bridge.carryMomentumKGMPerS[0]-px*volume)<=1.0e-12*std::max(1.0e-30,std::fabs(px*volume));
+				return true;
+			};
+			if(resumeFrom){q.generalResume=true;q.generalResumeCheckpointPath=*resumeFrom;
+				q.restoreValues=[](SolverFrameValues&,std::string&){return true;};}
+			return RunFireMethaneDriver(2u,steps,0.0,1.0,1.0,tier,pool,hrr,q);
+		};
+		FireCouplingBridge staggered=bridgeFor(true);
+		const SolverFrameValues straight=run(staggered,nullptr,4u,true);
+		const bool staggeredOK=straight.succeeded&&!staggered.couplingVeto&&staggered.carriesValid&&
+			staggered.carryMassKG<0.0;
+		// Resume from step 2 (carries pending) to step 4.
+		bool resumedSame=false;std::string resumeError;
+		if(staggeredOK&&!checkpoints[2].empty()&&!checkpoints[4].empty()){
+			const std::string at2=std::string(scratch)+"/driver_ports_at2.checkpoint";
+			{std::FILE* f=std::fopen(at2.c_str(),"wb");
+				if(f){std::fwrite(checkpoints[2].data(),1u,checkpoints[2].size(),f);std::fclose(f);}}
+			const std::vector<unsigned char> uninterrupted=checkpoints[4];
+			FireCouplingBridge again=bridgeFor(true);
+			const SolverFrameValues resumed=run(again,&at2,4u,true);
+			resumeError=resumed.structuredError;
+			// The state byte for byte (as FireRunV2Test's stop/resume check): the V2 section,
+			// the MAC fields and the accepted timeline (the file's run prefix also records the
+			// resume itself).
+			if(resumed.succeeded){
+				auto load=[&](const std::vector<unsigned char>& bytes,const char* name,FireRunV2Checkpoint& c){
+					const std::string path=std::string(scratch)+"/"+name;
+					std::FILE* f=std::fopen(path.c_str(),"wb");if(!f)return false;
+					std::fwrite(bytes.data(),1u,bytes.size(),f);std::fclose(f);
+					std::string e;return LoadFireRunV2Checkpoint(path,c,e);
+				};
+				FireRunV2Checkpoint x,y;
+				if(load(uninterrupted,"a.checkpoint",x)&&load(checkpoints[4],"b.checkpoint",y)){
+					resumeError.clear();
+					if(x.v2.conservativeV2!=y.v2.conservativeV2)resumeError+=" tuple";
+					if(x.v2.interphaseCarry!=y.v2.interphaseCarry)resumeError+=" carry";
+					if(x.v2.interphaseMomentumCarryKGPerM2S!=y.v2.interphaseMomentumCarryKGPerM2S)resumeError+=" momentum-carry";
+					if(x.v2.radSyncCarryJPerM3!=y.v2.radSyncCarryJPerM3)resumeError+=" rad-carry";
+					if(x.run.values.acceptedTimeStepHistoryS!=y.run.values.acceptedTimeStepHistoryS)resumeError+=" timeline";
+					for(unsigned int axis=0u;axis<3u;++axis)
+						if(x.run.momentum.component[axis]!=y.run.momentum.component[axis])resumeError+=" momentum";
+					if(x.run.acceptedSteps!=y.run.acceptedSteps)resumeError+=" steps";
+					if(x.v2.temperatureK!=y.v2.temperatureK)resumeError+=" temperature";
+					for(unsigned int axis=0u;axis<3u;++axis)
+						if(x.run.velocity.component[axis]!=y.run.velocity.component[axis])resumeError+=" velocity";
+					if(x.run.simulationTimeS!=y.run.simulationTimeS)resumeError+=" time";
+					if(!x.binding.SameAs(y.binding))resumeError+=" binding";
+					resumedSame=resumeError.empty()&&x.run.acceptedSteps==4u&&!x.v2.interphaseCarry.empty();
+					if(!resumedSame)resumeError="differs:"+resumeError;
+				}
+				else resumeError="differs (unloadable)";
+			}
+		}
+		FireCouplingBridge implicit=bridgeFor(false);
+		const SolverFrameValues vetoed=run(implicit,nullptr,2u,false);
+		char text[500];
+		std::snprintf(text,sizeof(text),"staggered: %s, veto %d, carry m %.4e kg p_x %.4e kg m/s; resume %s; implicit: %s, veto %d",
+			straight.succeeded?"4 steps":straight.structuredError.c_str(),staggered.couplingVeto?1:0,staggered.carryMassKG,
+			staggered.carryMomentumKGMPerS[0],resumedSame?"byte-identical":resumeError.c_str(),
+			vetoed.succeeded?"2 steps":vetoed.structuredError.c_str(),implicit.couplingVeto?1:0);
+		const bool ok=Check(staggeredOK,"staggered: the clip is banked and reported, no veto")&&
+			Check(momentumCarried,"the clipped mass's momentum is carried")&&
+			Check(reportMatches,"the bridge's carries are the checkpointed carries' integrals")&&
+			Check(resumedSame,"a run stopped with carries pending resumes to the same state at step 4 (byte-identical V2 state)")&&
+			Check(vetoed.succeeded&&implicit.couplingVeto,"implicit: the clip raises the coupling veto");
+		Report(gate,ok,text);
+	}
+
+	// The binary32 energy ledger bound per step: 4 eps32 of sum |H_s| V (the FCT update's
+	// roundings of each cell's energy; the flux and source sums are binary64).
+	constexpr double kEnergyLedgerFactor=4.0*1.1920928955078125e-07;
+
 	void WetBed(const char* gate,const std::size_t n,const int stepCount,const double fuelKGPerM2,
 		const double bedTemperatureK)
 	{
@@ -576,9 +859,58 @@ namespace
 		std::uint64_t peakRSS=before.valid?before.rss:0u;
 		const double area=dx*dx;
 		double injectedWater=0.0,injectedFuel=0.0;
-		box.observe=[&](const FireRunV2CheckpointState&,const FireRunV2SubstepResult& r,const double dt){
+		// The energy ledger (S4): E = sum (H_s - L_v(T_ref) rho_l) V + sum H''_bed A changes only by
+		// the radiation through the six sides plus what the bed absorbs, the open top's advective
+		// and diffusive energy flux, the bed's pyrolysis reaction sink and the gas heat release.
+		// The bed -> gas exchange (q''_bed,tot, the clamp's banking) is internal: a double count, a
+		// missing bank or a bed that does not close moves E.
+		const FireSimulationMethaneRecord& fuel=Fuel();
+		const double lv=fuel.LiquidWaterLatentHeatReferenceJPerKG();
+		auto ledgerEnergy=[&](const FireRunV2CheckpointState& s)->double{
+			const std::size_t cells=box.Cells();
+			double gas=0.0,bed=0.0;
+			for(std::size_t cell=0u;cell<cells;++cell)gas+=s.conservativeV2[10u*cells+cell]-lv*s.conservativeV2[9u*cells+cell];
+			for(const auto& column:s.bedState.cells)bed+=FireSim::FireCharBedV2EnthalpyJPerM2(column,fuel);
+			return gas*box.Volume()+bed*area;
+		};
+		std::array<double,6> lastInflow{};
+		box.domain.radiationSolver=[&](const FireSim::FireSixFluxRadiationV2Input& in,
+			FireSim::FireSixFluxRadiationV2Result& out,std::string* e){
+			const bool solved=FireSim::SolveFireSixFluxRadiationV2(in,out,e);
+			lastInflow=out.boundaryNetInflowW;
+			return solved;
+		};
+		const double energy0=ledgerEnergy(box.state);
+		double expectedEnergy=0.0,energyScale=0.0,bankedJ=0.0;
+		box.observe=[&](const FireRunV2CheckpointState& before,const FireRunV2SubstepResult& r,const double dt){
 			const FireRunHostMemory::Sample now=FireRunHostMemory::Read();
 			if(now.valid)peakRSS=std::max(peakRSS,now.rss);
+			const std::size_t cells=box.Cells();
+			double radiation=0.0;
+			for(const double w:lastInflow)radiation+=w*dt;
+			double bedTerms=0.0;
+			for(const auto& column:r.bedColumns){
+				bedTerms+=(column.netRadiationWPerM2-column.pyrolysisReactionWPerM2)*area*dt;
+				bankedJ+=(column.finalEnthalpyJPerM2-FireSim::FireCharBedV2EnthalpyJPerM2(column.next,fuel))*area;
+			}
+			double release=0.0;
+			for(std::size_t cell=0u;cell<cells;++cell)
+				release+=(r.authority.gasHeatReleaseWPerM3[cell]+r.authority.sootHeatReleaseWPerM3[cell])*box.Volume()*dt;
+			// The accepted (Heun) energy and liquid fluxes through the open top: low + alpha delta.
+			const auto& scalar=r.transport.step.scalar;
+			const std::size_t allFaces=scalar.lowFlux.size()/D,n2=box.domain.shape.nx*box.domain.shape.ny;
+			double top=0.0;
+			for(std::size_t face=0u;face<n2;++face){
+				const std::size_t local=box.domain.shape.nz*n2+face,packed=scalar.packedFaceOffset[2]+local;
+				const double alpha=scalar.sharedFaceAlpha[2][local];
+				const double fe=scalar.lowFlux[10u*allFaces+packed]+alpha*scalar.fluxDelta[10u*allFaces+packed];
+				const double fl=scalar.lowFlux[9u*allFaces+packed]+alpha*scalar.fluxDelta[9u*allFaces+packed];
+				top+=(fe-lv*fl)*area*dt;
+			}
+			expectedEnergy+=radiation+bedTerms+release-top;
+			double magnitude=0.0;
+			for(std::size_t cell=0u;cell<cells;++cell)magnitude+=std::fabs(before.conservativeV2[10u*cells+cell]);
+			energyScale+=magnitude*box.Volume();
 			for(std::size_t face=0u;face<r.inlet.waterMassFluxKGPerM2S.size();++face){
 				injectedWater+=static_cast<double>(r.inlet.waterMassFluxKGPerM2S[face])*area*dt;
 				injectedFuel+=static_cast<double>(r.inlet.fuelMassFluxKGPerM2S[face])*area*dt;
@@ -592,14 +924,17 @@ namespace
 		const FireRunHostMemory::Sample after=FireRunHostMemory::Read();
 		if(after.valid)peakRSS=std::max(peakRSS,after.rss);
 		const double gasWater=box.Total(1u)-water0,gasFuel=box.Total(0u)-fuel0;
+		const double energyChange=ledgerEnergy(box.state)-energy0,energyResidual=energyChange-expectedEnergy;
 		const double bedWater=bedWater0-box.state.bedState.TotalWaterMassKG();
 		const double bedFuel=bedFuel0-box.state.bedState.TotalFuelMassKG();
 		const std::uint64_t growth=before.valid&&peakRSS>before.rss?peakRSS-before.rss:0u;
-		char text[600];
-		std::snprintf(text,sizeof(text),"%llu steps, water: bed %.6e gas %.6e inlet %.6e kg; fuel: bed %.6e gas %.6e "
+		char text[800];
+		std::snprintf(text,sizeof(text),"%llu steps, energy: dE %.6e J expected %.6e J (residual %.3e, bound %.3e, "
+			"banked %.3e J); water: bed %.6e gas %.6e inlet %.6e kg; fuel: bed %.6e gas %.6e "
 			"inlet %.6e kg; certificate %.1f MiB (state %.1f, controls %.1f, authority %.1f + %.1f, 6-flux %.1f, bed %.1f, "
 			"transport %.1f + %.1f), heap peak %.1f MiB (%.3f of it), RSS peak growth %.1f MiB (%.3f)",
-			static_cast<unsigned long long>(box.steps),bedWater,gasWater,injectedWater,bedFuel,gasFuel,injectedFuel,
+			static_cast<unsigned long long>(box.steps),energyChange,expectedEnergy,energyResidual,
+			kEnergyLedgerFactor*energyScale,bankedJ,bedWater,gasWater,injectedWater,bedFuel,gasFuel,injectedFuel,
 			certificate/1048576.0,workingSet.stateBytes/1048576.0,workingSet.controlBytes/1048576.0,
 			workingSet.authorityPublicationBytes/1048576.0,workingSet.authorityInternalBytes/1048576.0,
 			workingSet.radiationBytes/1048576.0,workingSet.bedBytes/1048576.0,workingSet.transportWrapperBytes/1048576.0,
@@ -613,6 +948,8 @@ namespace
 			Check(std::fabs(gasWater-injectedWater)<=1.0e-5*waterScale,
 				"1x steam: the gas gains exactly the water the inlet carries (no double count)")&&
 			Check(std::fabs(bedWater-injectedWater)<=1.0e-6*waterScale,"the bed loses exactly the water it releases")&&
+			Check(std::fabs(energyResidual)<=kEnergyLedgerFactor*energyScale,
+				"bed + gas + boundary energy ledger closes (q''_bed,tot once, banking, bed closure)")&&
 			// The whole-substep certificate bounds the exact heap peak (no slack), and the RSS peak
 			// growth within 5% + 32 MiB.  Measured over two runs: RSS peak growth / certificate
 			// 0.75-1.33 at 16^3 (11 MiB over it at most: the process's first bed run builds the
@@ -644,6 +981,14 @@ int main()
 	TranslatingFog();
 	MovingPlume();
 	CondenseReevaporate();
+	MomentumLedger();
+	GalileanInvariance();
+	{
+		const std::filesystem::path scratch=TestSupport::ScratchRunDir("FireV2IntegrationGateTest_","driver");
+		std::error_code ec;std::filesystem::create_directories(scratch,ec);
+		DriverPortsGate(scratch.string().c_str());
+		std::filesystem::remove_all(TestSupport::ScratchTestRoot("FireV2IntegrationGateTest_"),ec);
+	}
 	WetBed("16^3 fuel-free wet bed (1x steam ledger, working-set certificate)",16u,6,0.0,373.15);
 	{
 		// The bed's fuel proxy (Phase 2 heptane) boils first: start the wet char at its boiling point.
