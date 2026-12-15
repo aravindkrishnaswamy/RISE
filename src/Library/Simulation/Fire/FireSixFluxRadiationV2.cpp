@@ -246,15 +246,21 @@ namespace RISE
 			std::vector<double> bedT;
 			if(in.bed) {
 				bedT.assign(faces,0.0);
+				// Every face is seeded before deciding: a hard failure on any face outranks a
+				// retryable one (S1).
+				std::string seedRetry;
+				bool seedRetryable=false;
 				for(std::size_t face=0u;face<faces;++face) {
 					std::string bedError;
 					bool retry=false;
 					if(!FireCharBedV2ZeroIrradianceTemperatureK(*in.bed,face,bedT[face],&bedError,&retry)) {
-						if(retry)return reject("V2 bed seed has no root: "+bedError);
-						return Fail(error,"V2 6-flux: bed seed failed: "+bedError);
+						if(!retry)return Fail(error,"V2 6-flux: bed seed failed: "+bedError);
+						if(!seedRetryable){seedRetryable=true;seedRetry=bedError;}
+						continue;
 					}
 					if(in.bed->state->emissivity>0.0)tFloor=std::min(tFloor,bedT[face]);
 				}
+				if(seedRetryable)return reject("V2 bed seed has no root: "+seedRetry);
 			}
 			tFloor=std::max(0.0,tFloor);
 			double phiFloor=kSigma*((tFloor*tFloor)*(tFloor*tFloor));
