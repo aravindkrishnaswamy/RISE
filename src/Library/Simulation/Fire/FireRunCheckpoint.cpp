@@ -1093,17 +1093,20 @@ namespace RISE
 		char magic[16]={};std::uint64_t version=0u,endian=0u,payloadBytes=0u,checksum=0u;
 		const char expected[16]={'R','I','S','E','F','I','R','E','C','H','K','P','T','1',0,0};
 		if(!reader.HeaderBytes(magic,sizeof(magic))||std::memcmp(magic,expected,sizeof(magic))!=0||
-			!reader.HeaderBytes(&version,sizeof(version))||
-				// Version 16 is the Phase 3 V2 manifold (FireRunV2.h, LoadFireRunV2Checkpoint).
-				(version==16u&&(error="run checkpoint version 16 holds the V2 manifold state, which the "
-					"V1 loader cannot read (LoadFireRunV2Checkpoint)",true))||
-				(version!=5u&&version!=6u&&version!=7u&&version!=8u&&version!=9u&&
-					version!=10u&&version!=11u&&version!=12u&&version!=13u&&version!=14u&&version!=15u)||
+			!reader.HeaderBytes(&version,sizeof(version))){
+			error="run checkpoint header is invalid";return false;}
+		// Version 16 is the Phase 3 V2 manifold (FireRunV2.h, LoadFireRunV2Checkpoint).
+		if(version==16u){
+			error="run checkpoint version 16 holds the V2 manifold state, which the "
+				"V1 loader cannot read (LoadFireRunV2Checkpoint)";
+			return false;}
+		if((version!=5u&&version!=6u&&version!=7u&&version!=8u&&version!=9u&&
+				version!=10u&&version!=11u&&version!=12u&&version!=13u&&version!=14u&&version!=15u)||
 			!reader.HeaderBytes(&endian,sizeof(endian))||endian!=0x0102030405060708ull||
 			!reader.HeaderBytes(&payloadBytes,sizeof(payloadBytes))||
 			!reader.HeaderBytes(&checksum,sizeof(checksum))||payloadBytes>64ull*1024ull*1024ull*1024ull||
 			sizeError||exactFileBytes!=48ull+payloadBytes){
-			if(version!=16u)error="run checkpoint header is invalid";
+			error="run checkpoint header is invalid";
 			return false;}
 		if(!VerifyCheckpointPayloadChecksum(path,payloadBytes,checksum,error))return false;
 		reader.SetLimit(payloadBytes);MethaneRunCheckpoint decoded;

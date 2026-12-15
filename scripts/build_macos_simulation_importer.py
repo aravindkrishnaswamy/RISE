@@ -19,6 +19,7 @@ SOURCES = [
     LIB / "Utilities/FireSequence.cpp",
     LIB / "Utilities/FireSequenceCache.cpp",
     LIB / "Utilities/FireSimulationRecords.cpp",
+    LIB / "Utilities/FireOptics.cpp",  # FireSimulationRecords loads transport curves into DifferentiableSpectrum
     LIB / "Utilities/FireCase.cpp",
     LIB / "Utilities/RISECBOR64.cpp",
     LIB / "Rendering/FrameStore.cpp",
