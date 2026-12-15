@@ -40,14 +40,17 @@ and the choices in [Phase 2 decisions](#phase-2-decisions-2026-12-13): the
 `bed_deposition`, water-mist steam optics and the steam transport changes in
 every integrator.
 
-**Next:** Phase 3a, in progress (see [Phase 3 plan](#phase-3-plan-2026-12-14)): the
-`V2` 11-component manifold on the CPU backend. It inherits the Phase 2 gaps: the
-companion's molar expansion is mostly cancelled by the V1 core's pressure target
-(V2 carries all water in the conservative state, so it closes there; the V1
-companion stays `preview_only`), the K_i > 1 ember gate needs multiplicity in
-`SimulatedPointsGeometry`, and predictive schema-3 caches stay fail-closed. The
-`V2` substance records (`2.0.0-preview.1`) are merged as data (`5bacfb14d`); no C++
-reads them yet.
+**Phase 3a is done on the CPU** (2026-12-14; see [Phase 3a audit](#phase-3a-audit-2026-12-14)):
+`manifold v2` runs the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on
+[250, 5000] K on the CPU backend, end to end (V2 records, thermochemistry and
+saturation, 6-flux radiation, the V2 bed, 13-row FCT transport, checkpoint codec
+16, implicit/staggered coupling with carries, V2 caches as preview). This closes
+the Phase 2 gaps for V2 (water lives in the conservative state, so its expansion
+is not cancelled; K_i > 1 embers via points multiplicity). The V1 companion stays
+`preview_only`; predictive V2 stays fail-closed until the owner picks evidence.
+
+**Next:** Phase 3b (Metal `V2` kernels and CPU/Metal parity), or the open items
+in the Phase 3a audit.
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
@@ -198,7 +201,7 @@ V1 MSL kernel strings, `R216KernelAccepted` and `R220KernelSHA` are unchanged.
 | 0 | Native Windows, OpenVDB-free, reentrant, rollback-capable CPU `fire.methane` v6 | **done on macOS** (slices 1–3); slice 4 and Windows-only work deferred (decision 4) |
 | 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | **done on macOS**, narrowed scope (see below) |
 | 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **done on macOS**, with gaps (see [Phase 2 audit](#phase-2-audit-2026-12-13)) |
-| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | **3a (CPU) in progress**; 3b (Metal `V2` kernels, CPU/Metal parity) not started |
+| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | **3a done on the CPU** (with recorded limits); 3b (Metal `V2` kernels, CPU/Metal parity) not started |
 | 4 | Staggered 4-solver `liquid.mac` + PSD-sheet `cloth.shell` bridges + showcase | not started |
 
 ### Phase 0 slices
@@ -604,6 +607,40 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
   rejection (no ice model), so a sustained freezing case fails closed; V2
   stages take one fixed-point pass instead of V1's Picard iteration, and each
   V2 projection derives its own open-boundary class and head.
+- **More accepted limits (2026-12-14):** hybrid periodic topology (some axes
+  periodic, others walled) is refused by the V2 momentum carrier (fully periodic
+  and fully bounded boxes work); a V2 bed beside an active burner is refused;
+  the Pel steam proxy keeps a non-negative Ångström exponent (the Mie table's is
+  −0.048, a ~1.6 % blue overestimate); the parcels' and fire's saturation curves
+  agree at 300 K and 350 K (both ~1.4 % / 0.6 % above IAPWS).
+- **Integrator calls during integration (2026-12-14):** a V2 run defaults soot
+  radiative cap and self-absorption off and refuses V1-only options at Configure
+  (V2 cache keys only); admitted interphase mass enters at the cell velocity
+  through the source authority's external momentum rate (exact momentum ledger);
+  the 6-flux veto and the interphase veto fire only under `policy implicit`.
+
+### Phase 3a audit (2026-12-14)
+
+| Gate (§7 Phase 3, as narrowed) | Proving test | Status |
+|---|---|---|
+| Isobaric CV equilibrium to 250 K | `FireV2ThermochemistryTest` (0D), `FireV2IntegrationGateTest` (4³ open) | passes against an independent quadrature solve |
+| Moving-plume hail condensation, commuting identity | `FireV2IntegrationGateTest`, `FireProductionTransportV2Test` | passes (CPU; Metal half is 3b) |
+| Cryogenic-spray radiative interface | `FireSixFluxV2Test` | passes |
+| Condense–advect–reevaporate, energy to the binary64 ledger | `FireV2ThermochemistryTest`, `FireV2IntegrationGateTest` | passes |
+| Closed reflective and fully periodic First/Second Law | `FireV2IntegrationGateTest`, `FireSixFluxV2Test` | passes; entropy check red-proven |
+| 16³ wet bed and mixed pyrolysis + wet char, 1× steam expansion, energy ledger | `FireV2IntegrationGateTest` | passes |
+| 64³ (extended) working-set certificate and expansion ledger | `FireV2IntegrationGateTest` with `RISE_TEST_EXTENDED=1` | passes; whole-substep certificate |
+| Cup-burner extinction (0D/1D, owner narrowing) | `FireV2ThermochemistryTest` | X_ext 0.331 (vapour), 0.219 (mist), model-consistency |
+| Interphase momentum and coupling ports (staggered carry, implicit veto) | `FireV2IntegrationGateTest`, `FireSolverTest` | passes; Galilean invariance checked |
+| V2 stop/resume byte identity | `FireRunV2Test` | passes |
+| CPU vs Metal parity | — | Phase 3b |
+| Dry V1 bit-identical | the V1 freeze suite | passes |
+
+Open items: the Auto probe flips between PT and BDPT on noise for the steam scene
+(it decides from ~4 pixels; `Phase2SteamTransportGateTest` accepts either);
+MLT reads +13.6 % ± 0.6 % high on τ = 25 steam (open since Phase 2); predictive
+V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
+model for the bed; hybrid periodic topology.
 
 Lanes (one owner per hot file; Appendix A line numbers have drifted, so find code
 by name):
