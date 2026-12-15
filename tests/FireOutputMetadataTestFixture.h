@@ -33,10 +33,14 @@ namespace FireOutputMetadataTestFixture
 			{ "scanning_rate", Value::Float(0.0) } });
 		const Value autoProbe = Value::MapValue({
 			{ "activation_spp", Value::Unsigned(1) },
+			{ "bdpt_confidence", Value::Float(0.95) },
+			{ "min_pixels", Value::Unsigned(1024) },
 			{ "reach_winsor_percentile", Value::Float(0.99) },
 			{ "scale", Value::Unsigned(1) }, { "spp", Value::Unsigned(1) },
-			{ "tau_bdpt", Value::Float(1.0) }, { "tau_caustic", Value::Float(1.0) },
+			{ "tau_bdpt", Value::Float(1.0) }, { "tau_bdpt_pooled", Value::Float(8.0) },
+			{ "tau_caustic", Value::Float(1.0) },
 			{ "tau_reach", Value::Float(1.0) },
+			{ "variance_groups", Value::Unsigned(16) },
 			{ "variance_renders", Value::Unsigned(2) } });
 		const Value guiding = Value::MapValue({
 			{ "alpha", Value::Float(0.0) },

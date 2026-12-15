@@ -475,21 +475,22 @@ namespace
 		const RISECBOR64::Value* vcm = global ? global->Find("vcm") : nullptr;
 		if( !global || !ExactMapKeys(*global,{"auto_probe","time_indexed_motion_blur","vcm"},
 			"resolved global options",error) || !autoProbe || !vcm ||
-			!ExactMapKeys(*autoProbe,{ "activation_spp", "reach_winsor_percentile",
-				"scale", "spp", "tau_bdpt", "tau_caustic", "tau_reach",
-				"variance_renders" },"resolved auto probe",error) ||
+			!ExactMapKeys(*autoProbe,{ "activation_spp", "bdpt_confidence", "min_pixels",
+				"reach_winsor_percentile", "scale", "spp", "tau_bdpt", "tau_bdpt_pooled", "tau_caustic",
+				"tau_reach", "variance_groups", "variance_renders" },"resolved auto probe",error) ||
 			!ExactMapKeys(*vcm,{ "progressive_radius_enabled", "throughput_clamp_multiplier",
 				"throughput_clamp_percentile", "volume_merge_footprints",
 				"volume_merge_max_vertices", "volume_merge_neighbours" },
 				"resolved VCM options",error) ||
 			!FieldType(*global,"time_indexed_motion_blur",RISECBOR64::Value::Boolean,
 				"resolved global options",error) ) return false;
-		for( const char* key : {"activation_spp","scale","spp","variance_renders"} ) {
+		for( const char* key : {"activation_spp","min_pixels","scale","spp","variance_groups",
+			"variance_renders"} ) {
 			if( !FieldType(*autoProbe,key,RISECBOR64::Value::UnsignedInteger,
 				"resolved auto probe",error) ) return false;
 		}
-		for( const char* key : { "reach_winsor_percentile", "tau_bdpt", "tau_caustic",
-			"tau_reach" } ) if( !FieldType(*autoProbe,key,RISECBOR64::Value::Float64,
+		for( const char* key : { "bdpt_confidence", "reach_winsor_percentile", "tau_bdpt",
+			"tau_bdpt_pooled", "tau_caustic", "tau_reach" } ) if( !FieldType(*autoProbe,key,RISECBOR64::Value::Float64,
 				"resolved auto probe",error) ) return false;
 		if( !FieldType(*vcm,"progressive_radius_enabled",RISECBOR64::Value::Boolean,
 			"resolved VCM options",error) ||

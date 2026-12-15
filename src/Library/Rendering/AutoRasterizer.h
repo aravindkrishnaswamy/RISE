@@ -255,7 +255,8 @@ namespace RISE
 				unsigned int activationSpp;		///< production spp at/above which the probe runs (default from §6.2 sweep)
 				unsigned int minPixels;			///< probe-film pixel floor (default 1024): the film is enlarged to reach it
 				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.95)
-				unsigned int varianceGroups;	///< interleaved pixel groups for the median-of-means ratio (default 16)
+				unsigned int varianceGroups;	///< hashed pixel groups for the median-of-means ratio (default 16)
+				double       tauBdptPooled;		///< pooled σ²·T ratio -> BDPT when the median group ratio > 1 (concentrated win; default 8)
 			};
 
 			//! The PT/BDPT σ²·T ratio as a median of means with a
@@ -276,10 +277,17 @@ namespace RISE
 
 			//! `a`, `b`: per-pixel σ² of the same probe film (negative =
 			//! excluded), scaled by `scaleA`, `scaleB` (the T of σ²·T).
+			//! Groups are assigned by a fixed hash of the pixel index.
 			//! Invalid when fewer paired pixels than groups.  Exposed for tests.
 			static VarianceRatioBound GroupedVarianceRatioBound(
 				const std::vector<double>& a, const std::vector<double>& b,
 				double scaleA, double scaleB, double confidence, unsigned int groups );
+
+			//! 1-based rank k of the exact one-sided sign-test lower bound on a
+			//! median from m order statistics: the largest k with
+			//! P(Bin(m, 1/2) <= k-1) <= alpha (0 = no bound at this m).
+			static size_t SignTestLowerRank( size_t m, double alpha );
+
 
 			//! One candidate's probe outcome.  `medianLum` is the
 			//! firefly-robust caustic signal (single render); `meanVar`
@@ -297,6 +305,9 @@ namespace RISE
 				double vcmMergeShare;	///< Fraction of VCM flux contributed by VM merges (candidate a)
 				std::vector<double> lum; ///< per-pixel luminance array (row-major)
 				std::vector<double> pixelVar; ///< per-pixel σ² across the independent sub-renders (-1 = non-finite pixel); empty without variance
+				unsigned int renders;	///< sub-renders that produced an image
+				unsigned int width;		///< probe film actually rendered
+				unsigned int height;
 			};
 
 			//! Caustic transport-reach candidate signals evaluated between
@@ -327,6 +338,11 @@ namespace RISE
 			{
 				return ProbeCandidate( scene, choice, cfg, needVariance );
 			}
+
+			//! The probe config from GlobalOptions with its defaults.  Job.cpp
+			//! BuildResolvedRenderConfig records the same options with the same
+			//! defaults; MultichannelHeterogeneousMediumTest checks they agree.
+			static ProbeConfig ReadGlobalProbeConfig();
 
 			//! Test-only helper: read the probe config from GlobalOptions.
 			ProbeConfig ForTest_ReadProbeConfig() const

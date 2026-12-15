@@ -24,7 +24,7 @@
 //       se (tau ~ 2.5; tau = 25 renders admitted & clean -- see the block's
 //       comment) + MLT admission + VCM `vm_enabled true` `"pel_transport"`
 //       provenance + AutoRasterizer Tier-2 probe route (PT, stable across
-//       8 salts) + animation
+//       16 salts) + animation
 //       `HasActiveVolumeEmission` false -> true re-resolution to PT
 //
 //  License Information: Please see the attached LICENSE.TXT file
@@ -1907,9 +1907,10 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 		std::remove( ( exrOut + ".exr" ).c_str() );
 	}
 
-	// Auto probe STABILITY: the same scene under 8 sample salts (Sobol' value salt
-	// and libc seed, so every probe sub-render draws a different pattern) must
-	// resolve to the same route, PT.  With the old rule (mean sigma^2 from 2
+	// Auto probe STABILITY: the same scene under 16 sample salts (Sobol' value salt
+	// and libc seed, so every probe sub-render draws a different pattern; the
+	// probe adds its own per-sub-render salt on top) must resolve to the same
+	// route, PT, from a real variance signal (not the "both noise-free" case).  With the old rule (mean sigma^2 from 2
 	// correlated sub-renders of a 2x2 probe film, point ratio > 1.35) the route
 	// tipped with the salt.
 	{
@@ -1917,7 +1918,7 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 			"auto_rasterizer\n{\n\tintegrator auto\n\tprobe TRUE\n\tsamples 256\n"
 			"\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"
 			"\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n}\n";
-		const int kSalts = 8;
+		const int kSalts = 16;
 		int ptRoutes = 0, bdptRoutes = 0, otherRoutes = 0;
 		for( int i = 0; i < kSalts; ++i ) {
 			const std::string sp = ( workDir / ( "auto_probe_salt_" + std::to_string( i ) + ".RISEscene" ) ).string();
@@ -1936,7 +1937,8 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				if( AutoRasterizer* autoRast = dynamic_cast<AutoRasterizer*>( job->GetRasterizer() ) ) {
 					reason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
 					const bool validProbe = predicted && ( reason.rfind( "probe -> pt: sigma2T", 0 ) == 0 ||
-						reason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0 );
+						reason.rfind( "probe -> bdpt: sigma2T", 0 ) == 0 ) &&
+						reason.find( "noise-free" ) == std::string::npos;
 					route = validProbe ? autoRast->ResolvedIntegrator() : AutoIntegratorChoice::Auto;
 				}
 			}
@@ -1987,10 +1989,11 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				// 0.019 / 0.010, 0.0099 / 0.0148 -- ratios 1.14, 1.87, 0.67 with n = 24 replicates
 				// each: the two estimators tie here, and a tie must keep the default PT.  The probe
 				// used to decide from 4 pixels and 2 correlated sub-renders and tipped on its own
-				// noise (8 salts: 7 x pt, 1 x bdpt 1.9x; unsalted 12.5x); it now decides on the
-				// 95 % lower bound of the ratio from independent sub-renders over >= 1024 pixels
+				// noise (8 salts: 7 x pt, 1 x bdpt 1.9x; unsalted 12.5x); it now decides on a
+				// median-of-means bound from independent sub-renders over >= 1024 pixels
 				// (AUTO_RASTERIZER_DESIGN.md §6.2.3), and the stability check below holds it there.
 				Check( predicted && predictReason.rfind( "probe -> pt: sigma2T", 0 ) == 0 &&
+					predictReason.find( "noise-free" ) == std::string::npos &&
 					autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT,
 					"prediction resolves Auto to PT with a valid Tier-2 probe on the prepared frame (" + predictReason + ")" );
 			}
@@ -2011,7 +2014,8 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 				// refused, e.g. on an unprepared frame) fails this check.
 				Check( autoRast->LastProbeRenders() >= 2 &&
 					autoRast->ResolvedIntegrator() == AutoIntegratorChoice::PT &&
-					reason.rfind( "probe -> pt: sigma2T", 0 ) == 0,
+					reason.rfind( "probe -> pt: sigma2T", 0 ) == 0 &&
+					reason.find( "noise-free" ) == std::string::npos,
 					"AutoRasterizer Tier-2 probe (valid signal) resolves the steam scene to PT (" + reason + ")" );
 			}
 

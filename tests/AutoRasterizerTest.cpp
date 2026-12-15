@@ -1846,6 +1846,103 @@ static void CheckProbeRoute(
 // delta dielectric boundary, lit by a positional light) by routing
 // directly to VCM and skipping the variance probe.
 //////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////
+// §6.2.3 statistics, unit level: the sign-test rank, the median-of-means
+// bound (dropped groups, unbounded ordering, n < G, hashed groups).
+//////////////////////////////////////////////////////////////////////
+static void TestProbeStatistics()
+{
+	std::cout << "Testing probe statistics (sign-test rank, median of means)" << std::endl;
+	Check( AutoRasterizer::SignTestLowerRank( 16, 0.05 ) == 5u, "sign-test rank: m=16, alpha 0.05 -> k=5" );
+	Check( AutoRasterizer::SignTestLowerRank( 16, 0.025 ) == 4u, "sign-test rank: m=16, alpha 0.025 -> k=4" );
+	Check( AutoRasterizer::SignTestLowerRank( 4, 0.05 ) == 0u, "sign-test rank: m=4 cannot bound at 95% (2^-4 > 0.05)" );
+	Check( AutoRasterizer::SignTestLowerRank( 5, 0.05 ) == 1u, "sign-test rank: m=5, alpha 0.05 -> k=1 (2^-5 <= 0.05)" );
+
+	// Uniform ratio 2: every group reads exactly 2.
+	{
+		std::vector<double> a( 4096, 2.0 ), b( 4096, 1.0 );
+		const auto r = AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 1.0, 0.975, 16 );
+		Check( r.valid && r.groups == 16u && r.pixels == 4096u && std::fabs( r.ratio - 2.0 ) < 1e-12 &&
+			std::fabs( r.lower - 2.0 ) < 1e-12 && std::fabs( r.meanRatio - 2.0 ) < 1e-12,
+			"median of means: uniform ratio 2 reads 2 (median, bound, pooled)" );
+		const auto t = AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 4.0, 0.975, 16 );
+		Check( t.valid && std::fabs( t.ratio - 0.5 ) < 1e-12, "median of means: cost scales enter as T_A/T_B" );
+	}
+	// n < G is invalid; excluded (negative) pixels do not count.
+	{
+		std::vector<double> a( 8, 1.0 ), b( 8, 1.0 );
+		Check( !AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 1.0, 0.975, 16 ).valid,
+			"median of means: fewer paired pixels than groups is invalid" );
+		std::vector<double> c( 64, 1.0 ), d( 64, -1.0 );
+		Check( !AutoRasterizer::GroupedVarianceRatioBound( c, d, 1.0, 1.0, 0.975, 16 ).valid,
+			"median of means: non-finite (negative) pixels are excluded" );
+	}
+	// Noise-free in both: dropped; noise-free only in B: unbounded, sorts last.
+	{
+		std::vector<double> z( 4096, 0.0 );
+		Check( !AutoRasterizer::GroupedVarianceRatioBound( z, z, 1.0, 1.0, 0.975, 16 ).valid,
+			"median of means: all groups noise-free in both are dropped (invalid)" );
+		std::vector<double> a( 4096, 1.0 );
+		const auto r = AutoRasterizer::GroupedVarianceRatioBound( a, z, 1.0, 1.0, 0.975, 16 );
+		Check( r.valid && r.lower >= 1.0e299 && r.meanRatio == 0.0,
+			"median of means: BDPT noise-free groups are unbounded and finite (no infinity)" );
+		// Half the pixels carry PT noise 3, BDPT 1; the rest are noise-free in both.
+		std::vector<double> p( 4096, 0.0 ), q( 4096, 0.0 );
+		for( size_t i = 0; i < 4096; i += 2 ) { p[i] = 3.0; q[i] = 1.0; }
+		const auto h = AutoRasterizer::GroupedVarianceRatioBound( p, q, 1.0, 1.0, 0.975, 16 );
+		Check( h.valid && h.groups == 16u && std::fabs( h.lower - 3.0 ) < 1e-12,
+			"median of means: noise-free pixels inside a group do not bias the ratio" );
+	}
+	// Groups sample the whole frame: a stripe of every 16th pixel (a column
+	// on a width-64 film) must not land in one group.
+	{
+		std::vector<double> a( 4096, 1.0 ), b( 4096, 1.0 );
+		for( size_t i = 0; i < 4096; i += 16 ) a[i] = 1000.0;
+		const auto r = AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 1.0, 0.975, 16 );
+		Check( r.valid && r.lower > 10.0,
+			"median of means: groups are hashed, not index-modulus stripes (a 1-in-16 column reaches every group)" );
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// §6.2.3 concentrated BDPT win: a small bright emitter seen directly
+// through a homogeneous fog.  PT's camera paths either reach the emitter
+// (full radiance) or scatter first, so its few emitter pixels carry
+// enormous variance; BDPT's do not.  The win lives in ~1-2 % of the probe
+// pixels -- too few for the median-of-means bound -- and must still route
+// BDPT through the concentrated-win rule (pooled > tau_pooled, median > 1).
+//////////////////////////////////////////////////////////////////////
+static std::string ConcentratedWinBody( double emitterHalf )
+{
+	char emit[512];
+	std::snprintf( emit, sizeof(emit),
+		"clippedplane_geometry\n{\n\tname quad_spot\n\tpta %g %g 1.0\n\tptb %g %g 1.0\n\tptc %g %g 1.0\n\tptd %g %g 1.0\n}\n\n",
+		-emitterHalf, -emitterHalf, emitterHalf, -emitterHalf, emitterHalf, emitterHalf, -emitterHalf, emitterHalf );
+	return std::string(
+		"film\n{\n\twidth 32\n\theight 32\n}\n\n"
+		"pinhole_camera\n{\n\tlocation 0 0 3.5\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 30.0\n}\n\n"
+		"homogeneous_medium\n{\n\tname fog\n\tabsorption 0.05 0.05 0.05\n\tscattering 0.3 0.3 0.3\n\tphase isotropic\n}\n\n"
+		"global_medium\n{\nmedium fog\n}\n\n"
+		"uniformcolor_painter\n{\n\tname pnt_albedo\n\tcolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\n\tname mat_diffuse\n\treflectance pnt_albedo\n}\n\n"
+		"clippedplane_geometry\n{\n\tname quad\n\tpta -1 -1 0\n\tptb 1 -1 0\n\tptc 1 1 0\n\tptd -1 1 0\n}\n\n"
+		"standard_object\n{\n\tname obj_quad\n\tgeometry quad\n\tmaterial mat_diffuse\n}\n\n"
+		"omni_light\n{\n\tname l_omni\n\tpower 4.0\n\tcolor 1.0 1.0 1.0\n\tposition 0.0 0.0 5.0\n}\n\n"
+		"uniformcolor_painter\n{\n\tname pnt_emit\n\tcolor 1.0 1.0 1.0\n}\n\n"
+		"lambertian_luminaire_material\n{\n\tname mat_emit\n\texitance pnt_emit\n\tscale 200.0\n\tmaterial none\n}\n\n" ) +
+		emit +
+		"standard_object\n{\n\tname obj_spot\n\tgeometry quad_spot\n\tmaterial mat_emit\n}\n";
+}
+
+static void TestConcentratedBdptWin()
+{
+	// Emitter 0.12 x 0.12 at 2.5 from the camera: ~3x3 of the 32x32 probe
+	// pixels.  Fixed-work metric: pooled 28.6x, median of means 3.85x, 95%
+	// bound 0.26x (the bound alone would keep PT).
+	CheckStaticRoute( "concentrated BDPT win (small emitter in fog) -> BDPT",
+		kAutoProbe, ConcentratedWinBody( 0.06 ), "p4_concentrated", AutoIntegratorChoice::BDPT );
+}
+
 static void TestMediumDeltaSupportGuardRouting()
 {
 	std::cout << "--- Phase 2b: DL-475 medium/delta support guard routing ---" << std::endl;
@@ -3538,6 +3635,7 @@ int main( const int argc, const char* const argv[] )
     }
 
 	TestNonFiniteImageStatisticsFailClosed();
+	TestProbeStatistics();
 	if( extendedFireAblation || firePreviewOnly ) {
 		std::cout << "--- Fire Pel preview consistency ---" << std::endl;
 		TestFirePelPreviewDivergence(extendedFireAblation);
@@ -3717,6 +3815,7 @@ int main( const int argc, const char* const argv[] )
 		"scenes/FeatureBased/Combined/diamond_teapot_pour.RISEscene", "p4_teapot", AutoIntegratorChoice::VCM );
 	CheckProbeRoute( "env_only -> PT (env-IBL gate rejects VCM env-bias)",
 		"scenes/Tests/UnifiedLighting/envmap_nee_test_pt.RISEscene", "p4_env", AutoIntegratorChoice::PT );
+	TestConcentratedBdptWin();
 
 	// --- Phase 1b: spectral sibling (auto_spectral_rasterizer) ---
 	std::cout << std::endl;

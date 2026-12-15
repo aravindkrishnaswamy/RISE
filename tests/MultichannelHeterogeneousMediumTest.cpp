@@ -50,6 +50,7 @@
 #include "../src/Library/Rendering/FrameEncoders.h"
 #include "../src/Library/Rendering/FileEncoderObserver.h"
 #include "../src/Library/Rendering/Rasterizer.h"
+#include "../src/Library/Rendering/AutoRasterizer.h"
 #include "../src/Library/Utilities/IndependentSampler.h"
 #include "../src/Library/Utilities/Color/ColorUtils.h"
 #include "../src/Library/Utilities/CPUTopology.h"
@@ -3655,6 +3656,28 @@ namespace
 				resolvedGlobalOptions->Find("auto_probe") &&
 				resolvedGlobalOptions->Find("vcm"),
 				"resolved config binds effective worker/RNG dispatch, raster sequence, camera, animation, and global controls" );
+			{
+				// The record states the probe's own effective values (one reader,
+				// AutoRasterizer::ReadGlobalProbeConfig; tau_reach used to be
+				// recorded as 1.50 while the probe used 0.10).
+				const Implementation::AutoRasterizer::ProbeConfig probe =
+					Implementation::AutoRasterizer::ReadGlobalProbeConfig();
+				const RISECBOR64::Value* ap = resolvedGlobalOptions ?
+					resolvedGlobalOptions->Find("auto_probe") : nullptr;
+				auto f = [ap]( const char* k ) { const RISECBOR64::Value* v = ap ? ap->Find(k) : nullptr;
+					return v && v->GetType() == RISECBOR64::Value::Float64 ? v->GetFloat() : -1.0; };
+				auto u = [ap]( const char* k ) { const RISECBOR64::Value* v = ap ? ap->Find(k) : nullptr;
+					return v && v->GetType() == RISECBOR64::Value::UnsignedInteger ?
+						static_cast<long long>( v->GetIntegerArgument() ) : -1LL; };
+				Check( f("tau_reach") == probe.tauReach && f("tau_bdpt") == probe.tauBdpt &&
+					f("tau_bdpt_pooled") == probe.tauBdptPooled &&
+					f("tau_caustic") == probe.tauCaustic && f("reach_winsor_percentile") == probe.reachWinsorPct &&
+					f("bdpt_confidence") == probe.bdptConfidence &&
+					u("min_pixels") == probe.minPixels && u("variance_groups") == probe.varianceGroups &&
+					u("variance_renders") == probe.varianceRenders && u("scale") == probe.scale &&
+					u("spp") == probe.spp && u("activation_spp") == probe.activationSpp,
+					"resolved config records the Auto probe's effective option values" );
+			}
 			FirePreflightProgress sequenceProgress;
 			job->SetProgress(&sequenceProgress);
 			const bool callbackRender = job->Rasterize();

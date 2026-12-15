@@ -1029,14 +1029,28 @@ namespace
 			});
 		}
 		IOptions& globalOptions = GlobalOptions();
-		const unsigned int autoProbeSPP = static_cast<unsigned int>(std::max(
-			1,globalOptions.ReadInt("auto_probe_spp",4)));
-		const unsigned int autoProbeScale = static_cast<unsigned int>(std::max(
-			1,globalOptions.ReadInt("auto_probe_scale",4)));
-		const unsigned int autoProbeVarianceRenders = static_cast<unsigned int>(std::max(
+		// The Auto probe options with the probe's own defaults and clamps
+		// (AutoRasterizer::ReadGlobalProbeConfig).  Named here so the
+		// provenance ratchet sees every option; MultichannelHeterogeneousMediumTest
+		// checks the recorded values equal the probe's reading.
+		struct { unsigned int spp, scale, varianceRenders, activationSpp, minPixels, varianceGroups;
+			double reachWinsorPct, tauBdpt, tauBdptPooled, tauCaustic, tauReach, bdptConfidence; } autoProbe;
+		autoProbe.spp = static_cast<unsigned int>(std::max(1,globalOptions.ReadInt("auto_probe_spp",4)));
+		autoProbe.scale = static_cast<unsigned int>(std::max(1,globalOptions.ReadInt("auto_probe_scale",4)));
+		autoProbe.varianceRenders = static_cast<unsigned int>(std::max(
 			2,globalOptions.ReadInt("auto_probe_variance_renders",2)));
-		const unsigned int autoProbeActivationSPP = static_cast<unsigned int>(std::max(
+		autoProbe.activationSpp = static_cast<unsigned int>(std::max(
 			1,globalOptions.ReadInt("auto_probe_activation_spp",256)));
+		autoProbe.minPixels = static_cast<unsigned int>(std::max(
+			1,globalOptions.ReadInt("auto_probe_min_pixels",1024)));
+		autoProbe.varianceGroups = static_cast<unsigned int>(std::max(
+			1,globalOptions.ReadInt("auto_probe_variance_groups",16)));
+		autoProbe.reachWinsorPct = globalOptions.ReadDouble("auto_probe_reach_winsor_pct",0.99);
+		autoProbe.tauBdpt = globalOptions.ReadDouble("auto_probe_tau_bdpt",1.35);
+		autoProbe.tauBdptPooled = globalOptions.ReadDouble("auto_probe_tau_bdpt_pooled",8.0);
+		autoProbe.tauCaustic = globalOptions.ReadDouble("auto_probe_tau_caustic",1.30);
+		autoProbe.tauReach = globalOptions.ReadDouble("auto_probe_tau_reach",0.10);
+		autoProbe.bdptConfidence = globalOptions.ReadDouble("auto_probe_bdpt_confidence",0.95);
 		const int forcedWorkerCount = globalOptions.ReadInt("force_number_of_threads",0);
 		const int maximumWorkerCount = globalOptions.ReadInt(
 			"maximum_thread_count",0x7FFFFFFF);
@@ -1174,18 +1188,18 @@ namespace
 				{ "render_thread_reserve_count", Value::Signed(reservedWorkerCount) } }) },
 			{ "global_render_options", Value::MapValue({
 				{ "auto_probe", Value::MapValue({
-					{ "activation_spp", FireUnsigned(autoProbeActivationSPP) },
-					{ "reach_winsor_percentile", Value::Float(globalOptions.ReadDouble(
-						"auto_probe_reach_winsor_pct",0.99)) },
-					{ "scale", FireUnsigned(autoProbeScale) },
-					{ "spp", FireUnsigned(autoProbeSPP) },
-					{ "tau_bdpt", Value::Float(globalOptions.ReadDouble(
-						"auto_probe_tau_bdpt",1.35)) },
-					{ "tau_caustic", Value::Float(globalOptions.ReadDouble(
-						"auto_probe_tau_caustic",1.30)) },
-					{ "tau_reach", Value::Float(globalOptions.ReadDouble(
-						"auto_probe_tau_reach",1.50)) },
-					{ "variance_renders", FireUnsigned(autoProbeVarianceRenders) } }) },
+					{ "activation_spp", FireUnsigned(autoProbe.activationSpp) },
+					{ "bdpt_confidence", Value::Float(autoProbe.bdptConfidence) },
+					{ "min_pixels", FireUnsigned(autoProbe.minPixels) },
+					{ "reach_winsor_percentile", Value::Float(autoProbe.reachWinsorPct) },
+					{ "scale", FireUnsigned(autoProbe.scale) },
+					{ "spp", FireUnsigned(autoProbe.spp) },
+					{ "tau_bdpt", Value::Float(autoProbe.tauBdpt) },
+					{ "tau_bdpt_pooled", Value::Float(autoProbe.tauBdptPooled) },
+					{ "tau_caustic", Value::Float(autoProbe.tauCaustic) },
+					{ "tau_reach", Value::Float(autoProbe.tauReach) },
+					{ "variance_groups", FireUnsigned(autoProbe.varianceGroups) },
+					{ "variance_renders", FireUnsigned(autoProbe.varianceRenders) } }) },
 				{ "time_indexed_motion_blur", FireBool(globalOptions.ReadBool(
 					"time_indexed_motion_blur",true)) },
 				{ "vcm", Value::MapValue({

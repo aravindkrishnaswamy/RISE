@@ -491,7 +491,7 @@ auto-radius pre-pass, a genuine per-render setup it would pay in production too)
 **This is why the real in-process cost is far below the Phase-3 *emulation*'s
 fresh-process numbers** — the emulation re-parsed + rebuilt per candidate.
 
-**σ² is the Phase-3 inter-run proxy, in-process.** RISE's QMC stream is seeded
+**σ² is the Phase-3 inter-run proxy, in-process** (superseded 2026-12-15 by independent salted sub-renders, §6.2.3). RISE's QMC stream is seeded
 deterministically (`SobolSequence::HashCombine(x,y)`), so the per-pixel variance
 across two renders comes *entirely* from multi-threaded run-to-run
 non-determinism (the per-worker fallback RNG order + splat FP-accumulation order)
@@ -904,43 +904,79 @@ light-side value), so the gate's inputs and its 0.10 threshold are unchanged.
 PT and BDPT on noise: matched replicates show the two tie (PT/BDPT σ²·T 1.14 / 1.87 / 0.67 at
 4 / 16 / 64 spp), yet the probe read 0.03-21.7x across 8 salts. Three causes:
 
-1. **Correlated sub-renders.** A still render's Sobol' pattern is a pure function of the pixel,
-   so the two "variance" sub-renders differed only in their libc-seeded medium/light streams and
-   thread order. Their σ² omitted every Sobol'-driven dimension (the steam scene read a stable
-   12x; `pt_homogeneous_fog` 2000-2700x).
-2. **Too few pixels.** Quarter scale of 8x8 is 4 pixels.
-3. **No uncertainty.** A point ratio of two heavy-tailed estimates was compared with τ_bdpt.
-   At probe spp 1 % of the pixels hold 60-90 % of the per-pixel σ² on steam, so even with 1024
-   independent pixels the pooled ratio ranged 0.25-3.0x across salts, and a pixel bootstrap
-   (which cannot see fireflies a sample lacks) put its 95 % lower bound above 1.35 on 1 salt of 9.
+1. **Correlated sub-renders** (supersedes "σ² is the Phase-3 inter-run proxy" in §6.2). A still
+   render's Sobol' pattern is a pure function of the pixel, so the two sub-renders differed only
+   in their libc-seeded medium/light streams and thread order; their σ² omitted every
+   Sobol'-driven dimension (steam read a stable 12x unsalted, `pt_homogeneous_fog` 1900-2700x,
+   `pt_alchemists_sanctum` 20-435x).
+2. **Too few pixels**: quarter scale of 8x8 is 4 pixels.
+3. **No uncertainty, heavy tails.** At probe spp 1 % of the pixels hold 60-90 % of the per-pixel
+   σ² on steam, so even with 1024 independent pixels the pooled ratio ranges 0.12-3.0x across
+   salts on a tie. A pixel bootstrap cannot see the fireflies a sample lacks (its 95 % bound
+   crossed 1.35 on 1 salt of 9), and a per-pixel median ignores BDPT wins that live in PT's
+   fireflies (`gi_spheres` per-pixel median 0.6x against pooled 5-6x).
 
-**Rule (`RunProbe`).** (a) Each variance sub-render after the first gets its own sample-pattern
-salt (`PixelBasedRasterizerHelper::SetStillSampleSeedSalt` on the throwaway probe delegate),
-making it an independent randomized-QMC replicate; the first keeps the historical pattern, so
-the single-render caustic statistics are unchanged. (b) The probe film is enlarged to at least
-`auto_probe_min_pixels` (default 1024), past the production size for tiny films. (c) The
-statistic is a median of means: the paired finite pixels are split into
-`auto_probe_variance_groups` (default 16) interleaved groups, each giving
-Σσ²(PT)·T(PT) / Σσ²(BDPT)·T(BDPT); the decision uses the exact one-sided sign-test lower bound
-on the median of the group ratios at `auto_probe_bdpt_confidence` (default 0.95; the 5th
-smallest of 16). **BDPT iff that bound > τ_bdpt (1.35)**; otherwise PT. A per-pixel median was
-tried and rejected: it ignores a BDPT win that lives in PT's fireflies (`gi_spheres` per-pixel
-median 0.6x, median of means 5-6x). The noise-free-BDPT branch is unchanged.
+**Rule (`RunProbe`).**
+- Each variance sub-render after the first gets its own sample-pattern salt
+  (`PixelBasedRasterizerHelper::SetStillSampleSeedSalt` on the throwaway probe delegate), so the
+  sub-renders are independent randomized-QMC replicates; a delegate that cannot take the salt
+  fails the candidate closed (PT). The first sub-render keeps the historical pattern.
+- The variance renders use at least `auto_probe_min_pixels` (1024) pixels, enlarging the probe
+  film past the production size for tiny films. The single-render caustic (median/reach) probe
+  keeps the plain `auto_probe_scale` film, so its statistics are unchanged.
+- Both candidates must deliver all `auto_probe_variance_renders` frames (a missing frame would
+  read as noise-free and could pick BDPT on nothing).
+- **(A) Broad win**: the paired finite pixels go into `auto_probe_variance_groups` (16) groups by a
+  fixed hash of the pixel index (every group samples the whole frame; an index modulus would make
+  column stripes). Each group gives Σσ²(PT)·T(PT) / Σσ²(BDPT)·T(BDPT). BDPT if the exact one-sided
+  sign-test lower bound on the median of the 16 group ratios at `auto_probe_bdpt_confidence`
+  (0.95: the 5th smallest; P(Bin(16, ½) ≤ 4) = 3.8 %) exceeds τ_bdpt (1.35).
+- **(B) Strong concentrated win** (a small light or caustic in a few pixels, which most groups
+  do not contain): BDPT if the pooled ratio exceeds `auto_probe_tau_bdpt_pooled` (8) and the
+  median group ratio exceeds 1. A pooled point ratio cannot be bounded from a probe sample, so this
+  is a calibrated threshold: on the measured tie (steam, 26 salted probes) the pooled ratio spans
+  0.12-3.04x (log-sd ≈ 0.6, so 8x is ~3.5 sd above a tie); the measured concentrated wins sit at
+  20-100x. The median > 1 condition keeps a firefly spike in a frame whose typical pixel favours
+  PT from routing BDPT.
+- Otherwise PT. The noise-free-BDPT branch is unchanged.
 
-**Cost.** Unchanged for films with ≥ 1024 px at the probe scale (≥ 128x128 at scale 4); smaller
-films probe 1024 px instead of W·H/16: at most 1024 px x 4 spp x 2 sub-renders x 2 candidates =
-16 k pixel-samples (+ a caustic pair of 8 k when that check runs). The steam 8x8 probe costs
-0.07 s (4 renders) against a 256-spp final of 16 k pixel-samples. The statistic itself is O(N).
+The BDPT light-tracing (t = 1) splats land on arbitrary pixels, so BDPT's per-pixel σ² is
+correlated across pixels within a sub-render; hashing groups across the whole frame keeps the
+group ratios exchangeable, but the sign-test bound assumes the 16 group ratios are independent,
+which these splats weaken slightly.
 
-**Routes (production metric, 256x256 film, scale 4, 3 runs each; old -> new).** `gi_spheres`
-bdpt (28-34x) -> bdpt (bound 4.3-5.9x); `ggx_showcase` bdpt (2.0-2.5x) -> **pt** (median 0.59-0.69x,
-bound ≤ 0.54x; its matrix winner is PT, §6.2); `corridor_100lights_bvh` bdpt (2.7-4.7x) -> **pt**
-(0.02x; DL-546 expected PT); `glass_pavilion`, `envmap_nee_test_pt` pt -> pt;
-`pt_homogeneous_fog` bdpt (1900-2700x, artifact) -> bdpt (8-10x, bound 1.6-5.7x). Steam: old
-7 pt / 1 bdpt over 8 salts (0.03-21.7x), unsalted 1.5x bdpt; new 9/9 pt (median of means
-0.58-1.70x, bound ≤ 0.80x). `AutoRasterizerTest` (fixed-work metric): gi_spheres -> BDPT (14.6x,
-bound 8.6x), teapot -> VCM, env -> PT unchanged; the opt-in `--dl546-only` `ggx_showcase` case
-moves BDPT (1.76x point) -> PT (1.19x, bound 0.93x).
+**Calibration (production metric: multithreaded, wall-clock T; 256x256 film, scale 4 → 4096 px; 3
+runs each; old → new route, new = median of means / 95 % bound / pooled).**
+
+| scene | §5 matrix winner | old | new |
+|---|---|---|---|
+| `gi_spheres` | BDPT | bdpt (28-34x, correlated) | **bdpt** 4.6-5.4 / 3.8-4.8 / 5.1-6.0 (A) |
+| `pt_alchemists_sanctum` | BDPT (marginal ~1.5x) | bdpt (20-435x, correlated) | **pt** 1.6-2.2 / 0.6-0.9 / 1.6-2.3 |
+| `env_plus_mesh_emitter_pt` (env_mesh) | BDPT σ²·T, PT RMSE | bdpt (15-37x, correlated) | **pt** 0.06 / 0.05 / 0.06 |
+| `ggx_showcase` | PT | bdpt (2.0-2.5x, correlated) | **pt** 0.60-0.67 / 0.44-0.51 / 0.57-0.59 |
+| `corridor_100lights_bvh` | PT | bdpt (2.7-4.7x, correlated) | **pt** 0.02 |
+| `glass_pavilion` | PT | pt | pt 0.38-0.49 / 0.19-0.37 / 0.27-0.48 |
+| `envmap_nee_test_pt` (env_only) | PT | pt | pt (both noise-free) |
+| `pt_homogeneous_fog` | (homogeneous_fog: PT) | bdpt (1900-2700x, correlated) | bdpt 7.0-12.1 / 3.4-8.8 / 7.3-11.0 (A) |
+
+`alchemists` is the documented marginal (~1.5x) BDPT win that §6.1 already left on PT; its
+independent pooled ratio (1.6-2.3x) does not clear the bound. The `env_mesh` and `fog` rows
+disagree with older matrix verdicts measured at production spp; at probe spp the independent
+replicates are unambiguous, so these follow the probe's own metric.
+
+**Tests.** `Phase2SteamTransportGateTest`: steam routes PT on the main probe and on 16 salts
+(median of means 0.37-2.91x, 95 % bound ≤ 1.28x, pooled 0.12-2.59x); the old rule fails the
+stability check (7 pt / 1 bdpt over 8 salts). `AutoRasterizerTest` (fixed-work metric):
+`gi_spheres` → BDPT (A: 15.4x, bound 10.8x); a small bright emitter seen through fog (≈ 9 of 1024
+probe pixels) → BDPT (B: pooled 28.6x, median 3.85x, bound 0.26x; rule (A) alone keeps PT);
+unit checks of the sign-test rank, the group bound and hashed grouping. `--dl546-only`:
+`ggx_showcase` → PT (1.23x, bound 0.80x, pooled 1.79x).
+
+**Cost.** Unchanged for films with ≥ 1024 px at the probe scale (≥ 128x128 at scale 4). Smaller
+films render the variance candidates at 1024 px: 1024 px x 4 spp x 2 sub-renders x 2 candidates =
+16 k pixel-samples, about the whole of a 256-spp final of an 8x8 film (16 k) -- small in time
+(steam: 0.003 s → 0.07-0.19 s) but not a small fraction. The summary log line prints the largest
+probe film rendered.
 
 ## 7. UI integration (to design with the GUI bridges)
 
