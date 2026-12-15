@@ -84,6 +84,14 @@ namespace RISE
 			// bottom rim open for air intake; absent retains historical open-air bytes/ID).
 			bool hasEnclosureSkirtM=false;
 			double enclosureSkirtM=0.0;
+			// Phase 3 (manifold v2 only; FireSolver's ambient_temperature_k): the case
+			// ambient temperature in [250, 500] K (absent retains historical bytes and
+			// case ID: the fuel record's reference temperature).  It is the pilot's
+			// ambient (DerivedV1::pilotAmbientTemperatureK), the V2 run's humid ambient
+			// and the temperature channel's background; the Heskestad/D* grid derivation
+			// keeps the reference air.
+			bool hasAmbientTemperatureK=false;
+			double ambientTemperatureK=0.0;
 		};
 
 		//! Deterministically derived r54 physical, grid (nx,ny,nz, cellWidthM in m),

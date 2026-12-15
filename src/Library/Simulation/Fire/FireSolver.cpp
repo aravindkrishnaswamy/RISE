@@ -920,7 +920,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
 		"char_bed","char_bed_temperature_k","char_bed_char_kg_m2","char_bed_water_kg_m2",
 		"char_bed_emissivity","char_bed_convection_w_m2k","char_bed_isothermal_init",
-		"manifold","ambient_rh"};
+		"manifold","ambient_rh","ambient_temperature_k"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -1012,7 +1012,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	V::Members phase3Keyed;
 	bool manifoldV2=false;
 	double ambientRelativeHumidity=0.0;
-	for (const char* name : {"manifold","ambient_rh"}) {
+	double ambientTemperatureK=FireSolverAmbientTemperatureDefaultK;
+	for (const char* name : {"manifold","ambient_rh","ambient_temperature_k"}) {
 		const V* v=given(name);
 		if (!v) continue;
 		V canonical;
@@ -1020,13 +1021,16 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (!FireSolverCanonicalPhase3Parameter(name,*v,canonical,keep,error)) return false;
 		if (!keep) continue;
 		if (std::strcmp(name,"manifold")==0) manifoldV2=true;
-		else ambientRelativeHumidity=canonical.GetFloat();
+		else if (std::strcmp(name,"ambient_rh")==0) ambientRelativeHumidity=canonical.GetFloat();
+		else ambientTemperatureK=canonical.GetFloat();
 		phase3Keyed.emplace_back(name,canonical);
 	}
 	// The V2 manifold carries water vapour and H2O(l) in its own state, so the Phase 2 wet
 	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed.
 	if (!FireSolverAdmitManifoldCompanion(manifoldV2,wetCompanion_,error)) return false;
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
+	if (!FireSolverAdmitAmbientTemperature(manifoldV2,ambientTemperatureK,charBedConfig_.isothermalInit,error))
+		return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
 	// V1 keeps the staggered (banking) policy in every group; V2 follows the group's.
@@ -1110,6 +1114,10 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	}
 	if (fast_) runConfig.Set(FireRunSetting::FastMode,"1");
 	if (cpu_) runConfig.Set(FireRunSetting::Backend,"cpu");
+	// Phase 3: the V2 case ambient (the case record, the humid ambient, the open boundary,
+	// the force contract and the temperature channel's background all read it).
+	if (ambientTemperatureK!=FireSolverAmbientTemperatureDefaultK)
+		runConfig.Set(FireRunSetting::AmbientTemperatureK,ShortestText(ambientTemperatureK));
 	// Run control, never keyed: the CPU worker count (RISE_FIRE_WORKERS; default eight).
 	// Every worker-parallel reduction is fixed-order, so it never changes a frame byte.
 	// A count above this host's hardware threads is clamped to them (a scene bakes the
@@ -1324,7 +1332,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		"no computed, digest-bound validation case exists for a fire configuration yet";
 	if (manifoldV2_) notes.push_back("manifold v2: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on "
 		"[250, 5000] K (CPU backend, Phase 3a)"+std::string(ambientRelativeHumidity_>0.0 ?
-		"; humid ambient along Z_w" : ""));
+		"; humid ambient along Z_w" : "")+std::string(charBedConfig_.enabled ?
+		"; the char bed replaces the burner and its pilot (bed-only case)" : ""));
 	// The sealed fire sequences are preview_only; no computed, digest-bound
 	// validation case exists for a fire configuration yet.
 	out.evidence.fidelity="preview";
@@ -2029,7 +2038,7 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
 	return parameter=="pilot_duration" || parameter=="condensable_yield" ||
-		parameter=="manifold" || parameter=="ambient_rh" ||
+		parameter=="manifold" || parameter=="ambient_rh" || parameter=="ambient_temperature_k" ||
 		parameter=="enclosure_skirt_m" || parameter=="wet_companion" ||
 		parameter=="char_bed" || parameter=="char_bed_temperature_k" ||
 		parameter=="char_bed_char_kg_m2" || parameter=="char_bed_water_kg_m2" ||
@@ -2047,7 +2056,7 @@ bool FireSolverIsPhase2Parameter(const std::string& parameter)
 
 bool FireSolverIsPhase3Parameter(const std::string& parameter)
 {
-	return parameter=="manifold" || parameter=="ambient_rh";
+	return parameter=="manifold" || parameter=="ambient_rh" || parameter=="ambient_temperature_k";
 }
 
 bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& authored,V& canonical,bool& keep,
@@ -2059,6 +2068,21 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 			return Fail(error,"parameter manifold must be \"v1\" or \"v2\"");
 		keep=authored.GetText()=="v2";
 		if (keep) canonical=V::String("v2");
+		return true;
+	}
+	if (parameter=="ambient_temperature_k") {
+		const char* range="parameter ambient_temperature_k must be a number in [250, 500] K";
+		double value=0.0;
+		if (authored.GetType()==V::Float64) value=authored.GetFloat();
+		else if (authored.GetType()==V::UnsignedInteger) value=static_cast<double>(authored.GetIntegerArgument());
+		else if (authored.GetType()==V::Text) {
+			if (authored.GetText().empty()) return true;
+			if (!ParseDouble(authored.GetText(),value)) return Fail(error,range);
+		} else return Fail(error,range);
+		if (!std::isfinite(value) || value<FireSolverAmbientTemperatureMinimumK || value>FireSolverAmbientTemperatureMaximumK)
+			return Fail(error,range);
+		keep=value!=FireSolverAmbientTemperatureDefaultK;
+		if (keep) canonical=V::Float(value);
 		return true;
 	}
 	if (parameter!="ambient_rh") return Fail(error,"parameter "+parameter+" is not a Phase 3 fire parameter");
@@ -2101,6 +2125,19 @@ bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelat
 		return Fail(error,"parameter manifold v2 needs backend cpu until Phase 3b (no V2 Metal kernels yet)");
 	if (manifoldV2 && !FireSolverManifoldV2Available())
 		return Fail(error,"parameter manifold v2 is not available yet (Phase 3a integration)");
+	return true;
+}
+
+bool FireSolverAdmitAmbientTemperature(const bool manifoldV2,const double ambientTemperatureK,
+	const bool charBedIsothermalInit,std::string& error)
+{
+	const bool authored=ambientTemperatureK!=FireSolverAmbientTemperatureDefaultK;
+	if (authored && !manifoldV2)
+		return Fail(error,"parameter ambient_temperature_k other than 300 requires manifold v2 (the V1 case keeps "
+			"the record's 300 K ambient)");
+	if (manifoldV2 && charBedIsothermalInit)
+		return Fail(error,"parameter char_bed_isothermal_init is V1 only (it needs the inert plume); with manifold "
+			"v2 the char bed replaces the burner, and ambient_temperature_k sets the gas temperature");
 	return true;
 }
 

@@ -754,6 +754,155 @@ void V2CouplingPolicy()
 		"an implicit V2 fire declares the coupling veto and raises it on a clipped port withdrawal", text(implicit));
 }
 
+// A grid.v1 channel's largest binary32 value, its mean over the lattice and its background.
+bool ChannelStats(const Bytes& frameBytes, const std::string& name, float& maximum, double& sum, float& background)
+{
+	GridFrame frame;
+	std::string error;
+	if (!DecodeGrid(frameBytes, SimulationGridCodecBudget(), frame, error)) return false;
+	for (const auto& ch : frame.channels) {
+		if (ch.name != name) continue;
+		auto f32 = [](std::uint32_t bits) { float f; std::memcpy(&f, &bits, 4u); return f; };
+		background = f32(ch.background[0]);
+		maximum = background; sum = 0.0;
+		std::uint64_t cells = 0u;
+		for (const auto& block : ch.blocks) {
+			const std::uint64_t blockCells = std::uint64_t(block.dimensions[0]) * block.dimensions[1] * block.dimensions[2];
+			for (const std::uint32_t bits : block.values) {
+				maximum = std::max(maximum, f32(bits));
+				sum += static_cast<double>(f32(bits)) * (block.constant ? static_cast<double>(blockCells) : 1.0); }
+			cells += blockCells;
+		}
+		const std::uint64_t all = std::uint64_t(ch.dimensions[0]) * ch.dimensions[1] * ch.dimensions[2];
+		sum += static_cast<double>(background) * static_cast<double>(all > cells ? all - cells : 0u);
+		if (all) sum /= static_cast<double>(all);   // the channel mean
+		return true;
+	}
+	return false;
+}
+
+// Keeps every published payload by (index, output).
+struct OutputSink final : IFrameSink {
+	std::map<std::pair<std::int64_t, std::string>, Bytes> frames;
+	bool Publish(std::int64_t index, const std::string& output, double, std::shared_ptr<const Bytes> payload, const Bytes&,
+		std::string&) override
+		{ frames[{index, output}] = payload ? *payload : Bytes(); return true; }
+};
+
+// Phase 3 through FireSolver.  (1) A V2 bed-only case (manifold v2, char_bed, no isothermal start,
+// no inert plume: the bed replaces the burner): a wet bed at 373.15 K under a hot 500 K ambient
+// boils (the bed loses water) and the temperature channel's background is the case ambient.
+// (This configuration's bed ledgers are checked per substep by FireRunV2Test's BedOnlyAmbient.)
+// (2) The ambient temperature makes a misting scene: a warm vapour source in cold humid air
+// (ambient_temperature_k 270, ambient_rh 0.9) forms mist; in 300 K air at the same rh it does not.
+void V2BedAndAmbient()
+{
+	std::string error;
+	Check(RegisterFireSolver(error), "fire solver registered", error);
+	struct Outcome { bool ran = false; float liquid = 0, temperatureBackground = 0; double bedWater0 = 0, bedWater1 = 0;
+		std::string error; };
+	auto run = [&](V::Members m, const int frames, const bool bed) {
+		Outcome o;
+		m.emplace_back("manifold", V::String("v2")); m.emplace_back("backend", V::String("cpu"));
+		m.emplace_back("tier", V::Unsigned(4)); m.emplace_back("workers", V::Unsigned(8));
+		m.emplace_back("frame_origin_s", V::Float(0.0));
+		m.emplace_back("end_time_s", V::Float(0.0625 * (frames - 1)));
+		std::string key;
+		std::vector<std::string> notes;
+		auto solver = ConfiguredSolver(V::MapValue(m), key, o.error, &notes);
+		OutputSink sink;
+		if (!solver || !solver->Start(o.error)) return o;
+		for (int frame = 0; frame < frames; ++frame) {
+			AdvanceRequest request;
+			AdvanceResult result;
+			if (!solver->Advance(request, sink, nullptr, nullptr, result, o.error)) return o;
+		}
+		const std::int64_t last = frames - 1;
+		float ignored = 0, bedMax = 0, bedBackground = 0;
+		double ignoredSum = 0;
+		o.ran = ChannelStats(sink.frames[{last, "volume"}], "steam", o.liquid, ignoredSum, ignored) &&
+			ChannelStats(sink.frames[{last, "volume"}], "temperature", ignored, ignoredSum, o.temperatureBackground);
+		if (bed) {
+			o.ran = o.ran && ChannelStats(sink.frames[{0, "bed"}], "water_mass", bedMax, o.bedWater0, bedBackground) &&
+				ChannelStats(sink.frames[{last, "bed"}], "water_mass", bedMax, o.bedWater1, bedBackground);
+			bool noted = false;
+			for (const auto& note : notes) noted = noted || note.find("char bed replaces the burner") != std::string::npos;
+			if (!noted) { o.ran = false; o.error += " no bed-only note"; }
+		}
+		if (!o.ran && o.error.empty()) o.error = "frames missing (" + std::to_string(sink.frames.size()) + " payloads)";
+		return o;
+	};
+	const Outcome bed = run({{"char_bed", V::Bool(true)}, {"char_bed_temperature_k", V::String("373.15")},
+		{"char_bed_water_kg_m2", V::String("0.5")}, {"ambient_temperature_k", V::Float(500.0)}}, 2, true);
+	std::cout << "V2 bed-only via FireSolver (500 K): " << (bed.ran ? "ran" : "failed: " + bed.error) << ", T background "
+		<< bed.temperatureBackground << ", bed water mean " << bed.bedWater0 << " -> " << bed.bedWater1 << "\n";
+	Check(bed.ran && bed.bedWater1 < bed.bedWater0 && bed.temperatureBackground == 500.0f,
+		"a V2 wet bed configured through FireSolver (bed-only, no inert plume) boils under a 500 K ambient, and the "
+		"temperature channel's background is the case ambient", bed.error);
+	// (2) Mist: a warm moist source (water vapour at the 300 K enthalpy reference, offered on the
+	// continuum_sources port at 0.024 kg/(m3 s) for one frame, 1.5 g/m3 in all) in the cold humid
+	// ambient: 270 K at rh 0.9 holds about 0.39 g/m3 less than saturation, so the added vapour
+	// condenses; 300 K at rh 0.9 has 2.6 g/m3 of room, so it does not (one tenth of the rate makes
+	// no mist at 270 K either: measured).
+	auto mist = [&](const bool cold) {
+		const float rate = 0.024f;
+		Outcome o;
+		auto solver = CreateSolver("fire.methane", o.error);
+		if (!solver) return o;
+		ISimulationSolver::CouplingContext context;
+		context.grouped = true;
+		solver->SetCouplingContext(context);
+		V::Members m = {{"manifold", V::String("v2")}, {"backend", V::String("cpu")}, {"tier", V::Unsigned(4)},
+			{"workers", V::Unsigned(8)}, {"frame_origin_s", V::Float(0.0)}, {"end_time_s", V::Float(0.0625)},
+			{"ambient_rh", V::Float(0.9)}};
+		if (cold) m.emplace_back("ambient_temperature_k", V::Float(270.0));
+		SolverDescription d;
+		NoSceneInputs inputs;
+		if (!solver->Configure(V::MapValue(m), inputs, d, o.error) || !solver->Start(o.error)) return o;
+		PortRelay relay;
+		OutputSink sink;
+		AdvanceRequest request;
+		request.mode = AdvanceRequest::Mode::MacroStep;
+		request.macroEnd = 0.0;
+		AdvanceResult result;
+		if (!solver->Advance(request, sink, &relay, nullptr, result, o.error)) return o;
+		std::shared_ptr<const Bytes> medium;
+		GridFrame frame;
+		if (relay.Accept("medium_state", 0.0, medium, o.error) != PortStatus::Ready || !medium ||
+			!DecodeGrid(*medium, SimulationGridCodecBudget(), frame, o.error) || frame.channels.empty()) {
+			o.error = "no medium_state offer: " + o.error; return o; }
+		for (int step = 0; step < 8; ++step) {
+			Bytes sources;
+			if (!EncodeUniformContinuumSources(frame.channels[0].dimensions, frame.channels[0].indexToWorld,
+				{{"mass_rate_h2o", rate}}, sources, o.error)) return o;
+			if (!relay.Offer("continuum_sources", 0.0078125 * step, std::make_shared<const Bytes>(std::move(sources)), o.error))
+				return o;
+			request.macroEnd = 0.0078125 * (step + 1);
+			if (!solver->Advance(request, sink, &relay, nullptr, result, o.error)) return o;
+		}
+		float ignored = 0;
+		double sum = 0;
+		o.ran = ChannelStats(sink.frames[{1, "volume"}], "steam", o.liquid, o.bedWater1, ignored) &&
+			ChannelStats(sink.frames[{1, "volume"}], "temperature", ignored, sum, o.temperatureBackground);
+		if (!o.ran && o.error.empty()) o.error = "frame 1 missing (" + std::to_string(sink.frames.size()) + " payloads)";
+		return o;
+	};
+	const Outcome cold = mist(true), warm = mist(false);
+	for (const Outcome* o : {&cold, &warm})
+		std::cout << "V2 warm vapour source via FireSolver " << (o == &cold ? "270 K" : "300 K") << " rh 0.9: "
+			<< (o->ran ? "ran" : "failed: " + o->error) << ", max liquid " << o->liquid << " g/m3, mean "
+			<< o->bedWater1 << " g/m3, T background "
+			<< o->temperatureBackground << "\n";
+	// The steam channel is in g/m3.  Cold: a mean of order the injected excess over saturation
+	// (1.5 - 0.39 g/m3, less what the latent heat re-evaporates; measured 0.68).  Warm: traces only
+	// (the 300 K run's largest is 3e-7 g/m3, saturation-adjustment round-off).
+	Check(cold.ran && warm.ran && cold.bedWater1 > 0.1 && cold.bedWater1 < 1.11 && warm.liquid < 1.0e-3f &&
+		warm.bedWater1 < 1.0e-3 * cold.bedWater1 && cold.temperatureBackground == 270.0f &&
+		warm.temperatureBackground == 300.0f,
+		"a warm vapour source in 270 K humid air (ambient_temperature_k) forms mist through FireSolver, and none in "
+		"300 K air at the same rh", cold.error + warm.error);
+}
+
 void Configuration(const fs::path& root, bool metal)
 {
 	EOSTableCachePolicy();
@@ -862,6 +1011,59 @@ void Configuration(const fs::path& root, bool metal)
 		{"wet_companion", V::Bool(true)}}));
 	Check(manifoldV2Wet.code != 0 && manifoldV2Wet.output.find("cannot be combined with wet_companion") != std::string::npos,
 		"manifold v2 with the V1 wet companion is refused as a conflict", manifoldV2Wet.output);
+	// Phase 3 ambient_temperature_k: 300 (the default) keys like leaving it out, for V1 and V2;
+	// another value is keyed with manifold v2 and refused with v1 or outside [250, 500] K.  With
+	// v2 the char bed replaces the burner (no inert plume needed), so the V1 isothermal start is
+	// refused there with its reason.
+	{
+		std::string ambientName;
+		for (unsigned char c : std::string("ambient_temperature_k")) { char hex[3]; std::snprintf(hex, sizeof hex, "%02x", c); ambientName += hex; }
+		const auto v2Default = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"ambient_temperature_k", V::Float(300.0)}}));
+		const auto v1Default = Configure(root, Window({{"ambient_temperature_k", V::String("300")}}));
+		const auto v2Cold = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"ambient_temperature_k", V::Float(270.0)}}));
+		const auto v1Cold = Configure(root, Window({{"ambient_temperature_k", V::Float(270.0)}}));
+		const auto v2Hot = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"ambient_temperature_k", V::Float(600.0)}}));
+		const auto v2Isothermal = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"char_bed", V::Bool(true)}, {"char_bed_isothermal_init", V::Bool(true)}}));
+		const auto v2Bed = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"char_bed", V::Bool(true)}, {"char_bed_water_kg_m2", V::String("1")}, {"ambient_temperature_k", V::Float(270.0)},
+			{"ambient_rh", V::Float(0.9)}}));
+		Check(v2Default.code == 0 && v2Default.key == manifoldV2Cpu.key && v2Default.effective == manifoldV2Cpu.effective &&
+			v1Default.code == 0 && v1Default.key == base.key && v1Default.effective == base.effective &&
+			base.effective.find(ambientName) == std::string::npos,
+			"ambient_temperature_k 300 keys like leaving it out (V1 and V2 keys unchanged)",
+			v2Default.output + v1Default.output);
+		Check(v2Cold.code == 0 && v2Cold.key != manifoldV2Cpu.key && v2Cold.effective.find(ambientName) != std::string::npos &&
+			v1Cold.code != 0 && v1Cold.output.find("requires manifold v2") != std::string::npos &&
+			v2Hot.code != 0 && v2Hot.output.find("[250, 500] K") != std::string::npos,
+			"ambient_temperature_k 270 is keyed with manifold v2; v1 and 600 K are refused",
+			v2Cold.output + v1Cold.output + v2Hot.output);
+		Check(v2Isothermal.code != 0 && v2Isothermal.output.find("char_bed_isothermal_init is V1 only") != std::string::npos &&
+			v2Bed.code == 0 && v2Bed.output.find("char bed replaces the burner") != std::string::npos,
+			"with manifold v2 a char bed configures as a bed-only case (no inert plume) and the isothermal start is refused",
+			v2Isothermal.output + v2Bed.output);
+		const ParameterSchema& schema = FireParameterSchema();
+		V completed;
+		std::string completeError, refusedError, isoError;
+		const bool completedDefault = schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+			{"backend", V::String("cpu")}, {"ambient_temperature_k", V::Float(300.0)}})), completed, completeError) &&
+			!completed.Find("ambient_temperature_k");
+		const bool completedCold = schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+			{"backend", V::String("cpu")}, {"ambient_temperature_k", V::String("270")}})), completed, completeError) &&
+			completed.Find("ambient_temperature_k") && completed.Find("ambient_temperature_k")->GetType() == V::Float64 &&
+			completed.Find("ambient_temperature_k")->GetFloat() == 270.0;
+		const bool refusedV1 = !schema.completeParameters(V::MapValue(Window({{"ambient_temperature_k", V::Float(270.0)}})),
+			completed, refusedError) && refusedError.find("requires manifold v2") != std::string::npos;
+		const bool refusedIso = !schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+			{"backend", V::String("cpu")}, {"char_bed", V::Bool(true)}, {"char_bed_isothermal_init", V::Bool(true)}})),
+			completed, isoError) && isoError.find("V1 only") != std::string::npos;
+		Check(completedDefault && completedCold && refusedV1 && refusedIso,
+			"the schema completion keys and refuses ambient_temperature_k (and the V2 isothermal start) like Configure",
+			completeError + refusedError + isoError);
+	}
 	{
 		const ParameterSchema& schema = FireParameterSchema();
 		V completedDefaults, completedBase;
@@ -1962,8 +2164,14 @@ int main(int argc, char** argv)
 	const fs::path root = TestSupport::ScratchRunDir("rise_fire_solver_", "suite");
 	try {
 		fs::create_directories(root);
+		if (argc == 2 && std::strcmp(argv[1], "--v2-ambient-only") == 0) {
+			V2BedAndAmbient();
+			if (!failures) fs::remove_all(root);
+			return failures ? 1 : 0;
+		}
 		Configuration(root, capability.available);
 		V2CouplingPolicy();
+		V2BedAndAmbient();
 		if (argc == 2 && std::strcmp(argv[1], "--configuration-only") == 0) {
 			std::cout << "configuration only: bakes skipped\n";
 			if (!failures) fs::remove_all(root);

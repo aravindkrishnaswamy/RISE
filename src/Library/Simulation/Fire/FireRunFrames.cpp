@@ -103,6 +103,9 @@ namespace RISE
 		if(!ApplySootClosureOptions(config,authored)){error="soot closure options are invalid";return false;}
 		if(!ApplyCondensableYieldOption(config,authored)){error="condensable yield option is invalid";return false;}
 		if(!ApplyEnclosureSkirtOption(config,authored)){error="enclosure skirt option is invalid";return false;}
+		if(!ApplyAmbientTemperatureOption(config,authored,fuel.ReferenceTemperatureK(),manifoldV2)){
+			error=manifoldV2?"ambient temperature option is invalid":
+				"ambient_temperature_k requires manifold v2 (the V1 case keeps the record's ambient)";return false;}
 		if(manifoldV2){
 			const FireSimulationMethaneRecord* v2=FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuel.FuelId());
 			if(!v2||fuel.SchemaVersion()!=1u){error="the V2 case needs the fuel's V1 record and its V2 counterpart";return false;}
@@ -212,6 +215,22 @@ namespace RISE
 			authored.hasEnclosureSkirtM=true;
 			authored.enclosureSkirtM=skirt;
 		}
+		return true;
+	}
+
+	bool ApplyAmbientTemperatureOption(const FireRunConfig& config,FireCase::AuthoredV1& authored,
+		const double referenceTemperatureK,const bool manifoldV2)
+	{
+		const char* text=config.Get(FireRunSetting::AmbientTemperatureK);
+		if(!text||!*text)return true;
+		const std::string txt(text);
+		char* end=nullptr;
+		const double ambient=std::strtod(txt.c_str(),&end);
+		if(end==txt.c_str()||*end!='\0'||!std::isfinite(ambient))return false;
+		if(ambient==referenceTemperatureK)return true;
+		if(!manifoldV2)return false;
+		authored.hasAmbientTemperatureK=true;
+		authored.ambientTemperatureK=ambient;
 		return true;
 	}
 
@@ -414,7 +433,8 @@ namespace RISE
 			!ApplyPilotDurationOption(config,caseAuthored)||
 			!ApplySootClosureOptions(config,caseAuthored)||
 			!ApplyCondensableYieldOption(config,caseAuthored)||
-			!ApplyEnclosureSkirtOption(config,caseAuthored)))return {};
+			!ApplyEnclosureSkirtOption(config,caseAuthored)||
+			!ApplyAmbientTemperatureOption(config,caseAuthored,fuelRecord.ReferenceTemperatureK(),manifoldV2)))return {};
 		const bool hasCondensable=caseAuthored.hasCondensableYield&&caseAuthored.condensableYield>0.0;
 		const bool hasEnclosure=caseAuthored.hasEnclosureSkirtM&&caseAuthored.enclosureSkirtM>0.0;
 		const RISECBOR64::Bytes aerosol = AerosolRecord(
@@ -431,7 +451,10 @@ namespace RISE
 		Check(caseBuilt,"test sequence case record derives canonically");
 		Value::Values channels={
 			Channel("carbon","float32","g/m3","frozen_material_advection",{0.0},scalarDimensions,voxelSize),
-			Channel("temperature","float32","K","frozen_material_advection",{300.0},scalarDimensions,voxelSize),
+			// Schema 3 declares the case's own ambient (Appendix A §4.2 item 1; 300 K unless a
+			// V2 case authors ambient_temperature_K), schema 1 and 2 the record's 300 K.
+			Channel("temperature","float32","K","frozen_material_advection",
+				{includeSteam&&caseBuilt?caseRecord.derived.pilotAmbientTemperatureK:300.0},scalarDimensions,voxelSize),
 			Channel("reaction","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize),
 			Channel("velocity","vec3_float32","m/s","frozen_material_advection",{0.0,0.0,0.0},scalarDimensions,voxelSize)
 		};

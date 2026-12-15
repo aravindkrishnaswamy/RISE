@@ -92,6 +92,17 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const RISEC
 //! Phase 3b; and manifold v2 is refused until FireSolverManifoldV2Available().
 bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,
 	std::string& error);
+//! Phase 3: `ambient_temperature_k` (K, default 300 = the fuel records' reference) is the
+//! V2 case ambient: keyed (Float) only when not 300, refused with manifold v1, and bounded to
+//! [250, 500] K (inside the V2 record domain, below the 900 K pilot setpoint).  With manifold
+//! v2 a char bed replaces the burner, so char_bed_isothermal_init (a V1 inert-plume start) is
+//! refused there; the ambient temperature sets the gas instead.  Shared by Configure and the
+//! schema completion.
+constexpr double FireSolverAmbientTemperatureDefaultK=300.0;
+constexpr double FireSolverAmbientTemperatureMinimumK=250.0;
+constexpr double FireSolverAmbientTemperatureMaximumK=500.0;
+bool FireSolverAdmitAmbientTemperature(bool manifoldV2,double ambientTemperatureK,bool charBedIsothermalInit,
+	std::string& error);
 //! False until Lane E wires the V2 CPU path (Phase 3a integration).
 bool FireSolverManifoldV2Available();
 //! Refuses manifold v2 with the Phase 2 wet companion (V1 only; the V2 manifold carries its

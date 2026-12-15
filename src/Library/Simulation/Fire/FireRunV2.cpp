@@ -1246,11 +1246,16 @@ namespace RISE
 					values.structuredError="host_memory_preflight_refused:"+reason;return values;}
 			}
 			// The runtime ambient (§4.1.1): the case's ambient temperature (the record's
-			// reference, or the char bed's isothermal start) and ambient_rh along (0, Z_w).
+			// reference, the case's authored ambient_temperature_K, or the char bed's
+			// isothermal start) and ambient_rh along (0, Z_w).
 			const bool charBedEnabled=persistence.coupling&&persistence.coupling->charBedConfig.enabled;
 			const bool charBedIsothermalInit=charBedEnabled&&persistence.coupling->charBedConfig.isothermalInit;
+			if(charBedIsothermalInit&&authored.hasAmbientTemperatureK){
+				values.structuredError="manifold_v2_ambient_conflict:char_bed_isothermal_init sets the ambient to the "
+					"bed's temperature; it cannot be combined with an authored ambient temperature";return values;}
 			const double ambientTemperatureK=charBedIsothermalInit?
-				persistence.coupling->charBedConfig.initialTemperatureK:fuel.ReferenceTemperatureK();
+				persistence.coupling->charBedConfig.initialTemperatureK:
+				(authored.hasAmbientTemperatureK?derived.pilotAmbientTemperatureK:fuel.ReferenceTemperatureK());
 			FireRunStateV2 ambient,injected;
 			if(!BuildFireRunAmbientV2(fuel,ambientTemperatureK,persistence.ambientRelativeHumidity,ambient,&error)||
 				!BuildFireRunInjectedV2(fuel,injected,&error)){
@@ -1297,11 +1302,13 @@ namespace RISE
 				values.structuredError="case_derivation_failure:"+error;return values;}
 			openBoundary.bottomFuelMask.assign(shape.nx*shape.ny,false);
 			openBoundary.bottomFuelMassFluxKGPerM2S.assign(shape.nx*shape.ny,0.0);
-			if(!charBedIsothermalInit)for(std::size_t face=0u;face<sourcePattern.size();++face)if(sourcePattern[face]!=0.0){
+			// A V2 char bed is the case's floor source: the burner and its pilot are off (a V2
+			// bed beside an active burner needs merged bed and burner inlets, not built).
+			if(!charBedEnabled)for(std::size_t face=0u;face<sourcePattern.size();++face)if(sourcePattern[face]!=0.0){
 				openBoundary.bottomFuelMask[face]=true;
 				openBoundary.bottomFuelMassFluxKGPerM2S[face]=derived.nominalFuelFluxKGPerM2S*sourcePattern[face];
 			}
-			if(charBedIsothermalInit){
+			if(charBedEnabled){
 				std::fill(sourcePattern.begin(),sourcePattern.end(),0.0);
 				std::fill(canonicalPilotMask.begin(),canonicalPilotMask.end(),static_cast<std::uint8_t>(0u));
 			}
@@ -1349,8 +1356,7 @@ namespace RISE
 				}
 			}
 			if(charBedEnabled&&burnerActive){
-				values.structuredError="manifold_v2_bed_with_burner:the V2 bed runs with the burner off "
-					"(char_bed_isothermal_init) until bed and burner inlets are merged";return values;}
+				values.structuredError="manifold_v2_bed_with_burner:the V2 bed replaces the burner";return values;}
 			// The invariant domain of every substep.
 			FireRunV2Domain domain;
 			domain.fuel=&fuel;domain.manifold=&manifold;domain.shape=shape;
@@ -1472,10 +1478,14 @@ namespace RISE
 			const double cadenceS=persistence.temporalSnapshotCadenceS;
 			double nextFrameS=frameOriginS+static_cast<double>(frameIndex)*cadenceS;
 			const bool framesOn=!persistence.temporalSnapshotDirectory.empty()&&cadenceS>0.0;
+			// The published reaction channel (V1's semantics, FireRunDriver's frame capture): the
+			// gas-phase heat release rate (W/m3) of the last accepted substep's source authority;
+			// zero before the first step.
+			std::vector<float> reactionWPerM3(cells,0.0f);
 			auto capture=[&](){
 				values.dimensions={{shape.nx,shape.ny,shape.nz}};values.cellWidthM=shape.cellWidthM;
 				values.caseRecordId=caseRecord.caseRecordId;
-				values.temperature.assign(cells,0.0f);values.reaction.assign(cells,0.0f);
+				values.temperature.assign(cells,0.0f);values.reaction=reactionWPerM3;
 				values.carbon.assign(cells,0.0f);values.steam.assign(cells,0.0f);
 				values.condensed.clear();values.velocity.assign(cells,{{0.0f,0.0f,0.0f}});
 				for(std::size_t cell=0u;cell<cells;++cell){
@@ -1751,6 +1761,12 @@ namespace RISE
 				if(persistence.testHooks&&persistence.testHooks->v2SubstepObserver)
 					persistence.testHooks->v2SubstepObserver(v2,substep);
 				const FireSim::FireSourceAuthorityV2Result& authority=substep.authority;
+				if(authority.gasHeatReleaseWPerM3.size()!=cells){
+					values.structuredError="solver_failure:the V2 authority published no per-cell heat release";return values;}
+				for(std::size_t cell=0u;cell<cells;++cell){
+					const float rate=static_cast<float>(authority.gasHeatReleaseWPerM3[cell]);
+					reactionWPerM3[cell]=rate==0.0f?0.0f:rate;
+				}
 				v2=std::move(substep.next);
 				momentum=std::move(substep.momentum);velocity=std::move(substep.velocity);
 				publishCarries();

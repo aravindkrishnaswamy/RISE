@@ -538,6 +538,157 @@ namespace
 		}
 	};
 
+	FireRunPersistenceOptions V2Options()
+	{
+		FireRunPersistenceOptions p;
+		p.cpuBackend=true;p.productionMetal=true;p.portedProductionTransport=true;
+		p.manifoldV2=true;p.fuelId="methane";
+		return p;
+	}
+
+	// The V2 reaction channel (V1's semantics: the last accepted substep's gas-phase heat release
+	// rate, W/m3), as the run publishes it (the frame capture; here the run's final capture, after
+	// 17 steps, 0.196 s, when the tier-4 methane fire has burned since about 0.15 s).  Checked against
+	// the authority's own per-cell ledger summed independently, (reacted fuel * LHV - gross soot
+	// carbon * H_soot) / dt: the published field integrates to that total, is zero in every cell that
+	// began the substep without fuel, and is nonzero wherever fuel reacted.
+	void ReactionChannel(const std::filesystem::path&)
+	{
+		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		FireRunPersistenceOptions p=V2Options();
+		struct Last{std::vector<double> independent,beginningFuel,reacted;}last;
+		FireRunTestHooks hooks;
+		hooks.v2SubstepObserver=[&](const FireRunV2CheckpointState& before,const FireRunV2SubstepResult& r){
+			const std::size_t cells=r.authority.reactedFuelKGPerM3.size();
+			last.independent.assign(cells,0.0);last.beginningFuel.assign(cells,0.0);last.reacted.assign(cells,0.0);
+			for(std::size_t cell=0u;cell<cells&&cell<r.authority.packets.size();++cell){
+				last.independent[cell]=r.authority.reactedFuelKGPerM3[cell]*fuel.LowerHeatingValueJPerKG()-
+					r.authority.packets[cell].grossCarbonFormedKGPerM3*fuel.SootHeatReleaseJPerKGCarbon();
+				last.reacted[cell]=r.authority.reactedFuelKGPerM3[cell];
+				last.beginningFuel[cell]=before.conservativeV2[FireManifoldV2::SpeciesBegin*cells+cell];
+			}
+		};
+		p.testHooks=&hooks;
+		const SolverFrameValues v=RunFireMethaneDriver(8u,17u,0.0,1.0,1.0,4.0,0.3,33.0,p);
+		const std::size_t cells=v.reaction.size();
+		const double volume=v.cellWidthM*v.cellWidthM*v.cellWidthM,dt=v.acceptedTimeStepS;
+		double published=0.0,independent=0.0,scale=0.0,maxReaction=0.0;
+		bool fuelFreeZero=true,reactedNonzero=true;
+		std::size_t burning=0u,fuelFree=0u;
+		for(std::size_t cell=0u;cell<cells&&cell<last.independent.size();++cell){
+			published+=static_cast<double>(v.reaction[cell])*volume;
+			independent+=last.independent[cell]/dt*volume;
+			scale+=std::fabs(last.independent[cell])/dt*volume;
+			maxReaction=std::max(maxReaction,static_cast<double>(v.reaction[cell]));
+			if(last.beginningFuel[cell]<=0.0){++fuelFree;if(v.reaction[cell]!=0.0f)fuelFreeZero=false;}
+			if(last.reacted[cell]>0.0){++burning;if(!(v.reaction[cell]>0.0f))reactedNonzero=false;}
+		}
+		const double residual=scale>0.0?std::fabs(published-independent)/scale:1.0;
+		std::printf("V2 reaction channel at t %.4f s: %zu burning and %zu fuel-free of %zu cells, max %.6g W/m3, "
+			"integral %.9g W (independent %.9g W, residual %.3g)\n",v.simulatedTimeS,burning,fuelFree,cells,maxReaction,
+			published,independent,residual);
+		Check(v.succeeded&&cells==last.independent.size()&&burning>0u&&fuelFree>0u&&maxReaction>0.0&&residual<=1.0e-6&&
+			fuelFreeZero&&reactedNonzero,"a V2 methane fire publishes its reaction field: nonzero where fuel burns, zero "
+			"in fuel-free cells, integrating to the authority's total heat release (independent sum): "+v.structuredError);
+	}
+
+	// A V2 bed-only case as FireSolver configures it (manifold v2, char_bed, ambient_temperature_k;
+	// no isothermal start, no inert plume): the bed replaces the burner.  The V2 bed releases
+	// water only at its boiling point, so a wet bed at 373.15 K boils under a hot ambient (500 K)
+	// and makes steam, with the bed ledgers of FireV2IntegrationGateTest's wet-bed gate holding
+	// per substep: the bed loses exactly the water its inlet releases (1e-6) and the gas gains the
+	// inlet's water less what crosses the open boundaries (1x steam, 1e-5).  Under cold humid air
+	// (270 K, rh 0.9) the same bed only cools: nothing heats it to boiling, so it releases nothing.
+	void BedOnlyAmbient()
+	{
+		struct Outcome{bool ok=false;std::string error;double bedLoss=0.0,inlet=0.0,gasGain=0.0,boundaryOut=0.0,
+			maxLiquid=0.0,maxVapourExcess=0.0,scale=0.0;std::uint64_t steps=0u;};
+		auto run=[&](const char* ambientK,const double rh,const unsigned int steps)->Outcome{
+			Outcome o;
+			FireRunPersistenceOptions p=V2Options();
+			if(ambientK)p.config.Set(FireRunSetting::AmbientTemperatureK,ambientK);
+			p.ambientRelativeHumidity=rh;
+			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialTemperatureK=373.15;
+			bed.charBedConfig.initialWaterKGPerM2=0.5;
+			p.coupling=&bed;
+			std::vector<double> inletRate,outRate,gasBefore,gasAfter,bedBefore,bedAfter;
+			double vapour0=-1.0;
+			FireRunTestHooks hooks;
+			hooks.v2SubstepObserver=[&](const FireRunV2CheckpointState& before,const FireRunV2SubstepResult& r){
+				const auto& scalar=r.transport.step.scalar;
+				const std::size_t cells=before.temperatureK.size();
+				const std::size_t allFaces=scalar.lowFlux.size()/11u;
+				const std::size_t W=FireManifoldV2::WaterMixtureFractionComponent;
+				// Grid from the face counts: cells = nx ny nz; the packed z faces are nx ny (nz+1).
+				const std::size_t zFaces=allFaces-scalar.packedFaceOffset[2];
+				std::size_t n2=0u,nz=0u;
+				for(std::size_t candidate=1u;candidate<=cells;++candidate)
+					if(cells%candidate==0u&&zFaces==(cells/candidate+1u)*candidate){n2=candidate;nz=cells/candidate;break;}
+				double inlet=0.0,out=0.0,gas0=0.0,gas1=0.0;
+				for(const float flux:r.inlet.waterMassFluxKGPerM2S)inlet+=static_cast<double>(flux);
+				auto face=[&](const unsigned int axis,const std::size_t local){
+					const std::size_t packed=scalar.packedFaceOffset[axis]+local;
+					return scalar.lowFlux[W*allFaces+packed]+scalar.sharedFaceAlpha[axis][local]*
+						scalar.fluxDelta[W*allFaces+packed];
+				};
+				// x and y faces from the packed offsets: nx+1 by ny and nx by ny+1 per layer.
+				const std::size_t xFaces=scalar.packedFaceOffset[1]-scalar.packedFaceOffset[0];
+				const std::size_t yFaces=scalar.packedFaceOffset[2]-scalar.packedFaceOffset[1];
+				std::size_t nx=0u,ny=0u;
+				for(std::size_t candidate=1u;candidate<=n2;++candidate)
+					if(n2%candidate==0u&&xFaces==(candidate+1u)*(n2/candidate)*nz&&yFaces==candidate*(n2/candidate+1u)*nz){
+						nx=candidate;ny=n2/candidate;break;}
+				if(!nx||!nz){o.error="face layout not recognised";return;}
+				for(std::size_t z=0u;z<nz;++z)for(std::size_t y=0u;y<ny;++y){
+					out+=face(0u,(z*ny+y)*(nx+1u)+nx)-face(0u,(z*ny+y)*(nx+1u));}
+				for(std::size_t z=0u;z<nz;++z)for(std::size_t x=0u;x<nx;++x){
+					out+=face(1u,(z*(ny+1u)+ny)*nx+x)-face(1u,(z*(ny+1u))*nx+x);}
+				for(std::size_t f=0u;f<n2;++f)out+=face(2u,nz*n2+f);
+				// The floor's faces carry the inlet (counted as inflow there, not as outflow).
+				double floor=0.0;for(std::size_t f=0u;f<n2;++f)floor+=face(2u,f);
+				out-=floor-inlet;
+				for(std::size_t cell=0u;cell<cells;++cell){gas0+=before.conservativeV2[W*cells+cell];
+					gas1+=r.next.conservativeV2[W*cells+cell];}
+				if(vapour0<0.0)vapour0=before.conservativeV2[FireManifoldV2::WaterVapourComponent*cells];
+				for(std::size_t cell=0u;cell<cells;++cell)
+					o.maxVapourExcess=std::max(o.maxVapourExcess,r.next.conservativeV2[FireManifoldV2::WaterVapourComponent*
+						cells+cell]+r.next.conservativeV2[FireManifoldV2::LiquidWaterComponent*cells+cell]-vapour0);
+				inletRate.push_back(inlet);outRate.push_back(out);gasBefore.push_back(gas0);gasAfter.push_back(gas1);
+				bedBefore.push_back(before.bedState.TotalWaterMassKG());bedAfter.push_back(r.next.bedState.TotalWaterMassKG());
+			};
+			p.testHooks=&hooks;
+			const SolverFrameValues v=RunFireMethaneDriver(2u,steps,0.0,1.0,1.0,4.0,0.3,33.0,p);
+			o.steps=v.acceptedTimeStepHistoryS.size();
+			if(!v.succeeded||!o.error.empty()||inletRate.size()!=o.steps){o.error+=v.structuredError;return o;}
+			const double area=v.cellWidthM*v.cellWidthM,volume=area*v.cellWidthM;
+			for(std::size_t step=0u;step<o.steps;++step){
+				const double dt=v.acceptedTimeStepHistoryS[step];
+				o.inlet+=inletRate[step]*area*dt;o.boundaryOut+=outRate[step]*area*dt;
+				o.gasGain+=(gasAfter[step]-gasBefore[step])*volume;o.bedLoss+=bedBefore[step]-bedAfter[step];
+				o.scale+=std::fabs(outRate[step])*area*dt;
+			}
+			for(const float liquid:v.steam)o.maxLiquid=std::max(o.maxLiquid,static_cast<double>(liquid));
+			o.ok=true;
+			return o;
+		};
+		const Outcome hot=run("500",0.0,6u),cold=run("270",0.9,6u);
+		for(const Outcome* o:{&hot,&cold})
+			std::printf("V2 bed-only %s: %s, %llu steps, bed loss %.9e kg, inlet %.9e kg, gas gain %.9e kg, boundary out "
+				"%.9e kg, max liquid %.6g, max water excess %.6g kg/m3\n",o==&hot?"500 K dry":"270 K rh 0.9",
+				o->ok?"ok":o->error.c_str(),static_cast<unsigned long long>(o->steps),o->bedLoss,o->inlet,o->gasGain,
+				o->boundaryOut,o->maxLiquid,o->maxVapourExcess);
+		const double scale=std::max(hot.inlet,hot.scale);
+		Check(hot.ok&&hot.steps==6u&&hot.inlet>0.0&&hot.maxVapourExcess>0.0&&
+			std::fabs(hot.bedLoss-hot.inlet)<=1.0e-6*hot.inlet&&
+			std::fabs(hot.gasGain-(hot.inlet-hot.boundaryOut))<=1.0e-5*scale,
+			"bed-only V2 under a 500 K ambient: the bed boils, makes steam, and the bed ledgers close (bed loss = "
+			"inlet water, 1x steam into the gas): "+hot.error);
+		const double coldScale=std::max(1.0e-12,cold.scale);
+		Check(cold.ok&&cold.steps==6u&&cold.inlet==0.0&&cold.bedLoss==0.0&&
+			std::fabs(cold.gasGain+cold.boundaryOut)<=1.0e-5*coldScale,
+			"bed-only V2 under cold humid air: the bed releases nothing and the gas water ledger closes: "+cold.error);
+	}
+
 	void Driver(const std::filesystem::path& root)
 	{
 		std::string error;
@@ -599,19 +750,46 @@ namespace
 		FireRunPersistenceOptions diagnostic=p;diagnostic.projectedHeunCostDiagnostic=true;
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,diagnostic).structuredError=="manifold_v2_scope_conflict",
 			"historical diagnostics are refused with V2");
-		// char_bed with v2 takes the V2 bed path (Lane B's bed co-iterated in the 6-flux); with
-		// the burner on it is refused until bed and burner inlets merge.
+		// char_bed with v2 takes the V2 bed path (Lane B's bed co-iterated in the 6-flux).  The V2
+		// bed replaces the burner and its pilot (bed-only case; a bed beside an active burner
+		// needs merged inlets), with or without the isothermal start.
 		{
 			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
 			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;
-			const SolverFrameValues burner=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,charBed);
-			Check(burner.structuredError.rfind("manifold_v2_bed_with_burner:",0)==0,
-				"a V2 bed beside the burner is refused: "+burner.structuredError);
+			const SolverFrameValues bedOnly=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
+			Check(bedOnly.succeeded&&bedOnly.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1],
+				"char_bed with v2 (no isothermal start) runs the bed-only V2 path: "+bedOnly.structuredError);
 			bed.charBedConfig.isothermalInit=true;bed.charBedConfig.initialTemperatureK=330.0;
 			const SolverFrameValues bedStep=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
 			std::printf("V2 wet bed 2 steps: %s\n",bedStep.succeeded?"ok":bedStep.structuredError.c_str());
 			Check(bedStep.succeeded&&bedStep.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1],
 				"char_bed with v2 runs the V2 bed path: "+bedStep.structuredError);
+			// The isothermal start sets the ambient to the bed's temperature: an authored ambient
+			// beside it is a conflict.
+			FireRunPersistenceOptions conflict=charBed;conflict.config.Set(FireRunSetting::AmbientTemperatureK,"280");
+			const SolverFrameValues refused=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,conflict);
+			Check(refused.structuredError.rfind("manifold_v2_ambient_conflict:",0)==0,
+				"char_bed_isothermal_init with an authored ambient temperature is refused: "+refused.structuredError);
+		}
+		// The ambient temperature (ambient_temperature_k): the record's 300 K stated keeps the
+		// default case; another temperature is a V2 case of its own (authored in the case
+		// record); the V1 driver refuses it (its case keeps the record's ambient).
+		{
+			FireRunPersistenceOptions stated=p;stated.config.Set(FireRunSetting::AmbientTemperatureK,"300");
+			FireRunPersistenceOptions cold=p;cold.config.Set(FireRunSetting::AmbientTemperatureK,"270");
+			FireRunPersistenceOptions coldV1=v1;coldV1.config.Set(FireRunSetting::AmbientTemperatureK,"270");
+			FireRunPersistenceOptions hot=p;hot.config.Set(FireRunSetting::AmbientTemperatureK,"600");
+			const SolverFrameValues a=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,stated);
+			const SolverFrameValues b=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,cold);
+			const SolverFrameValues c=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,coldV1);
+			const SolverFrameValues d=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,hot);
+			Check(a.succeeded&&a.caseRecordId==probe.caseRecordId&&b.succeeded&&b.caseRecordId.size()==64u&&
+				b.caseRecordId!=probe.caseRecordId&&b.dimensions==probe.dimensions&&
+				std::fabs(b.maximumTemperatureK-270.0)<1.0e-3&&
+				c.structuredError=="ambient_temperature_requires_manifold_v2"&&
+				d.structuredError.find("ambient_temperature_K must lie in [250, 500] K")!=std::string::npos,
+				"ambient T: 300 K keeps the default case, 270 K is its own V2 case at 270 K, V1 and 600 K are refused: "+
+				a.structuredError+b.structuredError+" | "+c.structuredError+" | "+d.structuredError);
 		}
 
 		// Stop/resume byte identity: a run stopped after 2 steps (its rendezvous checkpoint) and
@@ -720,6 +898,41 @@ namespace
 			Check(resume(bad,0.5).find("centerline")!=std::string::npos,"centerline statistics off the grid are refused");
 			bad=c;bad.run.caseRecordId=std::string(64,'f');
 			Check(resume(bad,0.5).find("not this case")!=std::string::npos,"another case is refused");
+			// ambient_temperature_k: a 270 K run binds 270 K.  Its own checkpoint resumes; the same
+			// state bound to the 300 K ambient is refused by the run binding (the case alone would
+			// not tell them apart here: both name the 270 K case).
+			{
+				FireRunPersistenceOptions coldP=p;coldP.config.Set(FireRunSetting::AmbientTemperatureK,"270");
+				const SolverFrameValues coldProbe=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,coldP);
+				FireRunStateV2 coldHumid;
+				Check(BuildFireRunAmbientV2(v2,270.0,0.5,coldHumid,&error),"cold resume ambient: "+error);
+				std::array<double,11> coldRepresented{};
+				for(std::size_t k=0u;k<11u;++k)coldRepresented[k]=static_cast<double>(static_cast<float>(coldHumid.state[k]));
+				double tc=0.0,prc=0.0;
+				FireSim::InvertAcceptedConservativeStateV2(v2,coldRepresented.data(),11u,250.0,5000.0,
+					FireStateProducerPrecision::Binary32,tc,prc,&error);
+				FireRunV2Checkpoint cold=c;
+				cold.run.caseRecordId=coldProbe.caseRecordId;cold.binding.ambientTemperatureK=270.0;
+				for(std::size_t k=0u;k<11u;++k)
+					std::fill(cold.v2.conservativeV2.begin()+static_cast<std::ptrdiff_t>(k*cells),
+						cold.v2.conservativeV2.begin()+static_cast<std::ptrdiff_t>((k+1u)*cells),coldRepresented[k]);
+				cold.v2.temperatureK.assign(cells,tc);
+				auto resumeCold=[&](const FireRunV2Checkpoint& checkpoint)->std::string{
+					const std::filesystem::path path=root/"resume_cold.checkpoint";
+					std::string saveError;
+					if(!SaveFireRunV2Checkpoint(path,checkpoint,saveError))return "save failed: "+saveError;
+					FireRunPersistenceOptions q=coldP;q.ambientRelativeHumidity=0.5;
+					q.generalResume=true;q.generalResumeCheckpointPath=path;
+					q.restoreValues=[](SolverFrameValues&,std::string&){return true;};
+					return RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,q).structuredError;
+				};
+				const std::string coldGood=resumeCold(cold);
+				FireRunV2Checkpoint warmBinding=cold;warmBinding.binding.ambientTemperatureK=v2.ReferenceTemperatureK();
+				const std::string coldBad=resumeCold(warmBinding);
+				Check(coldProbe.succeeded&&coldGood.empty()&&coldBad.find("run binding")!=std::string::npos,
+					"a 270 K run resumes its own checkpoint and refuses one bound to the 300 K ambient: "+
+					coldProbe.structuredError+coldGood+" | "+coldBad);
+			}
 		}
 	}
 
@@ -872,16 +1085,22 @@ namespace
 	}
 }
 
-int main()
+int main(int argc,char** argv)
 {
 	const std::filesystem::path root=ScratchRunDir("FireRunV2Test_","checkpoints");
 	std::error_code ec;std::filesystem::create_directories(root,ec);
-	CheckpointCodec(root);
-	SaturationPressure();
-	HumidAmbient();
-	SmallPieces();
-	InterphaseCarryLedger();
-	Driver(root);
+	setvbuf(stdout,nullptr,_IOLBF,0);
+	const std::string only=argc==3&&std::strcmp(argv[1],"--only")==0?argv[2]:"";
+	if(only.empty()){
+		CheckpointCodec(root);
+		SaturationPressure();
+		HumidAmbient();
+		SmallPieces();
+		InterphaseCarryLedger();
+		Driver(root);
+	}
+	if(only.empty()||only=="reaction")ReactionChannel(root);
+	if(only.empty()||only=="bed")BedOnlyAmbient();
 	std::filesystem::remove_all(ScratchTestRoot("FireRunV2Test_"),ec);
 	if(failures){std::printf("FireRunV2Test: %d of %d checks failed\n",failures,checks);return 1;}
 	std::printf("FireRunV2Test: all %d checks passed\n",checks);

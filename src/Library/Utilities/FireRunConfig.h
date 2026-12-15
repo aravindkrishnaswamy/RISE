@@ -63,6 +63,8 @@
 	X(PilotDuration,"RISE_FIRE_PILOT_DURATION") \
 	X(CondensableYield,"RISE_FIRE_CONDENSABLE_YIELD") \
 	X(EnclosureSkirtM,"RISE_FIRE_ENCLOSURE_SKIRT_M") \
+	/* Phase 3 (manifold v2 only): the ambient temperature in K; never an environment variable */ \
+	X(AmbientTemperatureK,"RISE_FIRE_AMBIENT_TEMPERATURE_K") \
 	/* run control (never changes a result byte) */ \
 	X(Workers,"RISE_FIRE_WORKERS") \
 	X(CapstoneOutput,"RISE_FIRE_CAPSTONE_OUTPUT") \

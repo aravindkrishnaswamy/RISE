@@ -116,7 +116,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	bool manifoldV2 = false;
 	{
 		double ambientRelativeHumidity = 0.0;
-		for (const char* name : {"manifold", "ambient_rh"}) {
+		double ambientTemperatureK = FireSolverAmbientTemperatureDefaultK;
+		for (const char* name : {"manifold", "ambient_rh", "ambient_temperature_k"}) {
 			const V* v = authored.Find(name);
 			if (!v) continue;
 			V canonical;
@@ -124,7 +125,14 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			if (!FireSolverCanonicalPhase3Parameter(name, *v, canonical, keep, error)) return false;
 			if (!keep) continue;
 			if (std::string(name) == "manifold") manifoldV2 = true;
-			else ambientRelativeHumidity = canonical.GetFloat();
+			else if (std::string(name) == "ambient_rh") ambientRelativeHumidity = canonical.GetFloat();
+			else ambientTemperatureK = canonical.GetFloat();
+		}
+		bool isothermalInit = false;
+		if (const V* v = authored.Find("char_bed_isothermal_init")) {
+			V canonical;
+			if (!FireSolverCanonicalPhase2Parameter("char_bed_isothermal_init", *v, canonical, isothermalInit, error))
+				return false;
 		}
 		bool wetCompanion = false;
 		if (const V* v = authored.Find("wet_companion")) {
@@ -135,6 +143,7 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		const V* backend = authored.Find("backend");
 		const bool cpu = backend && backend->GetType() == V::Text && backend->GetText() == "cpu";
 		if (!FireSolverAdmitManifold(manifoldV2, cpu, ambientRelativeHumidity, error)) return false;
+		if (!FireSolverAdmitAmbientTemperature(manifoldV2, ambientTemperatureK, isothermalInit, error)) return false;
 	}
 	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
 		const std::string& txt = v->GetText();
@@ -332,7 +341,8 @@ ParameterSchema Build()
 		"2D char-bed convective heat transfer coefficient in [0, 500] W/(m2*K) (default 15.0; keyed only when char_bed is TRUE)");
 	P("char_bed_isothermal_init", SchemaType::Bool, "FALSE", "",
 		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
-		"(requires char_bed TRUE and inert_plume TRUE; keyed only when TRUE)");
+		"(requires char_bed TRUE and inert_plume TRUE, so manifold v1 only; keyed only when TRUE).  With manifold v2 "
+		"a char bed replaces the burner and its pilot; ambient_temperature_k sets the gas");
 	// Phase 3: the conservative manifold and the humid ambient (keyed only when non-default).
 	{ auto& p = P("manifold", SchemaType::Enum, "v1", "",
 		"Conservative manifold: v1 (default; the 9-component dry methane manifold, byte-frozen) or v2 (Phase 3 "
@@ -344,6 +354,11 @@ ParameterSchema Build()
 		"Ambient relative humidity in [0, 1] (default 0, dry air): the ambient and inflow carry water vapour along "
 		"the water mixture fraction Z_w.  Requires manifold v2; enters the cache key only when > 0");
 	  range(p, 0, 1); }
+	{ auto& p = P("ambient_temperature_k", SchemaType::Real, "300", "K",
+		"Ambient temperature in [250, 500] K (default 300, the fuel records' reference): the V2 case ambient (the "
+		"humid ambient ambient_rh is relative to, the open boundary, the buoyancy reference, the pilot's ambient and "
+		"the temperature channel's background).  Requires manifold v2 when not 300; enters the cache key only then");
+	  range(p, 250, 500); }
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

@@ -373,6 +373,35 @@ namespace
 			{"skirt_height_m",Value::Float(d.enclosureSkirtM)}})});
 	}
 
+	// Phase 3 case ambient temperature (out of line like the other opt-in members, so
+	// absent retains bit-identical BuildMethaneV1 bytes and case ID).
+	RISE_FIRECASE_NOINLINE bool DeriveAmbientTemperatureV1(const RISE::FireCase::AuthoredV1& a,
+		RISE::FireCase::DerivedV1& d,std::string& error)
+	{
+		if(!std::isfinite(a.ambientTemperatureK)||a.ambientTemperatureK<250.0||a.ambientTemperatureK>500.0||
+			!(a.ambientTemperatureK<d.pilotSetpointTemperatureK)) {
+			error="fire case ambient_temperature_K must lie in [250, 500] K"; return false;
+		}
+		d.pilotAmbientTemperatureK=a.ambientTemperatureK;
+		return true;
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendAmbientTemperatureAuthoredV1(const RISE::FireCase::AuthoredV1& a,
+		Value::Members& members)
+	{
+		members.push_back({"ambient_temperature_K",Value::Float(a.ambientTemperatureK)});
+	}
+
+	RISE_FIRECASE_NOINLINE bool ParseAmbientTemperatureAuthoredV1(const Value& ambient,
+		RISE::FireCase::AuthoredV1& parsed,std::string& error)
+	{
+		if(!ReadFloat(&ambient,parsed.ambientTemperatureK)) {
+			error="fire case ambient temperature is malformed"; return false;
+		}
+		parsed.hasAmbientTemperatureK=true;
+		return true;
+	}
+
 	RISE_FIRECASE_NOINLINE bool ParseEnclosureSkirtAuthoredV1(const Value& enc,
 		RISE::FireCase::AuthoredV1& parsed,std::string& error)
 	{
@@ -782,6 +811,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasSootClosure&&!DeriveSootClosureV1(a,d,error)) return false;
 	if(a.hasCondensableYield&&!DeriveCondensableOrganicsV1(a,fuel,d,error)) return false;
 	if(a.hasEnclosureSkirtM&&!DeriveEnclosureSkirtV1(a,d,error)) return false;
+	if(a.hasAmbientTemperatureK&&!DeriveAmbientTemperatureV1(a,d,error)) return false;
 
 	Value::Values knots; for(const EnvelopeKnot& k:envelope) knots.push_back(Value::MapValue({
 		{"time_s",Value::Float(k.timeS)},{"value",Value::Float(k.value)}}));
@@ -819,6 +849,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasSootClosure) AppendSootClosureAuthoredV1(a,authoredMembers);
 	if(a.hasCondensableYield) AppendCondensableOrganicsAuthoredV1(a,authoredMembers);
 	if(a.hasEnclosureSkirtM) AppendEnclosureSkirtAuthoredV1(a,authoredMembers);
+	if(a.hasAmbientTemperatureK) AppendAmbientTemperatureAuthoredV1(a,authoredMembers);
 	const Value authored=Value::MapValue(authoredMembers);
 	Value::Members derivedMembers={
 		{"ambient_cp_J_per_kg_K",Value::Float(d.ambientCpJPerKGK)},
@@ -918,6 +949,7 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	if(authored&&authored->Find("soot_closure")) authoredKeys.push_back("soot_closure");
 	if(authored&&authored->Find("condensable_organics")) authoredKeys.push_back("condensable_organics");
 	if(authored&&authored->Find("enclosure_skirt")) authoredKeys.push_back("enclosure_skirt");
+	if(authored&&authored->Find("ambient_temperature_K")) authoredKeys.push_back("ambient_temperature_K");
 	if(!authored || !ExactKeys(*authored,authoredKeys) ||
 		!refs || refs->GetType()!=Value::Array) return Fail(error,
 		"fire case methane authored schema is not exact v1");
@@ -990,6 +1022,9 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	}
 	if(const Value* enc=authored->Find("enclosure_skirt")) {
 		if(!ParseEnclosureSkirtAuthoredV1(*enc,parsed,error)) return false;
+	}
+	if(const Value* ambient=authored->Find("ambient_temperature_K")) {
+		if(!ParseAmbientTemperatureAuthoredV1(*ambient,parsed,error)) return false;
 	}
 	const Value* knots=authored->Find("envelope");
 	if(!knots || knots->GetType()!=Value::Array) return Fail(error,

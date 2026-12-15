@@ -127,6 +127,12 @@ namespace RISE
 	bool ApplySootClosureOptions(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyCondensableYieldOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyEnclosureSkirtOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	//! Phase 3: the ambient temperature setting (FireSolver's ambient_temperature_k), V2
+	//! only.  Unset, or equal to `referenceTemperatureK`, leaves the case's historical
+	//! bytes; set otherwise, it authors the case ambient.  False for an unparsable value
+	//! or for a set ambient without manifoldV2 (V1 keeps the record's reference).
+	bool ApplyAmbientTemperatureOption(const FireRunConfig& config,FireCase::AuthoredV1& authored,
+		double referenceTemperatureK,bool manifoldV2);
 	//! waterMistPhase: the schema-3 "water_mist_phase" (H2O(l) aerosol_liquid of a V2 fuel).
 	RISECBOR64::Bytes AerosolRecord(
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1(),
