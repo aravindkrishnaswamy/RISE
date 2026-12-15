@@ -2816,13 +2816,13 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						break;
 					}
 
-					// The collision exists, and therefore emits, independently of
-					// whether the volume-scatter continuation budget is exhausted.
-					if constexpr ( Traits::is_pel ) {
-						if( !mediumAvailability.vertexAllowed ) break;
-					} else if( !pathDepthAllowsContinuation ) {
-						break;
-					}
+					// The collision exists, and therefore emits (scored above),
+					// independently of whether it may scatter.  It is a scatter
+					// vertex only while allowed (Phase 2 volume depth model, the
+					// same in Pel, NM and HWSS): past the volume cap or at the
+					// last depth level no NEE, volume-emission NEE or
+					// continuation follows.
+					if( !mediumAvailability.vertexAllowed ) break;
 
 					// Volume scatter event
 					const Vector3 wo = currentRay.Dir();
@@ -6828,14 +6828,14 @@ PathTracingIntegrator::IntegrateRayTemplated(
 			const MediumContinuationAvailability mediumAvailability =
 				ResolveMediumContinuationAvailability(
 					1 < effectiveMaxDepth, 0, stabilityConfig );
-			if constexpr ( Traits::is_pel ) {
-				// The collision terminates the source-only camera segment when
-				// either total/path depth or the volume-lobe cap excludes this
-				// vertex.  Thermal pickup above remains valid; no NEE, guiding,
-				// continuation, surface, or environment event may follow.
-				if( !mediumAvailability.vertexAllowed ) {
-					return result;
-				}
+			// The collision terminates the camera segment when either total/path
+			// depth or the volume cap excludes this vertex (Phase 2 volume depth
+			// model: a scatter is a vertex only while allowed, the same in Pel,
+			// NM and HWSS).  Thermal pickup above remains valid; no NEE (light
+			// or volume emission), guiding, continuation, surface, or
+			// environment event may follow.
+			if( !mediumAvailability.vertexAllowed ) {
+				return result;
 			}
 
 			Scalar phaseNM = 0.0;

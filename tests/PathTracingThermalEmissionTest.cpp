@@ -6887,8 +6887,12 @@ namespace
 			const Scalar value = integrator->IntegrateRayNM(
 				rc, rast, Ray( Point3( 0, 0, 0 ), Vector3( 0, 0, 1 ) ), 500.0,
 				*job->GetScene(), *caster, sampler, nullptr, nullptr );
-			Check( NearRelative( value, 1.0, 1e-13 ),
-				"path-depth-capped post-scatter segment still scores its thermal event" );
+			// Phase 2 volume depth model (2026-12-15, NM now gated as Pel): at max_depth 1 the
+			// camera collision is not a vertex, so no source-only continuation follows it and
+			// the second (z > 0.5) thermal event is not reached.  The first event emits 0.
+			// (Before: NM marched a source-only segment and read 1.0; Pel never did.)
+			Check( value == 0.0,
+				"path-depth-capped collision ends the NM path: no post-scatter segment, no second thermal event" );
 
 			// Pel uses the same two collision events, but the first interval has
 			// chromatic extinction whose dominant channel changes downstream.  The
@@ -6976,9 +6980,11 @@ namespace
 					0, chemIorStack, 0.0, 0.0, true, 1.0,
 					IRayCaster::RAY_STATE::eRayView,
 					0, 0, 0, 0, 0, 0.0, false, false, nullptr );
+				// The depth-capped collision is not a vertex: PT launches no chem-only
+				// outgoing segment (Phase 2 depth model, as Pel), so only the camera
+				// segment's own chem (0.2 x the 0.1 support) is scored, not the 0.02 again.
 				everyTerminalChemPTSample =
-					everyTerminalChemPTSample &&
-					NearRelative( chemPT, 0.04, 1e-13 );
+					everyTerminalChemPTSample && NearRelative( chemPT, 0.02, 1e-13 );
 			}
 
 			RandomNumberGenerator chemCasterRng( 0xc4e8c018u );
@@ -6990,17 +6996,19 @@ namespace
 				chemCasterRc, rast,
 				chemRay,
 				chemShader, chemState, 430.0, nullptr, nullptr );
+			// The legacy shader-dispatch RayCaster keeps its own source-only rule (two chem
+			// segments, 0.04); PT asks only for its camera segment (64 calls).
 			if( !everyTerminalChemPTSample ||
 				!NearRelative( chemShader, 0.04, 1e-13 ) ||
-				chemMedium->chemSegmentCalls != 130 ) {
+				chemMedium->chemSegmentCalls != 66 ) {
 				std::cout << "  terminal chem PT-all/shader/calls=" <<
 					everyTerminalChemPTSample << "/" << chemShader << "/" <<
 					chemMedium->chemSegmentCalls << std::endl;
 			}
 			Check( everyTerminalChemPTSample &&
 				NearRelative( chemShader, 0.04, 1e-13 ) &&
-				chemMedium->chemSegmentCalls == 130,
-				"path-depth-capped PT skips intermediate roulette and RayCaster scores the chem-only outgoing segment" );
+				chemMedium->chemSegmentCalls == 66,
+				"path-depth-capped PT launches no chem-only outgoing segment; RayCaster still scores it" );
 			safe_release( chemMedium );
 		}
 

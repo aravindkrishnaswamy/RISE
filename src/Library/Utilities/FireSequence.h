@@ -160,6 +160,11 @@ namespace RISE
 			std::vector<double> values;
 			double minimum = 0.0;
 			double maximum = 0.0;
+			//! The channel's declared background (first component): the value a
+			//! renderer's trilinear lookup takes beyond the lattice's outer voxel
+			//! centres (FIRE_SMOKE_DESIGN.md §7.2.3: T_inf for temperature, 0 for
+			//! the mass and source channels).
+			double background = 0.0;
 		};
 
 		//! Validated dense frame state ready for medium installation.

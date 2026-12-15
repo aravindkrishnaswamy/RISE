@@ -645,21 +645,44 @@ Open items: predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
 model for the bed; hybrid periodic topology.
 
-Found by `FireV2CachePTRenderGateTest` (2026-12-15), not fixed:
+Found by `FireV2CachePTRenderGateTest` (2026-12-15):
 
-- Spectral (NM and HWSS) PT adds the volume-emission NEE at a collision past
-  `max_volume_bounce` (`PathTracingIntegrator`, "the collision exists, and
-  therefore emits"; `EvaluateVolumeDirectLightingFromPhaseClosureNM` counts it
-  direct-only when `marchAllowed` is false), so at the cap it carries one more
-  scattering order of thermal light than DL-247 allows and than Pel does: at
-  `max_volume_bounce 0` the 0.25 s sooty V2 flame (rows that see mostly
-  scattered flame light) reads +16 % to +23 % above ∫κB(T)e^(−τ)ds (6–7 se);
-  Pel matches.  The excess is scene-dependent (0.0 % ± 0.8 % at 0.5 s, where
-  direct emission dominates).
-- The fire medium's trilinear lookup takes 0 for every channel outside the
-  lattice (`Volume::GetValue`), so across the outer half-voxel temperature
-  falls towards 0 K rather than the channel's declared background (300 K) or
-  the edge value: a burner flame loses most of its floor-layer emission.
+- **Fixed (2026-12-15): spectral PT counted one scattering order too many at
+  the volume cap.** NM and HWSS kept going past a medium collision that is not
+  a vertex (past `max_volume_bounce`, or at the last depth level): they added
+  the volume-emission NEE (direct-only when `marchAllowed` was false) and a
+  source-only march, i.e. one more order of scattered thermal light than
+  DL-247 and the Phase 2 volume depth model allow, and than Pel. Every
+  variant now ends at such a collision after scoring its own thermal (and
+  chem) source (`PathTracingIntegrator.cpp`, the camera collision and the
+  main loop); the legacy shader-dispatch `RayCaster` path keeps its own rule.
+  Pixels change in spectral PT renders at the volume cap or the depth limit
+  (light reaching a non-vertex collision through the source-only march), mostly
+  media with thermal emission. `PathTracingThermalEmissionTest`'s two
+  depth-capped NM rows moved (they pinned the old march: 1.0 → 0, chem
+  0.04 → 0.02). Red-proof:
+  with the old code the gate's case C (a 1400 K soot core in a 400 K smoke
+  shell, `max_volume_bounce 0`) reads +8.6 % (8.6 se) above the order-0
+  reference, with light on rays that see only cool smoke.
+- **Fixed (2026-12-15): fire media faded to 0 across the lattice's outer
+  half-voxel.** The sequence medium's lattice (`Volume::GetValue` read 0
+  outside) made temperature head to 0 K there. A sequence channel now reads its
+  declared background beyond the outer voxel centres (FIRE_SMOKE_DESIGN.md
+  §7.2.3; `FireSequenceDenseChannel::background`, `BackgroundVolume` in
+  `HeterogeneousMedium.cpp`): temperature blends to T_inf, the mass and source
+  channels to 0. Render-side only (simulation bytes and keys unchanged);
+  V1 and V2 fire renders change in the outer half-voxel: there the soot's hot
+  fraction (700–900 K band) and so its extinction changes (11 % in the gate's
+  case C); thermal emission barely moves, since the carbon blends to 0 and T
+  towards T_inf, below the 500 K cutoff, either way. The floor-layer emission
+  loss first reported was mostly the original reference holding the edge
+  carbon, against the spec. Red-proof: the pre-fix medium reads 1050 K a quarter
+  voxel under a 1400 K floor cell where T_inf blending gives 1125 K. Painter-
+  authored media (no declared background) keep reading 0 there.
+- The spectral rasterizers' `num_wavelengths` below 10000 is a left-endpoint
+  quadrature on that many nodes (DL-391), not sampling: with 8 nodes a V2
+  flame's narrow CH* band (390-440 nm) reads 16 % low against the spectral
+  integral. Not a defect; the gate renders with 10000 (continuous).
 - A V2 frame publishes `reaction` (and so `chem_*`) as 0 (`FireRunV2.cpp`
   frame capture), so V2 renders carry no chemiluminescence.
 - FireSolver cannot run a V2 bed: `char_bed` needs `char_bed_isothermal_init`

@@ -39,6 +39,7 @@
 #include "../Volume/Volume.h"
 #include "../Volume/VolumeAccessor_TRI.h"
 #include <algorithm>
+#include <vector>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -161,32 +162,57 @@ namespace
 		return ++counter;
 	}
 
+	//! A sequence channel's dense lattice as an IVolume in the medium's centred
+	//! voxel coordinates.  Beyond the lattice it reads the channel's declared
+	//! background, so trilinear interpolation across the outer half-voxel of the
+	//! core face bbox blends towards that background (FIRE_SMOKE_DESIGN.md
+	//! §7.2.3: "the declared per-channel background corners at the outer
+	//! boundary"): temperature towards T_inf, not 0 K; the mass and source
+	//! channels towards their zero background.  (Volume<T> reads 0 there.)
+	class BackgroundVolume :
+		public virtual IVolume,
+		public virtual Implementation::Reference
+	{
+		const int m_width, m_height, m_depth;
+		const int m_halfWidth, m_halfHeight, m_halfDepth;
+		const Scalar m_background;
+		std::vector<Scalar> m_values;
+	protected:
+		virtual ~BackgroundVolume() {}
+	public:
+		BackgroundVolume( const Implementation::FireSequenceDenseChannel& channel ) :
+		  m_width( static_cast<int>(channel.dimensions[0]) ),
+		  m_height( static_cast<int>(channel.dimensions[1]) ),
+		  m_depth( static_cast<int>(channel.dimensions[2]) ),
+		  m_halfWidth( m_width/2 ), m_halfHeight( m_height/2 ), m_halfDepth( m_depth/2 ),
+		  m_background( channel.background ),
+		  m_values( channel.values.begin(), channel.values.end() )
+		{
+		}
+		unsigned int Width() const override { return static_cast<unsigned int>(m_width); }
+		unsigned int Height() const override { return static_cast<unsigned int>(m_height); }
+		unsigned int Depth() const override { return static_cast<unsigned int>(m_depth); }
+		Scalar GetValue( const int x, const int y, const int z ) const override
+		{
+			const int ax = x + m_halfWidth, ay = y + m_halfHeight, az = z + m_halfDepth;
+			if( ax < 0 || ay < 0 || az < 0 || ax >= m_width || ay >= m_height || az >= m_depth ) {
+				return m_background;
+			}
+			return m_values[static_cast<std::size_t>(ax) + static_cast<std::size_t>(m_width)*
+				(static_cast<std::size_t>(ay) + static_cast<std::size_t>(m_height)*static_cast<std::size_t>(az))];
+		}
+	};
+
 	static IVolumeAccessor* DenseSequenceAccessor(
 		const Implementation::FireSequenceDenseChannel& channel )
 	{
 		if( channel.vectorValues || channel.dimensions[0] > 0x7fffffffu ||
 			channel.dimensions[1] > 0x7fffffffu || channel.dimensions[2] > 0x7fffffffu ) return nullptr;
-		const unsigned int width = static_cast<unsigned int>(channel.dimensions[0]);
-		const unsigned int height = static_cast<unsigned int>(channel.dimensions[1]);
-		const unsigned int depth = static_cast<unsigned int>(channel.dimensions[2]);
-		const std::size_t count = static_cast<std::size_t>(width)*height*depth;
-		if( channel.values.size() != count ) return nullptr;
-		Volume<Scalar>* volume = new Volume<Scalar>(width,height,depth);
-		if( volume->Width() != width || volume->Height() != height || volume->Depth() != depth ) {
-			safe_release(volume);
-			return nullptr;
-		}
-		const int halfWidth = static_cast<int>(width)/2;
-		const int halfHeight = static_cast<int>(height)/2;
-		const int halfDepth = static_cast<int>(depth)/2;
-		for( unsigned int z=0; z<depth; ++z ) for( unsigned int y=0; y<height; ++y ) {
-			for( unsigned int x=0; x<width; ++x ) {
-				volume->SetValue(static_cast<int>(x)-halfWidth,
-					static_cast<int>(y)-halfHeight,static_cast<int>(z)-halfDepth,
-					channel.values[static_cast<std::size_t>(x)+static_cast<std::size_t>(width)*
-						(static_cast<std::size_t>(y)+static_cast<std::size_t>(height)*z)]);
-			}
-		}
+		const std::size_t count = static_cast<std::size_t>(channel.dimensions[0])*
+			static_cast<std::size_t>(channel.dimensions[1])*static_cast<std::size_t>(channel.dimensions[2]);
+		if( count == 0 || count > 0x7fffffffu || channel.values.size() != count ||
+			!RISE::IsFiniteDouble(channel.background) ) return nullptr;
+		BackgroundVolume* volume = new BackgroundVolume(channel);
 		IVolumeAccessor* accessor = new VolumeAccessor_TRI();
 		accessor->BindVolume(volume);
 		safe_release(volume);
@@ -3755,7 +3781,8 @@ void MultichannelHeterogeneousMedium::BuildFlatGrids()
 	const int halfD = static_cast<int>( m_volDepth/2u );
 	// One slab per task; every task writes only its own slab.  The padding
 	// ring is sampled too, so it carries whatever the accessor returns out
-	// of range (zero).
+	// of range: a sequence channel's declared background (BackgroundVolume),
+	// zero for a painter-baked channel.
 	Implementation::GlobalThreadPool().ParallelFor( static_cast<unsigned int>(pd),
 		[&]( unsigned int zi ) {
 			const int az = static_cast<int>(zi) - 1 - halfD;

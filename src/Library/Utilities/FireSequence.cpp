@@ -493,6 +493,7 @@ namespace RISE
 				output.name = descriptor.name;
 				output.vectorValues = false;
 				output.dimensions = descriptor.dimensions;
+				output.background = background;
 				if( dense ) output.values.assign(static_cast<std::size_t>(count64),background);
 				output.minimum = background;
 				output.maximum = background;

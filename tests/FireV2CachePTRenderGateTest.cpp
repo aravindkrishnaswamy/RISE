@@ -20,6 +20,13 @@
 //      ambient_rh 1, methane_soot_yield 0.03 so the flame carries visible
 //      soot) baked by rise-sim (this binary, --worker bake) to one frame at
 //      0.25 s: hot (1420 K), sooty (0.18 g/m3), and no mist.
+//   C. A prescribed frame on case A's lattice through the same writer: a
+//      1400 K soot core inside a 400 K smoke shell, both resting on the
+//      floor.  At max_volume_bounce 0 a ray that sees only the cool shell
+//      carries no light in any variant (Phase 2 volume depth model; spectral
+//      PT used to add one more scattering order there), and the medium's
+//      lookup across the floor's outer half-voxel must blend temperature to
+//      the declared T_inf (it used to fall towards 0 K).
 //  Each cache is bound in a Job scene (simulation_cache + fire_medium with
 //  channel_steam and thermal_cutoff_kelvin 500, the global medium) and
 //  rendered by PT in Pel and in spectral HWSS.
@@ -39,22 +46,25 @@
 //        SOLVER STATE (H2O(l) in kg/m3), so the writer is in the loop;
 //        case B reads the cache grid.
 //   (ii) emission (B): R2 / R0 x L_backlight against
-//        int kappa B(T) exp(-tau) ds from the cache's temperature and soot.
-//        Pel two-sided; spectral one-sided (the NM path adds in-scattered
-//        volume emission past the volume cap; the excess is reported).
+//        int kappa B(T) exp(-tau) ds from the cache's temperature and soot,
+//        two-sided in Pel and spectral HWSS (order 0: at max_volume_bounce 0
+//        no collision is a scatter vertex in any variant).
 //   (iii) furnace (A): the mist (omega ~ 1) in a uniform L = 1
 //        environment at max_volume_bounce 256 reads the environment.
 //  Bands: 5 x (the measured salt-to-salt standard error (10 salts), floored
 //  at the RMS se of the pixel's 3 x 3 neighbourhood, + the reference's measured discretization
 //  error: the march at h against 2h, and the sub-pixel grid against its
-//  checkerboard half).  Pixels whose rays cross a non-empty outer
-//  half-voxel of the lattice are not compared: there the medium
-//  interpolates every channel towards 0 and this reference holds the edge
-//  value (reported).
+//  checkerboard half).  Beyond the outer voxel centres the reference
+//  blends to each channel's declared background (FIRE_SMOKE_DESIGN.md
+//  §7.2.3: temperature to T_inf, the masses to 0); case B's view crosses
+//  that outer half-voxel under the burner floor layer, and those pixels are
+//  gated again on their own.
 //  Fidelity: preview_only caches, predictive refused, the render
 //  provenance names the water-mist (V2) optics record.
-//  Red-proof: case A written with the mist channel x1000 (a unit slip)
-//  must FAIL the transmittance gate.
+//  Red-proofs: case A written with the mist channel x1000 (a unit slip)
+//  must FAIL the transmittance gate (in-test).  Linking the pre-fix
+//  PathTracingIntegrator.o fails case C's spectral emission (+8 to +10 %,
+//  7 se); the pre-fix HeterogeneousMedium.o fails case C's half-voxel lookup.
 //
 //  RISE_TEST_EXTENDED=1: a 16^3 box, the fire baked to 0.5 s, more salts.
 //
@@ -93,6 +103,7 @@
 #include "../src/Library/Interfaces/IScene.h"
 #include "../src/Library/Rendering/FileEncoderObserver.h"
 #include "../src/Library/RISE_API.h"
+#include "../src/Library/Materials/HeterogeneousMedium.h"
 #include "TestChildProcess.h"
 #include "TestTempDir.h"
 
@@ -293,36 +304,49 @@ namespace
 		std::array<std::size_t,3> n{{0,0,0}};
 		double dx = 0.0;
 		std::vector<double> steam, carbon, temperature;   // g/m3, g/m3, K
+		double bgSteam = 0.0, bgCarbon = 0.0, bgTemperature = 300.0;   // the channels' declared backgrounds
+		std::array<std::vector<double>,3> chem;       // chem_CH, chem_C2, chem_CO2 band power, W/m3 (empty: none)
+		std::array<double,3> bgChem{{0,0,0}};
 		std::array<double,3> lo{{0,0,0}}, hi{{0,0,0}};
 
 		void Bounds()
 		{
 			for( unsigned a = 0; a < 3; ++a ) { lo[a] = -0.5*dx; hi[a] = ( double( n[a] ) - 0.5 )*dx; }
 		}
-		// Trilinear between cell centres, clamped to the outer centres; empty outside the bbox.
-		bool Sample( const double p[3], double& s, double& c, double& t, bool* shell = nullptr ) const
+		// Trilinear between cell centres; beyond the outer centres (the bbox's outer
+		// half-voxel) the missing corners take the channel's declared background
+		// (FIRE_SMOKE_DESIGN.md §7.2.3); empty outside the bbox.  `shell` reports a
+		// point in that outer half-voxel.
+		bool Sample( const double p[3], double& s, double& c, double& t, bool* shell = nullptr, double* chemOut = nullptr ) const
 		{
+			if( chemOut ) chemOut[0] = chemOut[1] = chemOut[2] = 0.0;
 			double f[3]; long i0[3];
 			if( shell ) *shell = false;
 			for( unsigned a = 0; a < 3; ++a ) {
 				if( p[a] < lo[a] || p[a] > hi[a] ) { s = c = t = 0.0; return false; }
-				double u = ( p[a] - lo[a] )/dx - 0.5;
+				const double u = ( p[a] - lo[a] )/dx - 0.5;
 				if( shell && ( u < 0.0 || u > double( n[a] ) - 1.0 ) ) *shell = true;
-				u = std::min( std::max( u, 0.0 ), double( n[a] ) - 1.0 );
-				i0[a] = std::min( long( std::floor( u ) ), long( n[a] ) - 2 );
+				i0[a] = long( std::floor( u ) );
 				f[a] = u - double( i0[a] );
 			}
 			s = c = t = 0.0;
 			for( unsigned corner = 0; corner < 8; ++corner ) {
-				double w = 1.0; std::size_t idx[3];
+				double w = 1.0; long idx[3]; bool inside = true;
 				for( unsigned a = 0; a < 3; ++a ) {
 					const unsigned bit = ( corner >> a ) & 1u;
 					w *= bit ? f[a] : 1.0 - f[a];
-					idx[a] = std::size_t( i0[a] ) + bit;
+					idx[a] = i0[a] + long( bit );
+					inside = inside && idx[a] >= 0 && idx[a] < long( n[a] );
 				}
 				if( w == 0.0 ) continue;
-				const std::size_t cell = idx[0] + n[0]*( idx[1] + n[1]*idx[2] );
+				if( !inside ) {
+					s += w*bgSteam; c += w*bgCarbon; t += w*bgTemperature;
+					if( chemOut ) for( unsigned b = 0; b < 3; ++b ) if( !chem[b].empty() ) chemOut[b] += w*bgChem[b];
+					continue;
+				}
+				const std::size_t cell = std::size_t( idx[0] ) + n[0]*( std::size_t( idx[1] ) + n[1]*std::size_t( idx[2] ) );
 				s += w*steam[cell]; c += w*carbon[cell]; t += w*temperature[cell];
+				if( chemOut ) for( unsigned b = 0; b < 3; ++b ) if( !chem[b].empty() ) chemOut[b] += w*chem[b][cell];
 			}
 			return true;
 		}
@@ -348,8 +372,14 @@ namespace
 	{
 		std::vector<double> nm, w, xbar, ybar, zbar, mistK, mistA, hotExt, hotAbs, coolExt, coolAbs, bb0;
 		std::vector<std::array<double,3> > rgb;
+		// Chemiluminescence: the fire.methane band SPDs are flat over each band's
+		// normalisation interval (the sequence medium's unit SPD), so a band's emission per
+		// nm is P_band / (4 pi |I|) inside I.  chemW[b][l]: that per-nm factor times the
+		// share of node l's quadrature cell inside I.
+		std::array<std::vector<double>,3> chemW;
 	};
-	Spectral BuildSpectral( const FireOpticsPreset& o, const double t0 )
+	Spectral BuildSpectral( const FireOpticsPreset& o, const double t0,
+		const std::array<std::array<double,2>,3>& chemIntervals = {{{{380.0,460.0}},{{450.0,620.0}},{{380.0,600.0}}}} )
 	{
 		Spectral s;
 		for( int i = 0; i <= 100; ++i ) {
@@ -367,6 +397,13 @@ namespace
 			s.coolExt.push_back( o.CoolExtinctionMass( nm ) );
 			s.coolAbs.push_back( o.CoolExtinctionMass( nm )*( 1.0 - o.CoolAlbedo( nm ) ) );
 			s.bb0.push_back( PlanckSpectralRadianceNM( nm, t0 ) );
+			const double cellLo = std::max( 380.0, nm - 2.0 ), cellHi = std::min( 780.0, nm + 2.0 );
+			for( unsigned b = 0; b < 3; ++b ) {
+				const double lo = std::max( 380.0, chemIntervals[b][0] ), hi = std::min( 780.0, chemIntervals[b][1] );
+				const double width = chemIntervals[b][1] - chemIntervals[b][0];
+				const double overlap = std::max( 0.0, std::min( cellHi, hi ) - std::max( cellLo, lo ) );
+				s.chemW[b].push_back( width > 0.0 ? overlap/( cellHi - cellLo )/( width*4.0*kPi ) : 0.0 );
+			}
 		}
 		return s;
 	}
@@ -411,7 +448,7 @@ namespace
 		double emitXYZ[3] = {0,0,0};    // int (xbar, ybar, zbar) L_emit dlambda
 		double emitPel[3] = {0,0,0};    // Pel model emission
 		double mistPath = 0.0;          // int mist ds, g/m2
-		bool shell = false;             // crossed the outer half-voxel where the field is not empty
+		bool shell = false;             // crossed a non-empty outer half-voxel of the lattice
 	};
 
 	struct Marcher
@@ -449,12 +486,11 @@ namespace
 			for( std::size_t i = 0; i < steps; ++i ) {
 				const double t = t0 + ( double( i ) + 0.5 )*h;
 				const double p[3] = { org[0]+t*d[0], org[1]+t*d[1], org[2]+t*d[2] };
-				double st = 0, ca = 0, te = 0;
+				double st = 0, ca = 0, te = 0, ch[3] = {0,0,0};
 				bool shell = false;
-				if( !f.Sample( p, st, ca, te, &shell ) ) continue;
-				// The outer half-voxel: this reference holds the edge cell's value there; the
-				// medium interpolates towards 0 in every channel (Volume::GetValue outside the
-				// lattice).  Pixels whose shell optical depth exceeds 1e-5 are not compared.
+				if( !f.Sample( p, st, ca, te, &shell, ch ) ) continue;
+				// A pixel whose rays cross more than 1e-5 of optical depth in the outer
+				// half-voxel is a shell pixel: it is gated on its own as well.
 				const double phi = o.HotFraction( te );
 				const double cHot = ca*phi, cCool = ca*( 1.0 - phi );
 				if( shell ) {
@@ -474,6 +510,14 @@ namespace
 						const double sigmaA = st*pel.mistAbs[c] + cHot*pel.hotAbs[c] + cCool*pel.coolAbs[c];
 						const double sigmaT = st*pel.mistExt[c] + cHot*pel.hotExt[c] + cCool*pel.coolExt[c];
 						r.emitPel[c] += h*sigmaA*std::max( 0.0, double( bb[c] ) )*std::exp( -( tauPel[c] + 0.5*h*sigmaT ) );
+					}
+				}
+				if( emission && ( ch[0] > 0.0 || ch[1] > 0.0 || ch[2] > 0.0 ) ) {
+					// Chemiluminescence (spectral only; Pel carries none), no temperature cutoff.
+					for( std::size_t l = 0; l < L; ++l ) {
+						const double sigmaT = st*s.mistK[l] + cHot*s.hotExt[l] + cCool*s.coolExt[l];
+						const double e = ch[0]*s.chemW[0][l] + ch[1]*s.chemW[1][l] + ch[2]*s.chemW[2][l];
+						emit[l] += h*e*std::exp( -( tau[l] + 0.5*h*sigmaT ) );
 					}
 				}
 				for( std::size_t l = 0; l < L; ++l )
@@ -568,9 +612,12 @@ namespace
 		const std::string common = "\tsamples " + std::to_string( r.spp ) + "\n\tmax_volume_bounce " + std::to_string( r.mvb ) +
 			"\n\toidn_denoise FALSE\n\tpixel_filter box\n" +
 			( r.furnace ? std::string( "\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n" ) : std::string() );
+		// num_wavelengths 10000: continuous wavelength sampling.  Below 10000 the rasterizer uses
+		// a left-endpoint quadrature on that many nodes (DL-391), which a narrow chem band (CH*
+		// on 390-440 nm) falls between: 8 nodes read the image 16 % low against the integral.
 		if( r.spectral )
 			s << "pathtracing_spectral_rasterizer\n{\n" << common
-			  << "\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 8\n\tspectral_samples 1\n\thwss TRUE\n}\n\n";
+			  << "\tnmbegin 380\n\tnmend 780\n\tnum_wavelengths 10000\n\tspectral_samples 1\n\thwss TRUE\n}\n\n";
 		else s << "pathtracing_pel_rasterizer\n{\n" << common << "}\n\n";
 		s << "file_rasterizeroutput\n{\npattern " << outPattern.string() << "\ntype EXR\nbpp 32\ncolor_space Rec709RGB_Linear\n"
 		  << "exposure 0\ndisplay_transform none\nexr_compression piz\n}\n";
@@ -729,16 +776,18 @@ namespace
 		const GridField* physics = nullptr;   // the reference field
 		bool emissive = false;
 		unsigned salts = 4, spp = 16, spectralSpp = 32, sub = 4;
+		std::size_t minShellPixels = 0;   // the view must cross the outer half-voxel on this many pixels
+		std::array<std::array<double,2>,3> chemIntervals{{{{380.0,460.0}},{{450.0,620.0}},{{380.0,600.0}}}};   // the cache's
 	};
 
-	struct Outcome { bool pel = false, spec = false, pelModel = false; double maxMist = 0, minT = 1; std::size_t compared = 0; };
+	struct Outcome { bool pel = false, spec = false, pelModel = false, emission = true; double maxMist = 0, minT = 1; std::size_t compared = 0; };
 
 	Outcome TransmittanceAndEmission( const fs::path& dir, const Scenario& sc, const bool red = false )
 	{
 		Outcome out;
 		std::string error;
 		const auto t0 = std::chrono::steady_clock::now();
-		const Spectral spectral = BuildSpectral( Mist(), kBacklightT );
+		const Spectral spectral = BuildSpectral( Mist(), kBacklightT, sc.chemIntervals );
 		const PelModel pel = BuildPelModel( Mist() );
 		Marcher fine{ *sc.physics, spectral, pel, Mist() }; fine.emission = sc.emissive;
 		fine.stepFraction = sc.emissive ? 1.0/32.0 : 1.0/16.0;
@@ -784,7 +833,7 @@ namespace
 			if( !ok ) { Check( false, sc.name + " " + mode + " renders", error ); continue; }
 			// The references over each pixel's 4 x 4 sub-rays.
 			std::vector<double> refT( P ), refTErr( P ), refE( P ), refEErr( P );
-			std::vector<char> use( P, 1 );
+			std::vector<char> use( P, 1 ), shellPixel( P, 0 );
 			std::array<std::vector<double>,3> refTc, refTcErr;
 			for( auto& c : refTc ) c.resize( P );
 			for( auto& c : refTcErr ) c.resize( P );
@@ -798,7 +847,7 @@ namespace
 				for( std::size_t q = 0; q < list.size(); ++q ) {
 					const RayRef a = fine.March( list[q].first, list[q].second );
 					const RayRef c = coarse.March( list[q].first, list[q].second );
-					if( a.shell ) use[p] = 0;
+					if( a.shell ) shellPixel[p] = 1;
 					for( unsigned ch = 0; ch < 3; ++ch ) { aX[ch] += a.emitXYZ[ch]; cX[ch] += c.emitXYZ[ch]; }
 					aT += a.tSpecY; aE += a.emitY; cT += c.tSpecY; cE += c.emitY; aPhys += a.tPelPhys[1]; mist = std::max( mist, a.mistPath );
 					for( unsigned ch = 0; ch < 3; ++ch ) { aTc[ch] += a.tPel[ch]; aEc[ch] += a.emitPel[ch]; cTc[ch] += c.tPel[ch]; cEc[ch] += c.emitPel[ch]; }
@@ -837,9 +886,10 @@ namespace
 				}
 				out.minT = std::min( out.minT, refT[p] );
 			}
-			out.compared = std::size_t( std::count( use.begin(), use.end(), 1 ) );
-			if( !red ) Check( out.compared*2 >= P, sc.name + ": most pixels are clear of the lattice's outer half-voxel",
-				std::to_string( out.compared ) + " of " + std::to_string( P ) );
+			out.compared = std::size_t( std::count( shellPixel.begin(), shellPixel.end(), 1 ) );
+			if( !red && sc.minShellPixels > 0 )
+				Check( out.compared >= sc.minShellPixels, sc.name + ": the view has pixels whose rays cross the lattice's outer half-voxel",
+					std::to_string( out.compared ) + " of " + std::to_string( P ) );
 			const std::string source = sc.name == "A" ? "solver state" : "cache grid";
 			const GateResult gt = Compare( sc.name + " T, PT " + mode, tPT, refT, refTErr, 1e-6, use );
 			if( !red ) Check( gt.pass, sc.name + ": PT " + mode + " transmittance matches exp(-int sigma_t ds) over the " + source, gt.detail );
@@ -866,28 +916,23 @@ namespace
 			if( sc.emissive && !red ) {
 				const GateResult ge = Compare( sc.name + " emission, PT " + mode, ePT, refE, refEErr, 0.0, use );
 				double meanRef = 0; for( std::size_t p = 0; p < P; ++p ) if( use[p] ) meanRef += refE[p];
-				if( !spectralMode )
-					Check( ge.pass && meanRef > 0.0, sc.name + ": PT Pel radiance of the hot region matches int kappa B(T) exp(-tau) ds", ge.detail );
-				else {
-					// The NM/HWSS path adds the volume-emission NEE at a collision past the volume cap
-					// (PathTracingIntegrator: "the collision exists, and therefore emits"; Pel stops
-					// there), so at max_volume_bounce 0 it carries singly scattered flame light the
-					// order-0 reference leaves out (soot albedo > 0).  Gated one-sided here: nothing
-					// emitted may be lost; the excess is reported (see the Phase 3a audit note).
-					std::vector<double> mean( ePT.size(), 0.0 );
-					double refSum = 0.0, refErr = 0.0;
-					for( std::size_t p = 0; p < P; ++p ) if( use[p] ) { refSum += refE[p]; refErr += refEErr[p]; }
-					for( std::size_t k = 0; k < ePT.size(); ++k ) for( std::size_t p = 0; p < P; ++p ) if( use[p] ) mean[k] += ePT[k][p];
-					const Stat st = Measure( mean );
-					char text[300];
-					std::snprintf( text, sizeof text, "image sum PT %.5g (se %.2g) vs order-0 ref %.5g (ref error %.2g): excess %+.1f %% (%.1f se)",
-						st.mean, st.se, refSum, refErr, 100.0*( st.mean/refSum - 1.0 ), ( st.mean - refSum )/std::max( st.se, 1e-300 ) );
-					Check( meanRef > 0.0 && st.mean >= refSum - 5.0*( st.se + refErr ), sc.name + ": PT spectral HWSS loses none of "
-						"int kappa B(T) exp(-tau) ds (one-sided; the in-scattered excess is reported)", text );
+				Check( ge.pass && meanRef > 0.0, sc.name + ": PT " + mode + " radiance of the hot region matches int kappa B(T) exp(-tau) ds "
+					"(order 0: max_volume_bounce 0 admits no scatter vertex)", ge.detail );
+				out.emission = out.emission && ge.pass;
+			}
+			// The pixels whose rays cross the lattice's outer half-voxel (the burner's floor
+			// layer), gated on their own so a boundary defect cannot hide in the image mean.
+			if( !red && out.compared > 0 ) {
+				const GateResult gs = Compare( sc.name + " shell T, PT " + mode, tPT, refT, refTErr, 1e-6, shellPixel );
+				Check( gs.pass, sc.name + ": PT " + mode + " transmittance on the outer-half-voxel pixels", gs.detail );
+				if( sc.emissive ) {
+					const GateResult gse = Compare( sc.name + " shell emission, PT " + mode, ePT, refE, refEErr, 0.0, shellPixel );
+					Check( gse.pass, sc.name + ": PT " + mode + " emission on the outer-half-voxel pixels (burner floor layer)", gse.detail );
+					out.emission = out.emission && gse.pass;
 				}
 			}
 		}
-		if( !red ) std::printf( "  %s transmittance%s: max mist path %.4g g/m2, min reference T %.4f, %zu of %zu pixels clear of the "
+		if( !red ) std::printf( "  %s transmittance%s: max mist path %.4g g/m2, min reference T %.4f, %zu of %zu pixels cross the "
 			"lattice's outer half-voxel, %.1f s\n", sc.name.c_str(), sc.emissive ? "/emission" : "", out.maxMist, out.minT, out.compared, P, Seconds( t0 ) );
 		return out;
 	}
@@ -917,7 +962,8 @@ namespace
 	// The box's frame through the production V2 writer path (FireRunV2's frame capture, the
 	// V2 manifest, BuildProductionTemporalGridFrame, CacheWriter).  steamScale != 1 is the
 	// red-proof's unit slip.
-	bool WriteBoxCache( const Box& box, const fs::path& dir, const float steamScale, const char epoch, std::string& error )
+	bool WriteBoxCache( const Box& box, const fs::path& dir, const float steamScale, const char epoch, std::string& error,
+		const std::function<void(SolverFrameValues&)>& edit = nullptr )
 	{
 		using V = RISECBOR64::Value;
 		std::error_code ec;
@@ -958,6 +1004,7 @@ namespace
 				values.velocity[cell][a] = static_cast<float>( 0.5*( box.velocity.component[a][OpenLowerFaceForCell3D( d.shape, cell, a )] +
 					box.velocity.component[a][OpenUpperFaceForCell3D( d.shape, cell, a )] ) );
 		}
+		if( edit ) edit( values );
 		Simulation::GridFrame grid;
 		if( !BuildProductionTemporalGridFrame( values, record.Channels(), grid, error ) ) return false;
 		const auto& map = record.TimeMap();
@@ -1012,6 +1059,15 @@ namespace
 		for( unsigned a = 0; a < 3; ++a ) { f.lo[a] = carbon->coreFaceBoundsMeters[a]; f.hi[a] = carbon->coreFaceBoundsMeters[3+a]; }
 		f.steam = frame.channels["steam"].values; f.carbon = frame.channels["carbon"].values;
 		f.temperature = frame.channels["temperature"].values;
+		const char* chemNames[3] = { "chem_CH", "chem_C2", "chem_CO2" };
+		for( unsigned b = 0; b < 3; ++b ) if( frame.channels.count( chemNames[b] ) ) f.chem[b] = frame.channels[chemNames[b]].values;
+		for( const auto& c : manifest.Channels() ) {
+			if( c.background.empty() ) continue;
+			for( unsigned b = 0; b < 3; ++b ) if( c.name == chemNames[b] ) f.bgChem[b] = c.background[0];
+			if( c.name == "steam" ) f.bgSteam = c.background[0];
+			else if( c.name == "carbon" ) f.bgCarbon = c.background[0];
+			else if( c.name == "temperature" ) f.bgTemperature = c.background[0];
+		}
 		return true;
 	}
 
@@ -1196,7 +1252,7 @@ int main( int argc, char** argv )
 	}
 	const fs::path cacheA = root/"cache_a";
 	Check( WriteBoxCache( box, cacheA, 1.0f, 'a', error ), "A: the production V2 writer seals the box's frame", error );
-	const GridField physicsA = BoxField( box );
+	GridField physicsA = BoxField( box );
 	{
 		// Writer round trip: the cache's steam (g/m3) is the state's H2O(l) (kg/m3) x 1000 in binary32.
 		GridField cached; FireSequenceManifest m;
@@ -1210,6 +1266,8 @@ int main( int argc, char** argv )
 		std::snprintf( text, sizeof text, "worst relative difference %.2g (binary32)", worst );
 		Check( same && worst < 2e-7 && m.SchemaVersion() == 3u, "A: the cache's steam channel is the solver's H2O(l) in g/m3 on its lattice",
 			text + std::string( " " ) + error );
+		// The declared backgrounds the medium blends towards beyond the outer voxel centres.
+		physicsA.bgSteam = cached.bgSteam; physicsA.bgCarbon = cached.bgCarbon; physicsA.bgTemperature = cached.bgTemperature;
 	}
 	const double size = nA*0.1;
 	Scenario A;
@@ -1230,6 +1288,74 @@ int main( int argc, char** argv )
 		const bool written = WriteBoxCache( box, red, 1000.0f, 'b', error );
 		const Outcome bad = written ? TransmittanceAndEmission( work, R, true ) : Outcome();
 		Check( written && !bad.pel && !bad.spec, "red-proof: the mist channel x1000 fails the PT transmittance gate (Pel and spectral)", error );
+	}
+
+	// ---------------------------------------------------------------- C: Pel/NM/HWSS parity at the volume cap
+	// A prescribed soot field on the box's lattice through the same writer (no chem: reaction
+	// 0): a 1400 K sooty core inside a 400 K smoke shell (hot soot omega 0.1, smoke more),
+	// both hemispheres resting on the floor.  At max_volume_bounce 0 no collision may scatter,
+	// so a ray that sees only the cool shell carries no light; one more order (in-scattered
+	// core emission) shows there.  The hot core fills the floor's outer half-voxel, where the
+	// medium must blend temperature to its declared background, not to 0 K.
+	{
+		const fs::path cacheC = root/"cache_c";
+		const std::size_t n = box.domain.shape.nx;
+		const double c0 = 0.5*( double( n ) - 1.0 );
+		const bool written = WriteBoxCache( box, cacheC, 1.0f, 'c', error, [&]( SolverFrameValues& v ) {
+			for( std::size_t z = 0; z < n; ++z ) for( std::size_t y = 0; y < n; ++y ) for( std::size_t x = 0; x < n; ++x ) {
+				const std::size_t cell = x + n*( y + n*z );
+				const double r = std::sqrt( ( x - c0 )*( x - c0 ) + ( y - c0 )*( y - c0 ) + double( z )*double( z ) )/( 0.5*n );
+				const double soot = r < 0.8 ? 0.4e-3*( 1.0 - r/0.8 ) : 0.0;          // kg/m3 (0.4 g/m3 at the centre)
+				v.carbon[cell] = static_cast<float>( soot );
+				v.temperature[cell] = static_cast<float>( r < 0.35 ? 1400.0 : 400.0 );
+				v.steam[cell] = 0.0f;
+			}
+		} );
+		GridField fieldC; FireSequenceManifest mC;
+		const bool read = written && CacheField( cacheC, fieldC, mC, error );
+		Check( read, "C: the prescribed hot-core / cool-shell soot frame goes through the production V2 writer", error );
+		if( read ) {
+			Scenario C = A; C.name = "C"; C.cache = cacheC; C.physics = &fieldC; C.emissive = true;
+			C.spp = 32; C.spectralSpp = 64;
+			for( unsigned b = 0; b < 3; ++b ) for( unsigned e = 0; e < 2; ++e ) C.chemIntervals[b][e] = mC.ChemNormalizationIntervalsNM()[b][e];
+			C.view.at = Point3( 0.5*size - 0.05, 0.5*size, 0.15 ); C.view.eye = Point3( 0.5*size - 0.05, -2.0, 0.15 );
+			C.view.backlightCentre = Point3( 0.5*size, size + 0.5, 0.15 );
+			C.minShellPixels = 16;
+			TransmittanceAndEmission( work, C );
+			// The bound medium's own lookup across the floor's outer half-voxel (z below the
+			// first voxel centre) against the declared-background blend: the hot core's floor
+			// cells read 1400 K, so half-way to the bbox face the medium must read
+			// (1400 + T_inf)/2, not 700 K (the old 0 K corners).
+			Render r; r.cache = cacheC; r.spectral = true; r.spp = 1;
+			const fs::path scene = work/"c_lookup.RISEscene";
+			{ std::ofstream o( scene ); o << SceneText( C.view, r, work/"c_lookup" ); }
+			IJobPriv* job = nullptr;
+			const MultichannelHeterogeneousMedium* fm = nullptr;
+			if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( scene.string().c_str() ) )
+				fm = dynamic_cast<const MultichannelHeterogeneousMedium*>( job->GetScene()->GetGlobalMedium() );
+			double worstT = 0.0, worstSigma = 0.0, mid = 0.0;
+			if( fm ) {
+				for( double fz : { 0.05, 0.25, 0.5, 0.75, 0.95 } ) for( double fx : { 0.45, 0.5, 0.55 } ) {
+					const double p[3] = { fieldC.lo[0] + fx*( fieldC.hi[0] - fieldC.lo[0] ), fieldC.lo[1] + 0.5*( fieldC.hi[1] - fieldC.lo[1] ),
+						fieldC.lo[2] + fz*0.5*fieldC.dx };
+					double st = 0, ca = 0, te = 0;
+					fieldC.Sample( p, st, ca, te );
+					const Point3 pt( p[0], p[1], p[2] );
+					const double tm = fm->LookupTemperature( pt );
+					worstT = std::max( worstT, std::fabs( tm - te ) );
+					const double phi = Mist().HotFraction( te );
+					const double sig = ca*phi*Mist().HotAbsorptionMass( 550.0 )/( 1.0 - Mist().HotAlbedo( 550.0 ) ) + ca*( 1.0 - phi )*Mist().CoolExtinctionMass( 550.0 );
+					worstSigma = std::max( worstSigma, std::fabs( fm->GetCoefficientsNM( pt, 550.0 ).sigma_t - sig )/std::max( sig, 1e-12 ) );
+					if( fz == 0.5 && fx == 0.5 ) mid = tm;
+				}
+			}
+			if( job ) job->release();
+			char text[240];
+			std::snprintf( text, sizeof text, "worst |T_medium - T_ref| %.3g K, worst sigma_t(550) rel %.2g; at a quarter voxel below the floor "
+				"centre the medium reads %.1f K (T_inf %.0f K)", worstT, worstSigma, mid, fieldC.bgTemperature );
+			Check( fm && worstT < 1e-3 && worstSigma < 1e-6,
+				"C: across the floor's outer half-voxel the medium blends temperature to the declared T_inf, not 0 K", text );
+		}
 	}
 
 	// ---------------------------------------------------------------- B: the methane fire (rise-sim)
@@ -1259,10 +1385,13 @@ int main( int argc, char** argv )
 			B.name = "B"; B.cache = cacheB; B.physics = &fieldB; B.emissive = true;
 			B.salts = extended ? 16u : 10u; B.spp = extended ? 64u : 32u;
 			const double cx = 0.5*( fieldB.lo[0] + fieldB.hi[0] ), cy = 0.5*( fieldB.lo[1] + fieldB.hi[1] );
-			// The view spans z ~0.0-0.18 m over the burner (the 0.25 s flame sits on the floor);
-			// pixels whose sub-rays cross the floor's outer half-voxel are not compared (above).
-			B.view.eye = Point3( cx, cy - 3.0, 0.09 ); B.view.at = Point3( cx, cy, 0.09 ); B.view.fov = 2.4; B.view.size = 16;
-			B.view.backlightY = fieldB.hi[1] + 0.5; B.view.backlightHalf = 4.0; B.view.backlightCentre = Point3( cx, fieldB.hi[1] + 0.5, 0.09 );
+			// The view spans z ~-0.10 to 0.20 m over the burner (the 0.25 s flame sits on the
+			// floor): its lower rows cross the lattice's outer half-voxel under the burner's
+			// floor layer, where the medium blends to the declared backgrounds.
+			B.view.eye = Point3( cx, cy - 3.0, 0.05 ); B.view.at = Point3( cx, cy, 0.05 ); B.view.fov = 4.2; B.view.size = 16;
+			B.minShellPixels = 16;
+			for( unsigned b = 0; b < 3; ++b ) for( unsigned e = 0; e < 2; ++e ) B.chemIntervals[b][e] = mB.ChemNormalizationIntervalsNM()[b][e];
+			B.view.backlightY = fieldB.hi[1] + 0.5; B.view.backlightHalf = 4.0; B.view.backlightCentre = Point3( cx, fieldB.hi[1] + 0.5, 0.05 );
 			B.spectralSpp = extended ? 128u : 64u; B.sub = 8;
 			TransmittanceAndEmission( work, B );
 			FidelityChecks( work, "B", cacheB, B.view );

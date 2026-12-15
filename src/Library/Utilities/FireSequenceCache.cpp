@@ -264,6 +264,7 @@ bool Project(const FireSequenceManifest& source,const GridFrame* grid,
 		ch.name=d.name;
 		ch.dimensions=d.dimensions;
 		ch.vectorValues=components==3;
+		ch.background=d.background[0];
 		ch.minimum=*std::min_element(d.background.begin(),d.background.end());
 		ch.maximum=*std::max_element(d.background.begin(),d.background.end());
 		ch.values.resize(count*components);
