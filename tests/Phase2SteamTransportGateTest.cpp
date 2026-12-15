@@ -1709,6 +1709,39 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 
 	// Measurement mode (RISE_STEAM_GATE_MEASURE=<n>; not part of the gate): the estimator
 	// comparisons behind the Auto-route and MLT expectations below, with n salted replicates.
+	// Measurement mode (RISE_STEAM_PROBE_SALTS=<n>; not part of the gate): the Auto
+	// probe's route on the stability-check scene under n salts (the gate's salt
+	// formula, so salts 0-15 are the gate's own), one "PROBE-SALT" line each.
+	if( const char* nSalts = std::getenv( "RISE_STEAM_PROBE_SALTS" ) ) {
+		const int n = std::max( 1, std::atoi( nSalts ) );
+		const std::string autoBlock =
+			"auto_rasterizer\n{\n\tintegrator auto\n\tprobe TRUE\n\tsamples 256\n"
+			"\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"
+			"\tradiance_map pnt_env\n\tradiance_scale 1.0\n\tradiance_background TRUE\n}\n";
+		const std::string sp = ( workDir / "probe_salts.RISEscene" ).string();
+		{
+			std::ofstream ofs( sp );
+			ofs << makeSteamScene( autoBlock, /*addCausticGlass=*/true );
+		}
+		for( int i = 0; i < n; ++i ) {
+			SobolSamplerTestHooks::ValueSalt().store( 0x47a000u + 977u * unsigned( i ) );
+			std::srand( 0x47b000u + unsigned( i ) );
+			IJobPriv* job = nullptr;
+			std::string reason = "(load failed)";
+			if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( sp.c_str() ) ) {
+				unsigned int a = 0, b = 0;
+				job->PredictRasterizationTime( 1, &a, &b );
+				if( AutoRasterizer* autoRast = dynamic_cast<AutoRasterizer*>( job->GetRasterizer() ) ) {
+					reason = autoRast->ResolveReason() ? autoRast->ResolveReason() : "";
+				}
+			}
+			safe_release( job );
+			SobolSamplerTestHooks::ValueSalt().store( 0u );
+			std::printf( "PROBE-SALT %d: %s\n", i, reason.c_str() );
+			std::fflush( stdout );
+		}
+		return;
+	}
 	if( const char* measure = std::getenv( "RISE_STEAM_GATE_MEASURE" ) ) {
 		const int n = std::max( 4, std::atoi( measure ) );
 		auto timed = [&]( const std::string& tag, const std::string& block, bool glass, const std::filesystem::path& cache,

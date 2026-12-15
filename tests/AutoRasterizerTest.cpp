@@ -1855,6 +1855,7 @@ static void TestProbeStatistics()
 	std::cout << "Testing probe statistics (sign-test rank, median of means)" << std::endl;
 	Check( AutoRasterizer::SignTestLowerRank( 16, 0.05 ) == 5u, "sign-test rank: m=16, alpha 0.05 -> k=5" );
 	Check( AutoRasterizer::SignTestLowerRank( 16, 0.025 ) == 4u, "sign-test rank: m=16, alpha 0.025 -> k=4" );
+	Check( AutoRasterizer::SignTestLowerRank( 16, 0.01 ) == 3u, "sign-test rank: m=16, alpha 0.01 -> k=3 (the default 99% bound)" );
 	Check( AutoRasterizer::SignTestLowerRank( 4, 0.05 ) == 0u, "sign-test rank: m=4 cannot bound at 95% (2^-4 > 0.05)" );
 	Check( AutoRasterizer::SignTestLowerRank( 5, 0.05 ) == 1u, "sign-test rank: m=5, alpha 0.05 -> k=1 (2^-5 <= 0.05)" );
 
@@ -1937,7 +1938,7 @@ static std::string ConcentratedWinBody( double emitterHalf )
 static void TestConcentratedBdptWin()
 {
 	// Emitter 0.12 x 0.12 at 2.5 from the camera: ~3x3 of the 32x32 probe
-	// pixels.  Fixed-work metric: pooled 28.6x, median of means 3.85x, 95%
+	// pixels.  Fixed-work metric: pooled 28.6x, median of means 3.85x, 99%
 	// bound 0.26x (the bound alone would keep PT).
 	CheckStaticRoute( "concentrated BDPT win (small emitter in fog) -> BDPT",
 		kAutoProbe, ConcentratedWinBody( 0.06 ), "p4_concentrated", AutoIntegratorChoice::BDPT );
@@ -3625,7 +3626,7 @@ int main( const int argc, const char* const argv[] )
     if( dl546Only ) {
         // ggx_showcase's matrix winner is PT; under the statistically guarded
         // rule (AUTO_RASTERIZER_DESIGN.md §6.2.3) its median-of-means ratio is
-        // ~1.2x with a 95% lower bound under 1.35, so it stays on PT.
+        // ~1.2x with a 99% lower bound under 1.35, so it stays on PT.
         CheckProbeRoute("ggx_showcase -> PT (fixed-work variance policy, guarded rule)",
             "scenes/FeatureBased/Materials/ggx_showcase.RISEscene", "p4_ggx", AutoIntegratorChoice::PT);
         CheckProbeRoute("corridor_100lights -> PT (fixed-work variance policy)",

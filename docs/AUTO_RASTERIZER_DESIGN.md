@@ -930,13 +930,19 @@ PT and BDPT on noise: matched replicates show the two tie (PT/BDPT σ²·T 1.14 
   fixed hash of the pixel index (every group samples the whole frame; an index modulus would make
   column stripes). Each group gives Σσ²(PT)·T(PT) / Σσ²(BDPT)·T(BDPT). BDPT if the exact one-sided
   sign-test lower bound on the median of the 16 group ratios at `auto_probe_bdpt_confidence`
-  (0.95: the 5th smallest; P(Bin(16, ½) ≤ 4) = 3.8 %) exceeds τ_bdpt (1.35).
+  (0.99: the 3rd smallest; P(Bin(16, ½) ≤ 2) = 0.2 %) exceeds τ_bdpt (1.35). At 0.95 (the 5th
+  smallest) the steam tie routed BDPT on 3 of 240 salts (bound up to 1.75x; a 16-salt stability
+  check would fail ~18 % of the time on fresh salts); at 0.99 none of the same 240 salts does
+  (bound p50 0.27x, p99 0.71x, max 0.86x; a lognormal fit puts the per-salt rate near 0.1 %), and
+  the broad wins keep large margins (`gi_spheres` 3.3-3.5x and fog 2.2-5.8x recomputed from the
+  same probe pixels). No cost change. Measure with `RISE_STEAM_PROBE_SALTS=<n>
+  ./bin/tests/Phase2SteamTransportGateTest`.
 - **(B) Strong concentrated win** (a small light or caustic in a few pixels, which most groups
   do not contain): BDPT if the pooled ratio exceeds `auto_probe_tau_bdpt_pooled` (8) and the
   median group ratio exceeds 1. A pooled point ratio cannot be bounded from a probe sample, so this
-  is a calibrated threshold: on the measured tie (steam, 26 salted probes) the pooled ratio spans
-  0.12-3.04x (log-sd ≈ 0.6, so 8x is ~3.5 sd above a tie); the measured concentrated wins sit at
-  20-100x. The median > 1 condition keeps a firefly spike in a frame whose typical pixel favours
+  is a calibrated threshold: on the measured tie (steam, 480 salted probes) the pooled ratio spans
+  0.03-4.26x with none above 8 (log-sd ≈ 0.74; a lognormal fit gives P(> 8) ≈ 0.3 % per salt before
+  the median condition); the measured concentrated wins sit at 20-100x. The median > 1 condition keeps a firefly spike in a frame whose typical pixel favours
   PT from routing BDPT.
 - Otherwise PT. The noise-free-BDPT branch is unchanged.
 
@@ -946,31 +952,31 @@ group ratios exchangeable, but the sign-test bound assumes the 16 group ratios a
 which these splats weaken slightly.
 
 **Calibration (production metric: multithreaded, wall-clock T; 256x256 film, scale 4 → 4096 px; 3
-runs each; old → new route, new = median of means / 95 % bound / pooled).**
+runs each; old → new route, new = median of means / 99 % bound / pooled).**
 
 | scene | §5 matrix winner | old | new |
 |---|---|---|---|
-| `gi_spheres` | BDPT | bdpt (28-34x, correlated) | **bdpt** 4.6-5.4 / 3.8-4.8 / 5.1-6.0 (A) |
-| `pt_alchemists_sanctum` | BDPT (marginal ~1.5x) | bdpt (20-435x, correlated) | **pt** 1.6-2.2 / 0.6-0.9 / 1.6-2.3 |
-| `env_plus_mesh_emitter_pt` (env_mesh) | BDPT σ²·T, PT RMSE | bdpt (15-37x, correlated) | **pt** 0.06 / 0.05 / 0.06 |
-| `ggx_showcase` | PT | bdpt (2.0-2.5x, correlated) | **pt** 0.60-0.67 / 0.44-0.51 / 0.57-0.59 |
+| `gi_spheres` | BDPT | bdpt (28-34x, correlated) | **bdpt** 5.3-6.0 / 2.7-5.1 / 5.1-6.7 (A) |
+| `pt_alchemists_sanctum` | BDPT (marginal ~1.5x) | bdpt (20-435x, correlated) | **pt** 1.0-2.0 / 0.08-0.23 / 1.5-2.0 |
+| `env_plus_mesh_emitter_pt` (env_mesh) | BDPT σ²·T, PT RMSE | bdpt (15-37x, correlated) | **pt** 0.07-0.09 / 0.03-0.06 / 0.06-0.08 |
+| `ggx_showcase` | PT | bdpt (2.0-2.5x, correlated) | **pt** 0.53-0.69 / 0.31-0.43 / 0.52-0.73 |
 | `corridor_100lights_bvh` | PT | bdpt (2.7-4.7x, correlated) | **pt** 0.02 |
-| `glass_pavilion` | PT | pt | pt 0.38-0.49 / 0.19-0.37 / 0.27-0.48 |
+| `glass_pavilion` | PT | pt | pt 0.32-0.36 / 0.14-0.18 / 0.30-0.31 |
 | `envmap_nee_test_pt` (env_only) | PT | pt | pt (both noise-free) |
-| `pt_homogeneous_fog` | (homogeneous_fog: PT) | bdpt (1900-2700x, correlated) | bdpt 7.0-12.1 / 3.4-8.8 / 7.3-11.0 (A) |
+| `pt_homogeneous_fog` | (homogeneous_fog: PT) | bdpt (1900-2700x, correlated) | bdpt 8.9-20.7 / 1.9-7.6 / 8.8-18.2 (A) |
 
 `alchemists` is the documented marginal (~1.5x) BDPT win that §6.1 already left on PT; its
-independent pooled ratio (1.6-2.3x) does not clear the bound. The `env_mesh` and `fog` rows
+independent pooled ratio (1.5-2.3x) does not clear the bound. The `env_mesh` and `fog` rows
 disagree with older matrix verdicts measured at production spp; at probe spp the independent
 replicates are unambiguous, so these follow the probe's own metric.
 
 **Tests.** `Phase2SteamTransportGateTest`: steam routes PT on the main probe and on 16 salts
-(median of means 0.37-2.91x, 95 % bound ≤ 1.28x, pooled 0.12-2.59x); the old rule fails the
+(99 % bound ≤ 0.52x on the gate's fixed salts, ≤ 0.86x over 240 salts); the old rule fails the
 stability check (7 pt / 1 bdpt over 8 salts). `AutoRasterizerTest` (fixed-work metric):
-`gi_spheres` → BDPT (A: 15.4x, bound 10.8x); a small bright emitter seen through fog (≈ 9 of 1024
+`gi_spheres` → BDPT (A: 15.4x, 99 % bound 8.0x); a small bright emitter seen through fog (≈ 9 of 1024
 probe pixels) → BDPT (B: pooled 28.6x, median 3.85x, bound 0.26x; rule (A) alone keeps PT);
 unit checks of the sign-test rank, the group bound and hashed grouping. `--dl546-only`:
-`ggx_showcase` → PT (1.23x, bound 0.80x, pooled 1.79x).
+`ggx_showcase` → PT (1.23x, bound 0.46x, pooled 1.79x).
 
 **Cost.** Unchanged for films with ≥ 1024 px at the probe scale (≥ 128x128 at scale 4). Smaller
 films render the variance candidates at 1024 px: 1024 px x 4 spp x 2 sub-renders x 2 candidates =

@@ -583,7 +583,7 @@ AutoRasterizer::VarianceRatioBound AutoRasterizer::GroupedVarianceRatioBound(
 	// Sign-test bound on the median μ of the group ratios: the k-th smallest
 	// exceeds μ only if at most k-1 of the m ratios fall below it, so
 	// r_(k) <= μ holds with confidence 1 - alpha (exact, distribution-free;
-	// m = 16: k = 5 at 95 %, k = 4 at 97.5 %).
+	// m = 16: k = 5 at 95 %, k = 3 at 99 %).
 	double alpha = 1.0 - confidence;
 	if( alpha < 0.0 ) alpha = 0.0;
 	if( alpha > 1.0 ) alpha = 1.0;
@@ -863,7 +863,12 @@ AutoRasterizer::ProbeConfig AutoRasterizer::ReadGlobalProbeConfig()
 	// independent pixels: a probe film below `min_pixels` is enlarged to it
 	// (an 8x8 film at quarter scale used to decide from 4 pixels; §6.2.3).
 	cfg.minPixels       = static_cast<unsigned int>( std::max( 1, opt.ReadInt( "auto_probe_min_pixels", 1024 ) ) );
-	cfg.bdptConfidence  = opt.ReadDouble( "auto_probe_bdpt_confidence", 0.95 );
+	// 99 %: the 3rd smallest of 16 group ratios.  At 95 % (the 5th) the steam
+	// tie (median group ratio ~1.1) still routed BDPT on 3 of 240 salts, so a
+	// 16-salt stability check failed ~18 % of runs; at 99 % its largest bound
+	// over the same 240 salts is 0.89x, and gi_spheres / fog keep bounds of
+	// 3.3x+ / 2.2x+ (AUTO_RASTERIZER_DESIGN.md §6.2.3).
+	cfg.bdptConfidence  = opt.ReadDouble( "auto_probe_bdpt_confidence", 0.99 );
 	cfg.tauBdptPooled   = opt.ReadDouble( "auto_probe_tau_bdpt_pooled", 8.0 );
 	cfg.varianceGroups  = static_cast<unsigned int>( std::max( 1, opt.ReadInt( "auto_probe_variance_groups", 16 ) ) );
 	return cfg;
@@ -1293,7 +1298,8 @@ AutoIntegratorChoice AutoRasterizer::RunProbe(
 	// lacks.  Two routes to BDPT:
 	//  (A) BROAD win: median of means.  `varianceGroups` (16) hashed pixel
 	//      groups each give a pooled σ²·T ratio; BDPT if the exact sign-test
-	//      `bdptConfidence` lower bound on their median clears τ_bdpt.
+	//      `bdptConfidence` (99 %: 3rd of 16) lower bound on their median
+	//      clears τ_bdpt.
 	//  (B) STRONG CONCENTRATED win (a small light or caustic in a few
 	//      pixels, which most groups do not contain): BDPT if the pooled
 	//      ratio clears `tauBdptPooled` (default 8) AND the median group

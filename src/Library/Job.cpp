@@ -1050,7 +1050,7 @@ namespace
 		autoProbe.tauBdptPooled = globalOptions.ReadDouble("auto_probe_tau_bdpt_pooled",8.0);
 		autoProbe.tauCaustic = globalOptions.ReadDouble("auto_probe_tau_caustic",1.30);
 		autoProbe.tauReach = globalOptions.ReadDouble("auto_probe_tau_reach",0.10);
-		autoProbe.bdptConfidence = globalOptions.ReadDouble("auto_probe_bdpt_confidence",0.95);
+		autoProbe.bdptConfidence = globalOptions.ReadDouble("auto_probe_bdpt_confidence",0.99);
 		const int forcedWorkerCount = globalOptions.ReadInt("force_number_of_threads",0);
 		const int maximumWorkerCount = globalOptions.ReadInt(
 			"maximum_thread_count",0x7FFFFFFF);

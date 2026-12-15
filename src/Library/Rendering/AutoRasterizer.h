@@ -254,7 +254,7 @@ namespace RISE
 				unsigned int varianceRenders;	///< independent sub-renders for the per-pixel σ² estimate (default 2)
 				unsigned int activationSpp;		///< production spp at/above which the probe runs (default from §6.2 sweep)
 				unsigned int minPixels;			///< probe-film pixel floor (default 1024): the film is enlarged to reach it
-				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.95)
+				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.99)
 				unsigned int varianceGroups;	///< hashed pixel groups for the median-of-means ratio (default 16)
 				double       tauBdptPooled;		///< pooled σ²·T ratio -> BDPT when the median group ratio > 1 (concentrated win; default 8)
 			};
