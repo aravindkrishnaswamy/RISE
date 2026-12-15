@@ -22,6 +22,7 @@
 #include "FireParameterSchema.h"   // M5c: FireEstimateCapabilities
 #include "FireCPUBackend.h"        // M8b
 #include "FireStepRunner.h"        // Phase 0 slice 1c: the run's own state
+#include "FireRunV2.h"             // Phase 3: the humid-ambient admission
 
 #include <algorithm>
 #include <atomic>
@@ -1029,7 +1030,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed.
 	if (!FireSolverAdmitManifoldCompanion(manifoldV2,wetCompanion_,error)) return false;
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
-	if (!FireSolverAdmitAmbientTemperature(manifoldV2,ambientTemperatureK,charBedConfig_.isothermalInit,error))
+	if (!FireSolverAdmitAmbientTemperature(manifoldV2,ambientTemperatureK,ambientRelativeHumidity,
+		charBedConfig_.isothermalInit,fuelId,error))
 		return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
@@ -2071,7 +2073,7 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 		return true;
 	}
 	if (parameter=="ambient_temperature_k") {
-		const char* range="parameter ambient_temperature_k must be a number in [250, 500] K";
+		const char* range="parameter ambient_temperature_k must be a number in [255, 500] K";
 		double value=0.0;
 		if (authored.GetType()==V::Float64) value=authored.GetFloat();
 		else if (authored.GetType()==V::UnsignedInteger) value=static_cast<double>(authored.GetIntegerArgument());
@@ -2129,7 +2131,7 @@ bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelat
 }
 
 bool FireSolverAdmitAmbientTemperature(const bool manifoldV2,const double ambientTemperatureK,
-	const bool charBedIsothermalInit,std::string& error)
+	const double ambientRelativeHumidity,const bool charBedIsothermalInit,const std::string& fuelId,std::string& error)
 {
 	const bool authored=ambientTemperatureK!=FireSolverAmbientTemperatureDefaultK;
 	if (authored && !manifoldV2)
@@ -2138,6 +2140,22 @@ bool FireSolverAdmitAmbientTemperature(const bool manifoldV2,const double ambien
 	if (manifoldV2 && charBedIsothermalInit)
 		return Fail(error,"parameter char_bed_isothermal_init is V1 only (it needs the inert plume); with manifold "
 			"v2 the char bed replaces the burner, and ambient_temperature_k sets the gas temperature");
+	// The start ambient the run will build (BuildFireRunRepresentedAmbientV2: the record-curve
+	// saturation pressure, x_H2O = rh p_sat(T) / p0 < 1, the V2 record domain, the binary32
+	// tuple's inversion and undersaturation), so a pair the run would refuse at start is
+	// refused here.
+	if (manifoldV2) {
+		const FireSimulationMethaneRecord* fuelV2=FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelId);
+		if (!fuelV2) return Fail(error,"parameter manifold v2 has no V2 record for fuel "+fuelId);
+		FireRun::FireRunStateV2 ambient;
+		std::array<double,FireManifoldV2::ComponentCount> represented{};
+		double representedT=0.0, minK=0.0, maxK=0.0;
+		FireCase::AcceptedTemperatureBracket(*fuelV2,0.0,minK,maxK);
+		std::string why;
+		if (!FireRun::BuildFireRunRepresentedAmbientV2(*fuelV2,ambientTemperatureK,ambientRelativeHumidity,minK,maxK,
+			ambient,represented,representedT,&why))
+			return Fail(error,"parameters ambient_temperature_k and ambient_rh do not make an admissible humid ambient: "+why);
+	}
 	return true;
 }
 

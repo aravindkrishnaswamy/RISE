@@ -173,6 +173,13 @@ namespace RISE
 		//! spurious condensation.  False with `error` otherwise.
 		bool FireRunV2StateUndersaturated(const FireSimulationMethaneRecord& fuel,const double* state,
 			double temperatureK,std::string* error=nullptr);
+		//! The run's start ambient (shared by the driver and FireSolver's admission): the humid
+		//! ambient, its binary32 representation, that tuple's inversion on [acceptedMinK,
+		//! acceptedMaxK] and the undersaturation test on it.  False with `error` for any refusal.
+		bool BuildFireRunRepresentedAmbientV2(const FireSimulationMethaneRecord& fuel,double ambientTemperatureK,
+			double ambientRelativeHumidity,double acceptedMinK,double acceptedMaxK,FireRunStateV2& ambient,
+			std::array<double,FireManifoldV2::ComponentCount>& represented,double& representedTemperatureK,
+			std::string* error=nullptr);
 		//! The injected fuel stream at the record's injected temperature (Z_f = 1, Z_w = 0).
 		bool BuildFireRunInjectedV2(const FireSimulationMethaneRecord& fuel,FireRunStateV2& injected,
 			std::string* error=nullptr);

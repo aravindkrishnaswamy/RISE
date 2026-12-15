@@ -143,7 +143,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		const V* backend = authored.Find("backend");
 		const bool cpu = backend && backend->GetType() == V::Text && backend->GetText() == "cpu";
 		if (!FireSolverAdmitManifold(manifoldV2, cpu, ambientRelativeHumidity, error)) return false;
-		if (!FireSolverAdmitAmbientTemperature(manifoldV2, ambientTemperatureK, isothermalInit, error)) return false;
+		if (!FireSolverAdmitAmbientTemperature(manifoldV2, ambientTemperatureK, ambientRelativeHumidity, isothermalInit,
+			fuelId, error)) return false;
 	}
 	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
 		const std::string& txt = v->GetText();
@@ -328,7 +329,10 @@ ParameterSchema Build()
 	P("char_bed", SchemaType::Bool, "FALSE", "",
 		"Phase 2 preview_only 2D volumetric char-bed column on the floor z=0: couples 1D -z total-species irradiance "
 		"sweep, saturation evaporation into companion water vapor, cooling-bank floor heating, bed_deposition input, "
-		"and 2D `bed` grid.v1 output. Enters the cache key only when TRUE");
+		"and 2D `bed` grid.v1 output. Enters the cache key only when TRUE.  With manifold v2 the bed replaces the "
+		"burner and its pilot (a bed-only case): pool_diameter_m and heat_release_rate_kw then only size the domain "
+		"(grid, D*, flow-through time, frame window) and key it; the bed boils its water at 373.15 K and has no "
+		"ignition source (no authored bed fuel, no deposition source)");
 	P("char_bed_temperature_k", SchemaType::Text, "", "K",
 		"Initial 2D char-bed temperature in [300, 2300] K (default 300 K; keyed only when char_bed is TRUE)");
 	P("char_bed_char_kg_m2", SchemaType::Text, "", "kg/m2",
@@ -355,10 +359,10 @@ ParameterSchema Build()
 		"the water mixture fraction Z_w.  Requires manifold v2; enters the cache key only when > 0");
 	  range(p, 0, 1); }
 	{ auto& p = P("ambient_temperature_k", SchemaType::Real, "300", "K",
-		"Ambient temperature in [250, 500] K (default 300, the fuel records' reference): the V2 case ambient (the "
+		"Ambient temperature in [255, 500] K (default 300, the fuel records' reference): the V2 case ambient (the "
 		"humid ambient ambient_rh is relative to, the open boundary, the buoyancy reference, the pilot's ambient and "
 		"the temperature channel's background).  Requires manifold v2 when not 300; enters the cache key only then");
-	  range(p, 250, 500); }
+	  range(p, 255, 500); }
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

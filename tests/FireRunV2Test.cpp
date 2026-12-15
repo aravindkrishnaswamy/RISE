@@ -552,7 +552,7 @@ namespace
 	// the authority's own per-cell ledger summed independently, (reacted fuel * LHV - gross soot
 	// carbon * H_soot) / dt: the published field integrates to that total, is zero in every cell that
 	// began the substep without fuel, and is nonzero wherever fuel reacted.
-	void ReactionChannel(const std::filesystem::path&)
+	void ReactionChannel(const std::filesystem::path& root)
 	{
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalMethaneV2();
 		FireRunPersistenceOptions p=V2Options();
@@ -569,6 +569,12 @@ namespace
 			}
 		};
 		p.testHooks=&hooks;
+		// The step-17 checkpoint, for the zero-step resume below.
+		RISECBOR64::Bytes checkpoint17;
+		p.acceptedStepRendezvous=[&](const FireRunStepRendezvous& step)->bool{
+			if(step.acceptedSteps==17u&&step.checkpoint){std::string e;return (*step.checkpoint)(checkpoint17,e);}
+			return true;
+		};
 		const SolverFrameValues v=RunFireMethaneDriver(8u,17u,0.0,1.0,1.0,4.0,0.3,33.0,p);
 		const std::size_t cells=v.reaction.size();
 		const double volume=v.cellWidthM*v.cellWidthM*v.cellWidthM,dt=v.acceptedTimeStepS;
@@ -590,6 +596,20 @@ namespace
 		Check(v.succeeded&&cells==last.independent.size()&&burning>0u&&fuelFree>0u&&maxReaction>0.0&&residual<=1.0e-6&&
 			fuelFreeZero&&reactedNonzero,"a V2 methane fire publishes its reaction field: nonzero where fuel burns, zero "
 			"in fuel-free cells, integrating to the authority's total heat release (independent sum): "+v.structuredError);
+		Check(v.succeeded&&static_cast<double>(v.reactionWPerM3)==maxReaction,
+			"the V2 run's reactionWPerM3 summary is the published field's maximum, as V1's");
+		// A resume from the step-17 checkpoint that takes no step publishes the checkpointed field
+		// (the checkpoint carries it), not zeros.
+		const std::filesystem::path path=root/"reaction17.checkpoint";
+		WriteBytes(path,checkpoint17);
+		FireRunPersistenceOptions q=V2Options();
+		q.generalResume=true;q.generalResumeCheckpointPath=path;
+		q.restoreValues=[](SolverFrameValues&,std::string&){return true;};
+		const SolverFrameValues resumed=RunFireMethaneDriver(8u,0u,0.0,1.0,1.0,4.0,0.3,33.0,q);
+		Check(!checkpoint17.empty()&&resumed.succeeded&&resumed.acceptedTimeStepHistoryS.size()==17u&&
+			resumed.reaction==v.reaction&&resumed.reactionWPerM3==v.reactionWPerM3,
+			"a zero-step resume from the step-17 checkpoint publishes the checkpointed reaction field: "+
+			resumed.structuredError);
 	}
 
 	// A V2 bed-only case as FireSolver configures it (manifold v2, char_bed, ambient_temperature_k;
@@ -751,45 +771,78 @@ namespace
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,diagnostic).structuredError=="manifold_v2_scope_conflict",
 			"historical diagnostics are refused with V2");
 		// char_bed with v2 takes the V2 bed path (Lane B's bed co-iterated in the 6-flux).  The V2
-		// bed replaces the burner and its pilot (bed-only case; a bed beside an active burner
-		// needs merged inlets), with or without the isothermal start.
+		// bed replaces the burner and its pilot (a bed-only case; a bed beside an active burner
+		// needs merged inlets): no pilot step cap, so the bed's first step is not held to the
+		// burner run's pilot-capped step.  The V1 isothermal start is refused with v2 (the run
+		// ambient would be the bed's temperature while the manifest declares the case ambient).
 		{
+			const SolverFrameValues burner=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,p);
 			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
 			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;
 			const SolverFrameValues bedOnly=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
-			Check(bedOnly.succeeded&&bedOnly.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1],
-				"char_bed with v2 (no isothermal start) runs the bed-only V2 path: "+bedOnly.structuredError);
+			std::printf("V2 bed-only first step %.9g s, burner (pilot-capped) first step %.9g s\n",
+				bedOnly.acceptedTimeStepHistoryS.empty()?0.0:bedOnly.acceptedTimeStepHistoryS[0],burner.acceptedTimeStepS);
+			Check(bedOnly.succeeded&&burner.succeeded&&bedOnly.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1]&&
+				bedOnly.acceptedTimeStepHistoryS.size()==2u&&bedOnly.acceptedTimeStepHistoryS[0]>burner.acceptedTimeStepS,
+				"char_bed with v2 runs the bed-only V2 path without the pilot step cap: "+bedOnly.structuredError+
+				burner.structuredError);
 			bed.charBedConfig.isothermalInit=true;bed.charBedConfig.initialTemperatureK=330.0;
-			const SolverFrameValues bedStep=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
-			std::printf("V2 wet bed 2 steps: %s\n",bedStep.succeeded?"ok":bedStep.structuredError.c_str());
-			Check(bedStep.succeeded&&bedStep.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1],
-				"char_bed with v2 runs the V2 bed path: "+bedStep.structuredError);
-			// The isothermal start sets the ambient to the bed's temperature: an authored ambient
-			// beside it is a conflict.
-			FireRunPersistenceOptions conflict=charBed;conflict.config.Set(FireRunSetting::AmbientTemperatureK,"280");
-			const SolverFrameValues refused=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,conflict);
-			Check(refused.structuredError.rfind("manifold_v2_ambient_conflict:",0)==0,
-				"char_bed_isothermal_init with an authored ambient temperature is refused: "+refused.structuredError);
+			const SolverFrameValues refused=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
+			Check(refused.structuredError.rfind("manifold_v2_isothermal_start_refused:",0)==0,
+				"the V1 isothermal bed start is refused with v2: "+refused.structuredError);
 		}
 		// The ambient temperature (ambient_temperature_k): the record's 300 K stated keeps the
 		// default case; another temperature is a V2 case of its own (authored in the case
-		// record); the V1 driver refuses it (its case keeps the record's ambient).
+		// record); the V1 driver refuses it (its case keeps the record's ambient); one strict
+		// parser refuses unparsable text on both paths; a case cannot author the reference.
 		{
 			FireRunPersistenceOptions stated=p;stated.config.Set(FireRunSetting::AmbientTemperatureK,"300");
 			FireRunPersistenceOptions cold=p;cold.config.Set(FireRunSetting::AmbientTemperatureK,"270");
 			FireRunPersistenceOptions coldV1=v1;coldV1.config.Set(FireRunSetting::AmbientTemperatureK,"270");
 			FireRunPersistenceOptions hot=p;hot.config.Set(FireRunSetting::AmbientTemperatureK,"600");
+			FireRunPersistenceOptions junk=p;junk.config.Set(FireRunSetting::AmbientTemperatureK,"270K");
+			FireRunPersistenceOptions junkV1=v1;junkV1.config.Set(FireRunSetting::AmbientTemperatureK,"300x");
 			const SolverFrameValues a=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,stated);
 			const SolverFrameValues b=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,cold);
 			const SolverFrameValues c=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,coldV1);
 			const SolverFrameValues d=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,hot);
+			const SolverFrameValues e=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,junk);
+			const SolverFrameValues f=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,junkV1);
 			Check(a.succeeded&&a.caseRecordId==probe.caseRecordId&&b.succeeded&&b.caseRecordId.size()==64u&&
 				b.caseRecordId!=probe.caseRecordId&&b.dimensions==probe.dimensions&&
 				std::fabs(b.maximumTemperatureK-270.0)<1.0e-3&&
 				c.structuredError=="ambient_temperature_requires_manifold_v2"&&
-				d.structuredError.find("ambient_temperature_K must lie in [250, 500] K")!=std::string::npos,
-				"ambient T: 300 K keeps the default case, 270 K is its own V2 case at 270 K, V1 and 600 K are refused: "+
-				a.structuredError+b.structuredError+" | "+c.structuredError+" | "+d.structuredError);
+				d.structuredError.find("ambient_temperature_K must lie in [255, 500] K")!=std::string::npos&&
+				e.structuredError.find("the ambient temperature setting is unparsable")!=std::string::npos&&
+				f.structuredError=="ambient_temperature_unparsable",
+				"ambient T: 300 K keeps the default case, 270 K is its own V2 case at 270 K, V1, 600 K and unparsable "
+				"text are refused: "+a.structuredError+b.structuredError+" | "+c.structuredError+" | "+d.structuredError+
+				" | "+e.structuredError+" | "+f.structuredError);
+			FireCase::AuthoredV1 authored;
+			const FireSimulationMethaneRecord& caseFuel=FireSimulationMethaneRecord::PhysicalV1();
+			authored.fuelRecordId=caseFuel.RecordId();authored.poolDiameterM=0.03;authored.heatReleaseRateKW=0.10;
+			authored.envelope={{0.0,0.0},{0.5,1.0},{1.0,1.0}};authored.durationS=1.0;authored.quality="draft";
+			authored.seed=1234;authored.outputFramesPerS=4.0;
+			authored.hasAmbientTemperatureK=true;authored.ambientTemperatureK=caseFuel.ReferenceTemperatureK();
+			FireCase::RecordV1 record;std::string caseError;
+			const bool reference=FireCase::BuildMethaneV1(authored,caseFuel,{caseFuel.RecordId()},record,caseError);
+			authored.ambientTemperatureK=280.0;std::string coldError;
+			const bool authoredCold=FireCase::BuildMethaneV1(authored,caseFuel,{caseFuel.RecordId()},record,coldError)&&
+				record.derived.pilotAmbientTemperatureK==280.0;
+			Check(!reference&&caseError.find("stated by leaving it out")!=std::string::npos&&authoredCold,
+				"a case authoring the reference ambient is refused; 280 K is the pilot's ambient: "+caseError+coldError);
+		}
+		// The coldest admissible start: a 255 K humid ambient (5 K above the V2 bracket's 250 K floor,
+		// whose binary32 tuple inverts inside [250, 5000] K) steps; 254 K is refused by the case.
+		{
+			FireRunPersistenceOptions floor=p;floor.config.Set(FireRunSetting::AmbientTemperatureK,"255");
+			floor.ambientRelativeHumidity=0.5;
+			FireRunPersistenceOptions below=p;below.config.Set(FireRunSetting::AmbientTemperatureK,"254");
+			const SolverFrameValues r=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,floor);
+			const SolverFrameValues refused=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,below);
+			Check(r.succeeded&&r.acceptedTimeStepHistoryS.size()==2u&&
+				refused.structuredError.find("[255, 500] K")!=std::string::npos,
+				"a 255 K ambient (rh 0.5) starts and steps; 254 K is refused: "+r.structuredError+" | "+refused.structuredError);
 		}
 
 		// Stop/resume byte identity: a run stopped after 2 steps (its rendezvous checkpoint) and

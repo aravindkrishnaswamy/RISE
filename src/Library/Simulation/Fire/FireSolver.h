@@ -94,15 +94,19 @@ bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelat
 	std::string& error);
 //! Phase 3: `ambient_temperature_k` (K, default 300 = the fuel records' reference) is the
 //! V2 case ambient: keyed (Float) only when not 300, refused with manifold v1, and bounded to
-//! [250, 500] K (inside the V2 record domain, below the 900 K pilot setpoint).  With manifold
+//! [255, 500] K (inside the V2 record domain with 5 K above its 250 K floor: a start within
+//! about 1 K of the floor is refused by the 6-flux start-state check on the first substep
+//! (measured: 250 and 250.25 K fail, 251 K steps); below the 900 K pilot setpoint).  With manifold
 //! v2 a char bed replaces the burner, so char_bed_isothermal_init (a V1 inert-plume start) is
 //! refused there; the ambient temperature sets the gas instead.  Shared by Configure and the
 //! schema completion.
 constexpr double FireSolverAmbientTemperatureDefaultK=300.0;
-constexpr double FireSolverAmbientTemperatureMinimumK=250.0;
+constexpr double FireSolverAmbientTemperatureMinimumK=255.0;
 constexpr double FireSolverAmbientTemperatureMaximumK=500.0;
-bool FireSolverAdmitAmbientTemperature(bool manifoldV2,double ambientTemperatureK,bool charBedIsothermalInit,
-	std::string& error);
+//! With v2 it also builds the humid ambient the run will (record-curve saturation: rh p_sat(T)
+//! < p0), so a (temperature, rh) pair the run would refuse at start is refused at admission.
+bool FireSolverAdmitAmbientTemperature(bool manifoldV2,double ambientTemperatureK,double ambientRelativeHumidity,
+	bool charBedIsothermalInit,const std::string& fuelId,std::string& error);
 //! False until Lane E wires the V2 CPU path (Phase 3a integration).
 bool FireSolverManifoldV2Available();
 //! Refuses manifold v2 with the Phase 2 wet companion (V1 only; the V2 manifold carries its

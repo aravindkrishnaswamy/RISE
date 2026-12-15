@@ -799,7 +799,8 @@ void V2BedAndAmbient()
 {
 	std::string error;
 	Check(RegisterFireSolver(error), "fire solver registered", error);
-	struct Outcome { bool ran = false; float liquid = 0, temperatureBackground = 0; double bedWater0 = 0, bedWater1 = 0;
+	struct Outcome { bool ran = false; float liquid = 0, temperatureBackground = 0; double bedWater0 = 0, bedWater1 = 0,
+		meanLiquid = 0;
 		std::string error; };
 	auto run = [&](V::Members m, const int frames, const bool bed) {
 		Outcome o;
@@ -882,7 +883,7 @@ void V2BedAndAmbient()
 		}
 		float ignored = 0;
 		double sum = 0;
-		o.ran = ChannelStats(sink.frames[{1, "volume"}], "steam", o.liquid, o.bedWater1, ignored) &&
+		o.ran = ChannelStats(sink.frames[{1, "volume"}], "steam", o.liquid, o.meanLiquid, ignored) &&
 			ChannelStats(sink.frames[{1, "volume"}], "temperature", ignored, sum, o.temperatureBackground);
 		if (!o.ran && o.error.empty()) o.error = "frame 1 missing (" + std::to_string(sink.frames.size()) + " payloads)";
 		return o;
@@ -891,13 +892,13 @@ void V2BedAndAmbient()
 	for (const Outcome* o : {&cold, &warm})
 		std::cout << "V2 warm vapour source via FireSolver " << (o == &cold ? "270 K" : "300 K") << " rh 0.9: "
 			<< (o->ran ? "ran" : "failed: " + o->error) << ", max liquid " << o->liquid << " g/m3, mean "
-			<< o->bedWater1 << " g/m3, T background "
+			<< o->meanLiquid << " g/m3, T background "
 			<< o->temperatureBackground << "\n";
 	// The steam channel is in g/m3.  Cold: a mean of order the injected excess over saturation
 	// (1.5 - 0.39 g/m3, less what the latent heat re-evaporates; measured 0.68).  Warm: traces only
 	// (the 300 K run's largest is 3e-7 g/m3, saturation-adjustment round-off).
-	Check(cold.ran && warm.ran && cold.bedWater1 > 0.1 && cold.bedWater1 < 1.11 && warm.liquid < 1.0e-3f &&
-		warm.bedWater1 < 1.0e-3 * cold.bedWater1 && cold.temperatureBackground == 270.0f &&
+	Check(cold.ran && warm.ran && cold.meanLiquid > 0.1 && cold.meanLiquid < 1.11 && warm.liquid < 1.0e-3f &&
+		warm.meanLiquid < 1.0e-3 * cold.meanLiquid && cold.temperatureBackground == 270.0f &&
 		warm.temperatureBackground == 300.0f,
 		"a warm vapour source in 270 K humid air (ambient_temperature_k) forms mist through FireSolver, and none in "
 		"300 K air at the same rh", cold.error + warm.error);
@@ -1012,7 +1013,7 @@ void Configuration(const fs::path& root, bool metal)
 	Check(manifoldV2Wet.code != 0 && manifoldV2Wet.output.find("cannot be combined with wet_companion") != std::string::npos,
 		"manifold v2 with the V1 wet companion is refused as a conflict", manifoldV2Wet.output);
 	// Phase 3 ambient_temperature_k: 300 (the default) keys like leaving it out, for V1 and V2;
-	// another value is keyed with manifold v2 and refused with v1 or outside [250, 500] K.  With
+	// another value is keyed with manifold v2 and refused with v1 or outside [255, 500] K.  With
 	// v2 the char bed replaces the burner (no inert plume needed), so the V1 isothermal start is
 	// refused there with its reason.
 	{
@@ -1038,16 +1039,30 @@ void Configuration(const fs::path& root, bool metal)
 			v2Default.output + v1Default.output);
 		Check(v2Cold.code == 0 && v2Cold.key != manifoldV2Cpu.key && v2Cold.effective.find(ambientName) != std::string::npos &&
 			v1Cold.code != 0 && v1Cold.output.find("requires manifold v2") != std::string::npos &&
-			v2Hot.code != 0 && v2Hot.output.find("[250, 500] K") != std::string::npos,
+			v2Hot.code != 0 && v2Hot.output.find("[255, 500] K") != std::string::npos,
 			"ambient_temperature_k 270 is keyed with manifold v2; v1 and 600 K are refused",
 			v2Cold.output + v1Cold.output + v2Hot.output);
 		Check(v2Isothermal.code != 0 && v2Isothermal.output.find("char_bed_isothermal_init is V1 only") != std::string::npos &&
 			v2Bed.code == 0 && v2Bed.output.find("char bed replaces the burner") != std::string::npos,
 			"with manifold v2 a char bed configures as a bed-only case (no inert plume) and the isothermal start is refused",
 			v2Isothermal.output + v2Bed.output);
+		// A (temperature, rh) pair the run's humid ambient would refuse (x_H2O = rh p_sat / p0 >= 1:
+		// 400 K at rh 0.5 is x = 1.2 on the record curve) is refused at admission; 400 K at rh 0.1
+		// (x = 0.24) configures.
+		const auto v2Steam = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"ambient_temperature_k", V::Float(400.0)}, {"ambient_rh", V::Float(0.5)}}));
+		const auto v2Dry400 = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
+			{"ambient_temperature_k", V::Float(400.0)}, {"ambient_rh", V::Float(0.1)}}));
+		Check(v2Steam.code != 0 && v2Steam.output.find("do not make an admissible humid ambient") != std::string::npos &&
+			v2Dry400.code == 0, "ambient_temperature_k 400 with ambient_rh 0.5 (supersaturated) is refused at Configure; "
+			"rh 0.1 configures", v2Steam.output + v2Dry400.output);
 		const ParameterSchema& schema = FireParameterSchema();
 		V completed;
-		std::string completeError, refusedError, isoError;
+		std::string completeError, refusedError, isoError, steamError;
+		const bool refusedSteam = !schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
+			{"backend", V::String("cpu")}, {"ambient_temperature_k", V::Float(400.0)}, {"ambient_rh", V::Float(0.5)}})),
+			completed, steamError) && steamError.find("do not make an admissible humid ambient") != std::string::npos;
+		Check(refusedSteam, "the schema completion refuses the supersaturated ambient pair like Configure", steamError);
 		const bool completedDefault = schema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
 			{"backend", V::String("cpu")}, {"ambient_temperature_k", V::Float(300.0)}})), completed, completeError) &&
 			!completed.Find("ambient_temperature_k");

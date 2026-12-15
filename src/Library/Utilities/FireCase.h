@@ -85,11 +85,11 @@ namespace RISE
 			bool hasEnclosureSkirtM=false;
 			double enclosureSkirtM=0.0;
 			// Phase 3 (manifold v2 only; FireSolver's ambient_temperature_k): the case
-			// ambient temperature in [250, 500] K (absent retains historical bytes and
+			// ambient temperature in [255, 500] K (absent retains historical bytes and
 			// case ID: the fuel record's reference temperature).  It is the pilot's
 			// ambient (DerivedV1::pilotAmbientTemperatureK), the V2 run's humid ambient
 			// and the temperature channel's background; the Heskestad/D* grid derivation
-			// keeps the reference air.
+			// keeps the reference air (DerivedV1::ambientDensityKGPerM3/ambientCpJPerKGK).
 			bool hasAmbientTemperatureK=false;
 			double ambientTemperatureK=0.0;
 		};
@@ -100,6 +100,9 @@ namespace RISE
 		{
 			double sourceAreaM2=0.0, nominalFuelFluxKGPerM2S=0.0;
 			double peakEnvelope=0.0, referenceHeatReleaseRateW=0.0;
+			// The grid-reference air: the fuel record's ambient at its reference temperature
+			// (300 K), even when the case authors ambient_temperature_K (D*, flame height,
+			// domain and flow-through time keep the reference air).
 			double ambientDensityKGPerM3=0.0, ambientCpJPerKGK=0.0;
 			double effectiveRadiativeFraction=0.0;
 			double flameHeightM=0.0, effectiveFlameHeightM=0.0;

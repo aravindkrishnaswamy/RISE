@@ -549,6 +549,23 @@ namespace RISE
 			return true;
 		}
 
+		bool BuildFireRunRepresentedAmbientV2(const FireSimulationMethaneRecord& fuel,const double ambientTemperatureK,
+			const double ambientRelativeHumidity,const double acceptedMinK,const double acceptedMaxK,
+			FireRunStateV2& ambient,std::array<double,FireManifoldV2::ComponentCount>& represented,
+			double& representedTemperatureK,std::string* error)
+		{
+			if(!BuildFireRunAmbientV2(fuel,ambientTemperatureK,ambientRelativeHumidity,ambient,error))return false;
+			for(std::size_t component=0u;component<V2Components;++component)
+				represented[component]=static_cast<double>(static_cast<float>(ambient.state[component]));
+			// The represented ambient's own temperature (the initial field's, which resume
+			// re-inverts) and the saturation adjustment's verdict on it: no spurious
+			// condensation at rh <= 1.
+			double pressureRatio=0.0;
+			return FireSim::InvertAcceptedConservativeStateV2(fuel,represented.data(),V2Components,acceptedMinK,acceptedMaxK,
+				FireStateProducerPrecision::Binary32,representedTemperatureK,pressureRatio,error)&&
+				FireRunV2StateUndersaturated(fuel,represented.data(),representedTemperatureK,error);
+		}
+
 		bool FireRunV2StateUndersaturated(const FireSimulationMethaneRecord& fuel,const double* state,
 			const double temperatureK,std::string* error)
 		{
@@ -1245,36 +1262,26 @@ namespace RISE
 				if(!FireRunV2AdmitsSubstep(cpuShape,manifold,true,reason)){
 					values.structuredError="host_memory_preflight_refused:"+reason;return values;}
 			}
-			// The runtime ambient (§4.1.1): the case's ambient temperature (the record's
-			// reference, the case's authored ambient_temperature_K, or the char bed's
-			// isothermal start) and ambient_rh along (0, Z_w).
+			// The runtime ambient (§4.1.1): the case's ambient temperature (the record's reference,
+			// or the case's authored ambient_temperature_K, which the schema-3 manifest declares as
+			// the temperature background) and ambient_rh along (0, Z_w).  The V1 isothermal bed
+			// start would make the run ambient the bed's temperature behind the manifest's back, so
+			// V2 refuses it: ambient_temperature_k sets the gas instead.
 			const bool charBedEnabled=persistence.coupling&&persistence.coupling->charBedConfig.enabled;
-			const bool charBedIsothermalInit=charBedEnabled&&persistence.coupling->charBedConfig.isothermalInit;
-			if(charBedIsothermalInit&&authored.hasAmbientTemperatureK){
-				values.structuredError="manifold_v2_ambient_conflict:char_bed_isothermal_init sets the ambient to the "
-					"bed's temperature; it cannot be combined with an authored ambient temperature";return values;}
-			const double ambientTemperatureK=charBedIsothermalInit?
-				persistence.coupling->charBedConfig.initialTemperatureK:
-				(authored.hasAmbientTemperatureK?derived.pilotAmbientTemperatureK:fuel.ReferenceTemperatureK());
+			if(charBedEnabled&&persistence.coupling->charBedConfig.isothermalInit){
+				values.structuredError="manifold_v2_isothermal_start_refused:char_bed_isothermal_init is V1 only; with "
+					"manifold v2 the case ambient (ambient_temperature_k) sets the gas temperature";return values;}
+			const double ambientTemperatureK=authored.hasAmbientTemperatureK?derived.pilotAmbientTemperatureK:
+				fuel.ReferenceTemperatureK();
 			FireRunStateV2 ambient,injected;
-			if(!BuildFireRunAmbientV2(fuel,ambientTemperatureK,persistence.ambientRelativeHumidity,ambient,&error)||
-				!BuildFireRunInjectedV2(fuel,injected,&error)){
-				values.structuredError="manifold_v2_ambient_failure:"+error;return values;}
 			// The binary32 production state and the force contract read the represented tuple.
 			std::array<double,V2Components> ambientRepresented{};
-			for(std::size_t component=0u;component<V2Components;++component)
-				ambientRepresented[component]=static_cast<double>(static_cast<float>(ambient.state[component]));
-			const double ambientTotalDensity=FireRunV2RepresentedTotalDensityKGPerM3(ambient.state.data());
-			// The represented ambient's own temperature (the initial field's, which resume re-inverts)
-			// and the saturation adjustment's verdict on it: no spurious condensation at rh <= 1.
 			double ambientRepresentedT=0.0;
-			{
-				double pressureRatio=0.0;
-				if(!FireSim::InvertAcceptedConservativeStateV2(fuel,ambientRepresented.data(),V2Components,
-					acceptedMinK,acceptedMaxK,FireStateProducerPrecision::Binary32,ambientRepresentedT,pressureRatio,&error)||
-					!FireRunV2StateUndersaturated(fuel,ambientRepresented.data(),ambientRepresentedT,&error)){
-					values.structuredError="manifold_v2_ambient_failure:"+error;return values;}
-			}
+			if(!BuildFireRunRepresentedAmbientV2(fuel,ambientTemperatureK,persistence.ambientRelativeHumidity,
+					acceptedMinK,acceptedMaxK,ambient,ambientRepresented,ambientRepresentedT,&error)||
+				!BuildFireRunInjectedV2(fuel,injected,&error)){
+				values.structuredError="manifold_v2_ambient_failure:"+error;return values;}
+			const double ambientTotalDensity=FireRunV2RepresentedTotalDensityKGPerM3(ambient.state.data());
 			FireRunV2RunBinding binding;
 			binding.fuelRecordIdV2=fuel.RecordId();
 			binding.ambientTemperatureK=ambientTemperatureK;
@@ -1303,7 +1310,11 @@ namespace RISE
 			openBoundary.bottomFuelMask.assign(shape.nx*shape.ny,false);
 			openBoundary.bottomFuelMassFluxKGPerM2S.assign(shape.nx*shape.ny,0.0);
 			// A V2 char bed is the case's floor source: the burner and its pilot are off (a V2
-			// bed beside an active burner needs merged bed and burner inlets, not built).
+			// bed beside an active burner needs merged bed and burner inlets, not built).  The
+			// burner parameters (pool, heat release rate, envelope) still derive the case's domain
+			// (grid, D*, flow-through time and frame window) and its key; they size the domain
+			// only.  A bed-only case has no ignition source (no authored bed fuel, no deposition
+			// source): it boils water and convects, it does not burn.
 			if(!charBedEnabled)for(std::size_t face=0u;face<sourcePattern.size();++face)if(sourcePattern[face]!=0.0){
 				openBoundary.bottomFuelMask[face]=true;
 				openBoundary.bottomFuelMassFluxKGPerM2S[face]=derived.nominalFuelFluxKGPerM2S*sourcePattern[face];
@@ -1313,7 +1324,8 @@ namespace RISE
 				std::fill(canonicalPilotMask.begin(),canonicalPilotMask.end(),static_cast<std::uint8_t>(0u));
 			}
 			const double scheduleFlowThroughTimeS=FireCase::ScheduleFlowThroughTimeS(derived);
-			const double pilotEndS=derived.pilotDurationMultiplier*scheduleFlowThroughTimeS;
+			// No pilot with the bed: no pilot step cap and no pilot-end event.
+			const double pilotEndS=charBedEnabled?0.0:derived.pilotDurationMultiplier*scheduleFlowThroughTimeS;
 			const double projectionReferenceVelocityMPerS=std::sqrt(9.80665*derived.characteristicDiameterM);
 			const double projectionReferenceLengthM=std::max({derived.extentXM,derived.extentYM,derived.extentZM});
 			const double projectionTolerancePerS=1.0e-3*projectionReferenceVelocityMPerS/projectionReferenceLengthM;
@@ -1355,8 +1367,6 @@ namespace RISE
 					burnerInjectionDensity[face]=static_cast<float>(injected.gasDensityKGPerM3);
 				}
 			}
-			if(charBedEnabled&&burnerActive){
-				values.structuredError="manifold_v2_bed_with_burner:the V2 bed replaces the burner";return values;}
 			// The invariant domain of every substep.
 			FireRunV2Domain domain;
 			domain.fuel=&fuel;domain.manifold=&manifold;domain.shape=shape;
@@ -1382,7 +1392,7 @@ namespace RISE
 				domain.sourceBoundaryContactMask[cell]=ProductionSourceBoundaryContactCell(cell,
 					shape.nx,shape.ny,canonicalPilotMask,sourcePattern)?1u:0u;
 			}
-			domain.suppressInertPlumeHeat=charBedIsothermalInit;
+			domain.suppressInertPlumeHeat=false;
 			domain.burnerInlet=burnerInlet;domain.burnerInjectionDensityKGPerM3=burnerInjectionDensity;
 			domain.projectionTolerancePerS=projectionTolerancePerS;
 			domain.staggeredPolicy=!persistence.coupling||persistence.coupling->staggeredPolicy;
@@ -1479,13 +1489,14 @@ namespace RISE
 			double nextFrameS=frameOriginS+static_cast<double>(frameIndex)*cadenceS;
 			const bool framesOn=!persistence.temporalSnapshotDirectory.empty()&&cadenceS>0.0;
 			// The published reaction channel (V1's semantics, FireRunDriver's frame capture): the
-			// gas-phase heat release rate (W/m3) of the last accepted substep's source authority;
-			// zero before the first step.
-			std::vector<float> reactionWPerM3(cells,0.0f);
+			// gas-phase heat release rate (W/m3) of the last accepted substep's source authority,
+			// zero before the first step.  It lives in values.reaction, updated every accepted
+			// step, so the checkpoint carries it and a resume (even one taking no step) publishes it.
+			if(values.reaction.size()!=cells){values.reaction.assign(cells,0.0f);values.reactionWPerM3=0.0f;}
 			auto capture=[&](){
 				values.dimensions={{shape.nx,shape.ny,shape.nz}};values.cellWidthM=shape.cellWidthM;
 				values.caseRecordId=caseRecord.caseRecordId;
-				values.temperature.assign(cells,0.0f);values.reaction=reactionWPerM3;
+				values.temperature.assign(cells,0.0f);
 				values.carbon.assign(cells,0.0f);values.steam.assign(cells,0.0f);
 				values.condensed.clear();values.velocity.assign(cells,{{0.0f,0.0f,0.0f}});
 				for(std::size_t cell=0u;cell<cells;++cell){
@@ -1765,8 +1776,9 @@ namespace RISE
 					values.structuredError="solver_failure:the V2 authority published no per-cell heat release";return values;}
 				for(std::size_t cell=0u;cell<cells;++cell){
 					const float rate=static_cast<float>(authority.gasHeatReleaseWPerM3[cell]);
-					reactionWPerM3[cell]=rate==0.0f?0.0f:rate;
+					values.reaction[cell]=rate==0.0f?0.0f:rate;
 				}
+				values.reactionWPerM3=*std::max_element(values.reaction.begin(),values.reaction.end());
 				v2=std::move(substep.next);
 				momentum=std::move(substep.momentum);velocity=std::move(substep.velocity);
 				publishCarries();

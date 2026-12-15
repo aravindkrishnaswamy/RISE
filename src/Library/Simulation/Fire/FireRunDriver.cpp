@@ -1752,10 +1752,13 @@ namespace RISE
 			SolverFrameValues refused;
 			refused.structuredError="ambient_rh_requires_manifold_v2";return refused;}
 		// Phase 3: an authored ambient temperature (other than the record's) is V2 only.
-		if(const char* ambient=persistence.config.Get(FireRunSetting::AmbientTemperatureK);
-			ambient&&*ambient&&std::strtod(ambient,nullptr)!=FireSimulationMethaneRecord::PhysicalV1().ReferenceTemperatureK()){
-			SolverFrameValues refused;
-			refused.structuredError="ambient_temperature_requires_manifold_v2";return refused;}
+		{
+			bool ambientSet=false;double ambientK=0.0;
+			if(!ReadAmbientTemperatureSetting(persistence.config,ambientSet,ambientK)){
+				SolverFrameValues refused;refused.structuredError="ambient_temperature_unparsable";return refused;}
+			if(ambientSet&&ambientK!=FireSimulationMethaneRecord::PhysicalV1().ReferenceTemperatureK()){
+				SolverFrameValues refused;refused.structuredError="ambient_temperature_requires_manifold_v2";return refused;}
+		}
 		const bool injectSolverFailure=persistence.Test().injectSolverFailure;
 		// The run's settings and mutable state (FireRunConfig.h, FireRunState); no
 		// process environment and no process-wide state.

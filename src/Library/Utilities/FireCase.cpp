@@ -378,9 +378,15 @@ namespace
 	RISE_FIRECASE_NOINLINE bool DeriveAmbientTemperatureV1(const RISE::FireCase::AuthoredV1& a,
 		RISE::FireCase::DerivedV1& d,std::string& error)
 	{
-		if(!std::isfinite(a.ambientTemperatureK)||a.ambientTemperatureK<250.0||a.ambientTemperatureK>500.0||
+		if(!std::isfinite(a.ambientTemperatureK)||a.ambientTemperatureK<255.0||a.ambientTemperatureK>500.0||
 			!(a.ambientTemperatureK<d.pilotSetpointTemperatureK)) {
-			error="fire case ambient_temperature_K must lie in [250, 500] K"; return false;
+			error="fire case ambient_temperature_K must lie in [255, 500] K"; return false;
+		}
+		// The fuel record's reference (d.pilotAmbientTemperatureK before this) is stated by
+		// leaving the member out, as the sibling members refuse their defaults.
+		if(a.ambientTemperatureK==d.pilotAmbientTemperatureK) {
+			error="fire case ambient_temperature_K equal to the fuel record's reference is stated by leaving it out";
+			return false;
 		}
 		d.pilotAmbientTemperatureK=a.ambientTemperatureK;
 		return true;
