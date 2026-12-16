@@ -102,6 +102,22 @@ bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelat
 //! refused there; the ambient temperature sets the gas instead.  Shared by Configure and the
 //! schema completion.
 constexpr double FireSolverAmbientTemperatureDefaultK=300.0;
+//! The medium_state port's out-of-domain backgrounds: the ambient gas.  The defaults are the
+//! historical 300 K dry-air constants (V1, and V2 at 300 K with ambient_rh 0, bit for bit).
+struct FireMediumStateBackground {
+	float temperatureK = 300.0f;
+	float radiationGWPerM2 = static_cast<float>(4.0*5.670374419e-8*300.0*300.0*300.0*300.0);
+	float molarMassKGPerKMol = 28.97f;
+	float conductivityWPerMK = 0.02624f;
+	float viscosityPaS = 1.846e-5f;
+	float densityKGPerM3 = 1.176f;
+};
+//! The backgrounds of a run: the defaults unless manifold v2 has a non-default ambient
+//! (ambient_temperature_k != 300 or ambient_rh > 0); then the represented V2 humid ambient
+//! (BuildFireRunRepresentedAmbientV2) at T_amb: its gas density, molar mass, the transport
+//! record's mu and k at T_amb, T_amb and 4 sigma T_amb^4.  False with `error` on a refusal.
+bool FireSolverMediumStateBackground(bool manifoldV2,const std::string& fuelId,double ambientTemperatureK,
+	double ambientRelativeHumidity,FireMediumStateBackground& background,std::string& error);
 constexpr double FireSolverAmbientTemperatureMinimumK=250.0;
 constexpr double FireSolverAmbientTemperatureMaximumK=500.0;
 //! With v2 it also builds the humid ambient the run will (record-curve saturation: rh p_sat(T)

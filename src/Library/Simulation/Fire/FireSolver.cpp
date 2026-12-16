@@ -484,7 +484,7 @@ bool RestoreMediumStateRecord(const V& r,FireRun::FireMediumStateSnapshot& ms,st
 	return true;
 }
 
-bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,const double ambientTemperatureK,Bytes& bytes,
+bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,const FireMediumStateBackground& ambient,Bytes& bytes,
 	std::string& error)
 {
 	const std::size_t nx=ms.dimensions[0], ny=ms.dimensions[1], nz=ms.dimensions[2];
@@ -498,11 +498,7 @@ bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,const doub
 	const double s=ms.cellWidthM;
 	const std::array<double,16> xform={{s,0.0,0.0,0.0, 0.0,s,0.0,0.0, 0.0,0.0,s,0.0, 0.0,0.0,0.0,1.0}};
 	const PortDeclaration port=Parcels::MediumStatePort(true);
-	// Out of the domain: the case ambient (300 K unless a V2 case authors ambient_temperature_k)
-	// and its blackbody incident radiation 4 sigma T^4.
-	const float kAmbT=static_cast<float>(ambientTemperatureK);
-	const float kAmbG=static_cast<float>(4.0*5.670374419e-8*ambientTemperatureK*ambientTemperatureK*
-		ambientTemperatureK*ambientTemperatureK);
+	// Out of the domain: the run's ambient gas (FireSolverMediumStateBackground).
 	GridFrame frame;
 	frame.channels.reserve(port.channels.size());
 	for (const PortChannel& pc : port.channels) {
@@ -513,12 +509,12 @@ bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,const doub
 		ch.origin={{0,0,0}};
 		ch.dimensions={{static_cast<std::uint32_t>(nx),static_cast<std::uint32_t>(ny),static_cast<std::uint32_t>(nz)}};
 		ch.indexToWorld=xform;
-		if (pc.name=="T") ch.background[0]=PackF32Word(kAmbT);
-		else if (pc.name=="W_g") ch.background[0]=PackF32Word(28.97f);
-		else if (pc.name=="k_g") ch.background[0]=PackF32Word(0.02624f);
-		else if (pc.name=="mu_g") ch.background[0]=PackF32Word(1.846e-5f);
-		else if (pc.name=="radiation_G") ch.background[0]=PackF32Word(kAmbG);
-		else if (pc.name=="rho_g") ch.background[0]=PackF32Word(1.176f);
+		if (pc.name=="T") ch.background[0]=PackF32Word(ambient.temperatureK);
+		else if (pc.name=="W_g") ch.background[0]=PackF32Word(ambient.molarMassKGPerKMol);
+		else if (pc.name=="k_g") ch.background[0]=PackF32Word(ambient.conductivityWPerMK);
+		else if (pc.name=="mu_g") ch.background[0]=PackF32Word(ambient.viscosityPaS);
+		else if (pc.name=="radiation_G") ch.background[0]=PackF32Word(ambient.radiationGWPerM2);
+		else if (pc.name=="rho_g") ch.background[0]=PackF32Word(ambient.densityKGPerM3);
 		for (std::size_t lx=0u;lx<nx;lx+=8u)
 			for (std::size_t ly=0u;ly<ny;ly+=8u)
 				for (std::size_t lz=0u;lz<nz;lz+=8u) {
@@ -827,6 +823,7 @@ private:
 	bool manifoldV2_=false;
 	double ambientRelativeHumidity_=0.0;
 	double ambientTemperatureK_=FireSolverAmbientTemperatureDefaultK;
+	FireMediumStateBackground mediumBackground_;
 	// The group's coupling resolution (SetCouplingContext, before Configure; kept across it).
 	CouplingContext couplingContext_;
 	// A V2 run in an implicit group vetoes clipped iterates; every other run banks them.
@@ -922,6 +919,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	manifoldV2_=false;
 	ambientRelativeHumidity_=0.0;
 	ambientTemperatureK_=FireSolverAmbientTemperatureDefaultK;
+	mediumBackground_=FireMediumStateBackground();
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
@@ -1042,6 +1040,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
 	ambientTemperatureK_=ambientTemperatureK;
+	if (!FireSolverMediumStateBackground(manifoldV2,fuelId,ambientTemperatureK,ambientRelativeHumidity,
+		mediumBackground_,error)) return false;
 	// V1 keeps the staggered (banking) policy in every group; V2 follows the group's.
 	coupling_.staggeredPolicy=!V2Implicit();
 	// Result-affecting options: explicit > v5/library default.  (The process
@@ -1671,7 +1671,7 @@ bool FireSolver::OfferMediumState(IPortExchange* ports,double atTime,std::string
 {
 	if (!ports) return true;
 	auto payload=std::make_shared<Bytes>();
-	if (!EncodeMediumStateGrid(coupling_.mediumState,ambientTemperatureK_,*payload,error)) return false;
+	if (!EncodeMediumStateGrid(coupling_.mediumState,mediumBackground_,*payload,error)) return false;
 	return ports->Offer("medium_state",atTime,std::move(payload),error);
 }
 
@@ -2164,6 +2164,50 @@ bool FireSolverAdmitAmbientTemperature(const bool manifoldV2,const double ambien
 			ambient,represented,representedT,&why))
 			return Fail(error,"parameters ambient_temperature_k and ambient_rh do not make an admissible humid ambient: "+why);
 	}
+	return true;
+}
+
+bool FireSolverMediumStateBackground(const bool manifoldV2,const std::string& fuelId,const double ambientTemperatureK,
+	const double ambientRelativeHumidity,FireMediumStateBackground& background,std::string& error)
+{
+	background=FireMediumStateBackground();
+	if (!manifoldV2 || (ambientTemperatureK==FireSolverAmbientTemperatureDefaultK && ambientRelativeHumidity==0.0))
+		return true;
+	const FireSimulationMethaneRecord* fuel=FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelId);
+	if (!fuel) return Fail(error,"medium_state background: no V2 record for fuel "+fuelId);
+	FireRun::FireRunStateV2 ambient;
+	std::array<double,FireManifoldV2::ComponentCount> represented{};
+	double representedT=0.0, minK=0.0, maxK=0.0;
+	FireCase::AcceptedTemperatureBracket(*fuel,0.0,minK,maxK);
+	std::string why;
+	if (!FireRun::BuildFireRunRepresentedAmbientV2(*fuel,ambientTemperatureK,ambientRelativeHumidity,minK,maxK,
+		ambient,represented,representedT,&why)) return Fail(error,"medium_state background: "+why);
+	// The six gas constituents of the represented tuple, as the per-cell capture reads them.
+	const std::size_t gasSpecies=FireManifoldV2::GasEnd-FireManifoldV2::GasBegin;
+	const std::vector<std::string>& order=fuel->SpeciesOrder();
+	double gas=0.0;
+	for (std::size_t s=0u;s<gasSpecies;++s) gas+=std::max(0.0,represented[FireManifoldV2::GasBegin+s]);
+	if (!(gas>0.0)) return Fail(error,"medium_state background: the ambient has no gas");
+	std::array<double,FireManifoldV2::SpeciesCount> fractions{};
+	double moles=0.0;
+	for (std::size_t s=0u;s<gasSpecies;++s) {
+		const FireThermochemistrySpecies* species=fuel->FindSpecies(order[s].c_str());
+		if (!species || !(species->molecularWeightKGPerKMol>0.0))
+			return Fail(error,"medium_state background: species weight missing");
+		fractions[s]=std::max(0.0,represented[FireManifoldV2::GasBegin+s])/gas;
+		moles+=fractions[s]/species->molecularWeightKGPerKMol;
+	}
+	double mu=0.0, k=0.0;
+	if (!FireRun::FireMediumStateTransportProperties(FireSimulationTransportRecord::ForFuel(*fuel),*fuel,
+		fractions.data(),gasSpecies,ambientTemperatureK,mu,k,why))
+		return Fail(error,"medium_state background: "+why);
+	const double t=ambientTemperatureK;
+	background.temperatureK=static_cast<float>(t);
+	background.radiationGWPerM2=static_cast<float>(4.0*5.670374419e-8*t*t*t*t);
+	background.molarMassKGPerKMol=static_cast<float>(1.0/moles);
+	background.conductivityWPerMK=static_cast<float>(k);
+	background.viscosityPaS=static_cast<float>(mu);
+	background.densityKGPerM3=static_cast<float>(gas);
 	return true;
 }
 

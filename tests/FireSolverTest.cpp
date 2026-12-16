@@ -42,6 +42,8 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
 #include "../src/Library/Simulation/Fire/FireRun.h"
+#include "../src/Library/Simulation/Fire/FireRunDriver.h"
+#include "../src/Library/Utilities/FireProductionSourceV2.h"
 #include "../src/Library/Simulation/Fire/FireStepRunner.h"
 #include "../src/Library/Simulation/SimulationParameterSchema.h"
 #include "../tools/FireRunConfigEnvironment.h"
@@ -800,7 +802,8 @@ void V2BedAndAmbient()
 	std::string error;
 	Check(RegisterFireSolver(error), "fire solver registered", error);
 	struct Outcome { bool ran = false; float liquid = 0, temperatureBackground = 0; double bedWater0 = 0, bedWater1 = 0,
-		meanLiquid = 0; float mediumTBackground = 0, mediumGBackground = 0;
+		meanLiquid = 0; float mediumTBackground = 0, mediumGBackground = 0, mediumW = 0, mediumK = 0, mediumMu = 0,
+		mediumRho = 0;
 		std::string error; };
 	auto run = [&](V::Members m, const int frames, const bool bed) {
 		Outcome o;
@@ -876,6 +879,10 @@ void V2BedAndAmbient()
 			float bg = 0; std::memcpy(&bg, &ch.background[0], 4u);
 			if (ch.name == "T") o.mediumTBackground = bg;
 			else if (ch.name == "radiation_G") o.mediumGBackground = bg;
+			else if (ch.name == "W_g") o.mediumW = bg;
+			else if (ch.name == "k_g") o.mediumK = bg;
+			else if (ch.name == "mu_g") o.mediumMu = bg;
+			else if (ch.name == "rho_g") o.mediumRho = bg;
 		}
 		for (int step = 0; step < 8; ++step) {
 			Bytes sources;
@@ -900,6 +907,46 @@ void V2BedAndAmbient()
 		warm.mediumTBackground == 300.0f &&
 		warm.mediumGBackground == static_cast<float>(4.0*5.670374419e-8*300.0*300.0*300.0*300.0),
 		"the medium_state T and radiation_G backgrounds are the case ambient (270 K) and its blackbody G");
+	// The other backgrounds describe the same ambient gas.  Independent hand computation at 270 K,
+	// rh 0.9: x_w = rh p_sat,l(T)/p0 on the record curve, W = x_w W_H2O + (1 - x_w) W_air (W_air from
+	// the record's dry-air mass fractions and species weights), rho = p0 W / (R T); mu and k from the
+	// transport record at 270 K for the hand-computed mass fractions.
+	{
+		const FireSimulationMethaneRecord& fuel = *FireSimulationMethaneRecord::FindPhysicalFuelV2ById("methane");
+		const std::vector<std::string>& order = fuel.SpeciesOrder();
+		const std::vector<double>& air = fuel.AmbientMassFractions();
+		auto weight = [&](const std::size_t s) { return fuel.FindSpecies(order[s].c_str())->molecularWeightKGPerKMol; };
+		std::size_t h2o = 0; for (std::size_t s = 0; s < 6; ++s) if (order[s] == "H2O") h2o = s;
+		double airMoles = 0.0; for (std::size_t s = 0; s < 6; ++s) airMoles += air[s]/weight(s);
+		const double wAir = 1.0/airMoles, t = 270.0, p0 = fuel.ThermodynamicPressurePa();
+		double psat = 0.0; std::string e;
+		FireSim::LiquidWaterSaturationPressurePaV2(fuel,t,psat,&e);
+		const double x = 0.9*psat/p0, w = x*weight(h2o)+(1.0-x)*wAir;
+		const double rho = p0*w/(8314.46261815324*t);
+		std::array<double,8> y{};
+		for (std::size_t s = 0; s < 6; ++s) y[s] = (1.0-x)*wAir/w*air[s];
+		y[h2o] += x*weight(h2o)/w;
+		double mu = 0.0, k = 0.0;
+		FireRun::FireMediumStateTransportProperties(FireSimulationTransportRecord::ForFuel(fuel),fuel,y.data(),6,t,mu,k,e);
+		FireMediumStateBackground b, defaults, v1;
+		const bool built = FireSolverMediumStateBackground(true,"methane",270.0,0.9,b,e);
+		const bool defaultBuilt = FireSolverMediumStateBackground(true,"methane",300.0,0.0,defaults,e) &&
+			FireSolverMediumStateBackground(false,"methane",300.0,0.0,v1,e);
+		auto rel = [](const double a, const double b) { return std::fabs(a-b)/std::fabs(b); };
+		std::cout << "medium_state 270 K rh 0.9 background: rho " << b.densityKGPerM3 << " (hand " << rho << "), W "
+			<< b.molarMassKGPerKMol << " (" << w << "), mu " << b.viscosityPaS << " (" << mu << "), k "
+			<< b.conductivityWPerMK << " (" << k << ")\n";
+		Check(built && rel(b.densityKGPerM3,rho) < 2.0e-6 && rel(b.molarMassKGPerKMol,w) < 2.0e-6 &&
+			rel(b.viscosityPaS,mu) < 1.0e-5 && rel(b.conductivityWPerMK,k) < 1.0e-5 &&
+			cold.mediumRho == b.densityKGPerM3 && cold.mediumW == b.molarMassKGPerKMol &&
+			cold.mediumMu == b.viscosityPaS && cold.mediumK == b.conductivityWPerMK,
+			"the 270 K rh 0.9 medium_state rho_g, W_g, mu_g and k_g backgrounds are the ambient gas (hand computation, "
+			"and the port carries them)", e);
+		Check(defaultBuilt && defaults.densityKGPerM3 == 1.176f && defaults.molarMassKGPerKMol == 28.97f &&
+			defaults.conductivityWPerMK == 0.02624f && defaults.viscosityPaS == 1.846e-5f &&
+			defaults.temperatureK == 300.0f && v1.densityKGPerM3 == 1.176f && v1.viscosityPaS == 1.846e-5f,
+			"V1 and the V2 300 K dry default keep the historical medium_state backgrounds bit for bit");
+	}
 	for (const Outcome* o : {&cold, &warm})
 		std::cout << "V2 warm vapour source via FireSolver " << (o == &cold ? "270 K" : "300 K") << " rh 0.9: "
 			<< (o->ran ? "ran" : "failed: " + o->error) << ", max liquid " << o->liquid << " g/m3, mean "
