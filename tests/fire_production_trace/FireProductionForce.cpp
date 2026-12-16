@@ -677,6 +677,39 @@ namespace RISEFireProductionTrace
 		return true;
 	}
 
+	bool FireProductionNonpressureMomentumRHSV2MetalWorkingSetBytes(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		const bool hasBottomInlet,
+		const bool hasExternalRate )
+	{
+		bytes=0u;
+		if( !manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>() ) return false;
+		if( shape.nx<4u||shape.nx>1024u||shape.ny<4u||shape.ny>1024u||
+			shape.nz<4u||shape.nz>1024u ) return false;
+		const std::uint64_t nx=shape.nx,ny=shape.ny,nz=shape.nz;
+		const std::uint64_t cells=nx*ny*nz;
+		const std::uint64_t faces=(nx+1u)*ny*nz+nx*(ny+1u)*nz+nx*ny*(nz+1u);
+		const std::uint64_t quantum=UINT64_C(16384);
+		auto rounded=[&](std::uint64_t count) -> std::uint64_t {
+			const std::uint64_t raw=count*sizeof(float);
+			return ((raw+quantum-1u)/quantum)*quantum;
+		};
+		// V2 host inputs/packed/outputs: 4C + 7F (+ 2F if external rate present).
+		// Metal uploads + Private inputs: 2*(2C + 2F) (+ 2*F if external rate).
+		// Resident intermediates/outputs: faceVelocity (F), cellVelocity (3C), stress (9C),
+		// eddy + mu (2C), buoyancy + viscous + combined (3F), terminal stage (2C + 3F), params (1Q).
+		bytes=(4u*cells+7u*faces)*sizeof(float)+
+			2u*(2u*rounded(cells)+2u*rounded(faces))+
+			rounded(faces)+rounded(3u*cells)+rounded(9u*cells)+
+			2u*rounded(cells)+3u*rounded(faces)+
+			2u*rounded(cells)+3u*rounded(faces)+quantum;
+		if( hasExternalRate ) bytes+=2u*faces*sizeof(float)+2u*rounded(faces);
+		if( hasBottomInlet ) bytes+=nx*ny+2u*((nx*ny+quantum-1u)/quantum)*quantum;
+		return true;
+	}
+
 	bool FireProductionNonpressureMomentumRHSWorkingSetBytes(
 		const FireProductionProjectionShape& shape,
 		std::uint64_t& bytes )

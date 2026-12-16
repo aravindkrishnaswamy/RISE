@@ -37,6 +37,8 @@ namespace RISEFireProductionTrace
 {
 	//! Identity of the exact source compiled by the resident force library.
 	std::string FireProductionForceMetalKernelSourceSHA256();
+	//! Identity of the V2 Metal force kernel source (ForceV2Source).
+	std::string FireProductionForceV2MetalKernelSourceSHA256();
 	//! r271 A/B: true when the run's force context selected the opt-in compact
 	//! MAC viscous stencil (RISE_FIRE_COMPACT_VISCOUS_STENCIL=1; FireRunConfig.h).
 	bool FireProductionForceMetalCompactViscousStencil(const FireRunConfig& config);
@@ -519,6 +521,26 @@ namespace RISEFireProductionTrace
 		std::uint64_t& bytes,
 		bool hasBurner );
 
+	//! Phase 3b (Appendix A §2.2.3): V2 Metal nonpressure momentum RHS working-set
+	//! certificate (total-mixture inertia/buoyancy, zero phase source, optional
+	//! bottom inlet mask and optional canonicalized external momentum rate).
+	bool FireProductionNonpressureMomentumRHSV2MetalWorkingSetBytes(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		bool hasBottomInlet,
+		bool hasExternalRate );
+
+	//! Phase 3b: V2 Metal nonpressure momentum RHS comparator matching CPU V2
+	//! (total-mixture density rho_tot, zero phase source, canonicalized external
+	//! momentum rate).
+	bool EvaluateFireProductionNonpressureMomentumRHSV2Metal(
+		const FireProductionNonpressureMomentumRHSRequest& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionNonpressureMomentumRHSResult& result,
+		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
+		std::string* error=0 );
+
 	//! One-command Private-buffer stage evaluator.  Inputs upload before the
 	//! first kernel and the six published rate/diagnostic fields stage only after
 	//! every dependent kernel, so no full-grid host transfer can occur between
@@ -907,6 +929,65 @@ namespace RISEFireProductionTrace
 	bool EvaluateFireProductionNonpressureMomentumRHSMetalResident(
 		const FireProductionMetalNonpressureMomentumRHSResidentInput& input,
 		FireProductionMetalNonpressureMomentumRHSResidentResult& result,
+		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
+		std::string* error=0 );
+
+	//! Phase 3b: V2 resident nonpressure momentum RHS inputs (total-mixture
+	//! rho_tot inertia & buoyancy, zero phase source, optional bottom inlet mask,
+	//! optional pre-canonicalized packed external momentum rate).
+	struct FireProductionMetalNonpressureMomentumRHSV2ResidentInput
+	{
+		FireProductionProjectionShape shape;
+		FireProductionRoundoffTrace::TraceFloat ambientDensityKGPerM3;
+		FireProductionRoundoffTrace::TraceFloat vremanCoefficient;
+		std::array<FireProductionRoundoffTrace::TraceFloat,3> gravityMPerS2;
+		std::array<FireProductionProjectionBoundary,6> boundary;
+		id<MTLCommandBuffer> commandBuffer;
+		id<MTLBuffer> cellTotalDensityKGPerM3;
+		id<MTLBuffer> molecularKinematicViscosityM2PerS;
+		id<MTLBuffer> packedFaceTotalDensityKGPerM3;
+		id<MTLBuffer> packedMomentumKGPerM2S;
+		id<MTLBuffer> bottomInletMask;
+		//! Optional Private packed-face external momentum rate already canonicalized
+		//! via CanonicalFireProductionExternalMomentumRate; nil if absent.
+		id<MTLBuffer> packedExternalMomentumRateKGPerM2S2;
+
+		FireProductionMetalNonpressureMomentumRHSV2ResidentInput() :
+			ambientDensityKGPerM3(1.0f),vremanCoefficient(0.07f),commandBuffer(nil),
+			cellTotalDensityKGPerM3(nil),molecularKinematicViscosityM2PerS(nil),
+			packedFaceTotalDensityKGPerM3(nil),packedMomentumKGPerM2S(nil),
+			bottomInletMask(nil),packedExternalMomentumRateKGPerM2S2(nil)
+		{
+			gravityMPerS2.fill(0.0f);boundary.fill(FireProductionProjectionPeriodic);
+		}
+	};
+
+	struct FireProductionMetalNonpressureMomentumRHSV2ResidentResult
+	{
+		id<MTLBuffer> eddyKinematicViscosityM2PerS;
+		id<MTLBuffer> effectiveDynamicViscosityPaS;
+		id<MTLBuffer> buoyancyMomentumRateKGPerM2S2;
+		id<MTLBuffer> stressMomentumRateKGPerM2S2;
+		id<MTLBuffer> combinedMomentumRateKGPerM2S2;
+		id<MTLBuffer> faceVelocityMPerS;
+		id<MTLBuffer> cellVelocityMPerS;
+		id<MTLBuffer> stressTensorPa;
+		id<MTLBuffer> parameterBuffer;
+		std::uint64_t privateAllocationBytes;
+
+		FireProductionMetalNonpressureMomentumRHSV2ResidentResult() :
+			eddyKinematicViscosityM2PerS(nil),effectiveDynamicViscosityPaS(nil),
+			buoyancyMomentumRateKGPerM2S2(nil),stressMomentumRateKGPerM2S2(nil),
+			combinedMomentumRateKGPerM2S2(nil),faceVelocityMPerS(nil),
+			cellVelocityMPerS(nil),stressTensorPa(nil),parameterBuffer(nil),
+			privateAllocationBytes(0u) {}
+	};
+
+	//! Encode the V2 nonpressure momentum RHS into a caller-owned command buffer.
+	bool EvaluateFireProductionNonpressureMomentumRHSV2MetalResident(
+		const FireProductionMetalNonpressureMomentumRHSV2ResidentInput& input,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionMetalNonpressureMomentumRHSV2ResidentResult& result,
 		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
 		std::string* error=0 );
 

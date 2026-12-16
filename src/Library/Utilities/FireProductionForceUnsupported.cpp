@@ -18,6 +18,7 @@
 
 namespace RISE
 {
+	std::string FireProductionForceV2MetalKernelSourceSHA256() { return std::string(); }
 	bool FireProductionForceMetalCompactViscousStencil(const FireRunConfig&) { return false; }
 	bool FireProductionForceMetalNearWallWale(const FireRunConfig&) { return false; }
 	float FireProductionForceMetalHyperVreman(const FireRunConfig&) { return 0.0f; }
@@ -45,6 +46,21 @@ namespace RISE
 		diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
 		if( error ) try {
 			*error="production nonpressure momentum Metal unavailable: Metal is not built on this platform";
+		} catch( const std::bad_alloc& ) { error->clear(); }
+		return false;
+	}
+
+	bool EvaluateFireProductionNonpressureMomentumRHSV2Metal(
+		const FireProductionNonpressureMomentumRHSRequest&,
+		const RISE::FireManifoldDescriptor&,
+		FireProductionNonpressureMomentumRHSResult& result,
+		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
+		std::string* error )
+	{
+		result=FireProductionNonpressureMomentumRHSResult();
+		diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
+		if( error ) try {
+			*error="V2 production nonpressure momentum Metal unavailable: Metal is not built on this platform";
 		} catch( const std::bad_alloc& ) { error->clear(); }
 		return false;
 	}

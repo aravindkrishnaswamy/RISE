@@ -327,6 +327,7 @@ set(RISE_STRICT_FP_TESTS
     FireV2IntegrationGateTest
     FireV2ThermochemistryTest
     FireV2CachePTRenderGateTest
+    FireV2MetalParityTest
 )
 
 foreach(test_src ${TEST_SOURCES})

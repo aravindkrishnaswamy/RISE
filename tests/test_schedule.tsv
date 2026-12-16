@@ -170,3 +170,4 @@ Phase2CampfireShowcaseGateTest	exclusive	45	Phase 2 50 kW wood campfire rain dou
 FireSixFluxV2Test	pool	1
 FireV2ThermochemistryTest	pool	5
 FireV2CachePTRenderGateTest	exclusive	190	CPU V2 fire bake (rise-sim, tier 4, 8 workers) and PT renders of two V2 caches
+FireV2MetalParityTest	exclusive	30	Metal V2 kernel, step, short-run, and stop/resume parity against CPU V2

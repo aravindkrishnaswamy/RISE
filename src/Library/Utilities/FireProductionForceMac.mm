@@ -2083,4 +2083,566 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 		return worked&&published;
 	}
 
+	// =========================================================================
+	// Phase 3b: Metal V2 nonpressure momentum RHS (ForceV2Source)
+	// Total-mixture rho_tot inertia & buoyancy, zero mixture phase source,
+	// optional bottom inlet mask, and optional canonicalized external momentum
+	// rate.  V1 ForceSource() above is frozen and untouched.
+	// =========================================================================
+	namespace
+	{
+		struct ForceParametersV2
+		{
+			std::uint32_t nx,ny,nz,burnerFaces;
+			float cellWidthM,timeStepS,ambientDensityKGPerM3,vremanCoefficient;
+			float gravity[3],padding1;
+			std::uint32_t boundary[6],faceOffset[3],totalFaces;
+			std::uint32_t sideWallMinZ,hasExternal;
+		};
+		static_assert(sizeof(ForceParametersV2)==96u,
+			"V2 force Metal resource certificate binds the parameter bytes");
+
+		const char* ForceV2Source()
+		{
+			return R"METAL(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+// V2 Force arithmetic contract: precise elementary functions, uncontracted operations.
+// Total-mixture rho_tot inertia & buoyancy (§2.2.3), zero mixture phase source,
+// canonicalized optional external momentum rate folded into combined output.
+using namespace metal;
+struct ParamsV2 {
+ uint nx,ny,nz,burnerFaces;float dx,dt,ambient,cv;float3 gravity;
+ uint boundary[6];uint faceOffset[3];uint totalFaces;
+ uint sideWallMinZ,hasExternal;
+};
+inline uint eff_boundary_v2(constant ParamsV2& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
+inline uint cell_index_v2(constant ParamsV2& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
+inline uint extent_v2(constant ParamsV2& p,uint axis){return axis==0u?p.nx:(axis==1u?p.ny:p.nz);}
+inline uint face_index_v2(constant ParamsV2& p,uint axis,uint x,uint y,uint z){
+ uint local=axis==0u?(z*p.ny+y)*(p.nx+1u)+x:
+  (axis==1u?(z*(p.ny+1u)+y)*p.nx+x:(z*p.ny+y)*p.nx+x);
+ return p.faceOffset[axis]+local;
+}
+inline void face_coordinate_v2(constant ParamsV2& p,uint axis,uint local,
+ thread uint& x,thread uint& y,thread uint& z){
+ if(axis==0u){x=local%(p.nx+1u);uint r=local/(p.nx+1u);y=r%p.ny;z=r/p.ny;return;}
+ if(axis==1u){x=local%p.nx;uint r=local/p.nx;y=r%(p.ny+1u);z=r/(p.ny+1u);return;}
+ x=local%p.nx;uint r=local/p.nx;y=r%p.ny;z=r/p.ny;
+}
+inline uint face_axis_v2(constant ParamsV2& p,uint packed){
+ return packed<p.faceOffset[1]?0u:(packed<p.faceOffset[2]?1u:2u);
+}
+kernel void setup_face_velocity_v2(device const float* faceTotalDensity [[buffer(0)]],
+ device const float* momentum [[buffer(1)]],device float* velocity [[buffer(2)]],
+ constant ParamsV2& p [[buffer(3)]],device const uchar* burner [[buffer(4)]],
+ uint gid [[thread_position_in_grid]]){
+ if(gid>=p.totalFaces)return;uint axis=face_axis_v2(p,gid),local=gid-p.faceOffset[axis];
+ uint x,y,z;face_coordinate_v2(p,axis,local,x,y,z);uint c=axis==0u?x:(axis==1u?y:z);
+ bool wall=(c==0u&&eff_boundary_v2(p,2u*axis,z)==2u)||(c==extent_v2(p,axis)&&eff_boundary_v2(p,2u*axis+1u,z)==2u);
+ bool inlet=p.burnerFaces!=0u&&axis==2u&&c==0u&&burner[y*p.nx+x]!=0u;
+ velocity[gid]=wall&&!inlet?0.0f:momentum[gid]/faceTotalDensity[gid];
+}
+kernel void build_cell_velocity_v2(device const float* faceVelocity [[buffer(0)]],
+ device float* cellVelocity [[buffer(1)]],constant ParamsV2& p [[buffer(2)]],
+ uint gid [[thread_position_in_grid]]){
+ uint cells=p.nx*p.ny*p.nz;if(gid>=cells)return;
+ uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ cellVelocity[gid]=0.5f*(faceVelocity[face_index_v2(p,0u,x,y,z)]+faceVelocity[face_index_v2(p,0u,x+1u,y,z)]);
+ cellVelocity[cells+gid]=0.5f*(faceVelocity[face_index_v2(p,1u,x,y,z)]+faceVelocity[face_index_v2(p,1u,x,y+1u,z)]);
+ cellVelocity[2u*cells+gid]=0.5f*(faceVelocity[face_index_v2(p,2u,x,y,z)]+faceVelocity[face_index_v2(p,2u,x,y,z+1u)]);
+}
+inline float neighbor_velocity_v2(device const float* velocity,constant ParamsV2& p,uint component,
+ uint x,uint y,uint z,uint derivative,int direction){
+ uint coordinate=derivative==0u?x:(derivative==1u?y:z),n=extent_v2(p,derivative);
+ if(direction<0&&coordinate>0u){if(derivative==0u)--x;if(derivative==1u)--y;if(derivative==2u)--z;}
+ else if(direction>0&&coordinate+1u<n){if(derivative==0u)++x;if(derivative==1u)++y;if(derivative==2u)++z;}
+ else {uint side=2u*derivative+(direction>0?1u:0u),b=eff_boundary_v2(p,side,z);
+  uint cell=cell_index_v2(p,x,y,z),cells=p.nx*p.ny*p.nz;
+  if(b==2u)return -velocity[component*cells+cell];if(b==1u)return velocity[component*cells+cell];
+  if(derivative==0u)x=direction<0?p.nx-1u:0u;if(derivative==1u)y=direction<0?p.ny-1u:0u;
+  if(derivative==2u)z=direction<0?p.nz-1u:0u;}
+ return velocity[component*(p.nx*p.ny*p.nz)+cell_index_v2(p,x,y,z)];
+}
+kernel void build_stress_v2(device const float* cellVelocity [[buffer(0)]],
+ device const float* cellTotalDensity [[buffer(1)]],device const float* molecularNu [[buffer(2)]],
+ device float* eddy [[buffer(3)]],device float* muOut [[buffer(4)]],
+ device float* stress [[buffer(5)]],constant ParamsV2& p [[buffer(6)]],
+ device const float* faceVelocity [[buffer(7)]],device const uchar* burner [[buffer(8)]],
+ uint gid [[thread_position_in_grid]]){
+ uint cells=p.nx*p.ny*p.nz;if(gid>=cells)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ float gradient[3][3];float divergence=0.0f;
+ for(uint d=0u;d<3u;++d){for(uint c=0u;c<3u;++c){
+  float previous=neighbor_velocity_v2(cellVelocity,p,c,x,y,z,d,-1);
+  float next=neighbor_velocity_v2(cellVelocity,p,c,x,y,z,d,1);
+  if(p.burnerFaces!=0u&&d==2u&&c==2u&&z==0u&&burner[y*p.nx+x]!=0u)
+   previous=2.0f*faceVelocity[face_index_v2(p,2u,x,y,0u)]-cellVelocity[2u*cells+gid];
+  gradient[d][c]=(next-previous)/(2.0f*p.dx);
+ } divergence+=gradient[d][d];}
+ float alphaSquared=0.0f,beta[3][3]={{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f}};
+ for(uint i=0u;i<3u;++i)for(uint j=0u;j<3u;++j)alphaSquared+=gradient[i][j]*gradient[i][j];
+ float widthSquared=p.dx*p.dx;
+ for(uint m=0u;m<3u;++m)for(uint i=0u;i<3u;++i)for(uint j=0u;j<3u;++j)
+  beta[i][j]+=widthSquared*gradient[m][i]*gradient[m][j];
+ float raw=beta[0][0]*beta[1][1]-beta[0][1]*beta[0][1]+
+  beta[0][0]*beta[2][2]-beta[0][2]*beta[0][2]+
+  beta[1][1]*beta[2][2]-beta[1][2]*beta[1][2];
+ float nuEddy=alphaSquared==0.0f?0.0f:p.cv*sqrt(max(0.0f,raw)/alphaSquared);
+ float mu=cellTotalDensity[gid]*(molecularNu[gid]+nuEddy);eddy[gid]=nuEddy;muOut[gid]=mu;
+ for(uint c=0u;c<3u;++c)for(uint d=0u;d<3u;++d)
+  stress[(3u*c+d)*cells+gid]=mu*(gradient[d][c]+gradient[c][d]-(c==d?(2.0f/3.0f)*divergence:0.0f));
+}
+inline uint shifted_cell_v2(constant ParamsV2& p,uint x,uint y,uint z,uint axis,int direction,
+ thread bool& exists){
+ uint coordinate=axis==0u?x:(axis==1u?y:z),n=extent_v2(p,axis);exists=true;
+ if(direction<0&&coordinate>0u){if(axis==0u)--x;if(axis==1u)--y;if(axis==2u)--z;}
+ else if(direction>0&&coordinate+1u<n){if(axis==0u)++x;if(axis==1u)++y;if(axis==2u)++z;}
+ else {uint b=p.boundary[2u*axis+(direction>0?1u:0u)];if(b!=0u){exists=false;return cell_index_v2(p,x,y,z);}
+  if(axis==0u)x=direction<0?p.nx-1u:0u;if(axis==1u)y=direction<0?p.ny-1u:0u;
+  if(axis==2u)z=direction<0?p.nz-1u:0u;}
+ return cell_index_v2(p,x,y,z);
+}
+kernel void build_face_force_and_combined_v2(device const float* faceTotalDensity [[buffer(0)]],
+ device const float* stress [[buffer(1)]],device float* viscous [[buffer(2)]],
+ device float* gravity [[buffer(3)]],device float* combined [[buffer(4)]],
+ constant ParamsV2& p [[buffer(5)]],device const uchar* burner [[buffer(6)]],
+ device const float* externalRate [[buffer(7)]],
+ uint gid [[thread_position_in_grid]]){
+ if(gid>=p.totalFaces)return;uint component=face_axis_v2(p,gid),local=gid-p.faceOffset[component];
+ uint x,y,z;face_coordinate_v2(p,component,local,x,y,z);uint xyz[3]={x,y,z};
+ uint normal=xyz[component],n=extent_v2(p,component);bool periodic=p.boundary[2u*component]==0u;
+ if(periodic&&normal==n)return;
+ bool wall=(normal==0u&&eff_boundary_v2(p,2u*component,z)==2u)||
+  (normal==n&&eff_boundary_v2(p,2u*component+1u,z)==2u);
+ bool inlet=p.burnerFaces!=0u&&component==2u&&normal==0u&&burner[y*p.nx+x]!=0u;
+ float gravityValue=wall&&!inlet?0.0f:(faceTotalDensity[gid]-p.ambient)*p.gravity[component];
+ float viscousValue=0.0f;
+ if((normal!=0u||periodic)&&normal!=n){uint leftXYZ[3]={x,y,z};leftXYZ[component]=normal==0u?n-1u:normal-1u;
+  uint left=cell_index_v2(p,leftXYZ[0],leftXYZ[1],leftXYZ[2]),right=cell_index_v2(p,x,y,z),cells=p.nx*p.ny*p.nz;
+  viscousValue=(stress[(3u*component+component)*cells+right]-stress[(3u*component+component)*cells+left])/p.dx;
+  for(uint d=0u;d<3u;++d)if(d!=component){bool lpExists,rpExists,lnExists,rnExists;
+   uint lp=shifted_cell_v2(p,leftXYZ[0],leftXYZ[1],leftXYZ[2],d,-1,lpExists);
+   uint rp=shifted_cell_v2(p,x,y,z,d,-1,rpExists);
+   uint ln=shifted_cell_v2(p,leftXYZ[0],leftXYZ[1],leftXYZ[2],d,1,lnExists);
+   uint rn=shifted_cell_v2(p,x,y,z,d,1,rnExists);
+   uint leftPrevious=lpExists?lp:left,rightPrevious=rpExists?rp:right;
+   uint leftNext=lnExists?ln:left,rightNext=rnExists?rn:right;
+   float distance=(lpExists&&rpExists&&lnExists&&rnExists)?4.0f*p.dx:2.0f*p.dx;
+   uint base=(3u*component+d)*cells;
+   viscousValue+=(stress[base+leftNext]+stress[base+rightNext]-stress[base+leftPrevious]-stress[base+rightPrevious])/distance;
+  }
+ }
+ float total=(gravityValue+viscousValue)+0.0f;
+ if(p.hasExternal!=0u)total+=externalRate[gid];
+ viscous[gid]=viscousValue;gravity[gid]=gravityValue;combined[gid]=total;
+ if(periodic&&normal==0u){uint highXYZ[3]={x,y,z};highXYZ[component]=n;
+  uint high=face_index_v2(p,component,highXYZ[0],highXYZ[1],highXYZ[2]);
+  viscous[high]=viscousValue;gravity[high]=gravityValue;combined[high]=total;}
+}
+)METAL";
+		}
+
+		struct ForceV2Context
+		{
+			id<MTLDevice> device;
+			id<MTLCommandQueue> queue;
+			id<MTLComputePipelineState> setupFace;
+			id<MTLComputePipelineState> cellVelocity;
+			id<MTLComputePipelineState> stress;
+			id<MTLComputePipelineState> faceForceAndCombined;
+			std::string error;
+
+			ForceV2Context() : device(nil),queue(nil),setupFace(nil),cellVelocity(nil),
+				stress(nil),faceForceAndCombined(nil)
+			{
+				@autoreleasepool {
+					device=MTLCreateSystemDefaultDevice();
+					if( !device ) { error="V2 Metal force unavailable: no default device"; return; }
+					queue=[device newCommandQueue];
+					if( !queue ) { error="V2 Metal force unavailable: command queue failed"; return; }
+					MTLCompileOptions* options=[[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+					if( @available(macOS 15.0,*) ) {
+						options.mathMode=MTLMathModeSafe;
+						options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+					} else
+#endif
+					{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+						options.fastMathEnabled=NO;
+#pragma clang diagnostic pop
+					}
+					NSError* compileError=nil;
+					NSString* source=[NSString stringWithUTF8String:ForceV2Source()];
+					id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:&compileError];
+					if( !library ) { error=MetalError("V2 Metal force library compile failed",compileError); return; }
+					auto makePipeline=[&](const char* name) -> id<MTLComputePipelineState> {
+						id<MTLFunction> fn=[library newFunctionWithName:[NSString stringWithUTF8String:name]];
+						if( !fn ) { error=std::string("V2 Metal force kernel missing: ")+name; return nil; }
+						NSError* pipeError=nil;
+						id<MTLComputePipelineState> p=[device newComputePipelineStateWithFunction:fn error:&pipeError];
+						if( !p ) error=MetalError("V2 Metal force pipeline compile failed",pipeError);
+						return p;
+					};
+					setupFace=makePipeline("setup_face_velocity_v2");
+					cellVelocity=makePipeline("build_cell_velocity_v2");
+					stress=makePipeline("build_stress_v2");
+					faceForceAndCombined=makePipeline("build_face_force_and_combined_v2");
+				}
+			}
+
+			bool Valid() const
+			{
+				return device&&queue&&setupFace&&cellVelocity&&stress&&faceForceAndCombined&&error.empty();
+			}
+		};
+
+		ForceV2Context& ContextV2()
+		{
+			static ForceV2Context context;
+			return context;
+		}
+	}
+
+	std::string FireProductionForceV2MetalKernelSourceSHA256()
+	{
+		const char* source=ForceV2Source();
+		return RISECBOR64::SHA256Hex(reinterpret_cast<const unsigned char*>(source),std::strlen(source));
+	}
+
+	bool EvaluateFireProductionNonpressureMomentumRHSV2MetalResident(
+		const FireProductionMetalNonpressureMomentumRHSV2ResidentInput& input,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionMetalNonpressureMomentumRHSV2ResidentResult& result,
+		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
+		std::string* error )
+	{
+		result=FireProductionMetalNonpressureMomentumRHSV2ResidentResult();
+		diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
+		try {
+			if( !manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>() )
+				return Fail(error,"V2 Metal force requires a valid V2 FireManifoldDescriptor");
+			const FireProductionProjectionShape& shape=input.shape;
+			if( shape.nx<4u||shape.nx>1024u||shape.ny<4u||shape.ny>1024u||
+				shape.nz<4u||shape.nz>1024u||!std::isfinite(shape.cellWidthM)||!(shape.cellWidthM>0.0f)||
+				!std::isfinite(input.ambientDensityKGPerM3)||!(input.ambientDensityKGPerM3>0.0f)||
+				!std::isfinite(input.vremanCoefficient)||!(input.vremanCoefficient>=0.0f)||
+				!input.commandBuffer )
+				return Fail(error,"V2 resident nonpressure momentum inputs are invalid");
+			for( const float g : input.gravityMPerS2 ) if( !std::isfinite(g) )
+				return Fail(error,"V2 resident nonpressure momentum gravity is nonfinite");
+			for( unsigned int axis=0u;axis<3u;++axis ) {
+				const bool low=input.boundary[2u*axis]==FireProductionProjectionPeriodic;
+				const bool high=input.boundary[2u*axis+1u]==FireProductionProjectionPeriodic;
+				if( low!=high ) return Fail(error,"V2 resident nonpressure momentum periodic boundary is unpaired");
+			}
+			const bool hasInlet=input.bottomInletMask!=nil;
+			const bool hasExternal=input.packedExternalMomentumRateKGPerM2S2!=nil;
+			std::uint64_t certifiedBytes=0u;
+			if( !FireProductionNonpressureMomentumRHSV2MetalWorkingSetBytes(
+				shape,manifold,certifiedBytes,hasInlet,hasExternal)||
+				certifiedBytes>(UINT64_C(1)<<31u) )
+				return Fail(error,"V2 resident nonpressure momentum working set exceeds two GiB");
+			const std::size_t cells=shape.CellCount(),cellBytes=cells*sizeof(float);
+			std::array<std::size_t,3> faceCounts={};std::size_t faces=0u;
+			for( unsigned int axis=0u;axis<3u;++axis ) {
+				faceCounts[axis]=FireProductionProjectionFaceCount(shape,axis);faces+=faceCounts[axis];
+			}
+			const std::size_t faceBytes=faces*sizeof(float);
+			ForceV2Context& context=ContextV2();
+			if( !context.Valid() ) return Fail(error,context.error.c_str());
+			id<MTLCommandQueue> callerQueue=[input.commandBuffer commandQueue];
+			if( !callerQueue||[callerQueue device]!=context.device )
+				return Fail(error,"V2 resident nonpressure momentum command device is invalid");
+			if( hasInlet&&(input.boundary[4]!=FireProductionProjectionWall||
+				[input.bottomInletMask storageMode]!=MTLStorageModePrivate||
+				[input.bottomInletMask device]!=context.device||
+				[input.bottomInletMask length]!=shape.nx*shape.ny) )
+				return Fail(error,"V2 resident nonpressure momentum inlet mask buffer is invalid");
+			if( hasExternal&&([input.packedExternalMomentumRateKGPerM2S2 storageMode]!=MTLStorageModePrivate||
+				[input.packedExternalMomentumRateKGPerM2S2 device]!=context.device||
+				[input.packedExternalMomentumRateKGPerM2S2 length]<faceBytes) )
+				return Fail(error,"V2 resident nonpressure momentum external rate buffer is invalid");
+			const id<MTLBuffer> inputs[]={input.cellTotalDensityKGPerM3,
+				input.molecularKinematicViscosityM2PerS,input.packedFaceTotalDensityKGPerM3,
+				input.packedMomentumKGPerM2S};
+			const std::size_t inputBytes[]={cellBytes,cellBytes,faceBytes,faceBytes};
+			for( std::size_t i=0u;i<4u;++i ) if( !inputs[i]||
+				[inputs[i] storageMode]!=MTLStorageModePrivate||
+				[inputs[i] device]!=context.device||[inputs[i] length]<inputBytes[i] )
+				return Fail(error,"V2 resident nonpressure momentum input buffer is invalid");
+			@autoreleasepool {
+				auto privateBuffer=[&](std::size_t bytes) -> id<MTLBuffer> {
+					return [context.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];};
+				FireProductionMetalNonpressureMomentumRHSV2ResidentResult computed;
+				computed.faceVelocityMPerS=privateBuffer(faceBytes);
+				computed.cellVelocityMPerS=privateBuffer(3u*cellBytes);
+				computed.stressTensorPa=privateBuffer(9u*cellBytes);
+				computed.eddyKinematicViscosityM2PerS=privateBuffer(cellBytes);
+				computed.effectiveDynamicViscosityPaS=privateBuffer(cellBytes);
+				computed.stressMomentumRateKGPerM2S2=privateBuffer(faceBytes);
+				computed.buoyancyMomentumRateKGPerM2S2=privateBuffer(faceBytes);
+				computed.combinedMomentumRateKGPerM2S2=privateBuffer(faceBytes);
+				const id<MTLBuffer> outputs[]={computed.faceVelocityMPerS,computed.cellVelocityMPerS,
+					computed.stressTensorPa,computed.eddyKinematicViscosityM2PerS,
+					computed.effectiveDynamicViscosityPaS,computed.stressMomentumRateKGPerM2S2,
+					computed.buoyancyMomentumRateKGPerM2S2,computed.combinedMomentumRateKGPerM2S2};
+				std::uint64_t actual=0u;
+				for( id<MTLBuffer> buffer : outputs ) {
+					if( !buffer||[buffer storageMode]!=MTLStorageModePrivate )
+						return Fail(error,"V2 resident nonpressure momentum output allocation failed");
+					const std::uint64_t alloc=[buffer allocatedSize];
+					if( actual>std::numeric_limits<std::uint64_t>::max()-alloc )
+						return Fail(error,"V2 resident nonpressure momentum allocation overflowed");
+					actual+=alloc;
+				}
+				ForceParametersV2 p={static_cast<std::uint32_t>(shape.nx),
+					static_cast<std::uint32_t>(shape.ny),static_cast<std::uint32_t>(shape.nz),
+					hasInlet?static_cast<std::uint32_t>(shape.nx*shape.ny):0u,
+					shape.cellWidthM,1.0f,input.ambientDensityKGPerM3,input.vremanCoefficient,
+					{input.gravityMPerS2[0],input.gravityMPerS2[1],input.gravityMPerS2[2]},0.0f,{},
+					{0u,static_cast<std::uint32_t>(faceCounts[0]),
+						static_cast<std::uint32_t>(faceCounts[0]+faceCounts[1])},
+					static_cast<std::uint32_t>(faces),static_cast<std::uint32_t>(shape.sideWallMinZ),
+					hasExternal?1u:0u};
+				for( unsigned int side=0u;side<6u;++side ) p.boundary[side]=input.boundary[side];
+				id<MTLBuffer> parameters=[context.device newBufferWithBytes:&p length:sizeof(p)
+					options:MTLResourceStorageModeShared];
+				if( !parameters ) return Fail(error,"V2 resident nonpressure momentum parameter allocation failed");
+				computed.parameterBuffer=parameters;
+				actual+=[parameters allocatedSize];
+				auto encode=[&](id<MTLComputePipelineState> pipeline,
+					const id<MTLBuffer>* bound,std::size_t count,std::size_t threads) -> bool {
+					id<MTLComputeCommandEncoder> encoder=[input.commandBuffer computeCommandEncoder];
+					if( !encoder ) return false;
+					for( std::size_t idx=0u;idx<count;++idx )
+						[encoder setBuffer:bound[idx] offset:0 atIndex:idx];
+					Dispatch(encoder,pipeline,threads);[encoder endEncoding];return true;
+				};
+				id<MTLBuffer> burner=hasInlet?input.bottomInletMask:input.packedFaceTotalDensityKGPerM3;
+				id<MTLBuffer> ext=hasExternal?input.packedExternalMomentumRateKGPerM2S2:input.packedFaceTotalDensityKGPerM3;
+				const id<MTLBuffer> setupBufs[]={input.packedFaceTotalDensityKGPerM3,
+					input.packedMomentumKGPerM2S,computed.faceVelocityMPerS,parameters,burner};
+				const id<MTLBuffer> cellBufs[]={computed.faceVelocityMPerS,computed.cellVelocityMPerS,parameters};
+				const id<MTLBuffer> stressBufs[]={computed.cellVelocityMPerS,input.cellTotalDensityKGPerM3,
+					input.molecularKinematicViscosityM2PerS,computed.eddyKinematicViscosityM2PerS,
+					computed.effectiveDynamicViscosityPaS,computed.stressTensorPa,parameters,
+					computed.faceVelocityMPerS,burner};
+				const id<MTLBuffer> forceBufs[]={input.packedFaceTotalDensityKGPerM3,computed.stressTensorPa,
+					computed.stressMomentumRateKGPerM2S2,computed.buoyancyMomentumRateKGPerM2S2,
+					computed.combinedMomentumRateKGPerM2S2,parameters,burner,ext};
+				if( !encode(context.setupFace,setupBufs,5u,faces)||
+					!encode(context.cellVelocity,cellBufs,3u,cells)||
+					!encode(context.stress,stressBufs,9u,cells)||
+					!encode(context.faceForceAndCombined,forceBufs,8u,faces) )
+					return Fail(error,"V2 resident nonpressure momentum encoder failed");
+				computed.privateAllocationBytes=actual;result=computed;
+				diagnostics.commandCommitCount=0u;
+				diagnostics.interstageFullGridTransferCount=0u;
+				diagnostics.terminalStagingCount=0u;
+				diagnostics.certifiedWorkingSetBytes=certifiedBytes;
+				diagnostics.actualMetalAllocationBytes=actual;
+			}
+			if( error ) error->clear();return true;
+		} catch( const std::bad_alloc& ) {
+			result=FireProductionMetalNonpressureMomentumRHSV2ResidentResult();
+			diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
+			return Fail(error,"V2 resident nonpressure momentum allocation failed");
+		}
+	}
+
+	bool EvaluateFireProductionNonpressureMomentumRHSV2Metal(
+		const FireProductionNonpressureMomentumRHSRequest& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionNonpressureMomentumRHSResult& result,
+		FireProductionNonpressureMomentumRHSMetalDiagnostics& diagnostics,
+		std::string* error )
+	{
+		result=FireProductionNonpressureMomentumRHSResult();
+		diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
+		try {
+			if( !manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>() )
+				return Fail(error,"V2 Metal force requires a valid V2 FireManifoldDescriptor");
+			if( !ValidateFireProductionFrozenForceRequest(request.force,error) ) return false;
+			const FireProductionProjectionShape& shape=request.force.shape;
+			const std::size_t cells=shape.CellCount();
+			if( !request.bottomFuelMask.empty() ) {
+				if( request.bottomFuelMask.size()!=shape.nx*shape.ny||
+					request.force.boundary[4]!=FireProductionProjectionWall )
+					return Fail(error,"V2 Metal force inlet mask shape or bed is invalid");
+				for( const unsigned char v : request.bottomFuelMask ) if( v>1u )
+					return Fail(error,"V2 Metal force inlet mask is nonbinary");
+			}
+			// V2 total-mixture conservation has identically zero phase source rate.
+			if( !request.cellGasPhaseSourceRateKGPerM3S.empty() ) {
+				if( request.cellGasPhaseSourceRateKGPerM3S.size()!=cells )
+					return Fail(error,"V2 Metal force phase-source shape is invalid");
+				for( const float v : request.cellGasPhaseSourceRateKGPerM3S )
+					if( v!=0.0f ) return Fail(error,"V2 Metal force requires zero mixture phase-source rate");
+			}
+			const bool hasExternal=!request.externalMomentumRateKGPerM2S2[0].empty()||
+				!request.externalMomentumRateKGPerM2S2[1].empty()||
+				!request.externalMomentumRateKGPerM2S2[2].empty();
+			std::array<std::vector<float>,3> canonicalExternal;
+			if( hasExternal&&!CanonicalFireProductionExternalMomentumRate(shape,request.force.boundary,
+				request.bottomFuelMask,request.externalMomentumRateKGPerM2S2,canonicalExternal,error) )
+				return false;
+			const bool hasInlet=!request.bottomFuelMask.empty();
+			std::uint64_t certifiedBytes=0u;
+			if( !FireProductionNonpressureMomentumRHSV2MetalWorkingSetBytes(
+				shape,manifold,certifiedBytes,hasInlet,hasExternal)||
+				certifiedBytes>(UINT64_C(1)<<31u) )
+				return Fail(error,"V2 Metal force working set exceeds two GiB");
+			std::array<std::size_t,3> faceCounts={};std::size_t faces=0u;
+			for( unsigned int axis=0u;axis<3u;++axis ) {
+				faceCounts[axis]=FireProductionProjectionFaceCount(shape,axis);faces+=faceCounts[axis];
+			}
+			std::vector<float> packedDensity(faces),packedMomentum(faces),packedExternal;
+			if( hasExternal ) packedExternal.resize(faces);
+			std::size_t offset=0u;
+			for( unsigned int axis=0u;axis<3u;++axis ) {
+				std::copy(request.force.faceDensityKGPerM3[axis].begin(),
+					request.force.faceDensityKGPerM3[axis].end(),packedDensity.begin()+offset);
+				std::copy(request.force.beginningMomentumKGPerM2S[axis].begin(),
+					request.force.beginningMomentumKGPerM2S[axis].end(),packedMomentum.begin()+offset);
+				if( hasExternal ) std::copy(canonicalExternal[axis].begin(),
+					canonicalExternal[axis].end(),packedExternal.begin()+offset);
+				offset+=faceCounts[axis];
+			}
+			ForceV2Context& context=ContextV2();
+			if( !context.Valid() ) return Fail(error,context.error.c_str());
+			@autoreleasepool {
+				const std::size_t cellBytes=cells*sizeof(float),faceBytes=faces*sizeof(float);
+				auto sharedBytes=[&](const void* src,std::size_t bytes) -> id<MTLBuffer> {
+					return [context.device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];};
+				auto sharedBuffer=[&](std::size_t bytes) -> id<MTLBuffer> {
+					return [context.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];};
+				auto privateBuffer=[&](std::size_t bytes) -> id<MTLBuffer> {
+					return [context.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];};
+				id<MTLBuffer> rhoUpload=sharedBytes(request.force.cellGasDensityKGPerM3.data(),cellBytes);
+				id<MTLBuffer> nuUpload=sharedBytes(request.force.molecularKinematicViscosityM2PerS.data(),cellBytes);
+				id<MTLBuffer> faceRhoUpload=sharedBytes(packedDensity.data(),faceBytes);
+				id<MTLBuffer> momentumUpload=sharedBytes(packedMomentum.data(),faceBytes);
+				id<MTLBuffer> rho=privateBuffer(cellBytes),nu=privateBuffer(cellBytes);
+				id<MTLBuffer> faceRho=privateBuffer(faceBytes),momentum=privateBuffer(faceBytes);
+				id<MTLBuffer> extUpload=hasExternal?sharedBytes(packedExternal.data(),faceBytes):nil;
+				id<MTLBuffer> ext=hasExternal?privateBuffer(faceBytes):nil;
+				const std::size_t burnerBytes=request.bottomFuelMask.size();
+				id<MTLBuffer> burnerUpload=hasInlet?sharedBytes(request.bottomFuelMask.data(),burnerBytes):nil;
+				id<MTLBuffer> burner=hasInlet?privateBuffer(burnerBytes):nil;
+				id<MTLBuffer> stageEddy=sharedBuffer(cellBytes),stageMu=sharedBuffer(cellBytes);
+				id<MTLBuffer> stageViscous=sharedBuffer(faceBytes),stageGravity=sharedBuffer(faceBytes);
+				id<MTLBuffer> stageCombined=sharedBuffer(faceBytes);
+				const id<MTLBuffer> baseBufs[]={rhoUpload,nuUpload,faceRhoUpload,momentumUpload,
+					rho,nu,faceRho,momentum,stageEddy,stageMu,stageViscous,stageGravity,stageCombined};
+				std::uint64_t actual=0u;
+				for( id<MTLBuffer> b : baseBufs ) {
+					if( !b ) return Fail(error,"V2 Metal force buffer allocation failed");
+					actual+=[b allocatedSize];
+				}
+				if( hasExternal ) {
+					if( !extUpload||!ext ) return Fail(error,"V2 Metal force external rate allocation failed");
+					actual+=[extUpload allocatedSize]+[ext allocatedSize];
+				}
+				if( hasInlet ) {
+					if( !burnerUpload||!burner ) return Fail(error,"V2 Metal force inlet mask allocation failed");
+					actual+=[burnerUpload allocatedSize]+[burner allocatedSize];
+				}
+				id<MTLCommandBuffer> command=[context.queue commandBufferWithUnretainedReferences];
+				if( !command ) return Fail(error,"V2 Metal force command allocation failed");
+				const std::uint64_t beginningCommits=residentForceCommandCommitCount;
+				const std::uint64_t beginningInterstage=residentForceInterstageFullGridReadCount;
+				id<MTLBlitCommandEncoder> upload=[command blitCommandEncoder];
+				if( !upload ) return Fail(error,"V2 Metal force upload encoder failed");
+				{
+					ResidentForceTransferScope transferScope(ResidentForceUploadTransfer);
+					CopyResidentForceBuffer(upload,rhoUpload,0u,rho,0u,cellBytes);
+					CopyResidentForceBuffer(upload,nuUpload,0u,nu,0u,cellBytes);
+					CopyResidentForceBuffer(upload,faceRhoUpload,0u,faceRho,0u,faceBytes);
+					CopyResidentForceBuffer(upload,momentumUpload,0u,momentum,0u,faceBytes);
+					if( hasExternal ) CopyResidentForceBuffer(upload,extUpload,0u,ext,0u,faceBytes);
+					if( hasInlet ) CopyResidentForceBuffer(upload,burnerUpload,0u,burner,0u,burnerBytes);
+				}
+				[upload endEncoding];
+				FireProductionMetalNonpressureMomentumRHSV2ResidentInput rIn;
+				rIn.shape=shape;rIn.ambientDensityKGPerM3=request.force.ambientDensityKGPerM3;
+				rIn.vremanCoefficient=request.force.vremanCoefficient;
+				rIn.gravityMPerS2=request.force.gravityMPerS2;rIn.boundary=request.force.boundary;
+				rIn.commandBuffer=command;rIn.cellTotalDensityKGPerM3=rho;
+				rIn.molecularKinematicViscosityM2PerS=nu;rIn.packedFaceTotalDensityKGPerM3=faceRho;
+				rIn.packedMomentumKGPerM2S=momentum;rIn.bottomInletMask=burner;
+				rIn.packedExternalMomentumRateKGPerM2S2=ext;
+				FireProductionMetalNonpressureMomentumRHSV2ResidentResult rOut;
+				FireProductionNonpressureMomentumRHSMetalDiagnostics rDiag;
+				if( !EvaluateFireProductionNonpressureMomentumRHSV2MetalResident(rIn,manifold,rOut,rDiag,error) )
+					return false;
+				actual+=rDiag.actualMetalAllocationBytes;
+				if( actual>certifiedBytes )
+					return Fail(error,"V2 Metal force allocation exceeds working-set certificate");
+				id<MTLBlitCommandEncoder> staging=[command blitCommandEncoder];
+				if( !staging ) return Fail(error,"V2 Metal force staging encoder failed");
+				{
+					ResidentForceTransferScope transferScope(ResidentForceTerminalTransfer);
+					CopyResidentForceBuffer(staging,rOut.eddyKinematicViscosityM2PerS,0u,stageEddy,0u,cellBytes);
+					CopyResidentForceBuffer(staging,rOut.effectiveDynamicViscosityPaS,0u,stageMu,0u,cellBytes);
+					CopyResidentForceBuffer(staging,rOut.stressMomentumRateKGPerM2S2,0u,stageViscous,0u,faceBytes);
+					CopyResidentForceBuffer(staging,rOut.buoyancyMomentumRateKGPerM2S2,0u,stageGravity,0u,faceBytes);
+					CopyResidentForceBuffer(staging,rOut.combinedMomentumRateKGPerM2S2,0u,stageCombined,0u,faceBytes);
+				}
+				[staging endEncoding];
+				CommitResidentForceCommand(command);[command waitUntilCompleted];
+				if( [command status]!=MTLCommandBufferStatusCompleted )
+					return Fail(error,MetalError("V2 Metal force command failed",[command error]).c_str());
+				FireProductionNonpressureMomentumRHSResult computed;
+				const float* eddyPtr=static_cast<const float*>(ResidentForceBufferContents(stageEddy,ResidentForceTerminalAccess));
+				const float* muPtr=static_cast<const float*>(ResidentForceBufferContents(stageMu,ResidentForceTerminalAccess));
+				const float* viscPtr=static_cast<const float*>(ResidentForceBufferContents(stageViscous,ResidentForceTerminalAccess));
+				const float* gravPtr=static_cast<const float*>(ResidentForceBufferContents(stageGravity,ResidentForceTerminalAccess));
+				const float* combPtr=static_cast<const float*>(ResidentForceBufferContents(stageCombined,ResidentForceTerminalAccess));
+				computed.eddyKinematicViscosityM2PerS.assign(eddyPtr,eddyPtr+cells);
+				computed.effectiveDynamicViscosityPaS.assign(muPtr,muPtr+cells);
+				offset=0u;
+				for( unsigned int axis=0u;axis<3u;++axis ) {
+					const std::size_t count=faceCounts[axis];
+					computed.stressMomentumRateKGPerM2S2[axis].assign(viscPtr+offset,viscPtr+offset+count);
+					computed.buoyancyMomentumRateKGPerM2S2[axis].assign(gravPtr+offset,gravPtr+offset+count);
+					computed.phaseSourceMomentumRateKGPerM2S2[axis].assign(count,0.0f);
+					computed.combinedMomentumRateKGPerM2S2[axis].assign(combPtr+offset,combPtr+offset+count);
+					offset+=count;
+				}
+				auto allFinite=[](const std::vector<float>& v){
+					for( const float x : v ) if( !std::isfinite(x) ) return false;
+					return true;
+				};
+				if( !allFinite(computed.eddyKinematicViscosityM2PerS)||
+					!allFinite(computed.effectiveDynamicViscosityPaS) )
+					return Fail(error,"V2 Metal force produced nonfinite viscosity");
+				for( unsigned int axis=0u;axis<3u;++axis ) if(
+					!allFinite(computed.stressMomentumRateKGPerM2S2[axis])||
+					!allFinite(computed.buoyancyMomentumRateKGPerM2S2[axis])||
+					!allFinite(computed.combinedMomentumRateKGPerM2S2[axis]) )
+					return Fail(error,"V2 Metal force produced nonfinite momentum rate");
+				diagnostics.commandCommitCount=static_cast<std::uint32_t>(
+					residentForceCommandCommitCount-beginningCommits);
+				diagnostics.interstageFullGridTransferCount=static_cast<std::uint32_t>(
+					residentForceInterstageFullGridReadCount-beginningInterstage);
+				diagnostics.terminalStagingCount=1u;
+				diagnostics.certifiedWorkingSetBytes=certifiedBytes;
+				diagnostics.actualMetalAllocationBytes=actual;
+				diagnostics.deviceElapsedMS=([command GPUEndTime]-[command GPUStartTime])*1000.0;
+				if( diagnostics.interstageFullGridTransferCount!=0u )
+					return Fail(error,"V2 Metal force recorded unexpected interstage transfer");
+				result=std::move(computed);
+			}
+			if( error ) error->clear();return true;
+		} catch( const std::bad_alloc& ) {
+			result=FireProductionNonpressureMomentumRHSResult();
+			diagnostics=FireProductionNonpressureMomentumRHSMetalDiagnostics();
+			return Fail(error,"V2 Metal force allocation failed");
+		}
+	}
+
 }
