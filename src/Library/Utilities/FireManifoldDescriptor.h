@@ -68,6 +68,7 @@ namespace RISE
 		static constexpr std::size_t AdvectiveBasisWords=MassStateDimension*AffineNullity;  // 40
 		static constexpr std::size_t EnthalpyBoundWords=2u*SpeciesCount;  // 14
 		static constexpr std::size_t BottomBedWordsPerFace=0u;   // V1: no bottom bed faces
+		static constexpr std::size_t ProjectionInletWordsPerFace=2u; // (mask, j_f)
 		static constexpr double RecordTemperatureMinK=300.0;
 		static constexpr double AcceptedTemperatureMinK=300.0;
 		static constexpr double AcceptedTemperatureMaxK=2300.0;
@@ -106,6 +107,8 @@ namespace RISE
 		static constexpr std::size_t EnthalpyBoundWords=2u*SpeciesCount;  // 16
 		//! (bottomInletMask, j_fuel, m_dot_water, q_thermal) per bottom-bed face (§4.4.2).
 		static constexpr std::size_t BottomBedWordsPerFace=4u;
+		//! (bottomInletMask, j_fuel + m_dot_water, rho_inj) per projection inlet face (§4.4.2).
+		static constexpr std::size_t ProjectionInletWordsPerFace=3u;
 		static constexpr double RecordTemperatureMinK=250.0;
 		static constexpr double AcceptedTemperatureMinK=250.0;
 		static constexpr double AcceptedTemperatureMaxK=5000.0;
@@ -196,6 +199,7 @@ namespace RISE
 				advectiveBasisWords==Traits::AdvectiveBasisWords &&
 				enthalpyBoundWords==Traits::EnthalpyBoundWords &&
 				bottomBedWordsPerFace==Traits::BottomBedWordsPerFace &&
+				wordsPerInletFace==Traits::ProjectionInletWordsPerFace &&
 				acceptedTemperatureMinK==Traits::AcceptedTemperatureMinK &&
 				acceptedTemperatureMaxK==Traits::AcceptedTemperatureMaxK;
 		}

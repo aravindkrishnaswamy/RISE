@@ -17,6 +17,7 @@
 
 #include "pch.h"
 #include "FireProductionProjection.h"
+#include "../../src/Library/Utilities/FireManifoldDescriptor.h"
 #include "FireProductionAdvection.h"   // M8b: FireProductionCPUParallelFor
 #include "../../src/Library/Utilities/FireSimulationRecords.h"     // M8c: FireFastMode.h (fast mode's adaptive V-cycle stop)
 
@@ -113,7 +114,7 @@ namespace RISEFireProductionFP64
 		}
 
 		bool ProjectionWorkingSetBytes( const FireProductionProjectionShape& shape,
-			std::uint64_t& bytes,bool hasBurner=false )
+			std::uint64_t& bytes,bool hasBurner=false,const std::uint64_t inletWordsPerFace=2u )
 		{
 			std::uint64_t total=0u;
 			std::size_t nx=shape.nx,ny=shape.ny,nz=shape.nz;
@@ -155,11 +156,14 @@ namespace RISEFireProductionFP64
 			const std::uint64_t boundaryFaces=2u*(static_cast<std::uint64_t>(shape.ny)*shape.nz+
 				static_cast<std::uint64_t>(shape.nx)*shape.nz+
 				static_cast<std::uint64_t>(shape.nx)*shape.ny);
-			// Optional r239 prescribed-bed operands: packed mask/flux host array,
+			// Optional prescribed-bed operands: packed mask/flux(/rho_inj) host array,
 			// upload staging and device-private copy can coexist at admission.
-			const std::uint64_t burnerValues=2u*static_cast<std::uint64_t>(shape.nx)*shape.ny;
+			const std::uint64_t inletFaces=static_cast<std::uint64_t>(shape.nx)*shape.ny;
+			if(hasBurner&&(inletWordsPerFace==0u||inletFaces>std::numeric_limits<std::uint64_t>::max()/inletWordsPerFace))
+				return false;
+			const std::uint64_t burnerValues=inletWordsPerFace*inletFaces;
 			if(hasBurner&&(!AddBytes(burnerValues,sizeof(double),total)||
-				!AddBytes(burnerValues/2u,sizeof(unsigned char)+sizeof(double),total)||
+				!AddBytes(inletFaces,sizeof(unsigned char)+(inletWordsPerFace>2u?3u:1u)*sizeof(double),total)||
 				!AddMetalBufferBytes(burnerValues,sizeof(double),total)||
 				!AddMetalBufferBytes(burnerValues,sizeof(double),total)))return false;
 			if( !AddMetalBufferBytes(boundaryFaces,sizeof(double),total)||
@@ -589,6 +593,46 @@ namespace RISEFireProductionFP64
 			shape.nx>std::numeric_limits<std::size_t>::max()/shape.ny||
 			shape.nx*shape.ny>std::numeric_limits<std::size_t>::max()/shape.nz ) return false;
 		return ProjectionWorkingSetBytes(shape,bytes,hasBurner);
+	}
+
+	bool FireProductionProjectionWorkingSetBytesV2(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		const bool hasBottomInlet )
+	{
+		bytes=0u;
+		if( !manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()||manifold.wordsPerInletFace==0u )
+			return false;
+		if( shape.nx<4u||shape.ny<4u||shape.nz<4u||shape.nx>1024u||
+			shape.ny>1024u||shape.nz>1024u||
+			shape.nx>std::numeric_limits<std::size_t>::max()/shape.ny||
+			shape.nx*shape.ny>std::numeric_limits<std::size_t>::max()/shape.nz ) return false;
+		return ProjectionWorkingSetBytes(shape,bytes,hasBottomInlet,
+			static_cast<std::uint64_t>(manifold.wordsPerInletFace));
+	}
+
+	bool FireProductionMultiphaseProjectionResidualWithinBand(
+		const double maximumResidualPerS,
+		const double maximumVelocityMPerS,
+		const double domainLengthM,
+		const double maximumTargetPerS,
+		const double tolerancePerS,
+		const bool restoration )
+	{
+		return MultiphaseResidualWithinBand(maximumResidualPerS,maximumVelocityMPerS,
+			domainLengthM,maximumTargetPerS,tolerancePerS,restoration);
+	}
+
+	double FireProductionMultiphaseProjectionBand(
+		const double maximumVelocityMPerS,
+		const double domainLengthM,
+		const double maximumTargetPerS,
+		const double tolerancePerS,
+		const bool restoration )
+	{
+		return MultiphaseBand(maximumVelocityMPerS,domainLengthM,maximumTargetPerS,
+			tolerancePerS,restoration);
 	}
 
 	bool FireProductionProjectionResidualWithinBand( double maximumResidualPerS,

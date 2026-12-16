@@ -8,7 +8,9 @@
 
 #include "../src/Library/Utilities/FireProductionCompute.h"   // M8b: Metal availability skip
 #include <cstdio>
+#include "../src/Library/Utilities/FireManifoldDescriptor.h"
 #include "../src/Library/Utilities/FireProductionProjection.h"
+#include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "../tools/fire_simulator_core.h"
 #include "FireRunConfigTestEnvironment.h"   // RISE_FIRE_* fixture variables -> the run configuration
 
@@ -705,11 +707,250 @@ namespace
 				"Phase 3: V2 bed operands are refused on a V1 projection");
 		}
 	}
+
+	void Phase3bMetalProjectionChecks()
+	{
+		using namespace RISE;
+		std::string error;
+		FireManifoldDescriptor v1Desc,v2Desc;
+		Check(FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(),
+			FireSimulationTransportRecord::OpenV1(),v1Desc,&error)&&
+			FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalMethaneV2(),
+				FireSimulationTransportRecord::OpenMethaneV2(),v2Desc,&error),
+			"Phase 3b: build V1 and V2 manifold descriptors for Metal projection tests");
+
+		// Descriptor-driven working-set certificate: V2 inlet uses 3 words/face vs V1's 2 words/face.
+		{
+			FireProductionProjectionShape shape;
+			shape.nx=64u;shape.ny=64u;shape.nz=64u;shape.cellWidthM=0.05f;
+			std::uint64_t v1NoInlet=0u,v2NoInlet=0u,v1Inlet=0u,v2Inlet=0u,badBytes=9u;
+			Check(FireProductionProjectionWorkingSetBytes(shape,v1NoInlet,false)&&
+				FireProductionProjectionWorkingSetBytesV2(shape,v2Desc,v2NoInlet,false)&&
+				v1NoInlet==v2NoInlet,
+				"Phase 3b: V2 projection working-set matches V1 when no bottom inlet is active");
+			Check(FireProductionProjectionWorkingSetBytes(shape,v1Inlet,true)&&
+				FireProductionProjectionWorkingSetBytesV2(shape,v2Desc,v2Inlet,true)&&
+				v2Inlet>v1Inlet,
+				"Phase 3b: V2 projection working-set accounts for 3-word bed inlet faces (> V1 2-word)");
+			// 64*64 = 4096 faces: host delta = (3-2)*4096*4 (packed) + (3-1)*4096*4 (water+rho_inj)
+			// = 49152 B; Metal upload + private buffers each grow from 32 KiB to 48 KiB (+32768 B).
+			const std::uint64_t expectedDelta=4096u*3u*sizeof(float)+2u*16384u;
+			Check(v2Inlet-v1Inlet==expectedDelta,
+				"Phase 3b: V2 projection working-set delta equals exact 3-word inlet host + Metal buffers");
+			auto tampered=v2Desc;tampered.wordsPerInletFace=2u;
+			Check(!FireProductionProjectionWorkingSetBytesV2(shape,v1Desc,badBytes,true)&&badBytes==0u&&
+				!FireProductionProjectionWorkingSetBytesV2(shape,tampered,badBytes,true)&&badBytes==0u,
+				"Phase 3b: V2 projection working-set refuses V1 or tampered manifold descriptor");
+		}
+
+		// Rounding-analysis tolerance derivation for CPU vs Metal V2 projection parity:
+		// Both CPU and ProjectionV2Source() execute identical IEEE-754 binary32 arithmetic with
+		// FMA contraction disabled (#pragma clang fp contract(off)), identical face stencils,
+		// identical Blelloch reduction tree depth (ceil(log2(N))), and identical damped-Jacobi
+		// V-cycle hierarchy.  The only possible difference between CPU and Metal is 0..1 ULP
+		// rounding in reciprocal/division paths amplified by at most the multigrid condition
+		// factor across <= 64 V-cycles (<= ~1e-5 relative on O(1) pressure and velocity).
+		// Tight bounds below catch any stencil, indexing, boundary, or bed-face bug immediately.
+		auto maxAbsDiff=[](const std::vector<float>& a,const std::vector<float>& b){
+			float m=0.0f;
+			for( std::size_t i=0u;i<a.size();++i ) m=std::max(m,std::fabs(a[i]-b[i]));
+			return m;
+		};
+
+#ifdef __APPLE__
+		const std::string v1Sha=FireProductionProjectionMetalKernelSourceSHA256();
+		const std::string v2Sha=FireProductionProjectionV2MetalKernelSourceSHA256();
+		Check(v2Sha.size()==64u&&v2Sha!=v1Sha,
+			"Phase 3b: V2 Metal projection kernel has a distinct 64-hex SHA256 (V1 untouched)");
+
+		// 1. Open domain with multi-face V2 3-word bed inlet (distinct j_f, m_dot_w, rho_inj).
+		{
+			auto req=EmptyRequest(8u,6u,4u);
+			SetBoundary(req,FireProductionProjectionPressureOpen);
+			req.boundary[4]=FireProductionProjectionWall;
+			req.multiphaseEscalation=true;
+			req.cpuResidentSchedule=true;
+			for( std::size_t c=0u;c<req.shape.CellCount();++c )
+				req.gasDensityKGPerM3[c]=0.65f+0.05f*static_cast<float>(c%9u);
+			req.bottomFuelMask.assign(48u,0u);
+			req.bottomFuelMassFluxKGPerM2S.assign(48u,0.0f);
+			req.bottomWaterMassFluxKGPerM2S.assign(48u,0.0f);
+			req.bottomInjectionDensityKGPerM3.assign(48u,0.0f);
+			// Face A: fuel + water at rho_inj=0.375; Face B: fuel only at rho_inj=0.55;
+			// Face C: water only at rho_inj=0.80; all with opposed provisional momentum.
+			const std::size_t fA=2u*8u+3u,fB=1u*8u+5u,fC=4u*8u+1u;
+			req.bottomFuelMask[fA]=1u;req.bottomFuelMassFluxKGPerM2S[fA]=0.03125f;
+			req.bottomWaterMassFluxKGPerM2S[fA]=0.015625f;req.bottomInjectionDensityKGPerM3[fA]=0.375f;
+			req.bottomFuelMask[fB]=1u;req.bottomFuelMassFluxKGPerM2S[fB]=0.025f;
+			req.bottomWaterMassFluxKGPerM2S[fB]=0.0f;req.bottomInjectionDensityKGPerM3[fB]=0.55f;
+			req.bottomFuelMask[fC]=1u;req.bottomFuelMassFluxKGPerM2S[fC]=0.0f;
+			req.bottomWaterMassFluxKGPerM2S[fC]=0.02f;req.bottomInjectionDensityKGPerM3[fC]=0.80f;
+			req.provisionalMomentumKGPerM2S[2][fA]=-0.25f;
+			req.provisionalMomentumKGPerM2S[2][fB]=-0.18f;
+			req.provisionalMomentumKGPerM2S[2][fC]=-0.12f;
+
+			FireProductionProjectionResult cpu,metal,metalRepeat;
+			const bool cpuOK=ProjectFireProductionCPU(req,cpu,&error);
+			const bool metalOK=ProjectFireProductionV2Metal(req,v2Desc,metal,&error);
+			if( !metalOK ) std::cerr<<"Phase 3b Metal V2 bed detail: "<<error<<'\n';
+			const bool repeatOK=ProjectFireProductionV2Metal(req,v2Desc,metalRepeat,&error);
+			float maxP=cpuOK&&metalOK?maxAbsDiff(cpu.pressurePa,metal.pressurePa):1.0f;
+			float maxU=0.0f;
+			if( cpuOK&&metalOK ) for( unsigned int a=0u;a<3u;++a )
+				maxU=std::max(maxU,maxAbsDiff(cpu.velocityMPerS[a],metal.velocityMPerS[a]));
+			Check(cpuOK&&metalOK&&repeatOK&&
+				metal.validationPassed&&cpu.validationPassed&&
+				metal.executedVCycleCount==cpu.executedVCycleCount&&
+				metal.executedJacobiSweepCount==cpu.executedJacobiSweepCount&&
+				metal.faceDensityKGPerM3==cpu.faceDensityKGPerM3&&
+				metal.momentumKGPerM2S[2][fA]==0.046875f&&
+				metal.momentumKGPerM2S[2][fB]==0.025f&&
+				metal.momentumKGPerM2S[2][fC]==0.02f&&
+				metal.velocityMPerS[2][fA]==0.046875f/metal.faceDensityKGPerM3[2][fA]&&
+				metal.velocityMPerS[2][fB]==0.025f/metal.faceDensityKGPerM3[2][fB]&&
+				metal.velocityMPerS[2][fC]==0.02f/metal.faceDensityKGPerM3[2][fC]&&
+				metal.pressureOpenInflow[4][fA]==0u&&
+				metal.pressureOpenInflow[4][fB]==0u&&
+				metal.pressureOpenInflow[4][fC]==0u&&
+				maxP<=1.0e-5f&&maxU<=1.0e-5f&&
+				metal.residentInterstageDeviceToHostTransferCount==0u&&
+				metal.residentActualMetalAllocationBytes<=metal.residentCertifiedWorkingSetBytes&&
+				SameProjectionEvidence(metal,metalRepeat),
+				"Phase 3b: Metal V2 3-word bed inlet matches CPU V2, enforces per-face (j_f+m_w, rho_inj), and repeats byte-identically");
+
+			// Descriptor and flag refusals.
+			FireProductionProjectionResult refused;
+			Check(!ProjectFireProductionV2Metal(req,v1Desc,refused,&error)&&refused.pressurePa.empty(),
+				"Phase 3b: Metal V2 projection refuses V1 manifold descriptor");
+			auto tampered=v2Desc;tampered.wordsPerInletFace=2u;
+			Check(!ProjectFireProductionV2Metal(req,tampered,refused,&error)&&refused.pressurePa.empty(),
+				"Phase 3b: Metal V2 projection refuses tampered manifold descriptor");
+			auto noEsc=req;noEsc.multiphaseEscalation=false;
+			Check(!ProjectFireProductionV2Metal(noEsc,v2Desc,refused,&error)&&refused.pressurePa.empty(),
+				"Phase 3b: Metal V2 projection refuses multiphaseEscalation=false");
+
+			// Fail-closed guard: closed domain + mass-injecting bed refused; zero-flux bed admitted.
+			auto closedBed=req;SetBoundary(closedBed,FireProductionProjectionWall);
+			Check(!ProjectFireProductionV2Metal(closedBed,v2Desc,refused,&error)&&
+				error.find("open boundary")!=std::string::npos,
+				"Phase 3b: Metal V2 refuses mass-injecting bed in closed domain");
+			auto quietBed=closedBed;
+			std::fill(quietBed.bottomFuelMassFluxKGPerM2S.begin(),quietBed.bottomFuelMassFluxKGPerM2S.end(),0.0f);
+			std::fill(quietBed.bottomWaterMassFluxKGPerM2S.begin(),quietBed.bottomWaterMassFluxKGPerM2S.end(),0.0f);
+			FireProductionProjectionResult quietCPU,quietMetal;
+			Check(ProjectFireProductionCPU(quietBed,quietCPU,&error)&&
+				ProjectFireProductionV2Metal(quietBed,v2Desc,quietMetal,&error)&&
+				quietMetal.executedVCycleCount==quietCPU.executedVCycleCount&&
+				maxAbsDiff(quietCPU.pressurePa,quietMetal.pressurePa)<=1.0e-5f,
+				"Phase 3b: Metal V2 admits zero-flux bed in closed domain matching CPU");
+		}
+
+		// 2. Hard 40^3 multiphase escalation (19 -> 38 -> 64) + tolerance + S_max floor (d[4]).
+		{
+			auto hard=Phase3HardRequest(40u,FireProductionProjectionPressureOpen);
+			hard.boundary[4]=FireProductionProjectionWall;
+			hard.multiphaseEscalation=true;
+			hard.cpuResidentSchedule=true;
+			FireProductionProjectionResult cpu,metal;
+			const bool cpuOK=ProjectFireProductionCPU(hard,cpu,&error);
+			const bool metalOK=ProjectFireProductionV2Metal(hard,v2Desc,metal,&error);
+			if( !metalOK ) std::cerr<<"Phase 3b Metal V2 escalation detail: "<<error<<'\n';
+			float maxP=cpuOK&&metalOK?maxAbsDiff(cpu.pressurePa,metal.pressurePa):1.0f;
+			float maxU=0.0f;
+			if( cpuOK&&metalOK ) for( unsigned int a=0u;a<3u;++a )
+				maxU=std::max(maxU,maxAbsDiff(cpu.velocityMPerS[a],metal.velocityMPerS[a]));
+			Check(cpuOK&&metalOK&&
+				metal.executedVCycleCount>19u&&
+				metal.executedVCycleCount==cpu.executedVCycleCount&&
+				metal.executedJacobiSweepCount==cpu.executedJacobiSweepCount&&
+				metal.validationPassed==cpu.validationPassed&&
+				std::fabs(metal.validationBandPerS-cpu.validationBandPerS)<=1.0e-6f*std::max(1.0f,cpu.validationBandPerS)&&
+				maxP<=2.5e-4f&&maxU<=3.0e-5f&&
+				metal.residentInterstageDeviceToHostTransferCount==0u&&
+				metal.residentActualMetalAllocationBytes<=metal.residentCertifiedWorkingSetBytes,
+				"Phase 3b: Metal V2 40^3 hard case escalates in-place 19->38->64 matching CPU with zero interstage D2H");
+
+			auto loose=hard;loose.projectionTolerancePerS=1.0e6f;
+			FireProductionProjectionResult looseMetal;
+			Check(ProjectFireProductionV2Metal(loose,v2Desc,looseMetal,&error)&&
+				looseMetal.executedVCycleCount==19u&&looseMetal.validationPassed&&
+				looseMetal.validationBandPerS==1.0e6f,
+				"Phase 3b: Metal V2 projectionTolerancePerS floors band and stops at 19 V-cycles");
+
+			// Nonzero S_max floor (d[4]) check: set divergenceTargetPerS so 0.005 * S_max dominates.
+			auto targetFloor=EmptyRequest(8u,8u,8u);
+			SetBoundary(targetFloor,FireProductionProjectionPressureOpen);
+			targetFloor.multiphaseEscalation=true;targetFloor.cpuResidentSchedule=true;
+			for( std::size_t c=0u;c<targetFloor.shape.CellCount();++c )
+				targetFloor.divergenceTargetPerS[c]=(c%2u==0u?12.0f:-12.0f);
+			FireProductionProjectionResult tfCPU,tfMetal;
+			Check(ProjectFireProductionCPU(targetFloor,tfCPU,&error)&&
+				ProjectFireProductionV2Metal(targetFloor,v2Desc,tfMetal,&error)&&
+				tfMetal.executedVCycleCount==tfCPU.executedVCycleCount&&
+				tfMetal.validationBandPerS==tfCPU.validationBandPerS&&
+				tfMetal.validationBandPerS>=0.005f*12.0f&&
+				maxAbsDiff(tfCPU.pressurePa,tfMetal.pressurePa)<=2.0e-5f,
+				"Phase 3b: Metal V2 computes d[4] S_max floor on device matching CPU band and fields");
+		}
+
+		// 3. Closed and periodic domains start at 19 V-cycles + fastAdaptiveVCycles parity.
+		{
+			auto closed=Phase3HardRequest(8u,FireProductionProjectionWall);
+			closed.multiphaseEscalation=true;closed.cpuResidentSchedule=true;
+			closed.projectionTolerancePerS=1.0e6f;
+			auto periodic=Phase3HardRequest(8u,FireProductionProjectionPeriodic);
+			periodic.multiphaseEscalation=true;periodic.cpuResidentSchedule=true;
+			periodic.projectionTolerancePerS=1.0e6f;
+			FireProductionProjectionResult cCPU,cMetal,pCPU,pMetal;
+			Check(ProjectFireProductionCPU(closed,cCPU,&error)&&
+				ProjectFireProductionV2Metal(closed,v2Desc,cMetal,&error)&&
+				cMetal.executedVCycleCount==19u&&cMetal.executedVCycleCount==cCPU.executedVCycleCount&&
+				maxAbsDiff(cCPU.pressurePa,cMetal.pressurePa)<=1.0e-5f&&
+				ProjectFireProductionCPU(periodic,pCPU,&error)&&
+				ProjectFireProductionV2Metal(periodic,v2Desc,pMetal,&error)&&
+				pMetal.executedVCycleCount==19u&&pMetal.executedVCycleCount==pCPU.executedVCycleCount&&
+				EveryPeriodicSeamExact(periodic.shape,pMetal)&&
+				maxAbsDiff(pCPU.pressurePa,pMetal.pressurePa)<=1.0e-5f,
+				"Phase 3b: Metal V2 closed and periodic domains start at 19 V-cycles with exact seams");
+
+			// fastAdaptiveVCycles early stop (< 19) parity.
+			auto adaptive=EmptyRequest(8u,8u,8u);
+			SetBoundary(adaptive,FireProductionProjectionPressureOpen);
+			adaptive.boundary[4]=FireProductionProjectionWall;
+			adaptive.multiphaseEscalation=true;
+			adaptive.cpuResidentSchedule=true;
+			adaptive.fastAdaptiveVCycles=true;
+			for( std::size_t c=0u;c<adaptive.shape.CellCount();++c )
+				adaptive.gasDensityKGPerM3[c]=0.9f+0.02f*static_cast<float>(c%5u);
+			for( std::size_t f=0u;f<adaptive.provisionalMomentumKGPerM2S[2].size();++f )
+				adaptive.provisionalMomentumKGPerM2S[2][f]=0.05f;
+			FireProductionProjectionResult aCPU,aMetal;
+			Check(ProjectFireProductionCPU(adaptive,aCPU,&error)&&
+				ProjectFireProductionV2Metal(adaptive,v2Desc,aMetal,&error)&&
+				aCPU.executedVCycleCount<19u&&
+				aMetal.executedVCycleCount==aCPU.executedVCycleCount&&
+				aMetal.validationPassed&&aCPU.validationPassed&&
+				maxAbsDiff(aCPU.pressurePa,aMetal.pressurePa)<=1.0e-5f,
+				"Phase 3b: Metal V2 fastAdaptiveVCycles stops early at the exact same V-cycle count as CPU");
+		}
+#else
+		{
+			auto req=EmptyRequest(4u,4u,4u);
+			req.multiphaseEscalation=true;
+			FireProductionProjectionResult res;res.pressurePa.push_back(1.0f);
+			Check(!ProjectFireProductionV2Metal(req,v2Desc,res,&error)&&
+				res.pressurePa.empty()&&!error.empty()&&
+				FireProductionProjectionV2MetalKernelSourceSHA256().empty(),
+				"Phase 3b: non-Apple Metal V2 projection fails closed with no CPU fallback");
+		}
+#endif
+	}
 }
 
 int main()
 {
 	Phase3ProjectionChecks();
+	Phase3bMetalProjectionChecks();
 	using namespace RISE;
 	std::string error;
 	{

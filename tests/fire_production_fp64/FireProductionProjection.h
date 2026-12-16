@@ -21,6 +21,8 @@
 #ifndef FP64_FIREPRODUCTIONPROJECTION_
 #define FP64_FIREPRODUCTIONPROJECTION_
 
+#include "../../src/Library/Utilities/FireManifoldDescriptor.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -36,6 +38,8 @@ namespace RISEFireProductionFP64
 {
 	//! Identity of the exact source compiled by the resident projection library.
 	std::string FireProductionProjectionMetalKernelSourceSHA256();
+	//! Identity of the V2 Metal projection kernel source (ProjectionV2Source).
+	std::string FireProductionProjectionV2MetalKernelSourceSHA256();
 	//! Per-side domain boundary condition on the 6 faces {-x,+x,-y,+y,-z,+z}.
 	enum FireProductionProjectionBoundary
 	{
@@ -225,6 +229,13 @@ namespace RISEFireProductionFP64
 	//! Includes optional packed burner operands without changing the no-inlet certificate.
 	bool FireProductionProjectionWorkingSetBytes(
 		const FireProductionProjectionShape& shape,std::uint64_t& bytes,bool hasBurner );
+	//! Phase 3b (Appendix A §2.2.4, §4.4.2): V2 Metal projection working-set bytes
+	//! sized from `manifold` (uses manifold.wordsPerInletFace, never V1 literals).
+	bool FireProductionProjectionWorkingSetBytesV2(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		bool hasBottomInlet );
 
 	//! Certifies max|div(u)-S_div| <= 0.005 * max|u| / L_max.
 	bool FireProductionProjectionResidualWithinBand(
@@ -240,6 +251,23 @@ namespace RISEFireProductionFP64
 		double maximumResidualPerS,
 		double maximumRestorationTargetPerS,
 		bool& withinBand );
+
+	//! Phase 3 (Appendix A §4.3): division-free residual band of a multiphase-escalation
+	//! projection (shared by CPU and Metal V2).  Physical: max(0.005 U/L, max(0.005 S_max, tol));
+	//! restoration: max(0.005 S_max, tol).
+	bool FireProductionMultiphaseProjectionResidualWithinBand(
+		double maximumResidualPerS,
+		double maximumVelocityMPerS,
+		double domainLengthM,
+		double maximumTargetPerS,
+		double tolerancePerS,
+		bool restoration );
+	double FireProductionMultiphaseProjectionBand(
+		double maximumVelocityMPerS,
+		double domainLengthM,
+		double maximumTargetPerS,
+		double tolerancePerS,
+		bool restoration );
 
 	struct FireProductionRestorationPlateauValidation
 	{
@@ -395,6 +423,17 @@ namespace RISEFireProductionFP64
 		const FireProductionMetalProjectionResidentState& state,
 		FireProductionProjectionResult& result,
 		std::string* error=0 );
+
+	//! Phase 3b (Appendix A §4.3, §4.4.2): resident V2 Metal projection with in-place
+	//! 19 -> 38 -> 64 V-cycle escalation and per-face V2 bed inlet packing driven by
+	//! `manifold` (bottomFuelMaskAndMassFlux carries manifold.wordsPerInletFace * nx * ny floats).
+	bool ProjectFireProductionV2MetalResidentState(
+		const FireProductionProjectionRequest& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		const FireProductionMetalProjectionResidentInput& input,
+		FireProductionMetalProjectionResidentState& state,
+		FireProductionProjectionResult& result,
+		std::string* error=0 );
 #endif
 
 	//! Metal-resident implementation of the same fixed P2 schedule.  Platforms
@@ -402,6 +441,14 @@ namespace RISEFireProductionFP64
 	//! fallback behind this entry point.
 	bool ProjectFireProductionMetal(
 		const FireProductionProjectionRequest& request,
+		FireProductionProjectionResult& result,
+		std::string* error=0 );
+
+	//! Phase 3b (Appendix A §4.3, §4.4.2): standalone V2 Metal projection with
+	//! §4.3 19 -> 38 -> 64 in-place escalation and §4.4.2 3-word per-face bed inlet.
+	bool ProjectFireProductionV2Metal(
+		const FireProductionProjectionRequest& request,
+		const RISE::FireManifoldDescriptor& manifold,
 		FireProductionProjectionResult& result,
 		std::string* error=0 );
 

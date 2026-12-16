@@ -72,8 +72,10 @@ namespace
 			FireManifoldV2::LiquidWaterComponent == 9u && FireManifoldV2::EnergyComponent == 10u &&
 			FireManifoldV2::AffineNullity == 7u && FireManifoldV2::AdvectiveBasisWords == 70u &&
 			FireManifoldV2::InequalityRows == 13u && FireManifoldV2::MaxThermoSegments == 4u &&
-			FireManifoldV2::ThermoWordsPerSpecies == 42u && FireManifoldV2::BottomBedWordsPerFace == 4u,
-			"FireManifoldV2 is the §2.2.4 layout: D 11, M 10, S 8, gas [2..7], condensed [8..9], 3x10 A (nullity 7, 70 words), 13 rows, 4 segments");
+			FireManifoldV2::ThermoWordsPerSpecies == 42u && FireManifoldV2::BottomBedWordsPerFace == 4u &&
+			FireManifoldV1::ProjectionInletWordsPerFace == 2u &&
+			FireManifoldV2::ProjectionInletWordsPerFace == 3u,
+			"FireManifoldV2 is the §2.2.4 layout: D 11, M 10, S 8, gas [2..7], condensed [8..9], 3x10 A (nullity 7, 70 words), 13 rows, 4 segments, 3 inlet words");
 	}
 
 	void DescriptorsFromRecords()
@@ -89,8 +91,9 @@ namespace
 			v1.acceptedTemperatureMinK == 300.0 && v1.acceptedTemperatureMaxK == 2300.0 &&
 			v1.recordTemperatureMinK == 300.0 && v1.transportTemperatureMinK == 300.0 &&
 			v1.transportTemperatureMaxK == 3000.0 && v1.transportKnotCount == 109u &&
-			v1.massBlockFuelScale == 1.0 && v1.CellStateWords() == 9u && v1.BoundaryPackWords(100u) == 18u,
-			"the V1 descriptor names today's 9 components, [300, 2300] K accepted, 109 transport knots");
+			v1.massBlockFuelScale == 1.0 && v1.CellStateWords() == 9u && v1.BoundaryPackWords(100u) == 18u &&
+			v1.wordsPerInletFace == 2u,
+			"the V1 descriptor names today's 9 components, [300, 2300] K accepted, 109 transport knots, 2 inlet words");
 		const char* fuels[3] = {"methane","propane","wood"};
 		for( const char* fuelId : fuels ) {
 			const FireSimulationMethaneRecord& fuel = *FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fuelId);
@@ -116,8 +119,8 @@ namespace
 				v2.fuelRecordId == fuel.RecordId() && v2.transportRecordId == transport.RecordId(),
 				label+" descriptor carries nuH2OMass, [250, 5000] K accepted, [250, 3000] K transport (111 knots)");
 			Check(v2.ThermoTableWords() == 8u*42u && v2.BoundaryPackWords(10u) == 22u+40u &&
-				v2.CellStateWords() == 11u,
-				label+" word counts: 336-word EOS table, ambient+injected 22 words + 4 per bed face");
+				v2.CellStateWords() == 11u && v2.wordsPerInletFace == 3u,
+				label+" word counts: 336-word EOS table, ambient+injected 22 words + 4 per bed face, 3 inlet words");
 			FireManifoldDescriptor mixed;
 			const FireSimulationTransportRecord& otherTransport = std::string(fuelId) == "methane" ?
 				FireSimulationTransportRecord::OpenPropaneV2() : FireSimulationTransportRecord::OpenMethaneV2();

@@ -93,6 +93,7 @@ namespace RISE
 			d.advectiveBasisWords=Traits::AdvectiveBasisWords;
 			d.enthalpyBoundWords=Traits::EnthalpyBoundWords;
 			d.bottomBedWordsPerFace=Traits::BottomBedWordsPerFace;
+			d.wordsPerInletFace=Traits::ProjectionInletWordsPerFace;
 			d.acceptedTemperatureMinK=Traits::AcceptedTemperatureMinK;
 			d.acceptedTemperatureMaxK=Traits::AcceptedTemperatureMaxK;
 		}

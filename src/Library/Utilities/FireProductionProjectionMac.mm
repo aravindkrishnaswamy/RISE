@@ -21,6 +21,7 @@
 #import <Metal/Metal.h>
 
 #include "FireProductionProjection.h"
+#include "FireManifoldDescriptor.h"
 #include "FireProductionForce.h"
 #include "RISECBOR64.h"
 
@@ -1949,6 +1950,1143 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 			static_cast<unsigned long long>(before.deviceAllocatedBytes),static_cast<unsigned long long>(after.deviceAllocatedBytes),
 			static_cast<unsigned long long>(after.processPeakRSSBytes))>=0&&std::fflush(stdout)==0;
 		return worked&&published;
+	}
+
+	// =========================================================================
+	// Phase 3b (Appendix A §4.3, §4.4.2): V2 Metal MAC projection
+	//
+	// Separate MSL library (ProjectionV2Source) beside the byte-frozen V1
+	// ProjectionSource().  Supports 3-word per-face bed inlets
+	// (mask, j_f + m_dot_w, rho_inj) driven by FireManifoldDescriptor,
+	// pre-loop d[4] S_max reduction, and warm-started in-place 19 -> 38 -> 64
+	// V-cycle escalation retaining fineLevel.pressure.
+	// =========================================================================
+
+	namespace
+	{
+		const char* ProjectionV2Source()
+		{
+			return R"METAL(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+using namespace metal;
+struct LevelParamsV2 {
+ uint nx,ny,nz,nullspace;float sx,sy,sz,ambient,dt;uint restoration;uint boundary[6];uint sideOffset[6];
+ uint burnerFaces;float injectedDensity;uint sideWallMinZ;
+};
+inline uint eff_boundary_v2(constant LevelParamsV2& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
+struct AxisParamsV2 {uint axis,storeDensity,side,padding;};
+struct ReductionParamsV2 {uint count,width,offset,diagnosticIndex;};
+inline uint cell_index_v2(constant LevelParamsV2& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
+inline uint face_count_v2(constant LevelParamsV2& p,uint axis){
+ return axis==0u?(p.nx+1u)*p.ny*p.nz:(axis==1u?p.nx*(p.ny+1u)*p.nz:p.nx*p.ny*(p.nz+1u));
+}
+inline uint face_index_v2(constant LevelParamsV2& p,uint axis,uint x,uint y,uint z){
+ if(axis==0u)return (z*p.ny+y)*(p.nx+1u)+x;
+ if(axis==1u)return (z*(p.ny+1u)+y)*p.nx+x;
+ return (z*p.ny+y)*p.nx+x;
+}
+inline void face_coordinate_v2(constant LevelParamsV2& p,uint axis,uint face,
+ thread uint& x,thread uint& y,thread uint& z){
+ if(axis==0u){x=face%(p.nx+1u);uint r=face/(p.nx+1u);y=r%p.ny;z=r/p.ny;return;}
+ if(axis==1u){x=face%p.nx;uint r=face/p.nx;y=r%(p.ny+1u);z=r/(p.ny+1u);return;}
+ x=face%p.nx;uint r=face/p.nx;y=r%p.ny;z=r/p.ny;
+}
+inline float stored_face_density_v2(device const float* rho,constant LevelParamsV2& p,
+ uint axis,uint x,uint y,uint z){
+ uint coordinate=axis==0u?x:(axis==1u?y:z),extent=axis==0u?p.nx:(axis==1u?p.ny:p.nz);
+ uint lx=x,ly=y,lz=z,hx=x,hy=y,hz=z;
+ if(coordinate>0u&&coordinate<extent){if(axis==0u)--lx;if(axis==1u)--ly;if(axis==2u)--lz;
+  return 0.5f*rho[cell_index_v2(p,lx,ly,lz)]+0.5f*rho[cell_index_v2(p,hx,hy,hz)];}
+ uint side=2u*axis+(coordinate?1u:0u);
+ uint eff=eff_boundary_v2(p,side,z);
+ if(eff==0u){
+  if(axis==0u){lx=p.nx-1u;hx=0u;}if(axis==1u){ly=p.ny-1u;hy=0u;}
+  if(axis==2u){lz=p.nz-1u;hz=0u;}
+  return 0.5f*rho[cell_index_v2(p,lx,ly,lz)]+0.5f*rho[cell_index_v2(p,hx,hy,hz)];
+ }
+ if(axis==0u)hx=coordinate?p.nx-1u:0u;if(axis==1u)hy=coordinate?p.ny-1u:0u;
+ if(axis==2u)hz=coordinate?p.nz-1u:0u;float interior=rho[cell_index_v2(p,hx,hy,hz)];
+ return eff==1u?0.5f*interior+0.5f*p.ambient:interior;
+}
+// V2 3-word inlet layout (§4.4.2): [mask, j_f + m_dot_w, rho_inj], each p.burnerFaces floats.
+inline bool burner_face_v2(device const float* burner,constant LevelParamsV2& p,
+ uint axis,uint x,uint y,uint z){return p.burnerFaces!=0u&&axis==2u&&z==0u&&
+ burner[y*p.nx+x]!=0.0f;}
+kernel void build_faces_v2(device const float* rho [[buffer(0)]],device float* beta [[buffer(1)]],
+ device float* stored [[buffer(2)]],constant LevelParamsV2& p [[buffer(3)]],
+ constant AxisParamsV2& a [[buffer(4)]],device const float* burner [[buffer(5)]],
+ uint gid [[thread_position_in_grid]]){
+ if(gid>=face_count_v2(p,a.axis))return;uint x,y,z;face_coordinate_v2(p,a.axis,gid,x,y,z);
+ uint coordinate=a.axis==0u?x:(a.axis==1u?y:z),extent=a.axis==0u?p.nx:(a.axis==1u?p.ny:p.nz);
+ uint side=2u*a.axis+(coordinate?1u:0u);float d=stored_face_density_v2(rho,p,a.axis,x,y,z);
+ if(burner_face_v2(burner,p,a.axis,x,y,z)){
+  float rhoInj=burner[2u*p.burnerFaces+y*p.nx+x];
+  d=0.5f*rhoInj+0.5f*rho[cell_index_v2(p,x,y,0u)];
+ }
+ bool wall=(coordinate==0u||coordinate==extent)&&eff_boundary_v2(p,side,z)==2u;
+ beta[gid]=wall?0.0f:1.0f/d;if(a.storeDensity!=0u)stored[gid]=d;
+}
+kernel void build_diagonal_v2(device const float* bx [[buffer(0)]],device const float* by [[buffer(1)]],
+ device const float* bz [[buffer(2)]],device float* diagonal [[buffer(3)]],
+ constant LevelParamsV2& p [[buffer(4)]],uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ float value=0.0f;device const float* beta[3]={bx,by,bz};
+ for(uint axis=0u;axis<3u;++axis){uint c=axis==0u?x:(axis==1u?y:z),n=axis==0u?p.nx:(axis==1u?p.ny:p.nz);
+  uint hx=x,hy=y,hz=z;if(axis==0u)++hx;if(axis==1u)++hy;if(axis==2u)++hz;
+  float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz),scale=1.0f/(spacing*spacing);
+  float lo=beta[axis][face_index_v2(p,axis,x,y,z)]*scale,hi=beta[axis][face_index_v2(p,axis,hx,hy,hz)]*scale;
+  uint effLo=eff_boundary_v2(p,2u*axis,z),effHi=eff_boundary_v2(p,2u*axis+1u,z);
+  value+=(c>0u||effLo==0u)?lo:(effLo==1u?2.0f*lo:0.0f);
+  value+=(c+1u<n||effHi==0u)?hi:(effHi==1u?2.0f*hi:0.0f);
+ }
+ diagonal[gid]=value;
+}
+kernel void restrict_average_v2(device const float* fine [[buffer(0)]],device float* coarse [[buffer(1)]],
+ constant LevelParamsV2& f [[buffer(2)]],constant LevelParamsV2& c [[buffer(3)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=c.nx*c.ny*c.nz;if(gid>=count)return;uint cx=gid%c.nx,r=gid/c.nx,cy=r%c.ny,cz=r/c.ny;
+ uint x0=f.nx==c.nx?cx:2u*cx,x1=f.nx==c.nx?x0:min(f.nx-1u,x0+1u);
+ uint y0=f.ny==c.ny?cy:2u*cy,y1=f.ny==c.ny?y0:min(f.ny-1u,y0+1u);
+ uint z0=f.nz==c.nz?cz:2u*cz,z1=f.nz==c.nz?z0:min(f.nz-1u,z0+1u);
+ float sum=0.0f;uint n=0u;for(uint z=z0;z<=z1;++z)for(uint y=y0;y<=y1;++y)for(uint x=x0;x<=x1;++x){
+  sum+=fine[cell_index_v2(f,x,y,z)];++n;}coarse[gid]=sum/float(n);
+}
+kernel void setup_velocity_v2(device const float* momentumIn [[buffer(0)]],device const float* stored [[buffer(1)]],
+ device float* momentumOut [[buffer(2)]],device float* velocity [[buffer(3)]],
+ constant LevelParamsV2& p [[buffer(4)]],constant AxisParamsV2& a [[buffer(5)]],
+ device const float* burner [[buffer(6)]],
+ uint gid [[thread_position_in_grid]]){
+ if(gid>=face_count_v2(p,a.axis))return;uint x,y,z;face_coordinate_v2(p,a.axis,gid,x,y,z);
+ uint coordinate=a.axis==0u?x:(a.axis==1u?y:z),extent=a.axis==0u?p.nx:(a.axis==1u?p.ny:p.nz);
+ uint side=2u*a.axis+(coordinate?1u:0u);bool wall=(coordinate==0u||coordinate==extent)&&eff_boundary_v2(p,side,z)==2u;
+ if(burner_face_v2(burner,p,a.axis,x,y,z)){momentumOut[gid]=burner[p.burnerFaces+y*p.nx+x];
+  velocity[gid]=momentumOut[gid]/stored[gid];return;}
+ momentumOut[gid]=wall?0.0f:momentumIn[gid];velocity[gid]=wall?0.0f:momentumIn[gid]/stored[gid];
+}
+inline float centered_velocity_v2(device const float* velocity,constant LevelParamsV2& p,
+ uint axis,uint x,uint y,uint z){uint hx=x,hy=y,hz=z;if(axis==0u)++hx;if(axis==1u)++hy;if(axis==2u)++hz;
+ return 0.5f*(velocity[face_index_v2(p,axis,x,y,z)]+velocity[face_index_v2(p,axis,hx,hy,hz)]);
+}
+inline uint side_face_count_v2(constant LevelParamsV2& p,uint side){return side<2u?p.ny*p.nz:(side<4u?p.nx*p.nz:p.nx*p.ny);}
+kernel void classify_open_v2(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
+ device const float* vz [[buffer(2)]],device uchar* inflow [[buffer(3)]],device float* pb [[buffer(4)]],
+ constant LevelParamsV2& p [[buffer(5)]],constant AxisParamsV2& a [[buffer(6)]],
+ uint gid [[thread_position_in_grid]]){
+ uint side=a.side;if(gid>=side_face_count_v2(p,side))return;uint axis=side/2u,positive=side&1u;
+ uint first=axis==0u?p.ny:p.nx;uint u=gid%first,v=gid/first,x=0u,y=0u,z=0u;
+ if(axis==0u){x=positive?p.nx:0u;y=u;z=v;}if(axis==1u){x=u;y=positive?p.ny:0u;z=v;}
+ if(axis==2u){x=u;y=v;z=positive?p.nz:0u;}device const float* vel[3]={vx,vy,vz};
+ float normal=vel[axis][face_index_v2(p,axis,x,y,z)],outward=positive?normal:-normal;
+ uint cx=axis==0u?(positive?p.nx-1u:0u):x,cy=axis==1u?(positive?p.ny-1u:0u):y;
+ uint cz=axis==2u?(positive?p.nz-1u:0u):z;uint inflowIndex=p.sideOffset[side]+gid;
+ bool sealedClass=(a.padding&1u)!=0u,sealedHead=(a.padding&2u)!=0u;
+ if(eff_boundary_v2(p,side,cz)!=1u){if(!sealedClass)inflow[inflowIndex]=0u;if(!sealedHead)pb[p.sideOffset[side]+gid]=0.0f;return;}
+ bool inside=sealedClass?inflow[inflowIndex]!=0u:outward<0.0f;
+ if(!sealedClass)inflow[inflowIndex]=inside?1u:0u;
+ if(!sealedHead){float pressure=0.0f;if(inside&&p.restoration==0u){float speed2=normal*normal;
+  for(uint t=0u;t<3u;++t)if(t!=axis){float q=centered_velocity_v2(vel[t],p,t,cx,cy,cz);
+   speed2+=q*q;}pressure=-0.5f*p.ambient*speed2;}pb[p.sideOffset[side]+gid]=pressure;}
+}
+kernel void classify_endpoint_v2(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
+ device const float* vz [[buffer(2)]],device uchar* inflow [[buffer(3)]],
+ constant LevelParamsV2& p [[buffer(4)]],constant AxisParamsV2& a [[buffer(5)]],
+ constant float& tolerance [[buffer(6)]],uint gid [[thread_position_in_grid]]){
+ uint side=a.side;if(gid>=side_face_count_v2(p,side))return;uint axis=side/2u,positive=side&1u;
+ uint first=axis==0u?p.ny:p.nx;uint u=gid%first,v=gid/first,x=0u,y=0u,z=0u;
+ if(axis==0u){x=positive?p.nx:0u;y=u;z=v;}if(axis==1u){x=u;y=positive?p.ny:0u;z=v;}
+ if(axis==2u){x=u;y=v;z=positive?p.nz:0u;}device const float* vel[3]={vx,vy,vz};
+ float outward=(positive?1.0f:-1.0f)*vel[axis][face_index_v2(p,axis,x,y,z)];
+ uint index=p.sideOffset[side]+gid;
+ uint cz=axis==2u?(positive?p.nz-1u:0u):z;
+ if(eff_boundary_v2(p,side,cz)!=1u){inflow[index]=0u;return;}
+ if(outward < -tolerance)inflow[index]=1u;
+ else if(outward > tolerance)inflow[index]=0u;
+}
+kernel void build_rhs_v2(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
+ device const float* vz [[buffer(2)]],device const float* target [[buffer(3)]],
+ device const float* bx [[buffer(4)]],device const float* by [[buffer(5)]],
+ device const float* bz [[buffer(6)]],device const float* pb [[buffer(7)]],
+ device float* rhs [[buffer(8)]],device float* absoluteResidual [[buffer(9)]],
+ constant LevelParamsV2& p [[buffer(10)]],uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ float divergence=(vx[face_index_v2(p,0u,x+1u,y,z)]-vx[face_index_v2(p,0u,x,y,z)]+
+  vy[face_index_v2(p,1u,x,y+1u,z)]-vy[face_index_v2(p,1u,x,y,z)]+
+  vz[face_index_v2(p,2u,x,y,z+1u)]-vz[face_index_v2(p,2u,x,y,z)])/p.sx;
+ float residual=p.restoration!=0u?-target[gid]:divergence-target[gid];
+ float value=-residual/p.dt;absoluteResidual[gid]=abs(residual);
+ device const float* beta[3]={bx,by,bz};uint coordinate[3]={x,y,z},extent[3]={p.nx,p.ny,p.nz};
+ for(uint axis=0u;axis<3u;++axis)for(uint high=0u;high<2u;++high){uint side=2u*axis+high;
+  if(p.restoration!=0u||eff_boundary_v2(p,side,z)!=1u||coordinate[axis]!=(high?extent[axis]-1u:0u))continue;
+  uint fx=x,fy=y,fz=z;if(axis==0u&&high!=0u)++fx;if(axis==1u&&high!=0u)++fy;if(axis==2u&&high!=0u)++fz;
+  uint sideIndex=side<2u?z*p.ny+y:(side<4u?z*p.nx+x:y*p.nx+x);
+  float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz);
+  value+=2.0f*beta[axis][face_index_v2(p,axis,fx,fy,fz)]/(spacing*spacing)*pb[p.sideOffset[side]+sideIndex];
+ }
+ rhs[gid]=value;
+}
+inline float apply_operator_v2(device const float* pressure,device const float* bx,device const float* by,
+ device const float* bz,constant LevelParamsV2& p,uint x,uint y,uint z){
+ uint cell=cell_index_v2(p,x,y,z),coordinate[3]={x,y,z},extent[3]={p.nx,p.ny,p.nz};
+ device const float* beta[3]={bx,by,bz};float value=0.0f;
+ for(uint axis=0u;axis<3u;++axis){uint hx=x,hy=y,hz=z;if(axis==0u)++hx;if(axis==1u)++hy;if(axis==2u)++hz;
+  float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz),scale=1.0f/(spacing*spacing);
+  float lo=beta[axis][face_index_v2(p,axis,x,y,z)]*scale,hi=beta[axis][face_index_v2(p,axis,hx,hy,hz)]*scale;
+  uint effLo=eff_boundary_v2(p,2u*axis,z),effHi=eff_boundary_v2(p,2u*axis+1u,z);
+  if(coordinate[axis]>0u){uint px=x,py=y,pz=z;if(axis==0u)--px;if(axis==1u)--py;if(axis==2u)--pz;
+   value+=lo*(pressure[cell]-pressure[cell_index_v2(p,px,py,pz)]);
+  }else if(effLo==0u){uint px=x,py=y,pz=z;if(axis==0u)px=p.nx-1u;if(axis==1u)py=p.ny-1u;if(axis==2u)pz=p.nz-1u;
+   value+=lo*(pressure[cell]-pressure[cell_index_v2(p,px,py,pz)]);
+  }else if(effLo==1u)value+=2.0f*lo*pressure[cell];
+  if(coordinate[axis]+1u<extent[axis]){uint px=x,py=y,pz=z;if(axis==0u)++px;if(axis==1u)++py;if(axis==2u)++pz;
+   value+=hi*(pressure[cell]-pressure[cell_index_v2(p,px,py,pz)]);
+  }else if(effHi==0u){uint px=x,py=y,pz=z;if(axis==0u)px=0u;if(axis==1u)py=0u;if(axis==2u)pz=0u;
+   value+=hi*(pressure[cell]-pressure[cell_index_v2(p,px,py,pz)]);
+  }else if(effHi==1u)value+=2.0f*hi*pressure[cell];
+ }return value;
+}
+kernel void jacobi_v2(device const float* pressure [[buffer(0)]],device const float* rhs [[buffer(1)]],
+ device const float* diagonal [[buffer(2)]],device const float* bx [[buffer(3)]],
+ device const float* by [[buffer(4)]],device const float* bz [[buffer(5)]],
+ device float* output [[buffer(6)]],constant LevelParamsV2& p [[buffer(7)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ output[gid]=pressure[gid]+(2.0f/3.0f)*(rhs[gid]-apply_operator_v2(pressure,bx,by,bz,p,x,y,z))/diagonal[gid];
+}
+kernel void compute_residual_v2(device const float* pressure [[buffer(0)]],device const float* rhs [[buffer(1)]],
+ device const float* bx [[buffer(2)]],device const float* by [[buffer(3)]],device const float* bz [[buffer(4)]],
+ device float* residual [[buffer(5)]],constant LevelParamsV2& p [[buffer(6)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ residual[gid]=rhs[gid]-apply_operator_v2(pressure,bx,by,bz,p,x,y,z);
+}
+inline void interp_coord_v2(uint fine,uint fn,uint cn,thread uint& first,thread uint& second,thread float& weight){
+ if(fn==cn){first=fine;second=fine;weight=0.0f;return;}float position=(float(fine)+0.5f)*float(cn)/float(fn)-0.5f;
+ if(position<=0.0f){first=0u;second=0u;weight=0.0f;return;}if(position>=float(cn-1u)){first=cn-1u;second=first;weight=0.0f;return;}
+ first=uint(floor(position));second=first+1u;weight=position-float(first);
+}
+kernel void prolongate_add_v2(device const float* coarse [[buffer(0)]],device float* fine [[buffer(1)]],
+ constant LevelParamsV2& c [[buffer(2)]],constant LevelParamsV2& f [[buffer(3)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=f.nx*f.ny*f.nz;if(gid>=count)return;uint x=gid%f.nx,r=gid/f.nx,y=r%f.ny,z=r/f.ny;
+ uint x0,x1,y0,y1,z0,z1;float wx,wy,wz;interp_coord_v2(x,f.nx,c.nx,x0,x1,wx);
+ interp_coord_v2(y,f.ny,c.ny,y0,y1,wy);interp_coord_v2(z,f.nz,c.nz,z0,z1,wz);float value=0.0f;
+ for(uint iz=0u;iz<2u;++iz)for(uint iy=0u;iy<2u;++iy)for(uint ix=0u;ix<2u;++ix){
+  float w=(ix?wx:1.0f-wx)*(iy?wy:1.0f-wy)*(iz?wz:1.0f-wz);
+  value+=w*coarse[cell_index_v2(c,ix?x1:x0,iy?y1:y0,iz?z1:z0)];}bool pressureOpen=false;
+ for(uint side=0u;side<6u;++side)pressureOpen=pressureOpen||f.boundary[side]==1u;
+ fine[gid]+=(pressureOpen?0.75f:1.0f)*value;
+}
+kernel void clear_values_v2(device float* values [[buffer(0)]],constant ReductionParamsV2& r [[buffer(1)]],
+ uint gid [[thread_position_in_grid]]){if(gid<r.count)values[gid]=0.0f;}
+kernel void copy_reduction_v2(device const float* values [[buffer(0)]],device float* scratch [[buffer(1)]],
+ constant ReductionParamsV2& r [[buffer(2)]],uint gid [[thread_position_in_grid]]){
+ if(gid<r.width){float value=gid<r.count?values[gid]:0.0f;
+  scratch[gid]=r.offset==0u?fabs(value):value;}
+}
+kernel void sum_pass_v2(device float* scratch [[buffer(0)]],constant ReductionParamsV2& r [[buffer(1)]],
+ uint gid [[thread_position_in_grid]]){uint index=2u*r.offset-1u+gid*2u*r.offset;if(index<r.width)scratch[index]+=scratch[index-r.offset];}
+kernel void max_pass_v2(device float* scratch [[buffer(0)]],constant ReductionParamsV2& r [[buffer(1)]],
+ uint gid [[thread_position_in_grid]]){uint index=2u*r.offset-1u+gid*2u*r.offset;if(index<r.width)scratch[index]=max(scratch[index],scratch[index-r.offset]);}
+kernel void subtract_mean_v2(device float* values [[buffer(0)]],device const float* scratch [[buffer(1)]],
+ constant ReductionParamsV2& r [[buffer(2)]],device float* diagnostics [[buffer(3)]],
+ uint gid [[thread_position_in_grid]]){float mean=scratch[r.width-1u]/float(r.count);
+ if(gid<r.count)values[gid]-=mean;if(gid==0u&&r.diagnosticIndex!=0xffffffffu)diagnostics[r.diagnosticIndex]=mean;}
+kernel void store_root_v2(device const float* scratch [[buffer(0)]],device float* diagnostics [[buffer(1)]],
+ constant ReductionParamsV2& r [[buffer(2)]],uint gid [[thread_position_in_grid]]){
+ if(gid==0u)diagnostics[r.diagnosticIndex]=scratch[r.width-1u];
+}
+kernel void correct_faces_v2(device const float* provisional [[buffer(0)]],device const float* stored [[buffer(1)]],
+ device const float* pressure [[buffer(2)]],device const float* pb [[buffer(3)]],
+ device float* momentum [[buffer(4)]],device float* velocity [[buffer(5)]],
+ constant LevelParamsV2& p [[buffer(6)]],constant AxisParamsV2& a [[buffer(7)]],
+ device const float* burner [[buffer(8)]],
+ uint gid [[thread_position_in_grid]]){
+ if(gid>=face_count_v2(p,a.axis))return;uint x,y,z;face_coordinate_v2(p,a.axis,gid,x,y,z);
+ uint coordinate=a.axis==0u?x:(a.axis==1u?y:z),extent=a.axis==0u?p.nx:(a.axis==1u?p.ny:p.nz);
+ uint side=2u*a.axis+(coordinate?1u:0u);float gradient=0.0f;
+ if(burner_face_v2(burner,p,a.axis,x,y,z)){momentum[gid]=burner[p.burnerFaces+y*p.nx+x];
+  velocity[gid]=momentum[gid]/stored[gid];return;}
+ if(coordinate>0u&&coordinate<extent){uint lx=x,ly=y,lz=z;if(a.axis==0u)--lx;if(a.axis==1u)--ly;if(a.axis==2u)--lz;
+  gradient=(pressure[cell_index_v2(p,x,y,z)]-pressure[cell_index_v2(p,lx,ly,lz)])/(a.axis==0u?p.sx:(a.axis==1u?p.sy:p.sz));
+ }else if(eff_boundary_v2(p,side,z)==2u){momentum[gid]=0.0f;velocity[gid]=0.0f;return;
+ }else{uint cx=x,cy=y,cz=z;if(a.axis==0u)cx=coordinate?p.nx-1u:0u;if(a.axis==1u)cy=coordinate?p.ny-1u:0u;
+  if(a.axis==2u)cz=coordinate?p.nz-1u:0u;float spacing=a.axis==0u?p.sx:(a.axis==1u?p.sy:p.sz);
+  if(p.boundary[side]==0u){uint ox=cx,oy=cy,oz=cz;if(a.axis==0u){cx=p.nx-1u;ox=0u;}
+   if(a.axis==1u){cy=p.ny-1u;oy=0u;}if(a.axis==2u){cz=p.nz-1u;oz=0u;}
+   gradient=(pressure[cell_index_v2(p,ox,oy,oz)]-pressure[cell_index_v2(p,cx,cy,cz)])/spacing;
+  }else{uint sideIndex=side<2u?cz*p.ny+cy:(side<4u?cz*p.nx+cx:cy*p.nx+cx);
+   float boundaryPressure=p.restoration!=0u?0.0f:pb[p.sideOffset[side]+sideIndex];gradient=coordinate?
+    2.0f*(boundaryPressure-pressure[cell_index_v2(p,cx,cy,cz)])/spacing:
+    2.0f*(pressure[cell_index_v2(p,cx,cy,cz)]-boundaryPressure)/spacing;}
+ }
+ momentum[gid]=provisional[gid]-p.dt*gradient;velocity[gid]=momentum[gid]/stored[gid];
+}
+kernel void copy_periodic_seam_v2(device float* stored [[buffer(0)]],device float* momentum [[buffer(1)]],
+ device float* velocity [[buffer(2)]],constant LevelParamsV2& p [[buffer(3)]],
+ constant AxisParamsV2& a [[buffer(4)]],uint gid [[thread_position_in_grid]]){
+ uint first=a.axis==0u?p.ny:p.nx,second=a.axis==2u?p.ny:p.nz,count=first*second;if(gid>=count)return;
+ uint u=gid%first,v=gid/first,x0=0u,y0=0u,z0=0u,x1=0u,y1=0u,z1=0u;
+ if(a.axis==0u){x1=p.nx;y0=y1=u;z0=z1=v;}if(a.axis==1u){y1=p.ny;x0=x1=u;z0=z1=v;}
+ if(a.axis==2u){z1=p.nz;x0=x1=u;y0=y1=v;}uint lo=face_index_v2(p,a.axis,x0,y0,z0),hi=face_index_v2(p,a.axis,x1,y1,z1);
+ stored[hi]=stored[lo];momentum[hi]=momentum[lo];velocity[hi]=velocity[lo];
+}
+inline float prescribed_provisional_velocity_v2(device const float* momentum,device const float* stored,
+ device const float* burner,constant LevelParamsV2& p,uint axis,uint x,uint y,uint z){
+ uint coordinate=axis==0u?x:(axis==1u?y:z),extent=axis==0u?p.nx:(axis==1u?p.ny:p.nz);
+ uint side=2u*axis+(coordinate==extent?1u:0u);
+ if(burner_face_v2(burner,p,axis,x,y,z))return burner[p.burnerFaces+y*p.nx+x]/
+  stored[face_index_v2(p,axis,x,y,z)];
+ return (coordinate==0u||coordinate==extent)&&eff_boundary_v2(p,side,z)==2u?0.0f:
+  momentum[face_index_v2(p,axis,x,y,z)]/stored[face_index_v2(p,axis,x,y,z)];
+}
+kernel void cell_post_residual_v2(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
+ device const float* vz [[buffer(2)]],device const float* target [[buffer(3)]],device float* output [[buffer(4)]],
+ constant LevelParamsV2& p [[buffer(5)]],device const float* px [[buffer(6)]],
+ device const float* py [[buffer(7)]],device const float* pz [[buffer(8)]],
+ device const float* dx [[buffer(9)]],device const float* dy [[buffer(10)]],
+ device const float* dz [[buffer(11)]],device const float* burner [[buffer(12)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ float divergence=(vx[face_index_v2(p,0u,x+1u,y,z)]-vx[face_index_v2(p,0u,x,y,z)]+
+  vy[face_index_v2(p,1u,x,y+1u,z)]-vy[face_index_v2(p,1u,x,y,z)]+
+  vz[face_index_v2(p,2u,x,y,z+1u)]-vz[face_index_v2(p,2u,x,y,z)])/p.sx;
+ if(p.restoration==0u){output[gid]=abs(divergence-target[gid]);return;}
+ float beginning=(prescribed_provisional_velocity_v2(px,dx,burner,p,0u,x+1u,y,z)-
+  prescribed_provisional_velocity_v2(px,dx,burner,p,0u,x,y,z)+
+  prescribed_provisional_velocity_v2(py,dy,burner,p,1u,x,y+1u,z)-
+  prescribed_provisional_velocity_v2(py,dy,burner,p,1u,x,y,z)+
+  prescribed_provisional_velocity_v2(pz,dz,burner,p,2u,x,y,z+1u)-
+  prescribed_provisional_velocity_v2(pz,dz,burner,p,2u,x,y,z))/p.sx;
+ output[gid]=abs((divergence-beginning)-target[gid]);
+}
+kernel void cell_validation_metrics_v2(device const float* px [[buffer(0)]],
+ device const float* py [[buffer(1)]],device const float* pz [[buffer(2)]],
+ device const float* dx [[buffer(3)]],device const float* dy [[buffer(4)]],
+ device const float* dz [[buffer(5)]],device const float* vx [[buffer(6)]],
+ device const float* vy [[buffer(7)]],device const float* vz [[buffer(8)]],
+ device const uchar* inflow [[buffer(9)]],device float* maximumVelocity [[buffer(10)]],
+ device float* complementarity [[buffer(11)]],constant LevelParamsV2& p [[buffer(12)]],
+ uint gid [[thread_position_in_grid]]){
+ uint count=p.nx*p.ny*p.nz;if(gid>=count)return;uint x=gid%p.nx,r=gid/p.nx,y=r%p.ny,z=r/p.ny;
+ device const float* provisional[3]={px,py,pz};device const float* stored[3]={dx,dy,dz};
+ device const float* velocity[3]={vx,vy,vz};uint coordinate[3]={x,y,z},extent[3]={p.nx,p.ny,p.nz};
+ float mv=0.0f,mc=0.0f;for(uint axis=0u;axis<3u;++axis)for(uint high=0u;high<2u;++high){
+  uint fx=x,fy=y,fz=z;if(axis==0u&&high!=0u)++fx;if(axis==1u&&high!=0u)++fy;if(axis==2u&&high!=0u)++fz;
+  uint face=face_index_v2(p,axis,fx,fy,fz),side=2u*axis+high;
+  uint eff=eff_boundary_v2(p,side,z);
+  bool endpoint=coordinate[axis]==(high?extent[axis]-1u:0u),wall=endpoint&&eff==2u;
+  if(!wall)mv=max(mv,abs(provisional[axis][face]/stored[axis][face]));
+  float finalVelocity=velocity[axis][face];mv=max(mv,abs(finalVelocity));
+  if(endpoint&&eff==1u){uint sideIndex=side<2u?z*p.ny+y:(side<4u?z*p.nx+x:y*p.nx+x);
+   bool inside=inflow[p.sideOffset[side]+sideIndex]!=0u;float outward=(high?1.0f:-1.0f)*finalVelocity;
+   mc=max(mc,inside?max(0.0f,outward):max(0.0f,-outward));}
+ }
+ maximumVelocity[gid]=mv;complementarity[gid]=mc;
+}
+)METAL";
+		}
+
+		struct MetalProjectionV2Context
+		{
+			id<MTLDevice> device;
+			id<MTLCommandQueue> queue;
+			id<MTLComputePipelineState> buildFaces,buildDiagonal,restrictAverage,
+				setupVelocity,classifyOpen,classifyEndpoint,buildRHS,jacobi,computeResidual,
+				prolongate,clearValues,copyReduction,sumPass,maxPass,subtractMean,
+				storeRoot,correctFaces,copySeam,postResidual,validationMetrics;
+			std::string error;
+
+			MetalProjectionV2Context() : device(nil),queue(nil),buildFaces(nil),buildDiagonal(nil),
+				restrictAverage(nil),setupVelocity(nil),classifyOpen(nil),classifyEndpoint(nil),
+				buildRHS(nil),jacobi(nil),computeResidual(nil),prolongate(nil),clearValues(nil),
+				copyReduction(nil),sumPass(nil),maxPass(nil),subtractMean(nil),storeRoot(nil),
+				correctFaces(nil),copySeam(nil),postResidual(nil),validationMetrics(nil)
+			{
+				@autoreleasepool {
+					device=MTLCreateSystemDefaultDevice();
+					if( !device ) {error="production fire V2 projection has no Metal device";return;}
+					MTLCompileOptions* options=[[MTLCompileOptions alloc] init];
+					if( @available(macOS 15.0,*) ) options.mathMode=MTLMathModeSafe;
+					else {error="production fire V2 projection requires Metal safe math mode";return;}
+					NSError* metalError=nil;
+					id<MTLLibrary> library=[device newLibraryWithSource:
+						[NSString stringWithUTF8String:ProjectionV2Source()] options:options error:&metalError];
+					if( !library ) {error=MetalError("production fire V2 projection library compilation failed",metalError);return;}
+					auto make=[&](const char* name)->id<MTLComputePipelineState>{
+						id<MTLFunction> fn=[library newFunctionWithName:[NSString stringWithUTF8String:name]];
+						return fn?[device newComputePipelineStateWithFunction:fn error:&metalError]:nil;};
+					buildFaces=make("build_faces_v2");buildDiagonal=make("build_diagonal_v2");
+					restrictAverage=make("restrict_average_v2");setupVelocity=make("setup_velocity_v2");
+					classifyOpen=make("classify_open_v2");classifyEndpoint=make("classify_endpoint_v2");
+					buildRHS=make("build_rhs_v2");jacobi=make("jacobi_v2");
+					computeResidual=make("compute_residual_v2");prolongate=make("prolongate_add_v2");
+					clearValues=make("clear_values_v2");copyReduction=make("copy_reduction_v2");
+					sumPass=make("sum_pass_v2");maxPass=make("max_pass_v2");subtractMean=make("subtract_mean_v2");
+					storeRoot=make("store_root_v2");correctFaces=make("correct_faces_v2");
+					copySeam=make("copy_periodic_seam_v2");postResidual=make("cell_post_residual_v2");
+					validationMetrics=make("cell_validation_metrics_v2");
+					if( !buildFaces||!buildDiagonal||!restrictAverage||!setupVelocity||!classifyOpen||
+						!classifyEndpoint||!buildRHS||!jacobi||!computeResidual||!prolongate||
+						!clearValues||!copyReduction||!sumPass||!maxPass||!subtractMean||!storeRoot||
+						!correctFaces||!copySeam||!postResidual||!validationMetrics ) {
+						error=MetalError("production fire V2 projection pipeline creation failed",metalError);return;}
+					queue=[device newCommandQueue];
+					if( !queue ) error="production fire V2 projection command queue allocation failed";
+				}
+			}
+
+			bool Valid() const {return device&&queue&&error.empty();}
+		};
+
+		MetalProjectionV2Context& ContextV2()
+		{
+			static MetalProjectionV2Context context;
+			return context;
+		}
+
+		bool EncodeV2Reduction( MetalProjectionV2Context& context,id<MTLCommandBuffer> command,
+			id<MTLBuffer> values,std::size_t count,id<MTLBuffer> scratch,id<MTLBuffer> diagnostics,
+			std::uint32_t diagnosticIndex,bool maximum,std::string* error,bool magnitude=false )
+		{
+			const std::size_t width=NextPowerOfTwo(count);MetalReductionParameters parameters={
+				static_cast<std::uint32_t>(count),static_cast<std::uint32_t>(width),magnitude?0u:1u,diagnosticIndex};
+			id<MTLComputeCommandEncoder> encoder=nil;
+			if( !Begin(command,encoder,error,"V2 reduction-copy") ) return false;
+			[encoder setBuffer:values offset:0 atIndex:0];[encoder setBuffer:scratch offset:0 atIndex:1];
+			[encoder setBytes:&parameters length:sizeof(parameters) atIndex:2];
+			Dispatch(encoder,context.copyReduction,width);[encoder endEncoding];
+			for( std::size_t offset=1u;offset<width;offset<<=1u ) {
+				parameters.offset=static_cast<std::uint32_t>(offset);
+				if( !Begin(command,encoder,error,"V2 reduction") ) return false;
+				[encoder setBuffer:scratch offset:0 atIndex:0];
+				[encoder setBytes:&parameters length:sizeof(parameters) atIndex:1];
+				Dispatch(encoder,maximum?context.maxPass:context.sumPass,width/(2u*offset));
+				[encoder endEncoding];
+			}
+			if( diagnosticIndex!=std::numeric_limits<std::uint32_t>::max() ) {
+				if( !Begin(command,encoder,error,"V2 reduction-root") ) return false;
+				[encoder setBuffer:scratch offset:0 atIndex:0];[encoder setBuffer:diagnostics offset:0 atIndex:1];
+				[encoder setBytes:&parameters length:sizeof(parameters) atIndex:2];
+				Dispatch(encoder,context.storeRoot,1u);[encoder endEncoding];
+			}
+			return true;
+		}
+
+		bool EncodeV2RemoveMean( MetalProjectionV2Context& context,id<MTLCommandBuffer> command,
+			id<MTLBuffer> values,std::size_t count,id<MTLBuffer> scratch,id<MTLBuffer> diagnostics,
+			std::uint32_t diagnosticIndex,std::string* error )
+		{
+			if( !EncodeV2Reduction(context,command,values,count,scratch,diagnostics,
+				std::numeric_limits<std::uint32_t>::max(),false,error) ) return false;
+			const std::size_t width=NextPowerOfTwo(count);MetalReductionParameters p={
+				static_cast<std::uint32_t>(count),static_cast<std::uint32_t>(width),1u,diagnosticIndex};
+			id<MTLComputeCommandEncoder> encoder=nil;
+			if( !Begin(command,encoder,error,"V2 mean-removal") ) return false;
+			[encoder setBuffer:values offset:0 atIndex:0];[encoder setBuffer:scratch offset:0 atIndex:1];
+			[encoder setBytes:&p length:sizeof(p) atIndex:2];[encoder setBuffer:diagnostics offset:0 atIndex:3];
+			Dispatch(encoder,context.subtractMean,count);[encoder endEncoding];return true;
+		}
+
+		bool EncodeV2Smooth( MetalProjectionV2Context& context,id<MTLCommandBuffer> command,
+			MetalLevel& level,unsigned int sweeps,id<MTLBuffer> scratch,id<MTLBuffer> diagnostics,
+			std::uint64_t& executedSweeps,std::string* error )
+		{
+			const std::size_t count=level.nx*level.ny*level.nz;
+			for( unsigned int sweep=0;sweep<sweeps;++sweep ) {
+				id<MTLComputeCommandEncoder> encoder=nil;if( !Begin(command,encoder,error,"V2 Jacobi") ) return false;
+				[encoder setBuffer:level.pressure offset:0 atIndex:0];[encoder setBuffer:level.rhs offset:0 atIndex:1];
+				[encoder setBuffer:level.diagonal offset:0 atIndex:2];
+				for( unsigned int axis=0;axis<3u;++axis ) [encoder setBuffer:level.beta[axis] offset:0 atIndex:3u+axis];
+				[encoder setBuffer:level.temporary offset:0 atIndex:6];[encoder setBuffer:level.parameters offset:0 atIndex:7];
+				Dispatch(encoder,context.jacobi,count);[encoder endEncoding];
+				std::swap(level.pressure,level.temporary);
+				const MetalLevelParameters* p=static_cast<const MetalLevelParameters*>(
+					ProjectionBufferContents(level.parameters,ProjectionMetadataAccess));
+				if( p->nullspace!=0u&&!EncodeV2RemoveMean(context,command,level.pressure,count,scratch,
+					diagnostics,std::numeric_limits<std::uint32_t>::max(),error) ) return false;
+				++executedSweeps;
+			}
+			return true;
+		}
+
+		bool EncodeV2VCycle( MetalProjectionV2Context& context,id<MTLCommandBuffer> command,
+			std::vector<MetalLevel>& hierarchy,std::size_t index,id<MTLBuffer> scratch,
+			id<MTLBuffer> diagnostics,std::uint64_t& executedSweeps,std::string* error )
+		{
+			MetalLevel& level=hierarchy[index];const std::size_t count=level.nx*level.ny*level.nz;
+			if( index+1u==hierarchy.size() ) return EncodeV2Smooth(context,command,level,32u,
+				scratch,diagnostics,executedSweeps,error);
+			if( !EncodeV2Smooth(context,command,level,3u,scratch,diagnostics,executedSweeps,error) ) return false;
+			id<MTLComputeCommandEncoder> encoder=nil;if( !Begin(command,encoder,error,"V2 residual") ) return false;
+			[encoder setBuffer:level.pressure offset:0 atIndex:0];[encoder setBuffer:level.rhs offset:0 atIndex:1];
+			for( unsigned int axis=0;axis<3u;++axis ) [encoder setBuffer:level.beta[axis] offset:0 atIndex:2u+axis];
+			[encoder setBuffer:level.residual offset:0 atIndex:5];[encoder setBuffer:level.parameters offset:0 atIndex:6];
+			Dispatch(encoder,context.computeResidual,count);[encoder endEncoding];
+			MetalLevel& coarse=hierarchy[index+1u];const std::size_t coarseCount=coarse.nx*coarse.ny*coarse.nz;
+			if( !Begin(command,encoder,error,"V2 residual restriction") ) return false;
+			[encoder setBuffer:level.residual offset:0 atIndex:0];[encoder setBuffer:coarse.rhs offset:0 atIndex:1];
+			[encoder setBuffer:level.parameters offset:0 atIndex:2];[encoder setBuffer:coarse.parameters offset:0 atIndex:3];
+			Dispatch(encoder,context.restrictAverage,coarseCount);[encoder endEncoding];
+			const MetalLevelParameters* cp=static_cast<const MetalLevelParameters*>(
+				ProjectionBufferContents(coarse.parameters,ProjectionMetadataAccess));
+			if( cp->nullspace!=0u&&!EncodeV2RemoveMean(context,command,coarse.rhs,coarseCount,scratch,
+				diagnostics,std::numeric_limits<std::uint32_t>::max(),error) ) return false;
+			MetalReductionParameters clear={static_cast<std::uint32_t>(coarseCount),0u,0u,0u};
+			if( !Begin(command,encoder,error,"V2 coarse clear") ) return false;
+			[encoder setBuffer:coarse.pressure offset:0 atIndex:0];[encoder setBytes:&clear length:sizeof(clear) atIndex:1];
+			Dispatch(encoder,context.clearValues,coarseCount);[encoder endEncoding];
+			if( !EncodeV2VCycle(context,command,hierarchy,index+1u,scratch,diagnostics,
+				executedSweeps,error) ) return false;
+			if( !Begin(command,encoder,error,"V2 prolongation") ) return false;
+			[encoder setBuffer:coarse.pressure offset:0 atIndex:0];[encoder setBuffer:level.pressure offset:0 atIndex:1];
+			[encoder setBuffer:coarse.parameters offset:0 atIndex:2];[encoder setBuffer:level.parameters offset:0 atIndex:3];
+			Dispatch(encoder,context.prolongate,count);[encoder endEncoding];
+			return EncodeV2Smooth(context,command,level,3u,scratch,diagnostics,executedSweeps,error);
+		}
+
+		bool ProjectFireProductionV2MetalImpl(
+			const FireProductionProjectionRequest& request,
+			const FireManifoldDescriptor& manifold,
+			const FireProductionMetalProjectionResidentInput* residentInput,
+			FireProductionMetalProjectionResidentState* residentState,
+			FireProductionProjectionResult& result,
+			std::string* error )
+		{
+			result=FireProductionProjectionResult();
+			if( residentState ) *residentState=FireProductionMetalProjectionResidentState();
+			try {
+				if( !manifold.IsV2()||!manifold.Matches<FireManifoldV2>() ) {
+					if( error ) *error="V2 Metal projection requires a valid V2 FireManifoldDescriptor";
+					return false;
+				}
+				if( !request.multiphaseEscalation ) {
+					if( error ) *error="V2 Metal projection requires multiphaseEscalation";
+					return false;
+				}
+				if( !ValidateFireProductionProjectionRequest(request,error) ) return false;
+				const bool resident=residentInput!=nullptr;
+				const bool stateOnly=residentState!=nullptr;
+				if( resident!=stateOnly ) {
+					if( error ) *error="V2 Metal projection resident input/state mismatch";
+					return false;
+				}
+				const std::uint64_t beginningCommandCommits=projectionCommandCommitCount;
+				const std::uint64_t beginningInterstageReads=projectionInterstageFullGridReadCount;
+				const std::uint64_t beginningProjectionInvocations=projectionInvocationCount;
+				const FireProductionProjectionShape& shape=request.shape;
+				const std::size_t cells=shape.CellCount();
+				const std::size_t wordsPerInlet=manifold.wordsPerInletFace;
+				const bool hasBurner=!request.bottomFuelMask.empty();
+				std::uint64_t certifiedWorkingSetBytes=0u;
+				if( !FireProductionProjectionWorkingSetBytesV2(shape,manifold,certifiedWorkingSetBytes,hasBurner) ) {
+					if( error ) *error="V2 Metal projection working-set certificate failed";
+					return false;
+				}
+				if( resident ) {
+					const std::size_t cellBytes=cells*sizeof(float);
+					id<MTLBuffer> packed=residentInput->provisionalMomentumKGPerM2S[0];
+					id<MTLBuffer> burner=residentInput->bottomFuelMaskAndMassFlux;
+					if( hasBurner!=(burner!=nil)||
+						(burner&&([burner storageMode]!=MTLStorageModePrivate||
+						[burner length]!=wordsPerInlet*request.bottomFuelMask.size()*sizeof(float)||
+						[burner device]!=[packed device])) ) {
+						if( error ) *error="V2 Metal resident projection inlet operand storage is invalid";
+						return false;
+					}
+					if( !residentInput->gasDensityKGPerM3||!residentInput->divergenceTargetPerS||!packed||
+						[residentInput->gasDensityKGPerM3 storageMode]!=MTLStorageModePrivate||
+						[residentInput->divergenceTargetPerS storageMode]!=MTLStorageModePrivate||
+						[packed storageMode]!=MTLStorageModePrivate||
+						[residentInput->gasDensityKGPerM3 length]<cellBytes||
+						[residentInput->divergenceTargetPerS length]<cellBytes ) {
+						if( error ) *error="V2 Metal resident projection inputs must be Private storage";
+						return false;
+					}
+					for( unsigned int axis=0u;axis<3u;++axis ) {
+						const std::size_t bytes=FireProductionProjectionFaceCount(shape,axis)*sizeof(float);
+						id<MTLBuffer> axisBuf=residentInput->provisionalMomentumKGPerM2S[axis];
+						const std::size_t off=residentInput->provisionalMomentumByteOffset[axis];
+						if( !axisBuf||[axisBuf storageMode]!=MTLStorageModePrivate||
+							off>[axisBuf length]||bytes>[axisBuf length]-off ) {
+							if( error ) *error="V2 Metal resident projection momentum packing is invalid";
+							return false;
+						}
+					}
+				}
+				MetalProjectionV2Context& context=ContextV2();
+				if( !context.Valid() ) { if( error ) *error=context.error; return false; }
+				@autoreleasepool {
+					const std::size_t finePadded=NextPowerOfTwo(cells);
+					std::vector<MetalLevel> hierarchy;
+					MetalLevel fine={};fine.nx=shape.nx;fine.ny=shape.ny;fine.nz=shape.nz;
+					fine.spacing[0]=fine.spacing[1]=fine.spacing[2]=shape.cellWidthM;
+					fine.density=resident?residentInput->gasDensityKGPerM3:
+						NewBuffer(context.device,cells*sizeof(float));
+					id<MTLBuffer> densityUpload=resident?nil:NewBufferWithBytes(context.device,
+						request.gasDensityKGPerM3.data(),cells*sizeof(float));
+					hierarchy.push_back(fine);
+					while( hierarchy.back().nx>4u||hierarchy.back().ny>4u||hierarchy.back().nz>4u ) {
+						const MetalLevel& parent=hierarchy.back();MetalLevel coarse={};
+						coarse.nx=parent.nx>4u?(parent.nx+1u)/2u:parent.nx;
+						coarse.ny=parent.ny>4u?(parent.ny+1u)/2u:parent.ny;
+						coarse.nz=parent.nz>4u?(parent.nz+1u)/2u:parent.nz;
+						coarse.spacing[0]=parent.spacing[0]*static_cast<float>(parent.nx)/static_cast<float>(coarse.nx);
+						coarse.spacing[1]=parent.spacing[1]*static_cast<float>(parent.ny)/static_cast<float>(coarse.ny);
+						coarse.spacing[2]=parent.spacing[2]*static_cast<float>(parent.nz)/static_cast<float>(coarse.nz);
+						hierarchy.push_back(coarse);
+					}
+					for( MetalLevel& level : hierarchy ) {
+						const std::size_t count=level.nx*level.ny*level.nz,bytes=count*sizeof(float);
+						if( !level.density ) level.density=NewBuffer(context.device,bytes);
+						level.rhs=NewBuffer(context.device,bytes);level.pressure=NewBuffer(context.device,bytes);
+						level.temporary=NewBuffer(context.device,bytes);level.residual=NewBuffer(context.device,bytes);
+						level.diagonal=NewBuffer(context.device,bytes);
+						FireProductionProjectionShape local;local.nx=level.nx;local.ny=level.ny;local.nz=level.nz;
+						for( unsigned int axis=0u;axis<3u;++axis ) level.beta[axis]=NewBuffer(context.device,
+							FireProductionProjectionFaceCount(local,axis)*sizeof(float));
+						const MetalLevelParameters parameters=Parameters(level,request,false);
+						level.parameters=NewBufferWithBytes(context.device,&parameters,sizeof(parameters));
+					}
+					std::array<id<MTLBuffer>,3> provisional,provisionalUpload,stored,momentum,velocity;
+					std::array<std::size_t,3> provisionalOffset={};
+					for( unsigned int axis=0u;axis<3u;++axis ) {
+						const std::size_t count=FireProductionProjectionFaceCount(shape,axis),bytes=count*sizeof(float);
+						provisional[axis]=resident?residentInput->provisionalMomentumKGPerM2S[axis]:
+							NewBuffer(context.device,bytes);
+						provisionalOffset[axis]=resident?residentInput->provisionalMomentumByteOffset[axis]:0u;
+						provisionalUpload[axis]=resident?nil:NewBufferWithBytes(context.device,
+							request.provisionalMomentumKGPerM2S[axis].data(),bytes);
+						stored[axis]=NewBuffer(context.device,bytes);
+						momentum[axis]=NewBuffer(context.device,bytes);
+						velocity[axis]=NewBuffer(context.device,bytes);
+					}
+					id<MTLBuffer> target=resident?residentInput->divergenceTargetPerS:
+						NewBuffer(context.device,cells*sizeof(float));
+					id<MTLBuffer> targetUpload=resident?nil:NewBufferWithBytes(context.device,
+						request.divergenceTargetPerS.data(),cells*sizeof(float));
+					// Pack 3-word per-face V2 inlet array: [mask, j_f + m_dot_w, rho_inj].
+					std::vector<float> burnerValues;
+					const std::size_t inletFaces=request.bottomFuelMask.size();
+					const std::size_t burnerBytes=hasBurner?wordsPerInlet*inletFaces*sizeof(float):0u;
+					if( !resident&&hasBurner ) {
+						burnerValues.assign(wordsPerInlet*inletFaces,0.0f);
+						const bool hasWater=!request.bottomWaterMassFluxKGPerM2S.empty();
+						const bool hasPerFaceRho=!request.bottomInjectionDensityKGPerM3.empty();
+						for( std::size_t face=0u;face<inletFaces;++face ) {
+							const bool masked=request.bottomFuelMask[face]!=0u;
+							burnerValues[face]=masked?1.0f:0.0f;
+							burnerValues[inletFaces+face]=hasWater?
+								(request.bottomFuelMassFluxKGPerM2S[face]+request.bottomWaterMassFluxKGPerM2S[face]):
+								request.bottomFuelMassFluxKGPerM2S[face];
+							burnerValues[2u*inletFaces+face]=hasPerFaceRho?
+								request.bottomInjectionDensityKGPerM3[face]:
+								(masked?request.injectedGasDensityKGPerM3:0.0f);
+						}
+					}
+					id<MTLBuffer> burner=resident?residentInput->bottomFuelMaskAndMassFlux:
+						(burnerBytes?NewBuffer(context.device,burnerBytes):nil);
+					id<MTLBuffer> burnerUpload=!resident&&burnerBytes?NewBufferWithBytes(context.device,
+						burnerValues.data(),burnerBytes):nil;
+					const std::size_t boundaryCount=2u*(shape.ny*shape.nz+shape.nx*shape.nz+shape.nx*shape.ny);
+					id<MTLBuffer> boundaryPressure=stateOnly?
+						NewBuffer(context.device,boundaryCount*sizeof(float)):
+						NewSharedBuffer(context.device,boundaryCount*sizeof(float));
+					id<MTLBuffer> inflow=stateOnly?
+						NewBuffer(context.device,boundaryCount*sizeof(unsigned char)):
+						NewSharedBuffer(context.device,boundaryCount*sizeof(unsigned char));
+					id<MTLBuffer> scratch=NewBuffer(context.device,finePadded*sizeof(float));
+					id<MTLBuffer> diagnostics=NewSharedBuffer(context.device,12u*sizeof(float));
+					bool allocated=fine.density&&target&&boundaryPressure&&inflow&&scratch&&diagnostics&&
+						(!burnerBytes||(burner&&(resident||burnerUpload)))&&
+						(resident||(densityUpload&&targetUpload));
+					for( const MetalLevel& level:hierarchy ) allocated=allocated&&level.density&&level.rhs&&
+						level.pressure&&level.temporary&&level.residual&&level.diagonal&&level.parameters&&
+						level.beta[0]&&level.beta[1]&&level.beta[2];
+					for( unsigned int axis=0u;axis<3u;++axis ) allocated=allocated&&provisional[axis]&&
+						(resident||provisionalUpload[axis])&&stored[axis]&&momentum[axis]&&velocity[axis];
+					if( !allocated ) {if( error ) *error="V2 Metal projection buffer allocation failed";return false;}
+
+					auto addAllocation=[&](id<MTLBuffer> buffer,std::uint64_t& total)->bool {
+						const std::uint64_t value=[buffer allocatedSize];
+						if( total>std::numeric_limits<std::uint64_t>::max()-value ) return false;
+						total+=value;return true;};
+					std::uint64_t residentBytes=0u,uploadBytes=0u,observedActualMetalBytes=0u;
+					for( const MetalLevel& level:hierarchy ) {
+						const id<MTLBuffer> levelBuffers[]={level.density,level.rhs,level.pressure,
+							level.temporary,level.residual,level.diagonal,level.beta[0],level.beta[1],
+							level.beta[2],level.parameters};
+						for( id<MTLBuffer> buffer:levelBuffers ) if( !addAllocation(buffer,residentBytes) ) return false;
+					}
+					const id<MTLBuffer> fixedResident[]={target,boundaryPressure,inflow,scratch,diagnostics,burner};
+					for( id<MTLBuffer> buffer:fixedResident ) if( buffer&&!addAllocation(buffer,residentBytes) ) return false;
+					for( unsigned int axis=0u;axis<3u;++axis ) {
+						const id<MTLBuffer> faceResident[]={stored[axis],momentum[axis],velocity[axis]};
+						for( id<MTLBuffer> buffer:faceResident ) if( !addAllocation(buffer,residentBytes) ) return false;
+					}
+					if( resident ) {
+						if( !addAllocation(provisional[0],residentBytes) ) return false;
+						for( unsigned int axis=1u;axis<3u;++axis ) if(
+							provisional[axis]!=provisional[0]&&!addAllocation(provisional[axis],residentBytes) ) return false;
+					} else for( id<MTLBuffer> buffer:provisional )
+						if( !addAllocation(buffer,residentBytes) ) return false;
+					if( !resident ) {
+						if( !addAllocation(densityUpload,uploadBytes)||!addAllocation(targetUpload,uploadBytes) ) return false;
+						if( burnerUpload&&!addAllocation(burnerUpload,uploadBytes) ) return false;
+						for( id<MTLBuffer> buffer:provisionalUpload )
+							if( !addAllocation(buffer,uploadBytes) ) return false;
+					}
+					std::uint64_t faceValues=0u;
+					for( unsigned int axis=0u;axis<3u;++axis ) faceValues+=FireProductionProjectionFaceCount(shape,axis);
+					const std::uint64_t hostBytes=burnerValues.size()*sizeof(float)+inletFaces*
+						(sizeof(unsigned char)+(request.bottomWaterMassFluxKGPerM2S.empty()?1u:3u)*sizeof(float))+
+						(!stateOnly?(3u*static_cast<std::uint64_t>(cells)+4u*faceValues)*sizeof(float)+
+							6u*static_cast<std::uint64_t>(boundaryCount):0u);
+					observedActualMetalBytes=hostBytes+residentBytes+uploadBytes;
+					if( !resident&&(observedActualMetalBytes>certifiedWorkingSetBytes||
+						observedActualMetalBytes>(UINT64_C(1)<<31u)) ) {
+						if( error ) *error="V2 Metal projection allocation exceeds working-set certificate";
+						return false;
+					}
+					std::fill_n(static_cast<float*>(ProjectionBufferContents(diagnostics,
+						ProjectionMetadataAccess)),12u,0.0f);
+					if( !stateOnly ) {
+						float* bp=static_cast<float*>(ProjectionBufferContents(boundaryPressure,ProjectionMetadataAccess));
+						if( request.openHeadMode==FireProductionProjectionUseSealedOpenHead ) {
+							std::size_t offset=0u;for( unsigned int side=0u;side<6u;++side ) {
+								const auto& s=request.sealedPressureOpenDynamicPressurePa[side];
+								std::copy(s.begin(),s.end(),bp+offset);offset+=s.size();
+							}
+						} else std::fill_n(bp,boundaryCount,0.0f);
+						unsigned char* inf=static_cast<unsigned char*>(ProjectionBufferContents(inflow,ProjectionMetadataAccess));
+						if( request.openClassificationMode==FireProductionProjectionUseSealedOpenClassification ) {
+							std::size_t offset=0u;for( unsigned int side=0u;side<6u;++side ) {
+								const auto& s=request.sealedPressureOpenInflow[side];
+								std::copy(s.begin(),s.end(),inf+offset);offset+=s.size();
+							}
+						} else std::fill_n(inf,boundaryCount,static_cast<unsigned char>(0u));
+					}
+					double totalDeviceElapsedMS=0.0;
+					double firstDeviceStartTimeS=0.0,lastDeviceEndTimeS=0.0;
+					bool haveTiming=false;
+					auto recordTiming=[&](id<MTLCommandBuffer> cmd){
+						const double s=[cmd GPUStartTime],e=[cmd GPUEndTime];
+						totalDeviceElapsedMS+=(e-s)*1000.0;
+						if( !haveTiming ) { firstDeviceStartTimeS=s; haveTiming=true; }
+						lastDeviceEndTimeS=e;
+					};
+					std::uint32_t observedUploadStaging=0u,observedTerminalStaging=0u;
+					if( stateOnly ) {
+						id<MTLCommandBuffer> initCmd=[context.queue commandBuffer];
+						id<MTLBlitCommandEncoder> blit=initCmd?[initCmd blitCommandEncoder]:nil;
+						if( !blit ) { if( error ) *error="V2 Metal projection init encoder failed"; return false; }
+						if( residentInput->sealedPressureOpenInflow ) CopyProjectionBuffer(blit,
+							residentInput->sealedPressureOpenInflow,0u,inflow,0u,boundaryCount);
+						else [blit fillBuffer:inflow range:NSMakeRange(0,boundaryCount) value:0u];
+						if( residentInput->sealedPressureOpenDynamicPressurePa ) CopyProjectionBuffer(blit,
+							residentInput->sealedPressureOpenDynamicPressurePa,0u,boundaryPressure,0u,
+							boundaryCount*sizeof(float));
+						else [blit fillBuffer:boundaryPressure range:NSMakeRange(0,boundaryCount*sizeof(float)) value:0u];
+						[blit endEncoding];CommitProjectionCommand(initCmd);[initCmd waitUntilCompleted];
+						if( [initCmd status]!=MTLCommandBufferStatusCompleted ) {
+							if( error ) *error=MetalError("V2 Metal projection init command failed",[initCmd error]);
+							return false;
+						}
+						recordTiming(initCmd);
+					} else {
+						id<MTLCommandBuffer> uploadCmd=[context.queue commandBuffer];
+						id<MTLBlitCommandEncoder> upload=uploadCmd?[uploadCmd blitCommandEncoder]:nil;
+						if( !upload ) { if( error ) *error="V2 Metal projection upload encoder failed"; return false; }
+						{
+							ProjectionTransferScope transferScope(ProjectionUploadTransfer);
+							CopyProjectionBuffer(upload,densityUpload,0u,fine.density,0u,cells*sizeof(float));
+							CopyProjectionBuffer(upload,targetUpload,0u,target,0u,cells*sizeof(float));
+							if( burnerBytes ) CopyProjectionBuffer(upload,burnerUpload,0u,burner,0u,burnerBytes);
+							for( unsigned int axis=0u;axis<3u;++axis ) CopyProjectionBuffer(upload,
+								provisionalUpload[axis],0u,provisional[axis],0u,
+								FireProductionProjectionFaceCount(shape,axis)*sizeof(float));
+						}
+						[upload endEncoding];CommitProjectionCommand(uploadCmd);
+						++observedUploadStaging;[uploadCmd waitUntilCompleted];
+						if( [uploadCmd status]!=MTLCommandBufferStatusCompleted ) {
+							if( error ) *error=MetalError("V2 Metal projection upload failed",[uploadCmd error]);
+							return false;
+						}
+						densityUpload=nil;targetUpload=nil;burnerUpload=nil;
+						for( unsigned int axis=0u;axis<3u;++axis ) provisionalUpload[axis]=nil;
+					}
+
+					id<MTLCommandBuffer> command=[context.queue commandBuffer];
+					if( !command ) { if( error ) *error="V2 Metal projection command allocation failed"; return false; }
+					id<MTLComputeCommandEncoder> encoder=nil;
+					ObserveProjectionInvocation();
+					for( std::size_t index=0u;index<hierarchy.size();++index ) {
+						MetalLevel& level=hierarchy[index];const std::size_t count=level.nx*level.ny*level.nz;
+						if( index>0u ) {
+							if( !Begin(command,encoder,error,"V2 density restriction") ) return false;
+							[encoder setBuffer:hierarchy[index-1u].density offset:0 atIndex:0];
+							[encoder setBuffer:level.density offset:0 atIndex:1];
+							[encoder setBuffer:hierarchy[index-1u].parameters offset:0 atIndex:2];
+							[encoder setBuffer:level.parameters offset:0 atIndex:3];
+							Dispatch(encoder,context.restrictAverage,count);[encoder endEncoding];
+						}
+						FireProductionProjectionShape local;local.nx=level.nx;local.ny=level.ny;local.nz=level.nz;
+						for( unsigned int axis=0u;axis<3u;++axis ) {
+							const MetalAxisParameters axisParameters={axis,index==0u?1u:0u,0u,0u};
+							if( !Begin(command,encoder,error,"V2 face coefficient") ) return false;
+							[encoder setBuffer:level.density offset:0 atIndex:0];[encoder setBuffer:level.beta[axis] offset:0 atIndex:1];
+							[encoder setBuffer:stored[axis] offset:0 atIndex:2];[encoder setBuffer:level.parameters offset:0 atIndex:3];
+							[encoder setBytes:&axisParameters length:sizeof(axisParameters) atIndex:4];
+							[encoder setBuffer:burner?burner:target offset:0 atIndex:5];
+							Dispatch(encoder,context.buildFaces,FireProductionProjectionFaceCount(local,axis));[encoder endEncoding];
+						}
+						if( !Begin(command,encoder,error,"V2 diagonal") ) return false;
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:level.beta[axis] offset:0 atIndex:axis];
+						[encoder setBuffer:level.diagonal offset:0 atIndex:3];[encoder setBuffer:level.parameters offset:0 atIndex:4];
+						Dispatch(encoder,context.buildDiagonal,count);[encoder endEncoding];
+					}
+					MetalLevel& fineLevel=hierarchy.front();
+					for( unsigned int axis=0u;axis<3u;++axis ) {
+						const MetalAxisParameters axisParameters={axis,0u,0u,0u};
+						if( !Begin(command,encoder,error,"V2 provisional velocity") ) return false;
+						[encoder setBuffer:provisional[axis] offset:provisionalOffset[axis] atIndex:0];
+						[encoder setBuffer:stored[axis] offset:0 atIndex:1];
+						[encoder setBuffer:momentum[axis] offset:0 atIndex:2];[encoder setBuffer:velocity[axis] offset:0 atIndex:3];
+						[encoder setBuffer:fineLevel.parameters offset:0 atIndex:4];
+						[encoder setBytes:&axisParameters length:sizeof(axisParameters) atIndex:5];
+						[encoder setBuffer:burner?burner:target offset:0 atIndex:6];
+						Dispatch(encoder,context.setupVelocity,FireProductionProjectionFaceCount(shape,axis));[encoder endEncoding];
+					}
+					for( unsigned int side=0u;side<6u;++side ) if(
+						request.boundary[side]==FireProductionProjectionPressureOpen&&(
+						request.openHeadMode==FireProductionProjectionDeriveCurrentOpenHead||
+						request.openClassificationMode==FireProductionProjectionDeriveOpenClassification) ) {
+						const MetalAxisParameters sideParameters={0u,0u,side,
+							(request.openClassificationMode==FireProductionProjectionUseSealedOpenClassification?1u:0u)|
+							(request.openHeadMode==FireProductionProjectionUseSealedOpenHead?2u:0u)};
+						if( !Begin(command,encoder,error,"V2 open classification") ) return false;
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:velocity[axis] offset:0 atIndex:axis];
+						[encoder setBuffer:inflow offset:0 atIndex:3];[encoder setBuffer:boundaryPressure offset:0 atIndex:4];
+						[encoder setBuffer:fineLevel.parameters offset:0 atIndex:5];
+						[encoder setBytes:&sideParameters length:sizeof(sideParameters) atIndex:6];
+						const std::size_t count=side<2u?shape.ny*shape.nz:(side<4u?shape.nx*shape.nz:shape.nx*shape.ny);
+						Dispatch(encoder,context.classifyOpen,count);[encoder endEncoding];
+					}
+					if( !Begin(command,encoder,error,"V2 right-hand side") ) return false;
+					for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:velocity[axis] offset:0 atIndex:axis];
+					[encoder setBuffer:target offset:0 atIndex:3];
+					for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:fineLevel.beta[axis] offset:0 atIndex:4u+axis];
+					[encoder setBuffer:boundaryPressure offset:0 atIndex:7];[encoder setBuffer:fineLevel.rhs offset:0 atIndex:8];
+					[encoder setBuffer:fineLevel.residual offset:0 atIndex:9];[encoder setBuffer:fineLevel.parameters offset:0 atIndex:10];
+					Dispatch(encoder,context.buildRHS,cells);[encoder endEncoding];
+					if( !EncodeV2Reduction(context,command,fineLevel.residual,cells,scratch,diagnostics,0u,true,error) ) return false;
+					// §4.3: pre-loop GPU d[4] = S_max = max_c |target[c]| before V-cycles.
+					if( !EncodeV2Reduction(context,command,target,cells,scratch,diagnostics,4u,true,error,true) ) return false;
+					const MetalLevelParameters* fp=static_cast<const MetalLevelParameters*>(
+						ProjectionBufferContents(fineLevel.parameters,ProjectionMetadataAccess));
+					if( fp->nullspace!=0u&&!EncodeV2RemoveMean(context,command,fineLevel.rhs,cells,scratch,diagnostics,11u,error) ) return false;
+					for( MetalLevel& level : hierarchy ) {
+						const std::size_t count=level.nx*level.ny*level.nz;
+						MetalReductionParameters clear={static_cast<std::uint32_t>(count),0u,0u,0u};
+						if( !Begin(command,encoder,error,"V2 pressure clear") ) return false;
+						[encoder setBuffer:level.pressure offset:0 atIndex:0];[encoder setBytes:&clear length:sizeof(clear) atIndex:1];
+						Dispatch(encoder,context.clearValues,count);[encoder endEncoding];
+					}
+
+					auto encodeCheck=[&](id<MTLCommandBuffer> checkCommand,const bool includeComplementarity)->bool{
+						for( unsigned int axis=0u;axis<3u;++axis ) {
+							const MetalAxisParameters axisParameters={axis,0u,0u,0u};
+							if( !Begin(checkCommand,encoder,error,"V2 face correction") ) return false;
+							[encoder setBuffer:provisional[axis] offset:provisionalOffset[axis] atIndex:0];
+							[encoder setBuffer:stored[axis] offset:0 atIndex:1];
+							[encoder setBuffer:fineLevel.pressure offset:0 atIndex:2];
+							[encoder setBuffer:boundaryPressure offset:0 atIndex:3];
+							[encoder setBuffer:momentum[axis] offset:0 atIndex:4];
+							[encoder setBuffer:velocity[axis] offset:0 atIndex:5];
+							[encoder setBuffer:fineLevel.parameters offset:0 atIndex:6];
+							[encoder setBytes:&axisParameters length:sizeof(axisParameters) atIndex:7];
+							[encoder setBuffer:burner?burner:target offset:0 atIndex:8];
+							Dispatch(encoder,context.correctFaces,FireProductionProjectionFaceCount(shape,axis));[encoder endEncoding];
+							if( request.boundary[2u*axis]==FireProductionProjectionPeriodic ) {
+								if( !Begin(checkCommand,encoder,error,"V2 periodic seam") ) return false;
+								[encoder setBuffer:stored[axis] offset:0 atIndex:0];
+								[encoder setBuffer:momentum[axis] offset:0 atIndex:1];
+								[encoder setBuffer:velocity[axis] offset:0 atIndex:2];
+								[encoder setBuffer:fineLevel.parameters offset:0 atIndex:3];
+								[encoder setBytes:&axisParameters length:sizeof(axisParameters) atIndex:4];
+								const std::size_t seam=axis==0u?shape.ny*shape.nz:(axis==1u?shape.nx*shape.nz:shape.nx*shape.ny);
+								Dispatch(encoder,context.copySeam,seam);[encoder endEncoding];
+							}
+						}
+						if( includeComplementarity&&request.outputClassificationMode==
+							FireProductionProjectionDeriveEndpointOpenClassification ) {
+							for( unsigned int side=0u;side<6u;++side ) if(
+								request.boundary[side]==FireProductionProjectionPressureOpen ) {
+								const MetalAxisParameters sideParameters={0u,0u,side,0u};
+								if( !Begin(checkCommand,encoder,error,"V2 endpoint classification") ) return false;
+								for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:velocity[axis] offset:0 atIndex:axis];
+								[encoder setBuffer:inflow offset:0 atIndex:3];
+								[encoder setBuffer:fineLevel.parameters offset:0 atIndex:4];
+								[encoder setBytes:&sideParameters length:sizeof(sideParameters) atIndex:5];
+								[encoder setBytes:&request.endpointVelocityToleranceMPerS
+									length:sizeof(request.endpointVelocityToleranceMPerS) atIndex:6];
+								const std::size_t count=side<2u?shape.ny*shape.nz:(side<4u?shape.nx*shape.nz:shape.nx*shape.ny);
+								Dispatch(encoder,context.classifyEndpoint,count);[encoder endEncoding];
+							}
+						}
+						if( !Begin(checkCommand,encoder,error,"V2 post residual") ) return false;
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:velocity[axis] offset:0 atIndex:axis];
+						[encoder setBuffer:target offset:0 atIndex:3];[encoder setBuffer:fineLevel.residual offset:0 atIndex:4];
+						[encoder setBuffer:fineLevel.parameters offset:0 atIndex:5];
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:provisional[axis]
+							offset:provisionalOffset[axis] atIndex:6u+axis];
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:stored[axis] offset:0 atIndex:9u+axis];
+						[encoder setBuffer:burner?burner:target offset:0 atIndex:12];
+						Dispatch(encoder,context.postResidual,cells);[encoder endEncoding];
+						if( !EncodeV2Reduction(context,checkCommand,fineLevel.residual,cells,scratch,diagnostics,1u,true,error) ) return false;
+						if( !Begin(checkCommand,encoder,error,"V2 validation metrics") ) return false;
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:provisional[axis]
+							offset:provisionalOffset[axis] atIndex:axis];
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:stored[axis] offset:0 atIndex:3u+axis];
+						for( unsigned int axis=0u;axis<3u;++axis ) [encoder setBuffer:velocity[axis] offset:0 atIndex:6u+axis];
+						[encoder setBuffer:inflow offset:0 atIndex:9];
+						[encoder setBuffer:fineLevel.residual offset:0 atIndex:10];
+						[encoder setBuffer:fineLevel.temporary offset:0 atIndex:11];
+						[encoder setBuffer:fineLevel.parameters offset:0 atIndex:12];
+						Dispatch(encoder,context.validationMetrics,cells);[encoder endEncoding];
+						if( !EncodeV2Reduction(context,checkCommand,fineLevel.residual,cells,scratch,diagnostics,2u,true,error) ) return false;
+						if( includeComplementarity ) {
+							if( !EncodeV2Reduction(context,checkCommand,fineLevel.temporary,cells,scratch,diagnostics,3u,true,error) ) return false;
+						}
+						return true;
+					};
+
+					// §4.3: warm-started in-place escalation 19 -> +19 (38) -> +26 (64) retaining
+					// fineLevel.pressure; adaptiveCycles relaxed to (hasOpenBoundary || multiphase).
+					const float length=shape.cellWidthM*static_cast<float>(std::max(shape.nx,std::max(shape.ny,shape.nz)));
+					const bool adaptiveCycles=request.fastAdaptiveVCycles||
+						(request.runConfig&&FireSim::FireFastAdaptiveVCycles(*request.runConfig));
+					std::uint32_t executedCycles=0u;
+					std::uint64_t executedSweeps=0u;
+					bool adaptiveStopped=false;
+					unsigned int batchEnd=19u;
+					for( ;; ) {
+						while( executedCycles<batchEnd&&!adaptiveStopped ) {
+							if( !EncodeV2VCycle(context,command,hierarchy,0u,scratch,diagnostics,executedSweeps,error) ) return false;
+							if( fp->nullspace!=0u&&!EncodeV2RemoveMean(context,command,fineLevel.pressure,cells,scratch,
+								diagnostics,std::numeric_limits<std::uint32_t>::max(),error) ) return false;
+							++executedCycles;
+							if( adaptiveCycles&&executedCycles>=11u&&executedCycles<batchEnd&&
+								(executedCycles-11u)%2u==0u ) {
+								if( !encodeCheck(command,false) ) return false;
+								CommitProjectionCommand(command);[command waitUntilCompleted];
+								if( [command status]!=MTLCommandBufferStatusCompleted ) {
+									if( error ) *error=MetalError("V2 Metal projection adaptive command failed",[command error]);
+									return false;
+								}
+								recordTiming(command);
+								const float* checked=static_cast<const float*>(ProjectionBufferContents(
+									diagnostics,ProjectionDiagnosticAccess));
+								const bool passed=FireProductionMultiphaseProjectionResidualWithinBand(
+									checked[1],checked[2],length,checked[4],request.projectionTolerancePerS,false);
+								command=[context.queue commandBuffer];
+								if( !command ) { if( error ) *error="V2 Metal projection command allocation failed"; return false; }
+								if( passed ) { adaptiveStopped=true; break; }
+							}
+						}
+						if( adaptiveStopped||batchEnd>=64u ) break;
+						if( !encodeCheck(command,false) ) return false;
+						CommitProjectionCommand(command);[command waitUntilCompleted];
+						if( [command status]!=MTLCommandBufferStatusCompleted ) {
+							if( error ) *error=MetalError("V2 Metal projection escalation command failed",[command error]);
+							return false;
+						}
+						recordTiming(command);
+						const float* checked=static_cast<const float*>(ProjectionBufferContents(
+							diagnostics,ProjectionDiagnosticAccess));
+						const bool passed=FireProductionMultiphaseProjectionResidualWithinBand(
+							checked[1],checked[2],length,checked[4],request.projectionTolerancePerS,false);
+						command=[context.queue commandBuffer];
+						if( !command ) { if( error ) *error="V2 Metal projection command allocation failed"; return false; }
+						if( passed ) break;
+						batchEnd=batchEnd<38u?38u:64u;
+					}
+					// Final face correction, seam copy, post-residual, validation metrics and complementarity.
+					if( !encodeCheck(command,true) ) return false;
+					CommitProjectionCommand(command);[command waitUntilCompleted];
+					if( [command status]!=MTLCommandBufferStatusCompleted ) {
+						if( error ) *error=MetalError("V2 Metal projection final command failed",[command error]);
+						return false;
+					}
+					recordTiming(command);
+
+					if( !stateOnly ) {
+						id<MTLBuffer> pressureStage=NewSharedBuffer(context.device,cells*sizeof(float));
+						std::array<id<MTLBuffer>,3> storedStage,momentumStage,velocityStage;
+						bool staged=pressureStage!=nil;
+						for( unsigned int axis=0u;axis<3u;++axis ) {
+							const std::size_t bytes=FireProductionProjectionFaceCount(shape,axis)*sizeof(float);
+							storedStage[axis]=NewSharedBuffer(context.device,bytes);
+							momentumStage[axis]=NewSharedBuffer(context.device,bytes);
+							velocityStage[axis]=NewSharedBuffer(context.device,bytes);
+							staged=staged&&storedStage[axis]&&momentumStage[axis]&&velocityStage[axis];
+						}
+						if( !staged ) { if( error ) *error="V2 Metal projection staging allocation failed"; return false; }
+						std::uint64_t stagingBytes=0u;
+						if( !addAllocation(pressureStage,stagingBytes) ) return false;
+						for( unsigned int axis=0u;axis<3u;++axis )
+							if( !addAllocation(storedStage[axis],stagingBytes)||
+								!addAllocation(momentumStage[axis],stagingBytes)||
+								!addAllocation(velocityStage[axis],stagingBytes) ) return false;
+						observedActualMetalBytes=std::max(observedActualMetalBytes,hostBytes+residentBytes+stagingBytes);
+						if( observedActualMetalBytes>certifiedWorkingSetBytes||
+							observedActualMetalBytes>(UINT64_C(1)<<31u) ) {
+							if( error ) *error="V2 Metal projection staging exceeds working-set certificate";
+							return false;
+						}
+						id<MTLCommandBuffer> stagingCmd=[context.queue commandBuffer];
+						id<MTLBlitCommandEncoder> staging=stagingCmd?[stagingCmd blitCommandEncoder]:nil;
+						if( !staging ) { if( error ) *error="V2 Metal projection staging encoder failed"; return false; }
+						{
+							ProjectionTransferScope transferScope(ProjectionTerminalTransfer);
+							CopyProjectionBuffer(staging,fineLevel.pressure,0u,pressureStage,0u,cells*sizeof(float));
+							for( unsigned int axis=0u;axis<3u;++axis ) {
+								const std::size_t bytes=FireProductionProjectionFaceCount(shape,axis)*sizeof(float);
+								CopyProjectionBuffer(staging,stored[axis],0u,storedStage[axis],0u,bytes);
+								CopyProjectionBuffer(staging,momentum[axis],0u,momentumStage[axis],0u,bytes);
+								CopyProjectionBuffer(staging,velocity[axis],0u,velocityStage[axis],0u,bytes);
+							}
+						}
+						[staging endEncoding];CommitProjectionCommand(stagingCmd);
+						++observedTerminalStaging;[stagingCmd waitUntilCompleted];
+						if( [stagingCmd status]!=MTLCommandBufferStatusCompleted ) {
+							if( error ) *error=MetalError("V2 Metal projection staging command failed",[stagingCmd error]);
+							return false;
+						}
+						const float* stagedPressure=static_cast<const float*>(ProjectionBufferContents(
+							pressureStage,ProjectionTerminalAccess));
+						result.pressurePa.assign(stagedPressure,stagedPressure+cells);
+						for( unsigned int axis=0u;axis<3u;++axis ) {
+							const std::size_t count=FireProductionProjectionFaceCount(shape,axis);
+							const float* sd=static_cast<const float*>(ProjectionBufferContents(storedStage[axis],ProjectionTerminalAccess));
+							const float* sm=static_cast<const float*>(ProjectionBufferContents(momentumStage[axis],ProjectionTerminalAccess));
+							const float* sv=static_cast<const float*>(ProjectionBufferContents(velocityStage[axis],ProjectionTerminalAccess));
+							result.faceDensityKGPerM3[axis].assign(sd,sd+count);
+							result.momentumKGPerM2S[axis].assign(sm,sm+count);
+							result.velocityMPerS[axis].assign(sv,sv+count);
+						}
+						for( unsigned int side=0u;side<6u;++side ) {
+							const std::size_t count=side<2u?shape.ny*shape.nz:(side<4u?shape.nx*shape.nz:shape.nx*shape.ny);
+							const unsigned char* values=static_cast<const unsigned char*>(ProjectionBufferContents(
+								inflow,ProjectionTerminalAccess))+fp->sideOffset[side];
+							result.pressureOpenInflow[side].assign(values,values+count);
+						}
+					} else {
+						residentState->pressurePa=fineLevel.pressure;
+						residentState->pressureOpenInflow=inflow;
+						residentState->publicationIdentity=nil;
+						residentState->restoration=false;
+						for( unsigned int axis=0u;axis<3u;++axis ) {
+							residentState->faceDensityKGPerM3[axis]=stored[axis];
+							residentState->momentumKGPerM2S[axis]=momentum[axis];
+							residentState->velocityMPerS[axis]=velocity[axis];
+							residentState->provisionalMomentumKGPerM2S[axis]=provisional[axis];
+							residentState->provisionalMomentumByteOffset[axis]=provisionalOffset[axis];
+							residentState->momentumByteOffset[axis]=0u;
+						}
+					}
+					const float* d=static_cast<const float*>(ProjectionBufferContents(diagnostics,ProjectionDiagnosticAccess));
+					result.maximumPreProjectionResidualPerS=d[0];
+					result.maximumPostProjectionResidualPerS=d[1];
+					const float maximumVelocity=d[2];
+					result.maximumOpenComplementarityDiscrepancyMPerS=d[3];
+					const float maximumTargetPerS=d[4];
+					result.removedFineRightHandSideMean=fp->nullspace!=0u?d[11]:0.0f;
+					result.executedVCycleCount=executedCycles;
+					result.executedJacobiSweepCount=executedSweeps;
+					result.residentUploadStagingCount=observedUploadStaging;
+					result.residentInterstageDeviceToHostTransferCount=static_cast<std::uint32_t>(
+						projectionInterstageFullGridReadCount-beginningInterstageReads);
+					result.residentTerminalStagingCount=observedTerminalStaging;
+					result.residentCommandCommitCount=static_cast<std::uint32_t>(
+						projectionCommandCommitCount-beginningCommandCommits);
+					result.residentProjectionInvocationCount=static_cast<std::uint32_t>(
+						projectionInvocationCount-beginningProjectionInvocations);
+					result.residentCertifiedWorkingSetBytes=certifiedWorkingSetBytes;
+					result.residentActualMetalAllocationBytes=observedActualMetalBytes;
+					result.validationBandPerS=FireProductionMultiphaseProjectionBand(
+						maximumVelocity,length,maximumTargetPerS,request.projectionTolerancePerS,false);
+					result.validationPassed=FireProductionMultiphaseProjectionResidualWithinBand(
+						result.maximumPostProjectionResidualPerS,maximumVelocity,length,
+						maximumTargetPerS,request.projectionTolerancePerS,false);
+					result.deviceElapsedMS=totalDeviceElapsedMS;
+					result.deviceStartTimeS=firstDeviceStartTimeS;
+					result.deviceEndTimeS=lastDeviceEndTimeS;
+					if( !std::isfinite(result.validationBandPerS)||
+						!std::isfinite(result.maximumPreProjectionResidualPerS)||
+						!std::isfinite(result.maximumPostProjectionResidualPerS)||
+						!std::isfinite(result.maximumOpenComplementarityDiscrepancyMPerS)||
+						!std::isfinite(result.deviceElapsedMS)||
+						result.residentInterstageDeviceToHostTransferCount!=0u ) {
+						result=FireProductionProjectionResult();
+						if( error ) *error="V2 Metal projection produced invalid diagnostics or interstage transfer";
+						return false;
+					}
+				}
+				if( !stateOnly ) {
+					if( !AllFinite(result.pressurePa) ) {
+						result=FireProductionProjectionResult();
+						if( error ) *error="V2 Metal projection produced nonfinite pressure";
+						return false;
+					}
+					for( unsigned int axis=0u;axis<3u;++axis ) if(
+						!AllFinite(result.faceDensityKGPerM3[axis])||
+						!AllFinite(result.velocityMPerS[axis])||
+						!AllFinite(result.momentumKGPerM2S[axis])||
+						std::any_of(result.faceDensityKGPerM3[axis].begin(),result.faceDensityKGPerM3[axis].end(),
+							[](float value){return !(value>0.0f);}) ) {
+						result=FireProductionProjectionResult();
+						if( error ) *error="V2 Metal projection produced invalid face output";
+						return false;
+					}
+				}
+				if( error ) error->clear();
+				return true;
+			} catch( const std::bad_alloc& ) {
+				result=FireProductionProjectionResult();
+				if( residentState ) *residentState=FireProductionMetalProjectionResidentState();
+				if( error ) { try {*error="V2 Metal projection allocation failed";} catch(...) {error->clear();} }
+				return false;
+			}
+		}
+	}
+
+	std::string FireProductionProjectionV2MetalKernelSourceSHA256()
+	{
+		const char* source=ProjectionV2Source();
+		return RISECBOR64::SHA256Hex(reinterpret_cast<const unsigned char*>(source),std::strlen(source));
+	}
+
+	bool ProjectFireProductionV2Metal(
+		const FireProductionProjectionRequest& request,
+		const FireManifoldDescriptor& manifold,
+		FireProductionProjectionResult& result,
+		std::string* error )
+	{
+		return ProjectFireProductionV2MetalImpl(request,manifold,nullptr,nullptr,result,error);
+	}
+
+	bool ProjectFireProductionV2MetalResidentState(
+		const FireProductionProjectionRequest& request,
+		const FireManifoldDescriptor& manifold,
+		const FireProductionMetalProjectionResidentInput& input,
+		FireProductionMetalProjectionResidentState& state,
+		FireProductionProjectionResult& result,
+		std::string* error )
+	{
+		return ProjectFireProductionV2MetalImpl(request,manifold,&input,&state,result,error);
 	}
 
 }
