@@ -484,7 +484,8 @@ bool RestoreMediumStateRecord(const V& r,FireRun::FireMediumStateSnapshot& ms,st
 	return true;
 }
 
-bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,Bytes& bytes,std::string& error)
+bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,const double ambientTemperatureK,Bytes& bytes,
+	std::string& error)
 {
 	const std::size_t nx=ms.dimensions[0], ny=ms.dimensions[1], nz=ms.dimensions[2];
 	const std::size_t cells=nx*ny*nz;
@@ -497,8 +498,11 @@ bool EncodeMediumStateGrid(const FireRun::FireMediumStateSnapshot& ms,Bytes& byt
 	const double s=ms.cellWidthM;
 	const std::array<double,16> xform={{s,0.0,0.0,0.0, 0.0,s,0.0,0.0, 0.0,0.0,s,0.0, 0.0,0.0,0.0,1.0}};
 	const PortDeclaration port=Parcels::MediumStatePort(true);
-	constexpr float kAmbT=300.0f;
-	constexpr float kAmbG=static_cast<float>(4.0*5.670374419e-8*300.0*300.0*300.0*300.0);
+	// Out of the domain: the case ambient (300 K unless a V2 case authors ambient_temperature_k)
+	// and its blackbody incident radiation 4 sigma T^4.
+	const float kAmbT=static_cast<float>(ambientTemperatureK);
+	const float kAmbG=static_cast<float>(4.0*5.670374419e-8*ambientTemperatureK*ambientTemperatureK*
+		ambientTemperatureK*ambientTemperatureK);
 	GridFrame frame;
 	frame.channels.reserve(port.channels.size());
 	for (const PortChannel& pc : port.channels) {
@@ -822,6 +826,7 @@ private:
 	// Phase 3: the 11-component V2 manifold (FireRunV2.h) and its ambient relative humidity.
 	bool manifoldV2_=false;
 	double ambientRelativeHumidity_=0.0;
+	double ambientTemperatureK_=FireSolverAmbientTemperatureDefaultK;
 	// The group's coupling resolution (SetCouplingContext, before Configure; kept across it).
 	CouplingContext couplingContext_;
 	// A V2 run in an implicit group vetoes clipped iterates; every other run banks them.
@@ -916,6 +921,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	wetCompanion_=false;
 	manifoldV2_=false;
 	ambientRelativeHumidity_=0.0;
+	ambientTemperatureK_=FireSolverAmbientTemperatureDefaultK;
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
@@ -1035,6 +1041,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
+	ambientTemperatureK_=ambientTemperatureK;
 	// V1 keeps the staggered (banking) policy in every group; V2 follows the group's.
 	coupling_.staggeredPolicy=!V2Implicit();
 	// Result-affecting options: explicit > v5/library default.  (The process
@@ -1151,6 +1158,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	sustainedPilot_=!pilotDuration.empty();
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
+	if (!FireSolverAdmitBedOnlyPilot(manifoldV2_,charBedConfig_.enabled,!pilotDuration.empty(),error)) return false;
 	const std::string condYield=option("condensable_yield").GetText();
 	if (!condYield.empty()) {
 		if (fuelId!="wood")
@@ -1663,7 +1671,7 @@ bool FireSolver::OfferMediumState(IPortExchange* ports,double atTime,std::string
 {
 	if (!ports) return true;
 	auto payload=std::make_shared<Bytes>();
-	if (!EncodeMediumStateGrid(coupling_.mediumState,*payload,error)) return false;
+	if (!EncodeMediumStateGrid(coupling_.mediumState,ambientTemperatureK_,*payload,error)) return false;
 	return ports->Offer("medium_state",atTime,std::move(payload),error);
 }
 
@@ -2073,7 +2081,7 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 		return true;
 	}
 	if (parameter=="ambient_temperature_k") {
-		const char* range="parameter ambient_temperature_k must be a number in [255, 500] K";
+		const char* range="parameter ambient_temperature_k must be a number in [250, 500] K";
 		double value=0.0;
 		if (authored.GetType()==V::Float64) value=authored.GetFloat();
 		else if (authored.GetType()==V::UnsignedInteger) value=static_cast<double>(authored.GetIntegerArgument());
@@ -2156,6 +2164,14 @@ bool FireSolverAdmitAmbientTemperature(const bool manifoldV2,const double ambien
 			ambient,represented,representedT,&why))
 			return Fail(error,"parameters ambient_temperature_k and ambient_rh do not make an admissible humid ambient: "+why);
 	}
+	return true;
+}
+
+bool FireSolverAdmitBedOnlyPilot(const bool manifoldV2,const bool charBed,const bool pilotDuration,std::string& error)
+{
+	if (manifoldV2 && charBed && pilotDuration)
+		return Fail(error,"pilot_duration has no effect on the bed-only V2 case (the char bed replaces the burner; "
+			"it has no pilot)");
 	return true;
 }
 

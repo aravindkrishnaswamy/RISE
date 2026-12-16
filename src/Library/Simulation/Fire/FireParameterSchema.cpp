@@ -145,6 +145,14 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		if (!FireSolverAdmitManifold(manifoldV2, cpu, ambientRelativeHumidity, error)) return false;
 		if (!FireSolverAdmitAmbientTemperature(manifoldV2, ambientTemperatureK, ambientRelativeHumidity, isothermalInit,
 			fuelId, error)) return false;
+		bool charBed = false;
+		if (const V* v = authored.Find("char_bed")) {
+			V canonical;
+			if (!FireSolverCanonicalPhase2Parameter("char_bed", *v, canonical, charBed, error)) return false;
+		}
+		const V* pilot = authored.Find("pilot_duration");
+		const bool pilotSet = pilot && !(pilot->GetType() == V::Text && pilot->GetText().empty());
+		if (!FireSolverAdmitBedOnlyPilot(manifoldV2, charBed, pilotSet, error)) return false;
 	}
 	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
 		const std::string& txt = v->GetText();
@@ -359,10 +367,10 @@ ParameterSchema Build()
 		"the water mixture fraction Z_w.  Requires manifold v2; enters the cache key only when > 0");
 	  range(p, 0, 1); }
 	{ auto& p = P("ambient_temperature_k", SchemaType::Real, "300", "K",
-		"Ambient temperature in [255, 500] K (default 300, the fuel records' reference): the V2 case ambient (the "
+		"Ambient temperature in [250, 500] K (default 300, the fuel records' reference): the V2 case ambient (the "
 		"humid ambient ambient_rh is relative to, the open boundary, the buoyancy reference, the pilot's ambient and "
 		"the temperature channel's background).  Requires manifold v2 when not 300; enters the cache key only then");
-	  range(p, 255, 500); }
+	  range(p, 250, 500); }
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
 		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "

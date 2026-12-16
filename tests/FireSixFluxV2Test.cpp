@@ -27,6 +27,7 @@
 
 #include "../src/Library/Simulation/Fire/FireSixFluxRadiationV2.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/Utilities/FireProductionSourceV2.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1493,6 +1494,95 @@ namespace
 	}
 }
 
+namespace
+{
+	// B2: the start-state handoff of binary32 states near the bracket ends, with the real V2
+	// record's enthalpy.  A float-rounded dry-air cell at T in [250.0, 250.7] K or
+	// [4999.0, 4999.9] K inverts (binary32) to T* with H*_s = cellEnthalpy(T*) inside the 6-flux's
+	// 1e-8 contract, so the solve proceeds (the old inversion band snapped these to 250 / 5000 K
+	// and the solve failed hard).  A state the inversion accepts in its roundoff band below
+	// H(250 K) is outside the contract as is (hard failure) and solves once handed over at the
+	// end state H(250 K), as the source authority hands it.
+	void EndpointHandoff()
+	{
+		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		const double p0=fuel.ThermodynamicPressurePa();
+		auto tuple=[&](const double t){
+			FireStateV2 q{};
+			const std::vector<double>& ambient=fuel.AmbientMassFractions();
+			const std::vector<std::string>& order=fuel.SpeciesOrder();
+			double invW=0.0;
+			for(std::size_t s=0u;s<6u;++s){
+				const FireThermochemistrySpecies* sp=fuel.FindSpecies(order[s].c_str());
+				invW+=ambient[s]/sp->molecularWeightKGPerKMol;
+			}
+			const double rho=p0/(8314.46261815324*t*invW);
+			for(std::size_t s=0u;s<8u;++s)q[2u+s]=rho*ambient[s];
+			double h=0.0;SignedSensibleEnergyV2(fuel,q,t,h);q[10]=h;
+			for(double& v:q){const float f=static_cast<float>(v);v=f==0.0f?0.0:static_cast<double>(f);}
+			return q;
+		};
+		auto solve=[&](const FireStateV2& q,const double tStar,const double hStar,const double ambient,std::string& error){
+			std::vector<double> kE(1u,0.5),t(1u,tStar),h(1u,hStar);
+			FireSixFluxRadiationV2Input in;
+			in.dims={{1u,1u,1u}};in.cellWidthM=0.05;in.timeStepS=1.0e-4;
+			in.ambientTemperatureK=ambient;in.acceptedTemperatureMinK=250.0;in.acceptedTemperatureMaxK=5000.0;
+			for(unsigned int side=0u;side<6u;++side)in.wallTemperatureK[side]=ambient;
+			in.eulerAbsorptionPerM=&kE;in.startTemperatureK=&t;in.startSensibleEnthalpyJPerM3=&h;
+			in.cellEnthalpy=[&](const std::size_t,const double temperature,double& enthalpy){
+				return SignedSensibleEnergyV2(fuel,q,temperature,enthalpy,0);};
+			FireSixFluxRadiationV2Result r;
+			return SolveFireSixFluxRadiationV2(in,r,&error);
+		};
+		bool all=true;std::string failures;
+		std::vector<double> temperatures;
+		for(int i=0;i<=14;++i)temperatures.push_back(250.0+0.05*i);
+		for(int i=0;i<=9;++i)temperatures.push_back(4999.0+0.1*i);
+		for(const double t:temperatures){
+			const FireStateV2 q=tuple(t);
+			double tk=0.0,ratio=0.0;std::string error;
+			if(!InvertAcceptedConservativeStateV2(fuel,q.data(),11u,250.0,5000.0,FireStateProducerPrecision::Binary32,
+				tk,ratio,&error)||!solve(q,tk,q[10],t,error)){all=false;failures+=Num(t)+": "+error+"; ";}
+		}
+		Check(all,"binary32 starts on [250.0, 250.7] K and [4999.0, 4999.9] K meet the 6-flux start-state contract: "+failures);
+		FireStateV2 q=tuple(250.0);
+		double h250=0.0;SignedSensibleEnergyV2(fuel,q,250.0,h250);
+		q[10]=static_cast<double>(static_cast<float>(h250-100.0));
+		double tk=0.0,ratio=0.0;std::string bandError,rawError,endError;
+		const bool band=InvertAcceptedConservativeStateV2(fuel,q.data(),11u,250.0,5000.0,
+			FireStateProducerPrecision::Binary32,tk,ratio,&bandError)&&tk==250.0;
+		const bool raw=solve(q,250.0,q[10],250.0,rawError);
+		const bool handed=solve(q,250.0,h250,250.0,endError);
+		Check(band&&!raw&&rawError.find("H*_c does not match")!=std::string::npos&&handed,
+			"a roundoff-band start below H(250 K) breaks the contract as is and solves at the end state: "+
+			bandError+rawError+endError);
+		// A gas at the floor in a floor-temperature enclosure with no cone headroom below: kappa G and
+		// e cancel to roundoff (|dH| ~ 1e-25 J/m3 in the driver's 250 K start), which is the limit,
+		// not cooling past it; the solve is accepted (it was a retryable rejection no halving fixes).
+		{
+			const FireStateV2 floor=tuple(250.0);
+			double hFloor=0.0;SignedSensibleEnergyV2(fuel,floor,250.0,hFloor);
+			bool acceptedAll=true;std::string why;
+			for(const double kappa:{1.5e-10,2.53e-11,1.0e-6,0.5}){
+				std::vector<double> kE(8u,kappa),t(8u,250.0),h(8u,hFloor),lower(8u,0.0),upper(8u,1.0e6);
+				FireSixFluxRadiationV2Input in;
+				in.dims={{2u,2u,2u}};in.cellWidthM=0.0293;in.timeStepS=0.0115509;
+				in.ambientTemperatureK=250.0;in.acceptedTemperatureMinK=250.0;in.acceptedTemperatureMaxK=5000.0;
+				for(unsigned int side=0u;side<6u;++side)in.wallTemperatureK[side]=250.0;
+				in.eulerAbsorptionPerM=&kE;in.startTemperatureK=&t;in.startSensibleEnthalpyJPerM3=&h;
+				in.coneLowerHeadroomJPerM3=&lower;in.coneUpperHeadroomJPerM3=&upper;
+				in.cellEnthalpy=[&](const std::size_t,const double temperature,double& enthalpy){
+					return SignedSensibleEnergyV2(fuel,floor,temperature,enthalpy,0);};
+				FireSixFluxRadiationV2Result r;std::string error;
+				const bool ok=SolveFireSixFluxRadiationV2(in,r,&error);
+				if(!ok||r.retryableRejection){acceptedAll=false;why+=Num(kappa)+": "+error+r.rejectionReason+"; ";}
+				else for(const double d:r.radiationEnthalpyDeltaJPerM3)if(d<0.0){acceptedAll=false;why+=Num(kappa)+": cools; ";}
+			}
+			Check(acceptedAll,"a floor-temperature gas in a floor-temperature enclosure with no cone headroom is accepted: "+why);
+		}
+	}
+}
+
 int main()
 {
 	EscapeMoments();
@@ -1521,6 +1611,7 @@ int main()
 	BedWaterThermoIsV2();
 	SyncRespectsCone();
 	WorkerBitIdentityLarge();
+	EndpointHandoff();
 	if( failures ) {
 		std::printf("FireSixFluxV2Test: %d failure(s)\n", failures);
 		return 1;

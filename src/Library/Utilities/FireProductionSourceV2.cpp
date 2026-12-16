@@ -205,8 +205,10 @@ namespace RISE
 				return std::isfinite(result)?result:-1.0;
 			}
 
-			//! Bisection of the signed energy on [lower, upper]; energies within
-			//! `tolerance` outside the bracket clamp to its end, beyond it fail.
+			//! Bisection of the signed energy on [lower, upper]; energies at an end or within
+			//! `tolerance` outside the bracket clamp to that end, beyond it fail.  An energy
+			//! inside the bracket always bisects (a within-tolerance band *inside* would snap
+			//! valid states near 250 K and 5000 K to the ends: up to ~0.7 K in binary32).
 			bool InvertEnergy(const FireSimulationMethaneRecord& fuel,const double* state,
 				const double lowerK,const double upperK,const double tolerance,
 				double& temperatureK,std::string* error)
@@ -221,8 +223,8 @@ namespace RISE
 						<<upperK<<"] K: E="<<energy<<" E(lo)="<<lowerEnergy<<" E(hi)="<<upperEnergy;
 					return Fail(error,message.str());
 				}
-				if(energy<=lowerEnergy+tolerance){temperatureK=lowerK;return true;}
-				if(energy>=upperEnergy-tolerance){temperatureK=upperK;return true;}
+				if(energy<=lowerEnergy){temperatureK=lowerK;return true;}
+				if(energy>=upperEnergy){temperatureK=upperK;return true;}
 				double lower=lowerK,upper=upperK;
 				for(unsigned int iteration=0u;iteration<200u;++iteration){
 					const double midpoint=0.5*(lower+upper);double midpointEnergy=0.0;
@@ -1433,6 +1435,18 @@ namespace RISE
 				auto radiationCell=[&](const std::size_t cell,std::string* cellError)->bool{
 					startT[cell]=plusT[cell];
 					startH[cell]=plus[cell][kH];
+					// A state the binary32 inversion accepts within its roundoff band outside the
+					// bracket inverts to the end (T* = T_min or T_max) with H*_s just beyond
+					// H(T*).  The 6-flux sees the end state H(T*) exactly (its start-state
+					// contract), and its increment is applied to the true H*_s below, so the
+					// roundoff offset (|offset| <= the inversion tolerance) is carried unchanged:
+					// radiation neither creates nor removes it, and the ledger is the 6-flux's.
+					if(startT[cell]==tMin||startT[cell]==tMax){
+						double endEnergy=0.0;
+						if(!SignedEnergy(fuel,plus[cell].data(),startT[cell],endEnergy,cellError))return false;
+						if(startT[cell]==tMin&&startH[cell]<endEnergy)startH[cell]=endEnergy;
+						if(startT[cell]==tMax&&startH[cell]>endEnergy)startH[cell]=endEnergy;
+					}
 					double rows[FireAdmissibilityBoundsV2::RowCount]={};
 					if(!fuel.AdmissibilityRowValuesV2(cone[cell].data(),kD,rows,FireAdmissibilityBoundsV2::RowCount,cellError))
 						return false;

@@ -937,6 +937,98 @@ namespace
 	}
 }
 
+namespace {
+
+	// ------------------------------------------------------------------
+	// B2: binary32 states near the bracket ends (250 K and 5000 K)
+	// ------------------------------------------------------------------
+
+	// The float-rounded dry-air tuple at T (p0), and its exact inversion by bisection of
+	// SignedSensibleEnergyV2 on [250, 5000] K (250/5000 when at or beyond an end).
+	FireStateV2 Float32( FireStateV2 q )
+	{
+		for( double& v : q ) { const float f = static_cast<float>(v); v = f == 0.0f ? 0.0 : static_cast<double>(f); }
+		return q;
+	}
+	double ReferenceInversion( const FireStateV2& q )
+	{
+		double lo = 250.0, hi = 5000.0, elo = 0.0, ehi = 0.0;
+		SignedSensibleEnergyV2(Fuel(),q,lo,elo); SignedSensibleEnergyV2(Fuel(),q,hi,ehi);
+		if( q[10] <= elo ) return lo;
+		if( q[10] >= ehi ) return hi;
+		for( int i = 0; i < 200; ++i ) {
+			const double m = 0.5*(lo+hi); double em = 0.0;
+			if( m == lo || m == hi ) break;
+			SignedSensibleEnergyV2(Fuel(),q,m,em);
+			if( em < q[10] ) lo = m; else hi = m;
+		}
+		return 0.5*(lo+hi);
+	}
+
+	void EndpointBinary32()
+	{
+		std::string error;
+		// 1. The binary32 inversion across [250.0, 250.7] K and [4999.0, 4999.9] K recovers the
+		// float tuple's own temperature (the old band snapped up to ~0.7 K to the ends).
+		std::vector<double> temperatures;
+		for( int i = 0; i <= 14; ++i ) temperatures.push_back(250.0+0.05*i);
+		for( int i = 0; i <= 9; ++i ) temperatures.push_back(4999.0+0.1*i);
+		double worst = 0.0; std::string worstAt;
+		bool inverted = true;
+		for( const double t : temperatures ) {
+			const FireStateV2 q = Float32(Humid(0.0,0.0,t));
+			double tk = 0.0, ratio = 0.0;
+			if( !InvertAcceptedConservativeStateV2(Fuel(),q.data(),11,250.0,5000.0,FireStateProducerPrecision::Binary32,
+				tk,ratio,&error) ) { inverted = false; worstAt = std::to_string(t)+": "+error; continue; }
+			const double d = std::fabs(tk-ReferenceInversion(q));
+			if( d > worst ) { worst = d; worstAt = std::to_string(t); }
+		}
+		std::printf("binary32 end-band inversion: worst |T32 - T_ref| %.3g K (at %s)\n",worst,worstAt.c_str());
+		Check(inverted && worst <= 1.0e-6,
+			"binary32 inversion on [250.0, 250.7] K and [4999.0, 4999.9] K recovers the tuple's temperature: "+worstAt);
+
+		// 2. The authority with the real 6-flux: uniform float states at 250.0-250.7 K and
+		// 4999.0-4999.9 K, open sides at the gas temperature, never refuse (accepted, or a
+		// retryable substep rejection); and a state inside the inversion's roundoff band
+		// below H(250 K) (T* = 250 K, H*_s < H(250 K)) is handed to the 6-flux as its end state.
+		auto runRadiation = [&]( const FireStateV2& q, const double ambient, FireSourceAuthorityV2Result& r ) {
+			Authority a;
+			a.Fill(q);
+			FireSixFluxRadiationV2Input sweep;
+			sweep.ambientTemperatureK = ambient;
+			for( unsigned int side = 0u; side < 6u; ++side ) sweep.wallTemperatureK[side] = ambient;
+			a.inputs.radiation = &sweep;
+			a.inputs.radiationSolver = nullptr;
+			std::string e;
+			const bool ok = a.Run(r,e);
+			return ok ? std::string() : e;
+		};
+		bool neverRefused = true, accepted250 = false; std::string refusal;
+		for( const double t : {250.0,250.25,250.5,250.7,4999.0,4999.5,4999.9} ) {
+			FireSourceAuthorityV2Result r;
+			const std::string e = runRadiation(Float32(Humid(0.0,0.0,t)),t,r);
+			if( r.outcome == FireSourceAuthorityV2Outcome::Refused ) { neverRefused = false; refusal += std::to_string(t)+": "+e+"; "; }
+			if( t == 250.25 && r.outcome == FireSourceAuthorityV2Outcome::Accepted ) accepted250 = true;
+		}
+		Check(neverRefused && accepted250,
+			"the authority with the real 6-flux never refuses binary32 states near 250 K and 5000 K (250.25 K accepted): "+
+			refusal);
+		{
+			FireStateV2 q = Float32(Humid(0.0,0.0,250.0));
+			double h250 = 0.0; SignedSensibleEnergyV2(Fuel(),q,250.0,h250);
+			// 100 J/m3 below H(250 K): inside the binary32 inversion's ~1e3 J/m3 band.
+			q[10] = static_cast<double>(static_cast<float>(h250-100.0));
+			double tk = 0.0, ratio = 0.0;
+			const bool band = InvertAcceptedConservativeStateV2(Fuel(),q.data(),11,250.0,5000.0,
+				FireStateProducerPrecision::Binary32,tk,ratio,&error) && tk == 250.0 && q[10] < h250;
+			FireSourceAuthorityV2Result r;
+			const std::string e = runRadiation(q,250.0,r);
+			Check(band && r.outcome != FireSourceAuthorityV2Outcome::Refused,
+				"a state in the binary32 roundoff band below H(250 K) is handed to the 6-flux as its end state: "+e);
+		}
+	}
+}
+
 int main()
 {
 	std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -952,6 +1044,7 @@ int main()
 	AuthorityGates();
 	CondenseReevaporateCycle();
 	OpacityClamp();
+	EndpointBinary32();
 	if( failures ) {
 		std::printf("FireV2ThermochemistryTest: %d failure(s)\n",failures);
 		return 1;

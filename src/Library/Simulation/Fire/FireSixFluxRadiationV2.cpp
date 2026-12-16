@@ -542,7 +542,21 @@ namespace RISE
 				const double sumIn=((fin[0][c]+fin[1][c])+(fin[2][c]+fin[3][c]))+(fin[4][c]+fin[5][c]);
 				const double g=f.psi0[c]*sumIn+f.dx*f.psi1[c]*(e[c]+f.eS[c]);
 				result.incidentRadiationWPerM2[c]=g;
-				const double dH=f.dt*(f.kE[c]*g-e[c]);
+				double dH=f.dt*(f.kE[c]*g-e[c]);
+				// A cell at a limit (T_min,adm with no cone headroom, typically a gas at the floor
+				// in a floor-temperature enclosure) has kappa G and e equal up to the roundoff of
+				// their two evaluations (the energy-limited emission is solved from r, the
+				// publication sums g): a net change within that roundoff beyond a limit is the
+				// limit itself, not radiative cooling or heating past it.
+				{
+					const double roundoff=64.0*kEps*f.dt*(std::fabs(f.kE[c]*g)+std::fabs(e[c]));
+					double lowerLimit=f.hMin[c]-f.hStar[c], upperLimit=f.hMax[c]-f.hStar[c];
+					if(in.coneLowerHeadroomJPerM3)lowerLimit=std::max(lowerLimit,-(*in.coneLowerHeadroomJPerM3)[c]);
+					if(in.coneUpperHeadroomJPerM3)upperLimit=std::min(upperLimit,(*in.coneUpperHeadroomJPerM3)[c]);
+					if(dH<lowerLimit&&dH>=lowerLimit-roundoff&&lowerLimit<=0.0)dH=lowerLimit;
+					if(dH>upperLimit&&dH<=upperLimit+roundoff&&upperLimit>=0.0)dH=upperLimit;
+					if(dH==0.0)dH=0.0;
+				}
 				const double hRad=f.hStar[c]+dH;
 				if(!std::isfinite(g)||!std::isfinite(hRad))return Fail(error,"V2 6-flux: publication overflows");
 				if(!(hRad<f.hMax[c]))return reject("radiative heating reaches H(T_max)");

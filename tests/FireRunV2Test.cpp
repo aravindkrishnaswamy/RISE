@@ -137,6 +137,8 @@ namespace
 		for(unsigned int axis=0u;axis<3u;++axis)
 			c.v2.interphaseMomentumCarryKGPerM2S[axis].assign(cells,1.0e-3*(axis+1));
 		c.v2.radSyncCarryJPerM3.assign(cells,-0.75);
+		c.v2.incidentRadiationWPerM2.assign(cells,0.0);
+		for(std::size_t cell=0u;cell<cells;++cell)c.v2.incidentRadiationWPerM2[cell]=1837.0+0.5*static_cast<double>(cell);
 		if(withBed){
 			FireSim::FireCharBedConfig bed;bed.enabled=true;bed.initialTemperatureK=310.0;
 			bed.initialCharKGPerM2=4.0;bed.initialWaterKGPerM2=0.5;
@@ -163,6 +165,7 @@ namespace
 			a.v2.conservativeV2==b.v2.conservativeV2&&a.v2.temperatureK==b.v2.temperatureK&&
 			a.v2.interphaseCarry==b.v2.interphaseCarry&&a.binding.SameAs(b.binding)&&
 			a.v2.radSyncCarryJPerM3==b.v2.radSyncCarryJPerM3&&
+			a.v2.incidentRadiationWPerM2==b.v2.incidentRadiationWPerM2&&
 			a.v2.bedState.Active()==b.v2.bedState.Active();
 		for(unsigned int axis=0u;axis<3u;++axis)
 			same=same&&a.run.momentum.component[axis]==b.run.momentum.component[axis]&&
@@ -812,7 +815,7 @@ namespace
 				b.caseRecordId!=probe.caseRecordId&&b.dimensions==probe.dimensions&&
 				std::fabs(b.maximumTemperatureK-270.0)<1.0e-3&&
 				c.structuredError=="ambient_temperature_requires_manifold_v2"&&
-				d.structuredError.find("ambient_temperature_K must lie in [255, 500] K")!=std::string::npos&&
+				d.structuredError.find("ambient_temperature_K must lie in [250, 500] K")!=std::string::npos&&
 				e.structuredError.find("the ambient temperature setting is unparsable")!=std::string::npos&&
 				f.structuredError=="ambient_temperature_unparsable",
 				"ambient T: 300 K keeps the default case, 270 K is its own V2 case at 270 K, V1, 600 K and unparsable "
@@ -832,17 +835,75 @@ namespace
 			Check(!reference&&caseError.find("stated by leaving it out")!=std::string::npos&&authoredCold,
 				"a case authoring the reference ambient is refused; 280 K is the pilot's ambient: "+caseError+coldError);
 		}
-		// The coldest admissible start: a 255 K humid ambient (5 K above the V2 bracket's 250 K floor,
-		// whose binary32 tuple inverts inside [250, 5000] K) steps; 254 K is refused by the case.
+		// Starts at the V2 bracket's floor: 250 K and 250.25 K ambients (dry and rh 0.5) step (the
+		// binary32 inversion no longer snaps (250, ~250.7] K to 250 K, which failed the 6-flux
+		// start-state check); 249 K is refused by the case.
 		{
-			FireRunPersistenceOptions floor=p;floor.config.Set(FireRunSetting::AmbientTemperatureK,"255");
-			floor.ambientRelativeHumidity=0.5;
-			FireRunPersistenceOptions below=p;below.config.Set(FireRunSetting::AmbientTemperatureK,"254");
-			const SolverFrameValues r=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,floor);
+			for(const char* t:{"250","250.25"})for(const double rh:{0.0,0.5}){
+				FireRunPersistenceOptions floor=p;floor.config.Set(FireRunSetting::AmbientTemperatureK,t);
+				floor.ambientRelativeHumidity=rh;
+				const SolverFrameValues r=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,floor);
+				Check(r.succeeded&&r.acceptedTimeStepHistoryS.size()==2u,std::string("a ")+t+" K ambient (rh "+
+					std::to_string(rh)+") starts and steps: "+r.structuredError);
+			}
+			FireRunPersistenceOptions below=p;below.config.Set(FireRunSetting::AmbientTemperatureK,"249");
 			const SolverFrameValues refused=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,below);
-			Check(r.succeeded&&r.acceptedTimeStepHistoryS.size()==2u&&
-				refused.structuredError.find("[255, 500] K")!=std::string::npos,
-				"a 255 K ambient (rh 0.5) starts and steps; 254 K is refused: "+r.structuredError+" | "+refused.structuredError);
+			Check(refused.structuredError.find("[250, 500] K")!=std::string::npos,"249 K is refused: "+refused.structuredError);
+		}
+		// Cells cooling through ~250.5 K: a 251 K dry ambient under a uniform enthalpy sink (the
+		// interphase port, -18 kW/m3) for four steps; the coldest cell passes below 250.5 K and
+		// the run keeps stepping (the snapped inversion failed the 6-flux hard there).
+		{
+			const std::size_t cells=probe.dimensions[0]*probe.dimensions[1]*probe.dimensions[2];
+			FireCouplingBridge sink;
+			FireSim::FireWetInterphaseInput& in=sink.interphase;
+			in.dimensions={{probe.dimensions[0],probe.dimensions[1],probe.dimensions[2]}};in.cellWidthM=probe.cellWidthM;
+			in.active=true;in.enthalpyRateWPerM3.assign(cells,-1.8e4);in.massRateFuelKGPerM3S.assign(cells,0.0);
+			in.massRateH2OKGPerM3S.assign(cells,0.0);
+			for(auto& m:in.momentumRateKGPerM2S2)m.assign(cells,0.0);
+			in.sprayKappaAbsPerM.assign(cells,0.0);in.sprayRadEmitWPerM3.assign(cells,0.0);in.sprayRadNetRateWPerM3.assign(cells,0.0);
+			FireRunPersistenceOptions cooling=p;cooling.config.Set(FireRunSetting::AmbientTemperatureK,"251");
+			cooling.coupling=&sink;
+			double coldest=1.0e9;
+			FireRunTestHooks hooks;
+			hooks.v2SubstepObserver=[&](const FireRunV2CheckpointState&,const FireRunV2SubstepResult& r){
+				for(const double t:r.next.temperatureK)coldest=std::min(coldest,t);};
+			cooling.testHooks=&hooks;
+			const SolverFrameValues r=RunFireMethaneDriver(2u,4u,0.0,1.0,1.0,tier,pool,hrr,cooling);
+			std::printf("V2 cooling through 250.5 K: %s, %zu steps, coldest %.4f K\n",r.succeeded?"ok":r.structuredError.c_str(),
+				r.acceptedTimeStepHistoryS.size(),coldest);
+			Check(r.succeeded&&r.acceptedTimeStepHistoryS.size()==4u&&coldest<250.5&&coldest>=250.0,
+				"cells cooling through 250.5 K keep stepping: "+r.structuredError);
+		}
+
+		// S1: the medium_state port's radiation_G is the 6-flux's G_c^real: 4 sigma T_amb^4 before
+		// the first sweep (a 270 K case), then the accepted sweep's incident radiation.
+		{
+			FireRunPersistenceOptions q=p;q.config.Set(FireRunSetting::AmbientTemperatureK,"270");
+			FireCouplingBridge bridge;q.coupling=&bridge;
+			q.temporalSnapshotDirectory=root/"g_frames";q.temporalSnapshotCadenceS=10.0;
+			q.hasTemporalFrameOrigin=true;q.temporalFrameOriginS=0.0;
+			std::vector<float> initialG;std::vector<double> sweptG;
+			q.acceptedStepRendezvous=[&](const FireRunStepRendezvous& step)->bool{
+				if(step.acceptedSteps==0u)initialG=bridge.mediumState.radiationG;return true;};
+			FireRunTestHooks hooks;
+			hooks.v2SubstepObserver=[&](const FireRunV2CheckpointState&,const FireRunV2SubstepResult& r){
+				sweptG=r.authority.incidentRadiationWPerM2;};
+			q.testHooks=&hooks;
+			const SolverFrameValues r=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q);
+			const float ambientG=static_cast<float>(4.0*5.670374419e-8*270.0*270.0*270.0*270.0);
+			bool initial=!initialG.empty(),swept=!sweptG.empty()&&bridge.mediumState.radiationG.size()==sweptG.size();
+			for(const float g:initialG)initial=initial&&g==ambientG;
+			bool differs=false;
+			for(std::size_t c=0u;swept&&c<sweptG.size();++c){
+				const float g=static_cast<float>(sweptG[c]);
+				swept=swept&&bridge.mediumState.radiationG[c]==(g==0.0f?0.0f:g);
+				const double t=bridge.mediumState.temperatureK[c];
+				differs=differs||std::fabs(sweptG[c]-4.0*5.670374419e-8*t*t*t*t)>1.0e-3*sweptG[c];
+			}
+			Check(r.succeeded&&initial&&swept&&differs,
+				"medium_state radiation_G is 4 sigma T_amb^4 before the first sweep and the 6-flux G after it (not the "
+				"local 4 sigma T^4): "+r.structuredError);
 		}
 
 		// Stop/resume byte identity: a run stopped after 2 steps (its rendezvous checkpoint) and

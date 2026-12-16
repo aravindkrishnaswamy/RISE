@@ -90,6 +90,10 @@ namespace RISE
 					return Fail(error,"V2 checkpoint carry does not match the cells");
 				if(!FiniteVector(state.interphaseCarry)||!FiniteVector(state.radSyncCarryJPerM3))
 					return Fail(error,"V2 checkpoint carry is not finite");
+				if(!perCell(state.incidentRadiationWPerM2))
+					return Fail(error,"V2 checkpoint incident radiation does not match the cells");
+				for(const double g:state.incidentRadiationWPerM2)
+					if(!std::isfinite(g)||g<0.0)return Fail(error,"V2 checkpoint incident radiation is not finite and >= 0");
 				for(std::size_t i=0u;i<state.interphaseCarry.size();++i)
 					if(i/cells!=FireManifoldV2::EnergyComponent&&state.interphaseCarry[i]>0.0)
 						return Fail(error,"V2 checkpoint interphase carry has a positive mass component");
@@ -299,7 +303,8 @@ namespace RISE
 				!WriteArithmeticVector(writer,state.interphaseCarry))return false;
 			for(const auto& axis:state.interphaseMomentumCarryKGPerM2S)
 				if(!WriteArithmeticVector(writer,axis))return false;
-			return WriteArithmeticVector(writer,state.radSyncCarryJPerM3)&&WriteBed(writer,state.bedState);
+			return WriteArithmeticVector(writer,state.radSyncCarryJPerM3)&&WriteBed(writer,state.bedState)&&
+				WriteArithmeticVector(writer,state.incidentRadiationWPerM2);
 		}
 
 		bool ReadFireRunV2CheckpointState(CheckpointReader& reader,FireRunV2CheckpointState& state)
@@ -318,6 +323,7 @@ namespace RISE
 			for(auto& axis:decoded.interphaseMomentumCarryKGPerM2S)
 				if(!ReadArithmeticVector(reader,axis,cells))return false;
 			if(!ReadArithmeticVector(reader,decoded.radSyncCarryJPerM3,cells)||!ReadBed(reader,decoded.bedState)||
+				!ReadArithmeticVector(reader,decoded.incidentRadiationWPerM2,cells)||
 				!ValidV2CheckpointState(decoded,nullptr))return false;
 			state=std::move(decoded);
 			return true;
@@ -1114,6 +1120,12 @@ namespace RISE
 				return Fail(error,"v2_radiation_failure:the radiation sync carry does not match the cells");
 			if(std::all_of(next.radSyncCarryJPerM3.begin(),next.radSyncCarryJPerM3.end(),
 				[](const double v){return v==0.0;}))next.radSyncCarryJPerM3.clear();
+			// G_c^real of the accepted sweep (the medium_state port's radiation_G); without a
+			// sweep the last accepted field stands.
+			if(authority.incidentRadiationWPerM2.size()==cells)next.incidentRadiationWPerM2=authority.incidentRadiationWPerM2;
+			else if(!authority.incidentRadiationWPerM2.empty())
+				return Fail(error,"v2_radiation_failure:the incident radiation does not match the cells");
+			else next.incidentRadiationWPerM2=state.incidentRadiationWPerM2;
 			for(unsigned int axis=0u;axis<3u;++axis){
 				if(transport.momentumKGPerM2S[axis].size()!=momentum.component[axis].size()||
 					transport.velocityMPerS[axis].size()!=velocity.component[axis].size())
@@ -1410,6 +1422,9 @@ namespace RISE
 					v2.conservativeV2.begin()+static_cast<std::ptrdiff_t>((component+1u)*cells),
 					ambientRepresented[component]);
 			v2.temperatureK.assign(cells,ambientRepresentedT);
+			// The ambient's blackbody incident radiation until the first sweep.
+			v2.incidentRadiationWPerM2.assign(cells,4.0*5.670374419e-8*ambientTemperatureK*ambientTemperatureK*
+				ambientTemperatureK*ambientTemperatureK);
 			if(charBedEnabled)v2.bedState.Reset(shape.nx,shape.ny,shape.cellWidthM,persistence.coupling->charBedConfig);
 			PeriodicMACField momentum,velocity;
 			for(unsigned int axis=0u;axis<3u;++axis){
@@ -1571,7 +1586,8 @@ namespace RISE
 					ms.yFuel[cell]=f32(std::clamp(fractions[0],0.0,1.0));
 					ms.yH2O[cell]=f32(std::clamp(fractions[FireManifoldV2::WaterVapourComponent-V2SpeciesBegin],0.0,1.0));
 					ms.kG[cell]=f32(std::max(1.0e-12,k));ms.muG[cell]=f32(std::max(1.0e-12,mu));
-					ms.radiationG[cell]=f32(4.0*5.670374419e-8*t*t*t*t);
+					ms.radiationG[cell]=f32(v2.incidentRadiationWPerM2.size()==cells?v2.incidentRadiationWPerM2[cell]:
+						4.0*5.670374419e-8*t*t*t*t);
 					ms.rhoG[cell]=f32(densities.gasDensity);
 					if(acceptedSteps>0u)for(unsigned int axis=0u;axis<3u;++axis)
 						ms.uG[cell][axis]=f32(0.5*(velocity.component[axis][OpenLowerFaceForCell3D(shape,cell,axis)]+

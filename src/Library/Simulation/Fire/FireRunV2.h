@@ -61,6 +61,9 @@ namespace RISE
 			std::array<std::vector<double>,3> interphaseMomentumCarryKGPerM2S;
 			std::vector<double> radSyncCarryJPerM3;              // per cell; empty = none
 			FireSim::FireCharBedState bedState;                  // V2 bed (hasBottomBed)
+			//! G_c^real (W/m^2) of the last accepted 6-flux sweep, the medium_state port's
+			//! radiation_G (per cell; 4 sigma T_amb^4 before the first step; empty = none).
+			std::vector<double> incidentRadiationWPerM2;
 
 			bool Active() const { return !conservativeV2.empty(); }
 			std::size_t CellCount() const
