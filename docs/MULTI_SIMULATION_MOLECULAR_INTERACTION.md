@@ -643,8 +643,7 @@ Integrator decisions during Phase 3a (2026-12-14; the owner may override):
 
 Open items: predictive
 V2 evidence (owner); a V2 feasibility envelope in the records (owner); an ice
-model for the bed; hybrid periodic topology; a V2 bed beside an active burner;
-the 250 K start (below).
+model for the bed; hybrid periodic topology; a V2 bed beside an active burner.
 
 Found by `FireV2CachePTRenderGateTest` (2026-12-15):
 
@@ -693,17 +692,20 @@ Found by `FireV2CachePTRenderGateTest` (2026-12-15):
   always-defaulted parameters only size the domain and key the case; no
   ignition source; the bed boils water at 373.15 K); a V2 bed beside an
   active burner is not supported. New keyed V2 parameter
-  `ambient_temperature_k` ([255, 500] K, default 300, keyed only when not
+  `ambient_temperature_k` ([250, 500] K, default 300, keyed only when not
   300, refused with v1; an optional case-record field), feeding the humid
   ambient, boundaries, force density, walls, run binding and the schema-3
   temperature background; Configure refuses any ambient/humidity pair the run
   would refuse. Cold humid air plus a warm vapour source forms mist through
   FireSolver (0.68 g/m³ at 270 K, rh 0.9); a methane fire alone makes only
   trace mist.
-- **Open:** a V2 start at 250–250.25 K fails the 6-flux `H*`/`cellEnthalpy(T*)`
-  consistency check on the first substep (251 K and above step), so the
-  ambient minimum is 255 K; the cause is in the radiation / source-authority
-  enthalpy handoff near the record floor.
+- **Fixed (2026-12-15, external review): V2 inversion at the bracket ends.**
+  `InvertEnergy` clamped with the wrong sign, snapping valid binary32 states in
+  (250, ~250.72] K and [~4998.5, 5000) K to the ends (a hard 6-flux start
+  failure, or the ceiling refusal); and a 250 K gas in a 250 K enclosure was
+  rejected forever by cancellation roundoff at the cone limit. Both fixed
+  (`f6c412003`); `ambient_temperature_k` is admitted on [250, 500] K again.
+  `radiation_G` on the V2 `medium_state` port is now the accepted 6-flux G.
 - **Open (small):** the V2 driver can take a ~1e-10 s final step to land on
   its target time, and the frame step limiter restarts from a tiny step after
   every frame cut (many extra steps for finely framed runs).
