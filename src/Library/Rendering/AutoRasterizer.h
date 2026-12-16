@@ -254,9 +254,9 @@ namespace RISE
 				unsigned int varianceRenders;	///< independent sub-renders for the per-pixel σ² estimate (default 2)
 				unsigned int activationSpp;		///< production spp at/above which the probe runs (default from §6.2 sweep)
 				unsigned int minPixels;			///< probe-film pixel floor (default 1024): the film is enlarged to reach it
-				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.99)
+				double       bdptConfidence;	///< one-sided confidence of the σ²·T ratio lower bound (default 0.9995)
 				unsigned int varianceGroups;	///< hashed pixel groups for the median-of-means ratio (default 16)
-				double       tauBdptPooled;		///< pooled σ²·T ratio -> BDPT when the median group ratio > 1 (concentrated win; default 8)
+				double       tauBdptPooled;		///< trimmed pooled σ²·T ratio -> BDPT (concentrated win, rule B; default 8)
 			};
 
 			//! The PT/BDPT σ²·T ratio as a median of means with a
@@ -270,7 +270,8 @@ namespace RISE
 				bool   valid;
 				double ratio;		///< median of the group σ²·T ratios A/B
 				double lower;		///< `confidence` one-sided lower bound of `ratio`
-				double meanRatio;	///< pooled ratio of mean per-pixel σ²·T (the old point statistic; diagnostic only)
+				double meanRatio;	///< pooled ratio of mean per-pixel σ²·T (diagnostic)
+				double trimmedRatio;///< pooled ratio with each candidate's single largest per-pixel σ² removed (rule B)
 				size_t pixels;		///< paired finite pixels
 				size_t groups;		///< groups carrying evidence (not noise-free in both)
 			};
@@ -301,10 +302,13 @@ namespace RISE
 				double meanLum;			///< mean per-pixel luminance (the μ in σ/μ; brightness-normalizer for the PT-struggling discriminator)
 				double robustMeanLum;	///< firefly-robust (upper-tail-winsorized) mean luminance — the transport-reach statistic (the raw mean is spiked by VCM merge fireflies at probe spp)
 				double meanVar;
-				double rasSeconds;
+				double rasSeconds;		///< summed wall time of the sub-renders (cost instrumentation)
+				double robustSeconds;	///< sub-renders x the FASTEST sub-render's wall time: the T of σ²·T (a preemption or thermal spike in one sub-render does not move it)
 				double vcmMergeShare;	///< Fraction of VCM flux contributed by VM merges (candidate a)
 				std::vector<double> lum; ///< per-pixel luminance array (row-major)
 				std::vector<double> pixelVar; ///< per-pixel σ² across the independent sub-renders (-1 = non-finite pixel); empty without variance
+				std::vector<std::vector<double>> frames; ///< every sub-render's luminance (kept for MergeVarianceParts)
+				std::vector<double> subSeconds;	///< every sub-render's measured wall time
 				unsigned int renders;	///< sub-renders that produced an image
 				unsigned int width;		///< probe film actually rendered
 				unsigned int height;
@@ -331,6 +335,11 @@ namespace RISE
 			static CausticReachSignals ComputeCausticReachSignals(
 				const ProbeResult& pt, const ProbeResult& vcm );
 
+			//! Merge single-sub-render ProbeCandidate parts of one candidate
+			//! into its variance result (frames, σ², robust timing).
+			static ProbeResult MergeVarianceParts(
+				const std::vector<ProbeResult>& parts, const ProbeConfig& cfg );
+
 			//! Test-only helper: probe one candidate directly.
 			ProbeResult ForTest_ProbeCandidate(
 				const IScene* scene, AutoIntegratorChoice choice,
@@ -355,6 +364,11 @@ namespace RISE
 			//! render thread and the owned Mersenne backend. Seeds C rand() without
 			//! restoring it. Production routing remains variance times wall time.
 			void ForTest_UseFixedProbeWork() { mForTestFixedProbeWork = true; }
+
+			//! Test-only, process-wide: multiply the measured wall time of the
+			//! FIRST variance sub-render of every `choice` candidate by `factor`
+			//! (a simulated preemption spike).  factor 1 = off.
+			static void ForTest_SetProbeTimingSpike( AutoIntegratorChoice choice, double factor );
 
 		private:
 
@@ -396,9 +410,15 @@ namespace RISE
 			//! probe spp, into a scratch (non-canonical) target, and folds the
 			//! read-back pixels into a ProbeResult.  Does NOT touch the real
 			//! FrameStore or the real delegate.
+			//! `rBegin`/`rEnd` select a sub-range of the variance sub-renders
+			//! (absolute indices, so each keeps its own salt): RunProbe renders
+			//! PT and BDPT sub-renders interleaved and merges them with
+			//! MergeVarianceParts.
 			ProbeResult ProbeCandidate(
 				const IScene* scene, AutoIntegratorChoice choice,
-				const ProbeConfig& cfg, bool needVariance ) const;
+				const ProbeConfig& cfg, bool needVariance,
+				unsigned int rBegin = 0u, unsigned int rEnd = ~0u ) const;
+
 
 			//! Build the concrete delegate for `choice` using the stored
 			//! inputs + canonical per-integrator defaults, with the canonical

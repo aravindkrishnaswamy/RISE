@@ -1714,6 +1714,11 @@ void TestBidirectionalMLTAndAutoRasterizerOnSteamCache()
 	// formula, so salts 0-15 are the gate's own), one "PROBE-SALT" line each.
 	if( const char* nSalts = std::getenv( "RISE_STEAM_PROBE_SALTS" ) ) {
 		const int n = std::max( 1, std::atoi( nSalts ) );
+		// RISE_STEAM_PROBE_SPIKE=<f>: a simulated scheduler stall that scales the
+		// first PT variance sub-render's measured time by f.
+		if( const char* spike = std::getenv( "RISE_STEAM_PROBE_SPIKE" ) ) {
+			AutoRasterizer::ForTest_SetProbeTimingSpike( AutoIntegratorChoice::PT, std::atof( spike ) );
+		}
 		const std::string autoBlock =
 			"auto_rasterizer\n{\n\tintegrator auto\n\tprobe TRUE\n\tsamples 256\n"
 			"\tmax_volume_bounce 16\n\toidn_denoise FALSE\n\tpixel_filter box\n"

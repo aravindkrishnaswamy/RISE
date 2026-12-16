@@ -771,6 +771,10 @@ static std::string WriteSceneToTempFile( const char* sceneText, const char* tag 
 // AutoRasterizer, also record which integrator it resolved to (valid
 // only after the render, since resolution is lazy).
 //////////////////////////////////////////////////////////////////////
+// Set by TestConcentratedBdptWin: probe with production (wall-clock) timing
+// instead of the fixed-work hook.
+static bool gProbeProductionTimingForTest = false;
+
 static ImageStats RenderAndComputeStats(
 	const char* scenePath,
 	const bool addEmissiveHomogeneous = false,
@@ -818,7 +822,9 @@ static ImageStats RenderAndComputeStats(
 	// at the first RasterizeScene).
 	IRasterizer* pRast = pJob->GetRasterizer();
 
-	if( auto* dispatcher = dynamic_cast<AutoRasterizer*>(pRast) ) dispatcher->ForTest_UseFixedProbeWork();
+	if( auto* dispatcher = dynamic_cast<AutoRasterizer*>(pRast) ) {
+		if( !gProbeProductionTimingForTest ) dispatcher->ForTest_UseFixedProbeWork();
+	}
 	const bool bRendered = pJob->Rasterize();
 	if( !bRendered ) {
 		safe_release( pCap );
@@ -1855,7 +1861,8 @@ static void TestProbeStatistics()
 	std::cout << "Testing probe statistics (sign-test rank, median of means)" << std::endl;
 	Check( AutoRasterizer::SignTestLowerRank( 16, 0.05 ) == 5u, "sign-test rank: m=16, alpha 0.05 -> k=5" );
 	Check( AutoRasterizer::SignTestLowerRank( 16, 0.025 ) == 4u, "sign-test rank: m=16, alpha 0.025 -> k=4" );
-	Check( AutoRasterizer::SignTestLowerRank( 16, 0.01 ) == 3u, "sign-test rank: m=16, alpha 0.01 -> k=3 (the default 99% bound)" );
+	Check( AutoRasterizer::SignTestLowerRank( 16, 0.01 ) == 3u, "sign-test rank: m=16, alpha 0.01 -> k=3" );
+	Check( AutoRasterizer::SignTestLowerRank( 16, 0.0005 ) == 2u, "sign-test rank: m=16, alpha 0.0005 -> k=2 (the default bound)" );
 	Check( AutoRasterizer::SignTestLowerRank( 4, 0.05 ) == 0u, "sign-test rank: m=4 cannot bound at 95% (2^-4 > 0.05)" );
 	Check( AutoRasterizer::SignTestLowerRank( 5, 0.05 ) == 1u, "sign-test rank: m=5, alpha 0.05 -> k=1 (2^-5 <= 0.05)" );
 
@@ -1894,6 +1901,40 @@ static void TestProbeStatistics()
 		Check( h.valid && h.groups == 16u && std::fabs( h.lower - 3.0 ) < 1e-12,
 			"median of means: noise-free pixels inside a group do not bias the ratio" );
 	}
+	// Trimmed pooled ratio (rule B): one PT firefly does not carry it; a
+	// small hot region (here 6 pixels) does.
+	{
+		std::vector<double> a( 1024, 1.0 ), b( 1024, 1.0 );
+		a[100] = 1.0e5;
+		const auto f = AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 1.0, 0.99, 16 );
+		Check( f.valid && f.meanRatio > 50.0 && std::fabs( f.trimmedRatio - 1.0 ) < 1e-9,
+			"trimmed pooled ratio: a single firefly moves the pooled ratio, not the trimmed one" );
+		for( size_t i = 0; i < 6; ++i ) a[200 + i * 32] = 1.0e4;
+		const auto h = AutoRasterizer::GroupedVarianceRatioBound( a, b, 1.0, 1.0, 0.99, 16 );
+		Check( h.valid && h.trimmedRatio > 8.0 && h.lower < 1.35,
+			"trimmed pooled ratio: a 6-pixel hot region clears 8 where the median-of-means bound does not" );
+		std::vector<double> z( 1024, 0.0 ), c( 1024, 1.0 );
+		Check( AutoRasterizer::GroupedVarianceRatioBound( c, z, 1.0, 1.0, 0.99, 16 ).trimmedRatio >= 1.0e299,
+			"trimmed pooled ratio: noise-free BDPT reads unbounded (finite stand-in)" );
+	}
+	// Variance parts merge: frames, timing from the fastest sub-render.
+	{
+		AutoRasterizer::ProbeConfig cfg = AutoRasterizer::ReadGlobalProbeConfig();
+		std::vector<AutoRasterizer::ProbeResult> parts( 2 );
+		for( size_t r = 0; r < 2; ++r ) {
+			parts[r].valid = true; parts[r].width = 2; parts[r].height = 1; parts[r].rasSeconds = r ? 5.0 : 1.0;
+			parts[r].frames.push_back( std::vector<double>{ double( r ), 2.0 * double( r ) } );
+			parts[r].subSeconds.push_back( parts[r].rasSeconds );
+		}
+		const auto m = AutoRasterizer::MergeVarianceParts( parts, cfg );
+		Check( m.valid && m.renders == 2u && m.pixelVar.size() == 2u &&
+			std::fabs( m.pixelVar[0] - 0.5 ) < 1e-12 && std::fabs( m.pixelVar[1] - 2.0 ) < 1e-12 &&
+			std::fabs( m.robustSeconds - 2.0 ) < 1e-12 && std::fabs( m.rasSeconds - 6.0 ) < 1e-12,
+			"variance parts merge: per-pixel sigma2 across parts; T = renders x fastest (a 5x stall in one is ignored)" );
+		parts[1].valid = false;
+		Check( !AutoRasterizer::MergeVarianceParts( parts, cfg ).valid,
+			"variance parts merge: a refused sub-render fails the candidate closed" );
+	}
 	// Groups sample the whole frame: a stripe of every 16th pixel (a column
 	// on a width-64 film) must not land in one group.
 	{
@@ -1906,42 +1947,48 @@ static void TestProbeStatistics()
 }
 
 //////////////////////////////////////////////////////////////////////
-// §6.2.3 concentrated BDPT win: a small bright emitter seen directly
-// through a homogeneous fog.  PT's camera paths either reach the emitter
-// (full radiance) or scatter first, so its few emitter pixels carry
-// enormous variance; BDPT's do not.  The win lives in ~1-2 % of the probe
-// pixels -- too few for the median-of-means bound -- and must still route
-// BDPT through the concentrated-win rule (pooled > tau_pooled, median > 1).
+// §6.2.3 concentrated BDPT win, PRODUCTION (wall-clock) timing: a small,
+// very bright light inside a small fog pocket on a diffuse wall lit by a
+// large area light (no positional light, so the DL-475 guard stays out).
+// The wall is PT-favoured (BDPT costs more wall time for the same noise:
+// background group ratios ~0.05); PT's camera paths through the pocket
+// either reach the light or scatter first, so its ~4-9 pocket pixels carry
+// enormous variance, BDPT's do not.  The median of the 16 group ratios is
+// ~0.07-2.5x, so neither rule (A) nor a "median > 1" rule fires; the
+// trimmed pooled ratio (31-635x measured) must still route BDPT.
+// The film shrinks to 8x8 (RenderSceneBody), so the variance probe renders
+// the 1024-pixel floor: 32x32, as a 128x128 film at the default scale 4.
 //////////////////////////////////////////////////////////////////////
-static std::string ConcentratedWinBody( double emitterHalf )
+static std::string ConcentratedWinBody()
 {
-	char emit[512];
-	std::snprintf( emit, sizeof(emit),
-		"clippedplane_geometry\n{\n\tname quad_spot\n\tpta %g %g 1.0\n\tptb %g %g 1.0\n\tptc %g %g 1.0\n\tptd %g %g 1.0\n}\n\n",
-		-emitterHalf, -emitterHalf, emitterHalf, -emitterHalf, emitterHalf, emitterHalf, -emitterHalf, emitterHalf );
 	return std::string(
 		"film\n{\n\twidth 32\n\theight 32\n}\n\n"
 		"pinhole_camera\n{\n\tlocation 0 0 3.5\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 30.0\n}\n\n"
-		"homogeneous_medium\n{\n\tname fog\n\tabsorption 0.05 0.05 0.05\n\tscattering 0.3 0.3 0.3\n\tphase isotropic\n}\n\n"
-		"global_medium\n{\nmedium fog\n}\n\n"
 		"uniformcolor_painter\n{\n\tname pnt_albedo\n\tcolor 0.5 0.5 0.5\n}\n\n"
 		"lambertian_material\n{\n\tname mat_diffuse\n\treflectance pnt_albedo\n}\n\n"
 		"clippedplane_geometry\n{\n\tname quad\n\tpta -1 -1 0\n\tptb 1 -1 0\n\tptc 1 1 0\n\tptd -1 1 0\n}\n\n"
 		"standard_object\n{\n\tname obj_quad\n\tgeometry quad\n\tmaterial mat_diffuse\n}\n\n"
-		"omni_light\n{\n\tname l_omni\n\tpower 4.0\n\tcolor 1.0 1.0 1.0\n\tposition 0.0 0.0 5.0\n}\n\n"
+		"uniformcolor_painter\n{\n\tname pnt_fill\n\tcolor 1.0 1.0 1.0\n}\n\n"
+		"lambertian_luminaire_material\n{\n\tname mat_fill\n\texitance pnt_fill\n\tscale 1.0\n\tmaterial none\n}\n\n"
+		"clippedplane_geometry\n{\n\tname quad_fill\n\tpta 2 -2 4.5\n\tptb -2 -2 4.5\n\tptc -2 2 4.5\n\tptd 2 2 4.5\n}\n\n"
+		"standard_object\n{\n\tname obj_fill\n\tgeometry quad_fill\n\tmaterial mat_fill\n}\n\n"
+		"homogeneous_medium\n{\n\tname fog\n\tabsorption 0.05 0.05 0.05\n\tscattering 10 10 10\n\tphase isotropic\n}\n\n"
+		"null_boundary_material\n{\n\tname mat_null\n}\n\n"
+		"box_geometry\n{\n\tname fog_box\n\twidth 0.08\n\theight 0.08\n\tdepth 0.08\n}\n\n"
+		"standard_object\n{\n\tname obj_fog\n\tgeometry fog_box\n\tmaterial mat_null\n\tcasts_shadows FALSE\n"
+		"\tinterior_medium fog\n\tposition 0.3 0.3 1.0\n}\n\n"
 		"uniformcolor_painter\n{\n\tname pnt_emit\n\tcolor 1.0 1.0 1.0\n}\n\n"
-		"lambertian_luminaire_material\n{\n\tname mat_emit\n\texitance pnt_emit\n\tscale 200.0\n\tmaterial none\n}\n\n" ) +
-		emit +
-		"standard_object\n{\n\tname obj_spot\n\tgeometry quad_spot\n\tmaterial mat_emit\n}\n";
+		"lambertian_luminaire_material\n{\n\tname mat_emit\n\texitance pnt_emit\n\tscale 5000.0\n\tmaterial none\n}\n\n"
+		"clippedplane_geometry\n{\n\tname quad_spot\n\tpta 0.28 0.28 1.0\n\tptb 0.32 0.28 1.0\n\tptc 0.32 0.32 1.0\n\tptd 0.28 0.32 1.0\n}\n\n"
+		"standard_object\n{\n\tname obj_spot\n\tgeometry quad_spot\n\tmaterial mat_emit\n}\n" );
 }
 
 static void TestConcentratedBdptWin()
 {
-	// Emitter 0.12 x 0.12 at 2.5 from the camera: ~3x3 of the 32x32 probe
-	// pixels.  Fixed-work metric: pooled 28.6x, median of means 3.85x, 99%
-	// bound 0.26x (the bound alone would keep PT).
-	CheckStaticRoute( "concentrated BDPT win (small emitter in fog) -> BDPT",
-		kAutoProbe, ConcentratedWinBody( 0.06 ), "p4_concentrated", AutoIntegratorChoice::BDPT );
+	gProbeProductionTimingForTest = true;
+	CheckStaticRoute( "concentrated BDPT win (small light in a fog pocket on a PT-favoured wall, wall-clock timing) -> BDPT",
+		kAutoProbe, ConcentratedWinBody(), "p4_concentrated", AutoIntegratorChoice::BDPT );
+	gProbeProductionTimingForTest = false;
 }
 
 static void TestMediumDeltaSupportGuardRouting()
@@ -3626,7 +3673,7 @@ int main( const int argc, const char* const argv[] )
     if( dl546Only ) {
         // ggx_showcase's matrix winner is PT; under the statistically guarded
         // rule (AUTO_RASTERIZER_DESIGN.md §6.2.3) its median-of-means ratio is
-        // ~1.2x with a 99% lower bound under 1.35, so it stays on PT.
+        // ~1.2x with a lower bound under 1.35, so it stays on PT.
         CheckProbeRoute("ggx_showcase -> PT (fixed-work variance policy, guarded rule)",
             "scenes/FeatureBased/Materials/ggx_showcase.RISEscene", "p4_ggx", AutoIntegratorChoice::PT);
         CheckProbeRoute("corridor_100lights -> PT (fixed-work variance policy)",
