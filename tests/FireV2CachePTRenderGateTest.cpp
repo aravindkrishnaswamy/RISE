@@ -11,11 +11,10 @@
 //      FireV2IntegrationGateTest steps it): the vapour condenses into
 //      H2O(l) mist.  The frame goes through the production V2 writer
 //      (FireRunV2's frame capture, FireRun::ManifestBytes with manifoldV2,
-//      BuildProductionTemporalGridFrame, CacheWriter).  FireSolver cannot
-//      make this case: its V2 ambient is 300 K, where methane products
-//      mixed into saturated air stay below saturation (case B), and a V2
-//      bed needs char_bed_isothermal_init, which needs inert_plume, which
-//      manifold v2 refuses.
+//      BuildProductionTemporalGridFrame, CacheWriter), sealed with the box's
+//      own 265 K ambient as the temperature background.  (FireSolver can now
+//      configure a cold V2 ambient and a bed-only V2 run; this case keeps
+//      the substep so the mist field is prescribed and small.)
 //   B. A methane fire in saturated air (manifold v2, backend cpu, tier 4,
 //      ambient_rh 1, methane_soot_yield 0.03 so the flame carries visible
 //      soot) baked by rise-sim (this binary, --worker bake) to one frame at
@@ -96,7 +95,6 @@
 #include "../src/Library/Utilities/RandomNumbers.h"
 #include "../src/Library/Utilities/RuntimeContext.h"
 #include "../src/Library/Utilities/Color/ColorUtils.h"
-#include "../src/Library/Painters/BlackBodyPainter.h"
 #include "../src/Library/Interfaces/FireMediumV2Options.h"
 #include "../src/Library/Interfaces/ICamera.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
@@ -470,6 +468,41 @@ namespace
 		return m;
 	}
 
+	// The Pel colour of a blackbody's radiance, derived here rather than through
+	// BlackBodyPainter::EvaluateRadianceColorV2 (the helper the medium's Pel emission and the
+	// blackbody luminaire use, so a reference built on it would not be independent of it):
+	// the CIE XYZ of B_lambda(T) (1 nm sums over 380-780 nm, normalised by the same sum of
+	// ybar, the painter's documented convention) taken to Rec.709 by the colour library.
+	// Tabulated every 0.5 K over 500-2500 K (linear in between; flame temperatures), direct
+	// otherwise.
+	RISEPel PelPlanckDirect( const double t )
+	{
+		double x = 0.0, y = 0.0, z = 0.0, ySum = 0.0;
+		for( int nm = 380; nm <= 780; ++nm ) {
+			XYZPel cmf;
+			if( !ColorUtils::XYZFromNM( cmf, nm ) ) continue;
+			const double b = PlanckSpectralRadianceNM( nm, t );
+			x += cmf.X*b; y += cmf.Y*b; z += cmf.Z*b; ySum += cmf.Y;
+		}
+		const RISEPel c( ColorUtils::XYZtoRec709RGB( XYZPel( x/ySum, y/ySum, z/ySum ) ) );
+		return RISEPel( std::max( 0.0, double( c[0] ) ), std::max( 0.0, double( c[1] ) ), std::max( 0.0, double( c[2] ) ) );
+	}
+	RISEPel PelPlanck( const double t )
+	{
+		static const std::vector<RISEPel> table = [] {
+			std::vector<RISEPel> v;
+			for( int i = 0; i <= 4000; ++i ) v.push_back( PelPlanckDirect( 500.0 + 0.5*i ) );
+			return v;
+		}();
+		if( !( t >= 500.0 && t < 2500.0 ) ) return PelPlanckDirect( t );
+		const double u = ( t - 500.0 )/0.5;
+		const std::size_t i = std::size_t( u );
+		const double f = u - double( i );
+		RISEPel out;
+		for( unsigned c = 0; c < 3; ++c ) out[c] = std::max( 0.0, ( 1.0 - f )*table[i][c] + f*table[i+1][c] );
+		return out;
+	}
+
 	// ================================================================ the reference ray march
 
 	struct RayRef
@@ -514,6 +547,9 @@ namespace
 			const std::size_t steps = std::size_t( std::ceil( ( t1 - t0 )/h0 ) );
 			const double h = ( t1 - t0 )/double( steps );
 			const std::size_t L = s.nm.size();
+			std::size_t shellNode = 0;
+			for( std::size_t l = 1; l < L; ++l )
+				if( std::fabs( s.nm[l] - 550.0 ) < std::fabs( s.nm[shellNode] - 550.0 ) ) shellNode = l;
 			std::vector<double> tau( L, 0.0 ), emit( L, 0.0 );
 			double tauPel[3] = {0,0,0};
 			double mist = 0.0, shellTau = 0.0;
@@ -527,8 +563,10 @@ namespace
 				// half-voxel is a shell pixel: it is gated on its own as well.
 				const double phi = o.HotFraction( te );
 				const double cHot = ca*phi, cCool = ca*( 1.0 - phi );
-				if( shell ) {
-					shellTau += h*( st*s.mistK[42] + cHot*s.hotExt[42] + cCool*s.coolExt[42] );   // 548 nm
+				if( shell && L > 0 ) {
+					// The node nearest 550 nm of whichever wavelength table this march uses (the
+					// 4 nm grid, or the 8-64 node tables of the quadrature diagnostic).
+					shellTau += h*( st*s.mistK[shellNode] + cHot*s.hotExt[shellNode] + cCool*s.coolExt[shellNode] );
 					if( shellTau > 1.0e-5 ) r.shell = true;
 				}
 				if( emission && thermal && te >= cutoff ) {
@@ -539,7 +577,7 @@ namespace
 						const double sigmaT = st*s.mistK[l] + cHot*s.hotExt[l] + cCool*s.coolExt[l];
 						emit[l] += h*sigmaA*PlanckSpectralRadianceNM( s.nm[l], te )*std::exp( -( tau[l] + 0.5*h*sigmaT ) );
 					}
-					const RISEPel bb = BlackBodyPainter::EvaluateRadianceColorV2( te, true, cutoff )*( 1.0/kPi );
+					const RISEPel bb = PelPlanck( te );
 					for( unsigned c = 0; c < 3; ++c ) {
 						const double sigmaA = st*pel.mistAbs[c] + cHot*pel.hotAbs[c] + cCool*pel.coolAbs[c];
 						const double sigmaT = st*pel.mistExt[c] + cHot*pel.hotExt[c] + cCool*pel.coolExt[c];
@@ -745,9 +783,9 @@ namespace
 
 	struct GateResult { bool pass = true; std::string detail; };
 
-	// Per pixel: the salt-mean of PT minus the reference against 4 x (the measured standard
+	// Per pixel: the salt-mean of PT minus the reference against 5 x (the measured standard
 	// error of that pixel over the salts + the reference's measured error) + a roundoff floor;
-	// and the image-mean difference against 4 x its own standard error + the mean reference error.
+	// and the image-mean difference against 5 x its own standard error + the mean reference error.
 	GateResult Compare( const std::string& what, const std::vector<std::vector<double> >& ptAll, const std::vector<double>& refAll,
 		const std::vector<double>& refErrorAll, const double floor, const std::vector<char>& use )
 	{
@@ -790,7 +828,10 @@ namespace
 			}
 			local = count > 0.0 ? std::sqrt( local/count ) : pooled;
 			const double band = 5.0*( std::max( s.se, local ) + refError[p] ) + floor;
-			const double z = std::fabs( s.mean - ref[p] )/band;
+			// A cold emission pixel has se 0, reference error 0 and floor 0: band 0.  It
+			// passes only on exact agreement (no 0/0 NaN, which a comparison would drop).
+			const double diff = std::fabs( s.mean - ref[p] );
+			const double z = band > 0.0 ? diff/band : ( diff == 0.0 ? 0.0 : 1.0e30 );
 			if( z > worstZ ) { worstZ = z; worstP = p; worstDiff = s.mean - ref[p]; worstRef = ref[p]; worstSe = s.se; }
 			meanRef += ref[p]/double( P ); meanRefErr += refError[p]/double( P );
 		}
@@ -831,7 +872,7 @@ namespace
 		Marcher coarse = fine; coarse.stepFraction = 2.0*fine.stepFraction;
 		const std::size_t P = std::size_t( sc.view.size )*sc.view.size;
 		// The backlight's radiance: Pel (the V2 blackbody colour / pi) and spectral (int ybar B).
-		const RISEPel blPel = BlackBodyPainter::EvaluateRadianceColorV2( kBacklightT, true, 0.0 )*( kBacklightScale/kPi );
+		const RISEPel blPel = PelPlanckDirect( kBacklightT )*kBacklightScale;
 		double blY = 0.0;
 		for( std::size_t l = 0; l < spectral.nm.size(); ++l ) blY += spectral.w[l]*spectral.ybar[l]*spectral.bb0[l]*kBacklightScale;
 		for( const bool spectralMode : { false, true } ) {
@@ -1039,10 +1080,18 @@ namespace
 		fs::remove_all( dir, ec );
 		const FireRunV2Domain& d = box.domain;
 		const std::array<std::uint64_t,3> dims = {{d.shape.nx, d.shape.ny, d.shape.nz}};
+		// The case is sealed at the box's own ambient, so the manifest's temperature
+		// background (T_inf, what the medium blends to beyond the lattice) is the box's.
+		FireRunConfig config;
+		char ambient[32];
+		std::snprintf( ambient, sizeof ambient, "%.17g", d.ambientTemperatureK );
+		config.Set( FireRunSetting::AmbientTemperatureK, ambient );
 		const RISECBOR64::Bytes sealed = ManifestBytes( std::string( 64, '4' ), std::string( 64, '5' ), "hold",
 			false, true, dims, d.shape.cellWidthM, 0.0, 1.0/16.0, 1.0, 0.0, false, 0.30, 33.0, false, 0.0, 4, false,
-			{ { "frames/frame_00000.vdb", std::string( 64, '0' ) } }, 0.0625, 16.0, false, false, false,
-			"methane", FireRunConfig(), true, true );
+			// prescribedProductionBurner true: the case derivation applies the run options (here
+			// the ambient temperature), as the solver's own manifest does.
+			{ { "frames/frame_00000.vdb", std::string( 64, '0' ) } }, 0.0625, 16.0, true, false, false,
+			"methane", config, true, true );
 		V original;
 		if( sealed.empty() || !RISECBOR64::DecodeCanonical( sealed, original, &error ) || !original.Find( "payload" ) ) {
 			error = "the V2 manifest did not build: " + error; return false; }
@@ -1109,6 +1158,8 @@ namespace
 			f.carbon[c] = std::max( 0.0, box.Q( FireManifoldV2::CarbonComponent, c ) )*1000.0;
 			f.temperature[c] = box.state.temperatureK[c];
 		}
+		// Beyond the lattice: no mist, no soot, the box's ambient temperature.
+		f.bgSteam = 0.0; f.bgCarbon = 0.0; f.bgTemperature = box.domain.ambientTemperatureK;
 		return f;
 	}
 
@@ -1335,8 +1386,13 @@ int main( int argc, char** argv )
 		std::snprintf( text, sizeof text, "worst relative difference %.2g (binary32)", worst );
 		Check( same && worst < 2e-7 && m.SchemaVersion() == 3u, "A: the cache's steam channel is the solver's H2O(l) in g/m3 on its lattice",
 			text + std::string( " " ) + error );
-		// The declared backgrounds the medium blends towards beyond the outer voxel centres.
-		physicsA.bgSteam = cached.bgSteam; physicsA.bgCarbon = cached.bgCarbon; physicsA.bgTemperature = cached.bgTemperature;
+		// The sealed backgrounds are the box's physics (265 K ambient), not the 300 K default.
+		char bg[200];
+		std::snprintf( bg, sizeof bg, "cache T_inf %.6g K, mist %.3g, soot %.3g; box ambient %.6g K", cached.bgTemperature, cached.bgSteam,
+			cached.bgCarbon, physicsA.bgTemperature );
+		Check( same && cached.bgTemperature == physicsA.bgTemperature && cached.bgTemperature == 265.0 &&
+			cached.bgSteam == 0.0 && cached.bgCarbon == 0.0,
+			"A: the V2 manifest declares the box's 265 K ambient as the temperature background", bg );
 	}
 	const double size = nA*0.1;
 	Scenario A;
@@ -1398,8 +1454,8 @@ int main( int argc, char** argv )
 			// The bound medium's own lookup across the floor's outer half-voxel (z below the
 			// first voxel centre) against the declared-background blend: the hot core's floor
 			// cells read 1400 K, so a quarter voxel below the floor cells' centres (half-way to the
-			// bbox face) the medium must read 0.75 x 1400 + 0.25 x T_inf = 1125 K, not the old
-			// 0 K corners' 0.75 x 1400 = 1050 K.
+			// bbox face) the medium must read 0.75 x 1400 + 0.25 x T_inf (265 K here: 1116.25 K),
+			// not the old 0 K corners' 0.75 x 1400 = 1050 K.
 			Render r; r.cache = cacheC; r.spectral = true; r.spp = 1;
 			const fs::path scene = work/"c_lookup.RISEscene";
 			{ std::ofstream o( scene ); o << SceneText( C.view, r, work/"c_lookup" ); }

@@ -10160,10 +10160,13 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 		}
 		IndependentSampler mediumSampler( rc.random );
 		// DL-247 ruling: at `max_volume_bounce 0` the camera segment is
-		// not sampled and each lane carries its deterministic Tr unless
-		// active volume emission is present.
-		const bool bScatterAllowed = stabilityConfig.maxVolumeBounce > 0 ||
-			pCurrentMedium->HasActiveVolumeEmission( true );
+		// not sampled and each lane carries its deterministic Tr.  Unlike
+		// the RGB/NM twin there is no active-volume-emission exception: a
+		// fire (the only emissive medium) returned above to the per-lane NM
+		// path, and this walk scores no collision emission, so a collision
+		// here is only ever a scatter vertex and the volume cap alone decides
+		// (Phase 2 volume depth model).
+		const bool bScatterAllowed = stabilityConfig.maxVolumeBounce > 0;
 		// Hero wavelength drives free-flight sampling; MIS combinedPdf
 		// in distance measure (hero-driven delta tracking + wavelength-
 		// independent equiangular).
@@ -10241,6 +10244,10 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 					// VOLUME-DEPTH RULE: camera-walk scatters sit at depth 0,
 					// vertices only while 1 < maxDepth (Pel/NM twin).
 					if( !( 1 < maxDepthHW ) ) break;
+					// Every scatter of this walk is inside the volume cap: the camera
+					// collision exists only when max_volume_bounce > 0, and later
+					// ones are sampled only while volumeBounces < max_volume_bounce.
+					assert( volumeBounces < stabilityConfig.maxVolumeBounce );
 
 					// DL-247: a stream of its own per lane and scatter
 					// event -- see PTVolumeWalkStream.
