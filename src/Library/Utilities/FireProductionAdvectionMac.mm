@@ -23,6 +23,7 @@
 #include "FireCase.h"
 #include "FireEOSPrefixTableCache.h"
 #include "FireFastMode.h"
+#include "FireProductionSourceV2.h"
 #include "ThreadPool.h"
 #include "../Interfaces/IOptions.h"
 
@@ -15558,5 +15559,2215 @@ kernel void r222_temperature(device const float* state [[buffer(0)]],
 	std::uint64_t FireProductionResidentStepMetalCommandCommitCount()
 	{
 		return MetalCommandCommitCount;
+	}
+
+	// =========================================================================
+	// Phase 3b: Metal V2 scalar transport, physical flux, 13-row FCT,
+	// compatible momentum, certified EOS V2, and divergence target V2
+	// (SingleStageFCTV2Source, SourceV2).  All V1 MSL strings and functions
+	// above remain frozen and byte-untouched.
+	// =========================================================================
+	namespace
+	{
+		constexpr std::size_t kV2D=RISE::FireManifoldV2::ComponentCount;           // 11
+		constexpr std::size_t kV2M=RISE::FireManifoldV2::MassStateDimension;       // 10
+		constexpr std::size_t kV2S=RISE::FireManifoldV2::SpeciesCount;             // 8
+		constexpr std::size_t kV2GasS=6u;                                          // 6
+		constexpr std::size_t kV2Rows=RISE::FireManifoldV2::InequalityRows;        // 13
+		constexpr std::size_t kV2ThermoSpeciesStride=RISE::FireManifoldV2::ThermoWordsPerSpecies; // 42
+		constexpr std::size_t kV2ThermoWords=kV2S*kV2ThermoSpeciesStride;          // 336
+		constexpr std::size_t kV2TransportMaxKnots=112u;
+		constexpr std::size_t kV2TransportSpeciesStride=1u+5u*kV2TransportMaxKnots;// 561
+		constexpr std::size_t kV2TransportWords=kV2GasS*kV2TransportSpeciesStride; // 3366
+		// V2 DD thermo table: 8 species * 88 floats (704) + constants/bounds/affine (138) = 842 floats.
+		constexpr std::size_t kV2EOSDDSpeciesStride=88u;
+		constexpr std::size_t kV2EOSDDConstOffset=kV2S*kV2EOSDDSpeciesStride;      // 704
+		constexpr std::size_t kV2EOSDDWords=842u;
+		constexpr std::uint32_t kV2EOSPrefixLevels=10u;
+		constexpr std::uint32_t kV2EOSPrefixNodes=(UINT32_C(1)<<kV2EOSPrefixLevels)-1u; // 1023
+		constexpr std::size_t kV2EOSPrefixNodeFloats=kV2S*2u;                      // 16
+		constexpr std::size_t kV2EOSPrefixBytes=static_cast<std::size_t>(kV2EOSPrefixNodes)*
+			kV2EOSPrefixNodeFloats*sizeof(float);                                  // 65472 B
+
+		struct V2FCTParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t boundary[6],sideWallMinZ,hasBed;
+			float dx,dt,scale,nuH2OMass;
+			float feasibilityFactor,assemblyReserveFactor,ambientTotal,pad0;
+			float enthalpyBounds[16];
+		};
+
+		struct V2TransportParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t boundary[6],sideWallMinZ,dns;
+			float dx,Cv,Sc,Pr;
+			float recordTMin,recordTMax,transportTMin,transportTMax;
+		};
+
+		struct V2PhysicalFluxParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t boundary[6],sideOffset[6];
+			std::uint32_t sideWallMinZ,hasBed,projNullity,pad0;
+			float dx,ambientTemperatureK,ambientTotal,pad1;
+			float ambient[11],pad2;
+		};
+
+		struct V2AdvectiveParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t boundary[6],sideOffset[6];
+			std::uint32_t sideWallMinZ,hasBed,nullity,pad0;
+			float dx,pad1,pad2,pad3;
+			float ambient[11],pad4;
+		};
+
+		struct V2EOSParams
+		{
+			std::uint32_t cells,prefixNodes,prefixLevels,pad0;
+			float tMin,tMax,pad1,pad2;
+		};
+
+		struct V2TargetParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t hasOpen,pad0,pad1,pad2;
+			float dx,dt,tailThreshold,pad3;
+		};
+
+		struct V2CompatMomentumParams
+		{
+			std::uint32_t nx,ny,nz,cells;
+			std::uint32_t faceOffset[3],allFaces;
+			std::uint32_t boundary[6],sideWallMinZ,allPeriodic;
+			std::uint32_t useCentered,pad0;
+			float dx,dt;
+		};
+
+		static inline void SplitToDF(const double v,float* dst)
+		{
+			const float hi=static_cast<float>(v);
+			const float lo=static_cast<float>(v-static_cast<double>(hi));
+			dst[0]=hi;dst[1]=lo;
+		}
+
+		static bool PackV2ThermoFP32(const FireSimulationMethaneRecord& fuel,
+			std::array<float,kV2ThermoWords>& packed,std::string* error)
+		{
+			packed.fill(0.0f);
+			if(!fuel.IsValid()||fuel.SchemaVersion()!=2u||fuel.SpeciesOrder().size()!=kV2S){
+				if(error)*error="V2 FP32 thermo packing requires a valid V2 fuel record";
+				return false;
+			}
+			for(std::size_t s=0u;s<kV2S;++s){
+				const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[s].c_str());
+				if(!sp||sp->segments.empty()||sp->segments.size()>RISE::FireManifoldV2::MaxThermoSegments){
+					if(error)*error="V2 FP32 thermo species segments invalid";
+					return false;
+				}
+				float* dst=packed.data()+s*kV2ThermoSpeciesStride;
+				dst[0]=static_cast<float>(sp->molecularWeightKGPerKMol);
+				dst[1]=static_cast<float>(sp->segments.size());
+				for(std::size_t seg=0u;seg<sp->segments.size();++seg){
+					const FireThermochemistrySegment& sg=sp->segments[seg];
+					float* out=dst+2u+10u*seg;
+					out[0]=static_cast<float>(sg.temperatureMinK);
+					out[1]=static_cast<float>(sg.temperatureMaxK);
+					for(std::size_t k=0u;k<7u;++k)out[2u+k]=static_cast<float>(sg.coefficients[k]);
+					out[9]=static_cast<float>(sg.sensibleEnthalpyOffsetJPerKG);
+				}
+			}
+			return true;
+		}
+
+		static bool PackV2EOSDD(const FireSimulationMethaneRecord& fuel,
+			const double bracketMinK,const double bracketMaxK,
+			std::array<float,kV2EOSDDWords>& packed,std::string* error)
+		{
+			packed.fill(0.0f);
+			if(!fuel.IsValid()||fuel.SchemaVersion()!=2u||fuel.SpeciesOrder().size()!=kV2S||
+				!(bracketMinK>0.0)||!(bracketMaxK>bracketMinK)||
+				bracketMinK<fuel.TemperatureMinK()||bracketMaxK>fuel.TemperatureMaxK()){
+				if(error)*error="V2 DD thermo packing inputs are invalid";
+				return false;
+			}
+			constexpr double kR=8314.46261815324;
+			for(std::size_t s=0u;s<kV2S;++s){
+				const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[s].c_str());
+				if(!sp||sp->segments.empty()||sp->segments.size()>RISE::FireManifoldV2::MaxThermoSegments){
+					if(error)*error="V2 DD thermo species segments invalid";
+					return false;
+				}
+				float* dst=packed.data()+s*kV2EOSDDSpeciesStride;
+				SplitToDF(sp->molecularWeightKGPerKMol,dst);
+				dst[2]=static_cast<float>(sp->segments.size());
+				dst[3]=0.0f;
+				double spLower=std::numeric_limits<double>::max(),spUpper=0.0;
+				bool foundSeg=false;
+				for(std::size_t seg=0u;seg<sp->segments.size();++seg){
+					const FireThermochemistrySegment& sg=sp->segments[seg];
+					float* out=dst+8u+20u*seg;
+					SplitToDF(sg.temperatureMinK,out);
+					SplitToDF(sg.temperatureMaxK,out+2u);
+					for(std::size_t k=0u;k<7u;++k)SplitToDF(sg.coefficients[k],out+4u+2u*k);
+					SplitToDF(sg.sensibleEnthalpyOffsetJPerKG,out+18u);
+					if(sg.temperatureMaxK>=bracketMinK&&sg.temperatureMinK<=bracketMaxK){
+						foundSeg=true;
+						spLower=std::min(spLower,sg.certifiedCpLowerJPerKGK);
+						const double bLo=std::max(bracketMinK,sg.temperatureMinK);
+						const double bHi=std::min(bracketMaxK,sg.temperatureMaxK);
+						double absPoly=std::fabs(sg.coefficients[0])/(bLo*bLo)+
+							std::fabs(sg.coefficients[1])/bLo+std::fabs(sg.coefficients[2]);
+						double pwr=bHi;
+						for(std::size_t k=3u;k<7u;++k){absPoly+=std::fabs(sg.coefficients[k])*pwr;pwr*=bHi;}
+						spUpper=std::max(spUpper,absPoly*kR/sp->molecularWeightKGPerKMol);
+					}
+				}
+				if(!foundSeg||!std::isfinite(spLower)||!std::isfinite(spUpper)){
+					if(error)*error="V2 DD thermo certified Cp bounds invalid";
+					return false;
+				}
+				SplitToDF(spLower,dst+4u);
+				SplitToDF(spUpper,dst+6u);
+			}
+			float* c=packed.data()+kV2EOSDDConstOffset;
+			SplitToDF(kR,c+0u);
+			SplitToDF(fuel.ThermodynamicPressurePa(),c+2u);
+			SplitToDF(fuel.WaterProductMassPerFuelMass(),c+4u);
+			const double roundoff=FireSim::kFireV2AcceptedStateKappaEpsilon32*
+				static_cast<double>(std::numeric_limits<float>::epsilon());
+			SplitToDF(roundoff,c+6u);
+			SplitToDF(bracketMinK,c+8u);
+			SplitToDF(bracketMaxK,c+10u);
+			std::array<double,kV2S> recLo={},recHi={},brkLo={},brkHi={};
+			if(!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(fuel.TemperatureMinK(),recLo.data(),kV2S,error)||
+				!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(fuel.TemperatureMaxK(),recHi.data(),kV2S,error)||
+				!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(bracketMinK,brkLo.data(),kV2S,error)||
+				!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(bracketMaxK,brkHi.data(),kV2S,error))
+				return false;
+			for(std::size_t s=0u;s<kV2S;++s){
+				SplitToDF(recLo[s],c+12u+2u*s);
+				SplitToDF(recHi[s],c+12u+2u*(kV2S+s));
+				SplitToDF(brkLo[s],c+44u+2u*s);
+				SplitToDF(brkHi[s],c+44u+2u*(kV2S+s));
+			}
+			const FireCertifiedNullspace& affine=fuel.ConservativeReconstruction();
+			if(affine.stateDimension!=kV2M||affine.constraintRows>3u||
+				affine.constraintMatrix.size()!=affine.constraintRows*kV2M){
+				if(error)*error="V2 DD affine matrix is invalid";
+				return false;
+			}
+			c[76u]=static_cast<float>(affine.constraintRows);
+			c[77u]=static_cast<float>(affine.stateDimension);
+			for(std::size_t i=0u;i<affine.constraintMatrix.size();++i)
+				SplitToDF(affine.constraintMatrix[i],c+78u+2u*i);
+			return true;
+		}
+
+		static bool PackV2TransportTable(const FireSimulationMethaneRecord& fuel,
+			std::array<float,kV2TransportWords>& packed,
+			V2TransportParams& params,std::string* error)
+		{
+			packed.fill(0.0f);
+			const FireSimulationTransportRecord& tr=FireSimulationTransportRecord::ForFuel(fuel);
+			if(!fuel.IsValid()||fuel.SchemaVersion()!=2u||!tr.IsValid()||tr.SchemaVersion()!=2u||
+				fuel.SpeciesOrder().size()!=kV2S){
+				if(error)*error="V2 transport packing requires valid V2 fuel and transport records";
+				return false;
+			}
+			for(std::size_t s=0u;s<kV2GasS;++s){
+				const FireTransportSpecies* sp=tr.FindSpecies(fuel.SpeciesOrder()[s].c_str());
+				if(!sp||!sp->viscosity.IsValid()||!sp->conductivity.IsValid()||
+					sp->viscosity.Wavelengths()!=sp->conductivity.Wavelengths()||
+					sp->viscosity.Wavelengths().size()<2u||
+					sp->viscosity.Wavelengths().size()>kV2TransportMaxKnots){
+					if(error)*error="V2 transport curve is malformed";
+					return false;
+				}
+				const std::size_t count=sp->viscosity.Wavelengths().size();
+				float* dst=packed.data()+s*kV2TransportSpeciesStride;
+				dst[0]=static_cast<float>(count);
+				for(std::size_t k=0u;k<count;++k){
+					dst[1u+k]=static_cast<float>(sp->viscosity.Wavelengths()[k]);
+					dst[1u+kV2TransportMaxKnots+k]=static_cast<float>(sp->viscosity.Values()[k]);
+					dst[1u+2u*kV2TransportMaxKnots+k]=static_cast<float>(sp->viscosity.Slopes()[k]);
+					dst[1u+3u*kV2TransportMaxKnots+k]=static_cast<float>(sp->conductivity.Values()[k]);
+					dst[1u+4u*kV2TransportMaxKnots+k]=static_cast<float>(sp->conductivity.Slopes()[k]);
+				}
+			}
+			params.Cv=static_cast<float>(tr.VremanCv());
+			params.Sc=static_cast<float>(tr.TurbulentSchmidt());
+			params.Pr=static_cast<float>(tr.TurbulentPrandtl());
+			params.recordTMin=static_cast<float>(fuel.TemperatureMinK());
+			params.recordTMax=static_cast<float>(fuel.TemperatureMaxK());
+			params.transportTMin=static_cast<float>(tr.TemperatureMinK());
+			params.transportTMax=static_cast<float>(tr.TemperatureMaxK());
+			return true;
+		}
+
+		static const char* SingleStageFCTV2Source()
+		{
+			return R"METAL(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+using namespace metal;
+// V2 11-component / 13-row FCT & compatible total-mixture momentum kernels (§4.1.1, §2.2.3).
+constant uint V2_D = 11u;
+constant uint V2_M = 10u;
+constant uint V2_S = 8u;
+constant uint V2_SP0 = 2u;
+constant uint V2_GAS_END = 8u;
+constant uint V2_COND_END = 10u;
+constant uint V2_E = 10u;
+constant uint V2_ROWS = 13u;
+constant uint V2_MASS_ROWS = 11u;
+
+struct V2FCTParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint boundary[6],sideWallMinZ,hasBed;
+ float dx,dt,scale,nuH2OMass;
+ float feasibilityFactor,assemblyReserveFactor,ambientTotal,pad0;
+ float enthalpyBounds[16];
+};
+struct V2CompatMomentumParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint boundary[6],sideWallMinZ,allPeriodic;
+ uint useCentered,pad0;
+ float dx,dt;
+};
+inline uint v2_eff_b(constant uint (&b)[6],uint sideWallMinZ,uint side,uint z){
+ return (sideWallMinZ>0u&&side<4u&&z>=sideWallMinZ&&b[side]==1u)?2u:b[side];
+}
+inline uint v2_cell(uint nx,uint ny,uint x,uint y,uint z){return (z*ny+y)*nx+x;}
+inline uint v2_extent(uint nx,uint ny,uint nz,uint axis){return axis==0u?nx:(axis==1u?ny:nz);}
+inline uint v2_face(constant uint (&fo)[3],uint nx,uint ny,uint axis,uint x,uint y,uint z){
+ uint local=axis==0u?(z*ny+y)*(nx+1u)+x:(axis==1u?(z*(ny+1u)+y)*nx+x:(z*ny+y)*nx+x);
+ return fo[axis]+local;
+}
+inline uint v2_face_axis(constant uint (&fo)[3],uint packed){
+ return packed<fo[1]?0u:(packed<fo[2]?1u:2u);
+}
+inline void v2_face_coord(uint nx,uint ny,uint axis,uint local,thread uint& x,thread uint& y,thread uint& z){
+ if(axis==0u){x=local%(nx+1u);uint r=local/(nx+1u);y=r%ny;z=r/ny;return;}
+ if(axis==1u){x=local%nx;uint r=local/nx;y=r%(ny+1u);z=r/(ny+1u);return;}
+ x=local%nx;uint r=local/nx;y=r%ny;z=r/ny;
+}
+inline float v2_mass_block_scale(thread const float (&state)[11],float nu){
+ float s=max(1.0f,nu)*abs(state[0]);
+ for(uint c=1u;c<V2_E;++c)s+=abs(state[c]);
+ return max(1.0f,s);
+}
+inline float v2_energy_block_scale(thread const float (&state)[11],constant float (&bounds)[16]){
+ float s=abs(state[V2_E]);
+ for(uint sp=0u;sp<V2_S;++sp)s+=(abs(bounds[sp])+abs(bounds[V2_S+sp]))*abs(state[V2_SP0+sp]);
+ return max(1.0f,s);
+}
+inline float v2_row_scale(thread const float (&state)[11],uint row,float nu,constant float (&bounds)[16]){
+ return row<V2_MASS_ROWS?v2_mass_block_scale(state,nu):v2_energy_block_scale(state,bounds);
+}
+inline float v2_inequality(thread const float (&v)[11],uint row,float nu,constant float (&bounds)[16]){
+ if(row==0u)return -v[0];
+ if(row==1u)return -(nu*v[0]+v[1]);
+ if(row==2u){float c=v[0]+v[1];for(uint sp=0u;sp<V2_S;++sp)c-=v[V2_SP0+sp];return c;}
+ if(row<V2_MASS_ROWS)return -v[row-1u];
+ if(row==V2_MASS_ROWS){float lo=-v[V2_E];for(uint sp=0u;sp<V2_S;++sp)lo+=bounds[sp]*v[V2_SP0+sp];return lo;}
+ float hi=v[V2_E];for(uint sp=0u;sp<V2_S;++sp)hi-=bounds[V2_S+sp]*v[V2_SP0+sp];return hi;
+}
+
+// Kernel 1: compute lowState[11][cells], correction[6][11][cells], and check 13-row low envelope.
+// failure bit 0: nonfinite; bit 1: low-state r60 envelope refusal (retryable LowStateEnvelope).
+kernel void v2_fct_low_and_correction(
+ device const float* beginning [[buffer(0)]],
+ device const float* sourceDelta [[buffer(1)]],
+ device const float* lowFlux [[buffer(2)]],
+ device const float* fluxDelta [[buffer(3)]],
+ device float* lowState [[buffer(4)]],
+ device float* correction [[buffer(5)]],
+ device atomic_uint* failure [[buffer(6)]],
+ constant V2FCTParams& p [[buffer(7)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ uint x=gid%p.nx,y=(gid/p.nx)%p.ny,z=gid/(p.nx*p.ny);
+ uint loF[3]={v2_face(p.faceOffset,p.nx,p.ny,0u,x,y,z),
+  v2_face(p.faceOffset,p.nx,p.ny,1u,x,y,z),v2_face(p.faceOffset,p.nx,p.ny,2u,x,y,z)};
+ uint hiF[3]={v2_face(p.faceOffset,p.nx,p.ny,0u,x+1u,y,z),
+  v2_face(p.faceOffset,p.nx,p.ny,1u,x,y+1u,z),v2_face(p.faceOffset,p.nx,p.ny,2u,x,y,z+1u)};
+ float low[11];
+ for(uint c=0u;c<V2_D;++c){
+  float v=beginning[c*p.cells+gid]+sourceDelta[c*p.cells+gid];
+  uint base=c*p.allFaces;
+  for(uint a=0u;a<3u;++a){
+   v+=p.scale*(lowFlux[base+loF[a]]-lowFlux[base+hiF[a]]);
+   correction[((2u*a)*V2_D+c)*p.cells+gid]=p.scale*fluxDelta[base+loF[a]];
+   correction[((2u*a+1u)*V2_D+c)*p.cells+gid]=-p.scale*fluxDelta[base+hiF[a]];
+  }
+  if(!isfinite(v)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+  lowState[c*p.cells+gid]=v;low[c]=v;
+ }
+ for(uint row=0u;row<V2_ROWS;++row){
+  float excess=v2_inequality(low,row,p.nuH2OMass,p.enthalpyBounds);
+  float env=v2_row_scale(low,row,p.nuH2OMass,p.enthalpyBounds);
+  if(!isfinite(excess)||!isfinite(env)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+  if(excess>p.feasibilityFactor*env){atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;}
+ }
+}
+
+// Kernel 2: compute 13-row limiterRatio[13][cells].
+kernel void v2_fct_limiter_ratio(
+ device const float* lowState [[buffer(0)]],
+ device const float* correction [[buffer(1)]],
+ device float* limiterRatio [[buffer(2)]],
+ device atomic_uint* failure [[buffer(3)]],
+ constant V2FCTParams& p [[buffer(4)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ float low[11],minimum[11],local[6][11];
+ for(uint c=0u;c<V2_D;++c){
+  low[c]=lowState[c*p.cells+gid];
+  float lo=low[c],hi=low[c];
+  for(uint d=0u;d<6u;++d){
+   float delta=correction[(d*V2_D+c)*p.cells+gid];
+   local[d][c]=delta;
+   if(delta<0.0f)lo+=delta;else hi+=delta;
+  }
+  minimum[c]=(lo<=0.0f&&hi>=0.0f)?0.0f:min(abs(lo),abs(hi));
+ }
+ for(uint row=0u;row<V2_ROWS;++row){
+  float budgetScale=v2_row_scale(minimum,row,p.nuH2OMass,p.enthalpyBounds);
+  float requested=0.0f;
+  for(uint d=0u;d<6u;++d)requested+=max(0.0f,v2_inequality(local[d],row,p.nuH2OMass,p.enthalpyBounds));
+  float budget=max(0.0f,(p.feasibilityFactor-p.assemblyReserveFactor)*budgetScale-
+   v2_inequality(low,row,p.nuH2OMass,p.enthalpyBounds));
+  float ratio=requested>0.0f?min(1.0f,budget/requested):1.0f;
+  if(!isfinite(ratio)||ratio<0.0f||ratio>1.0f){
+   atomic_fetch_or_explicit(failure,4u,memory_order_relaxed);ratio=0.0f;
+  }
+  limiterRatio[row*p.cells+gid]=ratio;
+ }
+}
+
+// Kernel 3: compute sharedFaceAlpha[allFaces].
+kernel void v2_fct_shared_alpha(
+ device const float* fluxDelta [[buffer(0)]],
+ device const float* limiterRatio [[buffer(1)]],
+ device float* sharedAlpha [[buffer(2)]],
+ device atomic_uint* failure [[buffer(3)]],
+ constant V2FCTParams& p [[buffer(4)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ uint axis=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[axis];
+ uint x,y,z;v2_face_coord(p.nx,p.ny,axis,local,x,y,z);
+ uint coord=axis==0u?x:(axis==1u?y:z);
+ uint ext=v2_extent(p.nx,p.ny,p.nz,axis);
+ bool periodic=p.boundary[2u*axis]==0u;
+ bool haveLeft=periodic||coord>0u;
+ bool haveRight=periodic||coord<ext;
+ uint lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+ uint lCoord=coord>0u?coord-1u:ext-1u,rCoord=coord==ext?0u:coord;
+ if(axis==0u){lx=lCoord;rx=rCoord;}else if(axis==1u){ly=lCoord;ry=rCoord;}else{lz=lCoord;rz=rCoord;}
+ uint leftCell=haveLeft?v2_cell(p.nx,p.ny,lx,ly,lz):0u;
+ uint rightCell=haveRight?v2_cell(p.nx,p.ny,rx,ry,rz):0u;
+ float leftCorr[11],rightCorr[11];
+ for(uint c=0u;c<V2_D;++c){
+  float d=-p.scale*fluxDelta[c*p.allFaces+gid];
+  leftCorr[c]=d;rightCorr[c]=-d;
+ }
+ float accepted=1.0f;
+ for(uint row=0u;row<V2_ROWS;++row){
+  if(haveLeft&&v2_inequality(leftCorr,row,p.nuH2OMass,p.enthalpyBounds)>0.0f)
+   accepted=min(accepted,limiterRatio[row*p.cells+leftCell]);
+  if(haveRight&&v2_inequality(rightCorr,row,p.nuH2OMass,p.enthalpyBounds)>0.0f)
+   accepted=min(accepted,limiterRatio[row*p.cells+rightCell]);
+ }
+ if(!isfinite(accepted)||accepted<0.0f||accepted>1.0f){
+  atomic_fetch_or_explicit(failure,8u,memory_order_relaxed);accepted=0.0f;
+ }
+ sharedAlpha[gid]=accepted;
+}
+
+// Kernel 4: compute accepted[11][cells] and verify 13-row accepted envelope.
+kernel void v2_fct_accept(
+ device const float* lowState [[buffer(0)]],
+ device const float* fluxDelta [[buffer(1)]],
+ device const float* sharedAlpha [[buffer(2)]],
+ device float* accepted [[buffer(3)]],
+ device atomic_uint* failure [[buffer(4)]],
+ constant V2FCTParams& p [[buffer(5)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ uint x=gid%p.nx,y=(gid/p.nx)%p.ny,z=gid/(p.nx*p.ny);
+ uint loF[3]={v2_face(p.faceOffset,p.nx,p.ny,0u,x,y,z),
+  v2_face(p.faceOffset,p.nx,p.ny,1u,x,y,z),v2_face(p.faceOffset,p.nx,p.ny,2u,x,y,z)};
+ uint hiF[3]={v2_face(p.faceOffset,p.nx,p.ny,0u,x+1u,y,z),
+  v2_face(p.faceOffset,p.nx,p.ny,1u,x,y+1u,z),v2_face(p.faceOffset,p.nx,p.ny,2u,x,y,z+1u)};
+ float aLo[3]={sharedAlpha[loF[0]],sharedAlpha[loF[1]],sharedAlpha[loF[2]]};
+ float aHi[3]={sharedAlpha[hiF[0]],sharedAlpha[hiF[1]],sharedAlpha[hiF[2]]};
+ float val[11];
+ for(uint c=0u;c<V2_D;++c){
+  float v=lowState[c*p.cells+gid];
+  uint base=c*p.allFaces;
+  for(uint a=0u;a<3u;++a)
+   v+=p.scale*(aLo[a]*fluxDelta[base+loF[a]]-aHi[a]*fluxDelta[base+hiF[a]]);
+  if(!isfinite(v)){atomic_fetch_or_explicit(failure,16u,memory_order_relaxed);return;}
+  accepted[c*p.cells+gid]=v;val[c]=v;
+ }
+ for(uint row=0u;row<V2_ROWS;++row){
+  float excess=v2_inequality(val,row,p.nuH2OMass,p.enthalpyBounds);
+  float env=v2_row_scale(val,row,p.nuH2OMass,p.enthalpyBounds);
+  if(!isfinite(excess)||!isfinite(env)||excess>p.feasibilityFactor*env){
+   atomic_fetch_or_explicit(failure,32u,memory_order_relaxed);return;
+  }
+ }
+}
+
+// Kernel 5: compute accepted gas (2..7) and total-mixture (2..9) face fluxes.
+kernel void v2_fct_face_carriers(
+ device const float* lowFlux [[buffer(0)]],
+ device const float* fluxDelta [[buffer(1)]],
+ device const float* sharedAlpha [[buffer(2)]],
+ device float* acceptedGas [[buffer(3)]],
+ device float* acceptedTotal [[buffer(4)]],
+ device atomic_uint* failure [[buffer(5)]],
+ constant V2FCTParams& p [[buffer(6)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ float alpha=sharedAlpha[gid],gas=0.0f,total=0.0f;
+ for(uint c=V2_SP0;c<V2_COND_END;++c){
+  float f=lowFlux[c*p.allFaces+gid]+alpha*fluxDelta[c*p.allFaces+gid];
+  if(c<V2_GAS_END)gas+=f;
+  total+=f;
+ }
+ if(!isfinite(gas)||!isfinite(total))atomic_fetch_or_explicit(failure,64u,memory_order_relaxed);
+ acceptedGas[gid]=gas;acceptedTotal[gid]=total;
+}
+
+// Kernel 6: build compatible momentum carrier (accepted FCT or r264 centered rho_tot).
+kernel void v2_build_momentum_carrier(
+ device const float* advLow [[buffer(0)]],
+ device const float* advDelta [[buffer(1)]],
+ device const float* physTotal [[buffer(2)]],
+ device const float* sharedAlpha [[buffer(3)]],
+ device const float* velocity [[buffer(4)]],
+ device const float* cellTotalDensity [[buffer(5)]],
+ device float* carrier [[buffer(6)]],
+ device atomic_uint* failure [[buffer(7)]],
+ constant V2CompatMomentumParams& p [[buffer(8)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ uint axis=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[axis];
+ uint x,y,z;v2_face_coord(p.nx,p.ny,axis,local,x,y,z);
+ uint normal=axis==0u?x:(axis==1u?y:z),ext=v2_extent(p.nx,p.ny,p.nz,axis);
+ float val=advLow[gid]+sharedAlpha[gid]*advDelta[gid]+physTotal[gid];
+ if(p.useCentered!=0u){
+  bool interior=(normal>0u&&normal<ext)||(p.allPeriodic!=0u&&(normal==0u||normal==ext));
+  if(interior){
+   uint nEff=(p.allPeriodic!=0u&&normal==ext)?0u:normal;
+   uint lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+   uint lCoord=nEff==0u?ext-1u:nEff-1u;
+   if(axis==0u){lx=lCoord;rx=nEff;}else if(axis==1u){ly=lCoord;ry=nEff;}else{lz=lCoord;rz=nEff;}
+   uint faceRef=(p.allPeriodic!=0u&&normal==ext)?v2_face(p.faceOffset,p.nx,p.ny,axis,rx,ry,rz):gid;
+   float rhoL=cellTotalDensity[v2_cell(p.nx,p.ny,lx,ly,lz)];
+   float rhoR=cellTotalDensity[v2_cell(p.nx,p.ny,rx,ry,rz)];
+   val=0.5f*(rhoL+rhoR)*velocity[faceRef]+physTotal[faceRef];
+  }
+ }
+ if(!isfinite(val))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+ carrier[gid]=val;
+}
+
+// Kernel 7: compatible momentum advection divergence rate from carrier and frozen velocity.
+kernel void v2_compatible_momentum_advection(
+ device const float* carrier [[buffer(0)]],
+ device const float* velocity [[buffer(1)]],
+ device float* rate [[buffer(2)]],
+ device atomic_uint* failure [[buffer(3)]],
+ constant V2CompatMomentumParams& p [[buffer(4)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ uint comp=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[comp];
+ uint x,y,z;v2_face_coord(p.nx,p.ny,comp,local,x,y,z);
+ uint normal=comp==0u?x:(comp==1u?y:z);
+ uint ext=v2_extent(p.nx,p.ny,p.nz,comp);
+ if(p.allPeriodic!=0u){
+  if(normal==ext){
+   uint lx=comp==0u?0u:x,ly=comp==1u?0u:y,lz=comp==2u?0u:z;
+   normal=0u;x=lx;y=ly;z=lz;
+  }
+  uint cFace=v2_face(p.faceOffset,p.nx,p.ny,comp,x,y,z);
+  float div=0.0f;
+  for(uint d=0u;d<3u;++d){
+   uint cCoord=comp==0u?x:(comp==1u?y:z),cExt=v2_extent(p.nx,p.ny,p.nz,comp);
+   uint dCoord=d==0u?x:(d==1u?y:z),dExt=v2_extent(p.nx,p.ny,p.nz,d);
+   uint nextC=(cCoord+1u==cExt)?0u:cCoord+1u,prevC=cCoord>0u?cCoord-1u:cExt-1u;
+   uint nextD=(dCoord+1u==dExt)?0u:dCoord+1u,prevD=dCoord>0u?dCoord-1u:dExt-1u;
+   uint ncx=x,ncy=y,ncz=z,pcx=x,pcy=y,pcz=z,ndx=x,ndy=y,ndz=z,pdx=x,pdy=y,pdz=z;
+   if(comp==0u){ncx=nextC;pcx=prevC;}else if(comp==1u){ncy=nextC;pcy=prevC;}else{ncz=nextC;pcz=prevC;}
+   if(d==0u){ndx=nextD;pdx=prevD;}else if(d==1u){ndy=nextD;pdy=prevD;}else{ndz=nextD;pdz=prevD;}
+   float upper=0.0f,lower=0.0f;
+   if(d==comp){
+    uint nf=v2_face(p.faceOffset,p.nx,p.ny,comp,ncx,ncy,ncz);
+    uint pf=v2_face(p.faceOffset,p.nx,p.ny,comp,pdx,pdy,pdz);
+    upper=0.25f*(carrier[cFace]+carrier[nf])*(velocity[cFace]+velocity[nf]);
+    lower=0.25f*(carrier[pf]+carrier[cFace])*(velocity[pf]+velocity[cFace]);
+   }else{
+    uint pcux=pcx,pcuy=pcy,pcuz=pcz,cux=x,cuy=y,cuz=z;
+    if(d==0u){pcux=nextD;cux=nextD;}else if(d==1u){pcuy=nextD;cuy=nextD;}else{pcuz=nextD;cuz=nextD;}
+    upper=0.25f*(carrier[v2_face(p.faceOffset,p.nx,p.ny,d,pcux,pcuy,pcuz)]+
+                 carrier[v2_face(p.faceOffset,p.nx,p.ny,d,cux,cuy,cuz)])*
+                (velocity[cFace]+velocity[v2_face(p.faceOffset,p.nx,p.ny,comp,ndx,ndy,ndz)]);
+    lower=0.25f*(carrier[v2_face(p.faceOffset,p.nx,p.ny,d,pcx,pcy,pcz)]+
+                 carrier[v2_face(p.faceOffset,p.nx,p.ny,d,x,y,z)])*
+                (velocity[v2_face(p.faceOffset,p.nx,p.ny,comp,pdx,pdy,pdz)]+velocity[cFace]);
+   }
+   div+=(upper-lower)/p.dx;
+  }
+  if(!isfinite(div))atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);
+  rate[gid]=div;
+  return;
+ }
+ uint normalCount=ext+1u;
+ float div=0.0f;
+ for(uint d=0u;d<3u;++d){
+  if(d==comp){
+   uint pN=normal>0u?normal-1u:normal,nN=normal+1u<normalCount?normal+1u:normal;
+   uint px=x,py=y,pz=z,nx2=x,ny2=y,nz2=z;
+   if(comp==0u){px=pN;nx2=nN;}else if(comp==1u){py=pN;ny2=nN;}else{pz=pN;nz2=nN;}
+   uint pf=v2_face(p.faceOffset,p.nx,p.ny,comp,px,py,pz);
+   uint nf=v2_face(p.faceOffset,p.nx,p.ny,comp,nx2,ny2,nz2);
+   float upper=0.25f*(carrier[gid]+carrier[nf])*(velocity[gid]+velocity[nf]);
+   float lower=0.25f*(carrier[pf]+carrier[gid])*(velocity[pf]+velocity[gid]);
+   float ns=(normal==0u||normal+1u==normalCount)?2.0f:1.0f;
+   div+=ns*(upper-lower)/p.dx;
+  }else{
+   uint dExt=v2_extent(p.nx,p.ny,p.nz,d),dPos=d==0u?x:(d==1u?y:z);
+   uint cLo=normal>0u?normal-1u:0u,cHi=normal<ext?normal:ext-1u;
+   uint fLoU[3]={x,y,z},fHiU[3]={x,y,z},fLoL[3]={x,y,z},fHiL[3]={x,y,z};
+   fLoU[comp]=cLo;fLoU[d]=dPos+1u;fHiU[comp]=cHi;fHiU[d]=dPos+1u;
+   fLoL[comp]=cLo;fLoL[d]=dPos;fHiL[comp]=cHi;fHiL[d]=dPos;
+   uint vU[3]={x,y,z},vL[3]={x,y,z};
+   vU[d]=min(dPos+1u,dExt-1u);vL[d]=dPos>0u?dPos-1u:0u;
+   float upper=0.25f*(carrier[v2_face(p.faceOffset,p.nx,p.ny,d,fLoU[0],fLoU[1],fLoU[2])]+
+                      carrier[v2_face(p.faceOffset,p.nx,p.ny,d,fHiU[0],fHiU[1],fHiU[2])])*
+                     (velocity[gid]+velocity[v2_face(p.faceOffset,p.nx,p.ny,comp,vU[0],vU[1],vU[2])]);
+   float lower=0.25f*(carrier[v2_face(p.faceOffset,p.nx,p.ny,d,fLoL[0],fLoL[1],fLoL[2])]+
+                      carrier[v2_face(p.faceOffset,p.nx,p.ny,d,fHiL[0],fHiL[1],fHiL[2])])*
+                     (velocity[v2_face(p.faceOffset,p.nx,p.ny,comp,vL[0],vL[1],vL[2])]+velocity[gid]);
+   if(dPos==0u&&v2_eff_b(p.boundary,p.sideWallMinZ,2u*d,z)!=1u)lower=0.0f;
+   if(dPos+1u==dExt&&v2_eff_b(p.boundary,p.sideWallMinZ,2u*d+1u,z)!=1u)upper=0.0f;
+   div+=(upper-lower)/p.dx;
+  }
+ }
+ bool loB=normal==0u,hiB=normal+1u==normalCount;
+ if((loB||hiB)&&v2_eff_b(p.boundary,p.sideWallMinZ,2u*comp+(hiB?1u:0u),z)!=1u)div=0.0f;
+ else if(loB||hiB)div*=0.5f;
+ if(!isfinite(div))atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);
+ rate[gid]=div;
+}
+)METAL";
+		}
+
+		static const char* SourceV2()
+		{
+			return R"METAL(
+#include <metal_stdlib>
+#pragma clang fp contract(off)
+using namespace metal;
+// Phase 3b: V2 transport, physical flux, advective pair, composite flux,
+// certified DD EOS (8 species x 4 segments, fixed InvertEnergy endpoint rules),
+// certified DD divergence target + r70 drain + closed-box mean removal, and
+// resident step helpers.
+
+constant uint V2_D = 11u;
+constant uint V2_M = 10u;
+constant uint V2_S = 8u;
+constant uint V2_GAS_S = 6u;
+constant uint V2_SP0 = 2u;
+constant uint V2_GAS_END = 8u;
+constant uint V2_COND_END = 10u;
+constant uint V2_E = 10u;
+constant uint V2_THERMO_STRIDE = 42u;
+constant uint V2_TR_MAX_KNOTS = 112u;
+constant uint V2_TR_STRIDE = 561u;
+constant uint V2_EOS_SP_STRIDE = 88u;
+constant uint V2_EOS_CONST = 704u;
+
+struct V2DF { float hi; float lo; };
+inline V2DF df_make(float a){ V2DF r={a,0.0f}; return r; }
+inline V2DF df_load(device const float* t,uint o){ V2DF r={t[o],t[o+1u]}; return r; }
+inline V2DF df_quick(float a,float b){ float s=a+b; V2DF r={s,b-(s-a)}; return r; }
+inline V2DF df_two_sum(float a,float b){ float s=a+b,v=s-a; V2DF r={s,(a-(s-v))+(b-v)}; return r; }
+inline V2DF df_add(V2DF x,V2DF y){ V2DF s=df_two_sum(x.hi,y.hi); return df_quick(s.hi,s.lo+x.lo+y.lo); }
+inline V2DF df_addf(V2DF x,float y){ V2DF s=df_two_sum(x.hi,y); return df_quick(s.hi,s.lo+x.lo); }
+inline V2DF df_neg(V2DF x){ V2DF r={-x.hi,-x.lo}; return r; }
+inline V2DF df_sub(V2DF x,V2DF y){ return df_add(x,df_neg(y)); }
+inline V2DF df_abs(V2DF x){ return (x.hi<0.0f||(x.hi==0.0f&&x.lo<0.0f))?df_neg(x):x; }
+inline bool df_lt(V2DF x,V2DF y){ return x.hi<y.hi||(x.hi==y.hi&&x.lo<y.lo); }
+inline bool df_le(V2DF x,V2DF y){ return x.hi<y.hi||(x.hi==y.hi&&x.lo<=y.lo); }
+inline bool df_gt(V2DF x,V2DF y){ return df_lt(y,x); }
+inline bool df_ge(V2DF x,V2DF y){ return df_le(y,x); }
+inline V2DF df_mul(V2DF x,V2DF y){
+ float p=x.hi*y.hi,e=fma(x.hi,y.hi,-p);
+ e=fma(x.hi,y.lo,e);e=fma(x.lo,y.hi,e);
+ return df_quick(p,e);
+}
+inline V2DF df_mulf(V2DF x,float y){
+ float p=x.hi*y,e=fma(x.hi,y,-p);
+ e=fma(x.lo,y,e);
+ return df_quick(p,e);
+}
+inline V2DF df_div(V2DF x,V2DF y){
+ float q=x.hi/y.hi;
+ V2DF r=df_sub(x,df_mulf(y,q));
+ return df_quick(q,(r.hi+r.lo)/y.hi);
+}
+inline V2DF df_divf(V2DF x,float y){ return df_div(x,df_make(y)); }
+inline V2DF df_log(V2DF x){
+ int e=0;float m0=frexp(x.hi,e);
+ V2DF mx={ldexp(x.hi,-e),ldexp(x.lo,-e)};
+ if(m0<0.70710678f){mx=df_mulf(mx,2.0f);e-=1;}
+ V2DF y=df_div(df_addf(mx,-1.0f),df_addf(mx,1.0f));
+ V2DF y2=df_mul(y,y),term=y,sum=y;
+ for(uint odd=3u;odd<=19u;odd+=2u){
+  term=df_mul(term,y2);sum=df_add(sum,df_divf(term,float(odd)));
+ }
+ V2DF ln2={0.693147182464599609375f,-1.9046542121259336e-9f};
+ return df_add(df_mulf(sum,2.0f),df_mulf(ln2,float(e)));
+}
+
+struct V2BasisDF { V2DF invT,logT,t,t2,t3,t4,t5; };
+inline V2BasisDF v2_basis_df(V2DF T){
+ V2BasisDF b;
+ b.t=T;b.invT=df_div(df_make(1.0f),T);b.logT=df_log(T);
+ b.t2=df_mul(T,T);b.t3=df_mul(b.t2,T);b.t4=df_mul(b.t2,b.t2);b.t5=df_mul(b.t4,T);
+ return b;
+}
+inline bool v2_find_seg_df(device const float* dd,uint sp,V2DF T,thread uint& segOut){
+ uint base=sp*V2_EOS_SP_STRIDE;uint count=uint(dd[base+2u]);
+ for(uint s=0u;s<count;++s){
+  uint o=base+8u+20u*s;
+  V2DF lo=df_load(dd,o),hi=df_load(dd,o+2u);
+  if(df_ge(T,lo)&&(df_lt(T,hi)||(s+1u==count&&df_le(T,hi)))){segOut=o;return true;}
+ }
+ return false;
+}
+inline V2DF v2_enthalpy_df(device const float* dd,uint sp,uint segOff,thread const V2BasisDF& b){
+ V2DF W=df_load(dd,sp*V2_EOS_SP_STRIDE),R=df_load(dd,V2_EOS_CONST);
+ V2DF a0=df_load(dd,segOff+4u),a1=df_load(dd,segOff+6u),a2=df_load(dd,segOff+8u),
+      a3=df_load(dd,segOff+10u),a4=df_load(dd,segOff+12u),a5=df_load(dd,segOff+14u),
+      a6=df_load(dd,segOff+16u),off=df_load(dd,segOff+18u);
+ V2DF anti=df_neg(df_mul(a0,b.invT));
+ anti=df_add(anti,df_mul(a1,b.logT));
+ anti=df_add(anti,df_mul(a2,b.t));
+ anti=df_add(anti,df_divf(df_mul(a3,b.t2),2.0f));
+ anti=df_add(anti,df_divf(df_mul(a4,b.t3),3.0f));
+ anti=df_add(anti,df_divf(df_mul(a5,b.t4),4.0f));
+ anti=df_add(anti,df_divf(df_mul(a6,b.t5),5.0f));
+ return df_add(df_mul(df_div(R,W),anti),off);
+}
+inline V2DF v2_cp_df(device const float* dd,uint sp,uint segOff,thread const V2BasisDF& b){
+ V2DF W=df_load(dd,sp*V2_EOS_SP_STRIDE),R=df_load(dd,V2_EOS_CONST);
+ V2DF a0=df_load(dd,segOff+4u),a1=df_load(dd,segOff+6u),a2=df_load(dd,segOff+8u),
+      a3=df_load(dd,segOff+10u),a4=df_load(dd,segOff+12u),a5=df_load(dd,segOff+14u),
+      a6=df_load(dd,segOff+16u);
+ V2DF invT2=df_mul(b.invT,b.invT);
+ V2DF cp=df_mul(a0,invT2);
+ cp=df_add(cp,df_mul(a1,b.invT));
+ cp=df_add(cp,a2);
+ cp=df_add(cp,df_mul(a3,b.t));
+ cp=df_add(cp,df_mul(a4,b.t2));
+ cp=df_add(cp,df_mul(a5,b.t3));
+ cp=df_add(cp,df_mul(a6,b.t4));
+ return df_mul(df_div(R,W),cp);
+}
+
+struct V2TransportParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint boundary[6],sideWallMinZ,dns;
+ float dx,Cv,Sc,Pr;
+ float recordTMin,recordTMax,transportTMin,transportTMax;
+};
+struct V2PhysicalFluxParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint boundary[6],sideOffset[6];
+ uint sideWallMinZ,hasBed,projNullity,pad0;
+ float dx,ambientTemperatureK,ambientTotal,pad1;
+ float ambient[11],pad2;
+};
+struct V2AdvectiveParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint boundary[6],sideOffset[6];
+ uint sideWallMinZ,hasBed,nullity,pad0;
+ float dx,pad1,pad2,pad3;
+ float ambient[11],pad4;
+};
+struct V2EOSParams {
+ uint cells,prefixNodes,prefixLevels,pad0;
+ float tMin,tMax,pad1,pad2;
+};
+struct V2TargetParams {
+ uint nx,ny,nz,cells;
+ uint faceOffset[3],allFaces;
+ uint hasOpen,pad0,pad1,pad2;
+ float dx,dt,tailThreshold,pad3;
+};
+
+inline uint v2_eff_b(constant uint (&b)[6],uint sideWallMinZ,uint side,uint z){
+ return (sideWallMinZ>0u&&side<4u&&z>=sideWallMinZ&&b[side]==1u)?2u:b[side];
+}
+inline uint v2_cell(uint nx,uint ny,uint x,uint y,uint z){return (z*ny+y)*nx+x;}
+inline uint v2_extent(uint nx,uint ny,uint nz,uint axis){return axis==0u?nx:(axis==1u?ny:nz);}
+inline uint v2_face(constant uint (&fo)[3],uint nx,uint ny,uint axis,uint x,uint y,uint z){
+ uint local=axis==0u?(z*ny+y)*(nx+1u)+x:(axis==1u?(z*(ny+1u)+y)*nx+x:(z*ny+y)*nx+x);
+ return fo[axis]+local;
+}
+inline uint v2_face_axis(constant uint (&fo)[3],uint packed){
+ return packed<fo[1]?0u:(packed<fo[2]?1u:2u);
+}
+inline void v2_face_coord(uint nx,uint ny,uint axis,uint local,thread uint& x,thread uint& y,thread uint& z){
+ if(axis==0u){x=local%(nx+1u);uint r=local/(nx+1u);y=r%ny;z=r/ny;return;}
+ if(axis==1u){x=local%nx;uint r=local/nx;y=r%(ny+1u);z=r/(ny+1u);return;}
+ x=local%nx;uint r=local/nx;y=r%ny;z=r/ny;
+}
+inline uint v2_side_index(uint nx,uint ny,uint side,uint x,uint y,uint z){
+ return side<2u?(z*ny+y):(side<4u?(z*nx+x):(y*nx+x));
+}
+inline float v2_bed_imposed(device const float* bedFlux,uint bedFaces,uint f2d,uint comp){
+ if(comp==0u||comp==2u)return bedFlux[f2d];
+ if(comp==1u||comp==6u)return bedFlux[bedFaces+f2d];
+ if(comp==10u)return bedFlux[2u*bedFaces+f2d];
+ return 0.0f;
+}
+
+// Kernel A: compute raw total-mixture density rho_tot = sum_{c=2..9} Q[c] (matching CPU ComputeFireProductionTotalMixtureDensityV2CPU).
+kernel void v2_total_mixture_density(
+ device const float* state [[buffer(0)]],
+ device float* totalDensity [[buffer(1)]],
+ device atomic_uint* failure [[buffer(2)]],
+ constant uint& cells [[buffer(3)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=cells)return;
+ float s=0.0f;
+ for(uint c=V2_SP0;c<V2_COND_END;++c)s+=state[c*cells+gid];
+ if(!isfinite(s)||!(s>0.0f))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+ totalDensity[gid]=s;
+}
+
+inline float v2_tr_cp(device const float* thermo,uint sp,float T,thread bool& valid){
+ device const float* rec=thermo+V2_THERMO_STRIDE*sp;uint segs=uint(rec[1]);
+ device const float* sel=rec+2u;bool found=false;
+ for(uint s=0u;s<segs;++s){device const float* cand=rec+2u+10u*s;
+  if(T>=cand[0]&&(T<cand[1]||(s+1u==segs&&T==cand[1]))){sel=cand;found=true;break;}}
+ if(!found){valid=false;return 0.0f;}
+ float inv=1.0f/T,t2=T*T;
+ float cp=sel[2]*inv*inv+sel[3]*inv+sel[4]+sel[5]*T+sel[6]*t2+sel[7]*t2*T+sel[8]*t2*t2;
+ cp*=8314.46261815324f/rec[0];
+ if(!(cp>0.0f)||!isfinite(cp))valid=false;
+ return cp;
+}
+inline float v2_tr_curve(device const float* transport,uint sp,uint field,float T,thread bool& valid){
+ device const float* rec=transport+sp*V2_TR_STRIDE;uint count=uint(rec[0]);
+ if(count<2u||count>V2_TR_MAX_KNOTS){valid=false;return 0.0f;}
+ uint kOff=1u,vOff=1u+V2_TR_MAX_KNOTS+field*2u*V2_TR_MAX_KNOTS,sOff=vOff+V2_TR_MAX_KNOTS;
+ if(T<=rec[kOff])return rec[vOff];
+ if(T>=rec[kOff+count-1u])return rec[vOff+count-1u];
+ uint lo=0u,hi=count-1u;
+ while(hi-lo>1u){uint mid=(lo+hi)/2u;if(T<rec[kOff+mid])hi=mid;else lo=mid;}
+ float h=rec[kOff+hi]-rec[kOff+lo],t=(T-rec[kOff+lo])/h,t2=t*t,t3=t2*t;
+ return (2.0f*t3-3.0f*t2+1.0f)*rec[vOff+lo]+(t3-2.0f*t2+t)*h*rec[sOff+lo]+
+  (-2.0f*t3+3.0f*t2)*rec[vOff+hi]+(t3-t2)*h*rec[sOff+hi];
+}
+inline float v2_wilke_phi(float mui,float muj,float wi,float wj){
+ float num=1.0f+sqrt(mui/muj)*sqrt(sqrt(wj/wi));
+ return num*num/sqrt(8.0f*(1.0f+wi/wj));
+}
+
+inline float v2_cell_vel(device const float* velocity,constant uint (&fo)[3],uint nx,uint ny,
+ uint comp,uint cx,uint cy,uint cz){
+ return 0.5f*(velocity[v2_face(fo,nx,ny,comp,cx,cy,cz)]+
+              velocity[v2_face(fo,nx,ny,comp,cx+(comp==0u),cy+(comp==1u),cz+(comp==2u))]);
+}
+
+// Kernel B: V2 molecular + Vreman LES transport (matches EvaluateFireProductionMolecularTransportV2CPU).
+kernel void v2_molecular_transport(
+ device const float* state [[buffer(0)]],
+ device const float* temperature [[buffer(1)]],
+ device const float* velocity [[buffer(2)]],
+ device const float* thermo [[buffer(3)]],
+ device const float* transport [[buffer(4)]],
+ device float* diffusivity [[buffer(5)]],
+ device float* conductivity [[buffer(6)]],
+ device float* molecularNu [[buffer(7)]],
+ device atomic_uint* failure [[buffer(8)]],
+ constant V2TransportParams& p [[buffer(9)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ uint x=gid%p.nx,y=(gid/p.nx)%p.ny,z=gid/(p.nx*p.ny);
+ float T=temperature[gid];
+ bool valid=isfinite(T)&&T>=p.recordTMin&&T<=p.recordTMax;
+ float pos[8],gas=0.0f,total=0.0f;
+ for(uint s=0u;s<V2_S;++s){
+  float q=state[(V2_SP0+s)*p.cells+gid];
+  if(!isfinite(q))valid=false;
+  pos[s]=max(0.0f,q);
+  if(s<V2_GAS_S)gas+=pos[s];
+  total+=pos[s];
+ }
+ if(!(gas>0.0f)||!(total>0.0f)||!isfinite(total))valid=false;
+ float volCp=0.0f;
+ for(uint s=0u;s<V2_S;++s)volCp+=pos[s]*v2_tr_cp(thermo,s,T,valid);
+ float lookupK=clamp(T,p.transportTMin,p.transportTMax);
+ float mole[6],mu[6],cond[6],moleTotal=0.0f;
+ for(uint s=0u;s<V2_GAS_S;++s){
+  float mf=gas>0.0f?pos[s]/gas:0.0f;
+  float w=thermo[V2_THERMO_STRIDE*s];
+  mole[s]=mf/w;moleTotal+=mole[s];
+  mu[s]=v2_tr_curve(transport,s,0u,lookupK,valid);
+  cond[s]=v2_tr_curve(transport,s,1u,lookupK,valid);
+ }
+ if(!(moleTotal>0.0f)||!isfinite(moleTotal))valid=false;
+ else for(uint s=0u;s<V2_GAS_S;++s)mole[s]/=moleTotal;
+ float mixMu=0.0f,mixK=0.0f;
+ for(uint i=0u;i<V2_GAS_S;++i){
+  float denom=0.0f;
+  for(uint j=0u;j<V2_GAS_S;++j)
+   denom+=mole[j]*v2_wilke_phi(mu[i],mu[j],thermo[V2_THERMO_STRIDE*i],thermo[V2_THERMO_STRIDE*j]);
+  mixMu+=mole[i]*mu[i]/denom;mixK+=mole[i]*cond[i]/denom;
+ }
+ float eddy=0.0f;
+ if(p.dns==0u){
+  float grad[3][3];
+  for(uint d=0u;d<3u;++d){
+   uint coord=d==0u?x:(d==1u?y:z),ext=v2_extent(p.nx,p.ny,p.nz,d);
+   bool periodic=p.boundary[2u*d]==0u;
+   for(uint c=0u;c<3u;++c){
+    float prev=0.0f,next=0.0f;
+    if(coord>0u||periodic){
+     uint px=x,py=y,pz=z;uint pos2=coord>0u?coord-1u:ext-1u;
+     if(d==0u)px=pos2;else if(d==1u)py=pos2;else pz=pos2;
+     prev=v2_cell_vel(velocity,p.faceOffset,p.nx,p.ny,c,px,py,pz);
+    }else{
+     bool open=v2_eff_b(p.boundary,p.sideWallMinZ,2u*d,z)==1u;
+     float cv=v2_cell_vel(velocity,p.faceOffset,p.nx,p.ny,c,x,y,z);
+     float fv=(c==d)?velocity[v2_face(p.faceOffset,p.nx,p.ny,c,x,y,z)]:0.0f;
+     prev=open?cv:(2.0f*fv-cv);
+    }
+    if(coord+1u<ext||periodic){
+     uint nx2=x,ny2=y,nz2=z;uint pos2=coord+1u<ext?coord+1u:0u;
+     if(d==0u)nx2=pos2;else if(d==1u)ny2=pos2;else nz2=pos2;
+     next=v2_cell_vel(velocity,p.faceOffset,p.nx,p.ny,c,nx2,ny2,nz2);
+    }else{
+     bool open=v2_eff_b(p.boundary,p.sideWallMinZ,2u*d+1u,z)==1u;
+     float cv=v2_cell_vel(velocity,p.faceOffset,p.nx,p.ny,c,x,y,z);
+     uint fx=x+(d==0u?1u:0u),fy=y+(d==1u?1u:0u),fz=z+(d==2u?1u:0u);
+     float fv=(c==d)?velocity[v2_face(p.faceOffset,p.nx,p.ny,c,fx,fy,fz)]:0.0f;
+     next=open?cv:(2.0f*fv-cv);
+    }
+    grad[d][c]=(next-prev)/(2.0f*p.dx);
+   }
+  }
+  float alpha2=0.0f,beta[3][3]={{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f}};
+  for(uint i=0u;i<3u;++i)for(uint j=0u;j<3u;++j)alpha2+=grad[i][j]*grad[i][j];
+  float w2=p.dx*p.dx;
+  for(uint m=0u;m<3u;++m)for(uint i=0u;i<3u;++i)for(uint j=0u;j<3u;++j)beta[i][j]+=w2*grad[m][i]*grad[m][j];
+  float rawB=beta[0][0]*beta[1][1]-beta[0][1]*beta[0][1]+
+             beta[0][0]*beta[2][2]-beta[0][2]*beta[0][2]+
+             beta[1][1]*beta[2][2]-beta[1][2]*beta[1][2];
+  eddy=alpha2==0.0f?0.0f:p.Cv*sqrt(max(0.0f,rawB)/alpha2);
+ }
+ float molD=mixMu/(total*0.7f);
+ float totD=molD+eddy/p.Sc;
+ float effK=mixK+volCp*eddy/p.Pr;
+ float molNu=mixMu/total;
+ if(!(molD>0.0f)||!(volCp>0.0f)||!isfinite(totD)||!isfinite(effK)||!isfinite(molNu))valid=false;
+ diffusivity[gid]=totD;conductivity[gid]=effK;molecularNu[gid]=molNu;
+ if(!valid)atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+}
+
+inline float v2_total_at(device const float* state,uint cells,uint cell){
+ float t=0.0f;for(uint c=V2_SP0;c<V2_COND_END;++c)t+=state[c*cells+cell];return t;
+}
+
+// Kernel C: V2 physical flux (bed inlets + conductive walls + ker(C_3s) FMDF projection + 8-species enthalpy).
+kernel void v2_physical_flux(
+ device const float* state [[buffer(0)]],
+ device const float* temperature [[buffer(1)]],
+ device const float* diffusivity [[buffer(2)]],
+ device const float* conductivity [[buffer(3)]],
+ device const float* velocity [[buffer(4)]],
+ device const uchar* inflow [[buffer(5)]],
+ device const uchar* bedMask [[buffer(6)]],
+ device const float* bedFlux [[buffer(7)]],
+ device const float* eosDD [[buffer(8)]],
+ device const float* projBasisDD [[buffer(9)]],
+ device float* physMass [[buffer(10)]],
+ device float* physEnergy [[buffer(11)]],
+ device float* physGas [[buffer(12)]],
+ device float* physTotal [[buffer(13)]],
+ device atomic_uint* failure [[buffer(14)]],
+ constant V2PhysicalFluxParams& p [[buffer(15)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ uint axis=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[axis];
+ uint x,y,z;v2_face_coord(p.nx,p.ny,axis,local,x,y,z);
+ uint normal=axis==0u?x:(axis==1u?y:z),ext=v2_extent(p.nx,p.ny,p.nz,axis);
+ uint bedFaces=p.nx*p.ny;
+ if(axis==2u&&z==0u&&p.hasBed!=0u){
+  uint f2d=y*p.nx+x;
+  if(bedMask[f2d]!=0u){
+   float u=velocity[gid];
+   uint cell=v2_cell(p.nx,p.ny,x,y,0u);
+   for(uint c=0u;c<V2_M;++c){
+    float v=v2_bed_imposed(bedFlux,bedFaces,f2d,c)-u*state[c*p.cells+cell];
+    if(!isfinite(v))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+    physMass[c*p.allFaces+gid]=v;
+   }
+   float ev=v2_bed_imposed(bedFlux,bedFaces,f2d,V2_E)-u*state[V2_E*p.cells+cell];
+   if(!isfinite(ev))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+   physEnergy[gid]=ev;
+   float gasD=0.0f,totD=0.0f;
+   for(uint c=V2_SP0;c<V2_COND_END;++c){
+    float q=state[c*p.cells+cell];if(c<V2_GAS_END)gasD+=q;totD+=q;
+   }
+   float inj=bedFlux[f2d]+bedFlux[bedFaces+f2d];
+   physGas[gid]=inj-u*gasD;physTotal[gid]=inj-u*totD;
+   return;
+  }
+  for(uint c=0u;c<V2_M;++c)physMass[c*p.allFaces+gid]=0.0f;
+  physGas[gid]=0.0f;physTotal[gid]=0.0f;
+  physEnergy[gid]=bedFlux[2u*bedFaces+f2d];
+  return;
+ }
+ bool boundaryFace=(normal==0u||normal==ext);
+ if(p.boundary[2u*axis]==0u){boundaryFace=false;if(normal==ext)normal=0u;}
+ uint left=0u,right=0u;
+ float leftT=0.0f,rightT=0.0f,rhoD=0.0f,cond=0.0f,dist=p.dx;
+ bool leftAmb=false,rightAmb=false;
+ if(boundaryFace){
+  bool upper=(normal==ext);uint side=2u*axis+(upper?1u:0u);
+  if(v2_eff_b(p.boundary,p.sideWallMinZ,side,z)==2u||
+     inflow[p.sideOffset[side]+v2_side_index(p.nx,p.ny,side,x,y,z)]==0u){
+   for(uint c=0u;c<V2_M;++c)physMass[c*p.allFaces+gid]=0.0f;
+   physEnergy[gid]=0.0f;physGas[gid]=0.0f;physTotal[gid]=0.0f;
+   return;
+  }
+  uint ix=x,iy=y,iz=z;uint ic=upper?ext-1u:0u;
+  if(axis==0u)ix=ic;else if(axis==1u)iy=ic;else iz=ic;
+  uint interior=v2_cell(p.nx,p.ny,ix,iy,iz);left=right=interior;
+  leftAmb=!upper;rightAmb=upper;
+  leftT=leftAmb?p.ambientTemperatureK:temperature[interior];
+  rightT=rightAmb?p.ambientTemperatureK:temperature[interior];
+  float tot=v2_total_at(state,p.cells,interior);
+  if(!(tot>0.0f)){atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;}
+  rhoD=tot*diffusivity[interior];cond=conductivity[interior];dist=0.5f*p.dx;
+ }else{
+  uint lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+  uint lc=(normal==0u)?ext-1u:normal-1u,rc=(normal==ext)?0u:normal;
+  if(axis==0u){lx=lc;rx=rc;}else if(axis==1u){ly=lc;ry=rc;}else{lz=lc;rz=rc;}
+  left=v2_cell(p.nx,p.ny,lx,ly,lz);right=v2_cell(p.nx,p.ny,rx,ry,rz);
+  leftT=temperature[left];rightT=temperature[right];
+  float tL=v2_total_at(state,p.cells,left),tR=v2_total_at(state,p.cells,right);
+  if(!(tL>0.0f)||!(tR>0.0f)){atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;}
+  float aD=tL*diffusivity[left],bD=tR*diffusivity[right];
+  rhoD=(aD>0.0f&&bD>0.0f)?(2.0f*aD*bD/(aD+bD)):0.0f;
+  float aK=conductivity[left],bK=conductivity[right];
+  cond=(aK>0.0f&&bK>0.0f)?(2.0f*aK*bK/(aK+bK)):0.0f;
+ }
+ float tL=leftAmb?p.ambientTotal:v2_total_at(state,p.cells,left);
+ float tR=rightAmb?p.ambientTotal:v2_total_at(state,p.cells,right);
+ if(!(tL>0.0f)||!(tR>0.0f)){atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;}
+ float raw[10];
+ for(uint c=0u;c<V2_M;++c){
+  float ql=leftAmb?p.ambient[c]:state[c*p.cells+left];
+  float qr=rightAmb?p.ambient[c]:state[c*p.cells+right];
+  raw[c]=-rhoD*(qr/tR-ql/tL)/dist;
+ }
+ V2DF coords[10];
+ for(uint col=0u;col<p.projNullity;++col){
+  V2DF sum=df_make(0.0f);
+  for(uint r=0u;r<V2_M;++r){
+   V2DF n=df_load(projBasisDD,2u*(r*p.projNullity+col));
+   sum=df_add(sum,df_mulf(n,raw[r]));
+  }
+  coords[col]=sum;
+ }
+ float projected[10];
+ float gas=0.0f,total=0.0f;
+ for(uint r=0u;r<V2_M;++r){
+  V2DF sum=df_make(0.0f);
+  for(uint col=0u;col<p.projNullity;++col){
+   V2DF n=df_load(projBasisDD,2u*(r*p.projNullity+col));
+   sum=df_add(sum,df_mul(n,coords[col]));
+  }
+  projected[r]=sum.hi;
+  if(!isfinite(projected[r]))atomic_fetch_or_explicit(failure,4u,memory_order_relaxed);
+  physMass[r*p.allFaces+gid]=projected[r];
+  if(r>=V2_SP0&&r<V2_GAS_END)gas+=projected[r];
+  if(r>=V2_SP0)total+=projected[r];
+ }
+ float faceT=0.5f*(leftT+rightT);
+ V2BasisDF bf=v2_basis_df(df_make(faceT));
+ float energy=0.0f;
+ for(uint sp=0u;sp<V2_S;++sp){
+  uint segOff=0u;
+  if(!v2_find_seg_df(eosDD,sp,bf.t,segOff)){atomic_fetch_or_explicit(failure,8u,memory_order_relaxed);return;}
+  float h=v2_enthalpy_df(eosDD,sp,segOff,bf).hi;
+  energy+=h*projected[V2_SP0+sp];
+ }
+ energy-=cond*(rightT-leftT)/dist;
+ if(!isfinite(energy)||!isfinite(gas)||!isfinite(total))
+  atomic_fetch_or_explicit(failure,4u,memory_order_relaxed);
+ physEnergy[gid]=energy;physGas[gid]=gas;physTotal[gid]=total;
+}
+
+inline float v2_mc(float b,float f){
+ if(b*f<=0.0f)return 0.0f;
+ float c=0.5f*(b+f),s=c<0.0f?-1.0f:1.0f;
+ return s*min(abs(c),2.0f*min(abs(b),abs(f)));
+}
+
+inline float v2_stage_val(device const float* state,device const uchar* inflow,
+ constant V2AdvectiveParams& p,uint comp,uint sx,uint sy,uint sz,uint ax,int shift){
+ int cc=int(ax==0u?sx:(ax==1u?sy:sz))+shift;
+ int ex=int(v2_extent(p.nx,p.ny,p.nz,ax));
+ if(cc>=0&&cc<ex){
+  if(ax==0u)sx=uint(cc);else if(ax==1u)sy=uint(cc);else sz=uint(cc);
+  return state[comp*p.cells+v2_cell(p.nx,p.ny,sx,sy,sz)];
+ }
+ uint sd=2u*ax+(cc>=ex?1u:0u);
+ uint ef=v2_eff_b(p.boundary,p.sideWallMinZ,sd,sz);
+ if(ef==0u){
+  uint w=cc<0?uint(ex-1):0u;
+  if(ax==0u)sx=w;else if(ax==1u)sy=w;else sz=w;
+  return state[comp*p.cells+v2_cell(p.nx,p.ny,sx,sy,sz)];
+ }
+ uint cl=cc<0?0u:uint(ex-1);
+ if(ax==0u)sx=cl;else if(ax==1u)sy=cl;else sz=cl;
+ float interior=state[comp*p.cells+v2_cell(p.nx,p.ny,sx,sy,sz)];
+ return (ef==1u&&inflow[p.sideOffset[sd]+v2_side_index(p.nx,p.ny,sd,sx,sy,sz)]!=0u)?
+  p.ambient[comp]:interior;
+}
+
+// Kernel D: V2 advective flux pair (lowFlux, fluxDelta) with ker(A_3s) MC slope limiting.
+kernel void v2_advective_pair(
+ device const float* state [[buffer(0)]],
+ device const float* velocity [[buffer(1)]],
+ device const uchar* inflow [[buffer(2)]],
+ device const uchar* bedMask [[buffer(3)]],
+ device const float* nullspaceBasis [[buffer(4)]],
+ device const float* coordProjector [[buffer(5)]],
+ device float* lowFlux [[buffer(6)]],
+ device float* fluxDelta [[buffer(7)]],
+ device atomic_uint* failure [[buffer(8)]],
+ constant V2AdvectiveParams& p [[buffer(9)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ uint axis=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[axis];
+ uint x,y,z;v2_face_coord(p.nx,p.ny,axis,local,x,y,z);
+ uint coord=axis==0u?x:(axis==1u?y:z),ext=v2_extent(p.nx,p.ny,p.nz,axis);
+ float vel=velocity[gid];
+ if(axis==2u&&z==0u&&p.hasBed!=0u&&bedMask[y*p.nx+x]!=0u){
+  uint c0=v2_cell(p.nx,p.ny,x,y,0u);
+  for(uint c=0u;c<V2_D;++c){
+   float lf=vel*state[c*p.cells+c0];
+   if(!isfinite(lf))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+   lowFlux[c*p.allFaces+gid]=lf;fluxDelta[c*p.allFaces+gid]=0.0f;
+  }
+  return;
+ }
+ bool boundaryFace=(coord==0u||coord==ext);
+ uint side=2u*axis+(coord==ext?1u:0u);
+ uint eff=boundaryFace?v2_eff_b(p.boundary,p.sideWallMinZ,side,z):0u;
+ if(boundaryFace&&eff==2u){
+  for(uint c=0u;c<V2_D;++c){lowFlux[c*p.allFaces+gid]=0.0f;fluxDelta[c*p.allFaces+gid]=0.0f;}
+  return;
+ }
+ if(boundaryFace&&eff!=0u){
+  int sh=vel>=0.0f?-1:0;
+  for(uint c=0u;c<V2_D;++c){
+   float lf=vel*v2_stage_val(state,inflow,p,c,x,y,z,axis,sh);
+   if(!isfinite(lf))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+   lowFlux[c*p.allFaces+gid]=lf;fluxDelta[c*p.allFaces+gid]=0.0f;
+  }
+  return;
+ }
+ uint rC=(coord==ext)?0u:coord,lC=(rC==0u)?ext-1u:rC-1u;
+ uint lx=x,ly=y,lz=z,rx=x,ry=y,rz=z;
+ if(axis==0u){lx=lC;rx=rC;}else if(axis==1u){ly=lC;ry=rC;}else{lz=lC;rz=rC;}
+ bool fromLeft=(vel>=0.0f);
+ uint dx2=fromLeft?lx:rx,dy2=fromLeft?ly:ry,dz2=fromLeft?lz:rz;
+ uint donorCell=v2_cell(p.nx,p.ny,dx2,dy2,dz2);
+ float donor[11],prevM[10],nextM[10];
+ for(uint c=0u;c<V2_D;++c)donor[c]=state[c*p.cells+donorCell];
+ for(uint r=0u;r<V2_M;++r){
+  prevM[r]=v2_stage_val(state,inflow,p,r,dx2,dy2,dz2,axis,-1);
+  nextM[r]=v2_stage_val(state,inflow,p,r,dx2,dy2,dz2,axis,1);
+ }
+ float cSlope[10];
+ for(uint b=0u;b<p.nullity;++b){
+  float bw=0.0f,fw=0.0f;
+  for(uint r=0u;r<V2_M;++r){
+   float coeff=nullspaceBasis[r*p.nullity+b];
+   bw+=coeff*(donor[r]-prevM[r]);fw+=coeff*(nextM[r]-donor[r]);
+  }
+  cSlope[b]=v2_mc(bw,fw);
+ }
+ float projSlope[10];
+ for(uint b=0u;b<p.nullity;++b){
+  float pr=0.0f;
+  for(uint col=0u;col<p.nullity;++col)pr+=coordProjector[b*p.nullity+col]*cSlope[col];
+  projSlope[b]=pr;
+ }
+ for(uint c=0u;c<V2_M;++c){
+  float sl=0.0f;
+  for(uint b=0u;b<p.nullity;++b)sl+=nullspaceBasis[c*p.nullity+b]*projSlope[b];
+  float hi=donor[c]+(fromLeft?0.5f:-0.5f)*sl;
+  float lf=vel*donor[c],df=vel*(hi-donor[c]);
+  if(!isfinite(lf)||!isfinite(df))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+  lowFlux[c*p.allFaces+gid]=lf;fluxDelta[c*p.allFaces+gid]=df;
+ }
+ float eSl=v2_mc(donor[V2_E]-v2_stage_val(state,inflow,p,V2_E,dx2,dy2,dz2,axis,-1),
+                 v2_stage_val(state,inflow,p,V2_E,dx2,dy2,dz2,axis,1)-donor[V2_E]);
+ float eHi=donor[V2_E]+(fromLeft?0.5f:-0.5f)*eSl;
+ float eLf=vel*donor[V2_E],eDf=vel*(eHi-donor[V2_E]);
+ if(!isfinite(eLf)||!isfinite(eDf))atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);
+ lowFlux[V2_E*p.allFaces+gid]=eLf;fluxDelta[V2_E*p.allFaces+gid]=eDf;
+}
+
+// Kernel E: compose advective + physical fluxes into composite pair + advective carriers.
+kernel void v2_compose_flux_pair(
+ device const float* advLow [[buffer(0)]],
+ device const float* advDelta [[buffer(1)]],
+ device const float* physMass [[buffer(2)]],
+ device const float* physEnergy [[buffer(3)]],
+ device const uchar* bedMask [[buffer(4)]],
+ device const float* bedFlux [[buffer(5)]],
+ device float* compLow [[buffer(6)]],
+ device float* compDelta [[buffer(7)]],
+ device float* advTotalLow [[buffer(8)]],
+ device float* advTotalDelta [[buffer(9)]],
+ constant V2AdvectiveParams& p [[buffer(10)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.allFaces)return;
+ float tLo=0.0f,tDel=0.0f;
+ for(uint c=V2_SP0;c<V2_COND_END;++c){tLo+=advLow[c*p.allFaces+gid];tDel+=advDelta[c*p.allFaces+gid];}
+ advTotalLow[gid]=tLo;advTotalDelta[gid]=tDel;
+ uint axis=v2_face_axis(p.faceOffset,gid),local=gid-p.faceOffset[axis];
+ uint bedFaces=p.nx*p.ny;
+ bool maskedBed=(p.hasBed!=0u&&axis==2u&&local<bedFaces&&bedMask[local]!=0u);
+ if(maskedBed){
+  for(uint c=0u;c<V2_D;++c){
+   compLow[c*p.allFaces+gid]=v2_bed_imposed(bedFlux,bedFaces,local,c);
+   compDelta[c*p.allFaces+gid]=0.0f;
+  }
+  return;
+ }
+ for(uint c=0u;c<V2_M;++c){
+  compLow[c*p.allFaces+gid]=advLow[c*p.allFaces+gid]+physMass[c*p.allFaces+gid];
+  compDelta[c*p.allFaces+gid]=advDelta[c*p.allFaces+gid];
+ }
+ compLow[V2_E*p.allFaces+gid]=advLow[V2_E*p.allFaces+gid]+physEnergy[gid];
+ compDelta[V2_E*p.allFaces+gid]=advDelta[V2_E*p.allFaces+gid];
+}
+
+// Kernel F: build 10-level (1023-node) V2 EOS enthalpy prefix table in FMDF.
+kernel void v2_eos_build_prefix(
+ device const float* eosDD [[buffer(0)]],
+ device float* prefixTable [[buffer(1)]],
+ constant V2EOSParams& p [[buffer(2)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.prefixNodes)return;
+ uint lvl=0u,start=0u,width=1u;
+ while(gid>=start+width){start+=width;width<<=1u;++lvl;}
+ uint pos=gid-start;
+ V2DF tMin=df_load(eosDD,V2_EOS_CONST+8u),tMax=df_load(eosDD,V2_EOS_CONST+10u);
+ V2DF frac=df_divf(df_make(float(2u*pos+1u)),float(width<<1u));
+ V2DF T=df_add(tMin,df_mul(df_sub(tMax,tMin),frac));
+ V2BasisDF bf=v2_basis_df(T);
+ uint dst=gid*16u;
+ for(uint sp=0u;sp<V2_S;++sp){
+  uint segOff=0u;
+  v2_find_seg_df(eosDD,sp,T,segOff);
+  V2DF h=v2_enthalpy_df(eosDD,sp,segOff,bf);
+  prefixTable[dst+2u*sp]=h.hi;
+  prefixTable[dst+2u*sp+1u]=h.lo;
+ }
+}
+
+// Shared V2 EOS validation (13 rows + A_3s affine + certified Cp > 0) in FMDF.
+// failure bit 0: nonfinite (hard); bit 1: finite EOS refusal (retryable StateRefused).
+inline bool v2_eos_validate_df(device const float* eosDD,thread const float (&q)[11],
+ thread bool& nonfinite)
+{
+ for(uint c=0u;c<V2_D;++c)if(!isfinite(q[c])){nonfinite=true;return false;}
+ V2DF totMass=df_make(0.0f);
+ for(uint sp=0u;sp<V2_S;++sp)totMass=df_addf(totMass,q[V2_SP0+sp]);
+ if(!isfinite(totMass.hi)||!(totMass.hi>0.0f))return false;
+ V2DF nu=df_load(eosDD,V2_EOS_CONST+4u);
+ V2DF roundoff=df_load(eosDD,V2_EOS_CONST+6u);
+ V2DF nuMax=df_gt(nu,df_make(1.0f))?nu:df_make(1.0f);
+ V2DF massScale=df_mulf(nuMax,abs(q[0]));
+ for(uint c=1u;c<V2_E;++c)massScale=df_addf(massScale,abs(q[c]));
+ if(df_lt(massScale,df_make(1.0f)))massScale=df_make(1.0f);
+ V2DF energyScale=df_make(abs(q[V2_E]));
+ for(uint sp=0u;sp<V2_S;++sp){
+  V2DF hLo=df_load(eosDD,V2_EOS_CONST+12u+2u*sp);
+  V2DF hHi=df_load(eosDD,V2_EOS_CONST+12u+2u*(V2_S+sp));
+  energyScale=df_add(energyScale,df_mulf(df_add(df_abs(hLo),df_abs(hHi)),abs(q[V2_SP0+sp])));
+ }
+ if(df_lt(energyScale,df_make(1.0f)))energyScale=df_make(1.0f);
+ V2DF massTol=df_mul(roundoff,massScale),energyTol=df_mul(roundoff,energyScale);
+ // Row 0: -Q0 <= tol
+ if(df_gt(df_make(-q[0]),massTol))return false;
+ // Row 1: -(nu*Q0 + Q1) <= tol
+ if(df_gt(df_neg(df_addf(df_mulf(nu,q[0]),q[1])),massTol))return false;
+ // Row 2: Q0 + Q1 - sum(Q_{2..9}) <= tol
+ if(df_gt(df_sub(df_two_sum(q[0],q[1]),totMass),massTol))return false;
+ // Rows 3..10: -Q_{2..9} <= tol
+ for(uint sp=0u;sp<V2_S;++sp)if(df_gt(df_make(-q[V2_SP0+sp]),massTol))return false;
+ // Row 11: -Q10 + sum h_lo*Q_{2+s} <= energyTol
+ V2DF r11=df_make(-q[V2_E]),r12=df_make(q[V2_E]);
+ for(uint sp=0u;sp<V2_S;++sp){
+  V2DF hLo=df_load(eosDD,V2_EOS_CONST+12u+2u*sp);
+  V2DF hHi=df_load(eosDD,V2_EOS_CONST+12u+2u*(V2_S+sp));
+  r11=df_add(r11,df_mulf(hLo,q[V2_SP0+sp]));
+  r12=df_sub(r12,df_mulf(hHi,q[V2_SP0+sp]));
+ }
+ if(df_gt(r11,energyTol)||df_gt(r12,energyTol))return false;
+ // Certified A_3s affine rows (3 x 10).
+ uint aRows=uint(eosDD[V2_EOS_CONST+76u]);
+ for(uint r=0u;r<aRows;++r){
+  V2DF res=df_make(0.0f),sc=df_make(0.0f);
+  for(uint col=0u;col<V2_M;++col){
+   V2DF term=df_mulf(df_load(eosDD,V2_EOS_CONST+78u+2u*(r*V2_M+col)),q[col]);
+   res=df_add(res,term);sc=df_add(sc,df_abs(term));
+  }
+  if(df_lt(sc,df_make(1.0f)))sc=df_make(1.0f);
+  if(!isfinite(res.hi)||df_gt(df_abs(res),df_mul(roundoff,sc)))return false;
+ }
+ // Certified Cp lower bound > 0 on [tMin, tMax].
+ V2DF cpLow=df_make(0.0f);
+ for(uint sp=0u;sp<V2_S;++sp){
+  uint b=sp*V2_EOS_SP_STRIDE;
+  V2DF bound=q[V2_SP0+sp]>=0.0f?df_load(eosDD,b+4u):df_load(eosDD,b+6u);
+  cpLow=df_add(cpLow,df_mulf(bound,q[V2_SP0+sp]));
+ }
+ if(!isfinite(cpLow.hi)||!(cpLow.hi>0.0f))return false;
+ return true;
+}
+
+// Kernel G: certified V2 EOS inversion (prefix-assisted 54-bit FMDF bisection, fixed InvertEnergy endpoint rules).
+kernel void v2_eos_evaluate_certified(
+ device const float* state [[buffer(0)]],
+ device const float* eosDD [[buffer(1)]],
+ device const float* prefixTable [[buffer(2)]],
+ device float* temperature [[buffer(3)]],
+ device float* pressureRatio [[buffer(4)]],
+ device atomic_uint* failure [[buffer(5)]],
+ constant V2EOSParams& p [[buffer(6)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ float q[11];
+ for(uint c=0u;c<V2_D;++c)q[c]=state[c*p.cells+gid];
+ bool nonfinite=false;
+ if(!v2_eos_validate_df(eosDD,q,nonfinite)){
+  atomic_fetch_or_explicit(failure,nonfinite?1u:2u,memory_order_relaxed);return;
+ }
+ V2DF roundoff=df_load(eosDD,V2_EOS_CONST+6u);
+ V2DF tMin=df_load(eosDD,V2_EOS_CONST+8u),tMax=df_load(eosDD,V2_EOS_CONST+10u);
+ V2DF eLo=df_make(0.0f),eHi=df_make(0.0f),brkScale=df_make(abs(q[V2_E]));
+ for(uint sp=0u;sp<V2_S;++sp){
+  V2DF hLo=df_load(eosDD,V2_EOS_CONST+44u+2u*sp);
+  V2DF hHi=df_load(eosDD,V2_EOS_CONST+44u+2u*(V2_S+sp));
+  eLo=df_add(eLo,df_mulf(hLo,q[V2_SP0+sp]));
+  eHi=df_add(eHi,df_mulf(hHi,q[V2_SP0+sp]));
+  brkScale=df_add(brkScale,df_mulf(df_add(df_abs(hLo),df_abs(hHi)),abs(q[V2_SP0+sp])));
+ }
+ if(df_lt(brkScale,df_make(1.0f)))brkScale=df_make(1.0f);
+ V2DF tol=df_mul(roundoff,brkScale),E=df_make(q[V2_E]);
+ // Fixed InvertEnergy endpoint rules (commit f6c412003): reject outside [eLo-tol, eHi+tol];
+ // clamp ONLY E <= eLo to tMin and E >= eHi to tMax; NEVER snap interior states!
+ if(df_lt(E,df_sub(eLo,tol))||df_gt(E,df_add(eHi,tol))){
+  atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;
+ }
+ V2DF T=tMin;
+ if(df_le(E,eLo))T=tMin;
+ else if(df_ge(E,eHi))T=tMax;
+ else {
+  V2DF lo=tMin,hi=tMax;
+  uint node=0u;
+  for(uint lvl=0u;lvl<p.prefixLevels;++lvl){
+   uint base=node*16u;
+   V2DF eMid=df_make(0.0f);
+   for(uint sp=0u;sp<V2_S;++sp)eMid=df_add(eMid,df_mulf(df_load(prefixTable,base+2u*sp),q[V2_SP0+sp]));
+   V2DF mid=df_mulf(df_add(lo,hi),0.5f);
+   if(df_lt(eMid,E)){lo=mid;node=2u*node+2u;}else{hi=mid;node=2u*node+1u;}
+  }
+  for(uint iter=0u;iter<44u;++iter){
+   V2DF mid=df_mulf(df_add(lo,hi),0.5f);
+   V2BasisDF bm=v2_basis_df(mid);
+   V2DF eMid=df_make(0.0f);
+   for(uint sp=0u;sp<V2_S;++sp){
+    uint segOff=0u;
+    if(!v2_find_seg_df(eosDD,sp,mid,segOff)){atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;}
+    eMid=df_add(eMid,df_mulf(v2_enthalpy_df(eosDD,sp,segOff,bm),q[V2_SP0+sp]));
+   }
+   if(df_lt(eMid,E))lo=mid;else hi=mid;
+  }
+  T=df_mulf(df_add(lo,hi),0.5f);
+ }
+ // VolumeRatio over gas species 0..5 (components 2..7).
+ V2DF molar=df_make(0.0f);
+ for(uint sp=0u;sp<V2_GAS_S;++sp){
+  float d=max(0.0f,q[V2_SP0+sp]);
+  molar=df_add(molar,df_div(df_make(d),df_load(eosDD,sp*V2_EOS_SP_STRIDE)));
+ }
+ V2DF R=df_load(eosDD,V2_EOS_CONST),p0=df_load(eosDD,V2_EOS_CONST+2u);
+ V2DF ratio=df_div(df_mul(df_mul(molar,R),T),p0);
+ if(!isfinite(T.hi)||!isfinite(ratio.hi)||!(ratio.hi>0.0f)){
+  atomic_fetch_or_explicit(failure,2u,memory_order_relaxed);return;
+ }
+ temperature[gid]=T.hi;pressureRatio[gid]=ratio.hi;
+}
+
+// Kernel H: V2 base divergence target S_src + D(Q, -div f_N) in FMDF.
+kernel void v2_base_divergence_target(
+ device const float* state [[buffer(0)]],
+ device const float* temperature [[buffer(1)]],
+ device const float* physMass [[buffer(2)]],
+ device const float* physEnergy [[buffer(3)]],
+ device const float* sourceTarget [[buffer(4)]],
+ device const float* eosDD [[buffer(5)]],
+ device float* baseTarget [[buffer(6)]],
+ device atomic_uint* failure [[buffer(7)]],
+ constant V2TargetParams& p [[buffer(8)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ uint x=gid%p.nx,y=(gid/p.nx)%p.ny,z=gid/(p.nx*p.ny);
+ V2DF invDx=df_div(df_make(1.0f),df_make(p.dx));
+ V2DF rate[11];
+ for(uint c=0u;c<V2_D;++c)rate[c]=df_make(0.0f);
+ for(uint a=0u;a<3u;++a){
+  uint lo=v2_face(p.faceOffset,p.nx,p.ny,a,x,y,z);
+  uint hi=v2_face(p.faceOffset,p.nx,p.ny,a,x+(a==0u),y+(a==1u),z+(a==2u));
+  for(uint c=0u;c<V2_M;++c){
+   V2DF d=df_two_sum(physMass[c*p.allFaces+lo],-physMass[c*p.allFaces+hi]);
+   rate[c]=df_add(rate[c],df_mul(invDx,d));
+  }
+  V2DF de=df_two_sum(physEnergy[lo],-physEnergy[hi]);
+  rate[V2_E]=df_add(rate[V2_E],df_mul(invDx,de));
+ }
+ V2DF T=df_make(temperature[gid]);
+ V2BasisDF bf=v2_basis_df(T);
+ V2DF gasD=df_make(0.0f),invMeanW=df_make(0.0f),heatCap=df_make(0.0f);
+ V2DF hSpec[8];
+ for(uint sp=0u;sp<V2_S;++sp){
+  uint segOff=0u;
+  if(!v2_find_seg_df(eosDD,sp,T,segOff)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+  V2DF cp=v2_cp_df(eosDD,sp,segOff,bf);
+  hSpec[sp]=v2_enthalpy_df(eosDD,sp,segOff,bf);
+  float d=max(0.0f,state[(V2_SP0+sp)*p.cells+gid]);
+  heatCap=df_add(heatCap,df_mulf(cp,d));
+  if(sp<V2_GAS_S){
+   gasD=df_addf(gasD,d);
+   invMeanW=df_add(invMeanW,df_div(df_make(d),df_load(eosDD,sp*V2_EOS_SP_STRIDE)));
+  }
+ }
+ if(!(gasD.hi>0.0f)||!(invMeanW.hi>0.0f)||!(heatCap.hi>0.0f)){
+  atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;
+ }
+ V2DF hcT=df_mul(heatCap,T);
+ V2DF cand=df_div(rate[V2_E],hcT);
+ for(uint sp=0u;sp<V2_S;++sp){
+  V2DF r=rate[V2_SP0+sp];
+  cand=df_sub(cand,df_mul(df_div(hSpec[sp],hcT),r));
+  if(sp<V2_GAS_S){
+   V2DF W=df_load(eosDD,sp*V2_EOS_SP_STRIDE);
+   cand=df_add(cand,df_div(r,df_mul(W,invMeanW)));
+  }
+ }
+ V2DF total=df_addf(cand,sourceTarget[gid]);
+ float out=total.hi;
+ if(!isfinite(out)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+ baseTarget[gid]=(out==0.0f)?0.0f:out;
+}
+
+// Kernel I: r70 signed tail drain (produces DF scratch + direct float output when open).
+kernel void v2_r70_drain_target(
+ device const float* baseTarget [[buffer(0)]],
+ device const float* candPressureRatio [[buffer(1)]],
+ device float* correctedDF [[buffer(2)]],
+ device float* targetOut [[buffer(3)]],
+ device atomic_uint* failure [[buffer(4)]],
+ constant V2TargetParams& p [[buffer(5)]],
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=p.cells)return;
+ float pr=candPressureRatio[gid];
+ if(!isfinite(pr)||!(pr>0.0f)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+ V2DF sdev=df_two_sum(pr,-1.0f);
+ V2DF mag=df_abs(sdev);
+ V2DF drain=df_make(0.0f);
+ if(df_gt(mag,df_make(p.tailThreshold))){
+  drain=df_divf(df_sub(mag,df_make(p.tailThreshold)),p.dt);
+  if(df_gt(sdev,df_make(0.0f)))drain=df_neg(drain);
+ }
+ V2DF corr=df_addf(drain,baseTarget[gid]);
+ if(!isfinite(corr.hi)){atomic_fetch_or_explicit(failure,1u,memory_order_relaxed);return;}
+ correctedDF[2u*gid]=corr.hi;correctedDF[2u*gid+1u]=corr.lo;
+ if(p.hasOpen!=0u)targetOut[gid]=(corr.hi==0.0f)?0.0f:corr.hi;
+}
+
+// Kernel J: closed-box DF mean reduction (part 1: per-threadgroup sum; part 2: final mean & subtract).
+kernel void v2_df_reduce_groups(
+ device const float* inDF [[buffer(0)]],
+ device float* groupSumDF [[buffer(1)]],
+ constant uint& count [[buffer(2)]],
+ uint gid [[thread_position_in_grid]],
+ uint tid [[thread_position_in_threadgroup]],
+ uint tgid [[threadgroup_position_in_grid]],
+ uint tgSize [[threads_per_threadgroup]])
+{
+ threadgroup V2DF shared[256];
+ V2DF v=(gid<count)?df_load(inDF,2u*gid):df_make(0.0f);
+ shared[tid]=v;
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ for(uint stride=tgSize>>1u;stride>0u;stride>>=1u){
+  if(tid<stride)shared[tid]=df_add(shared[tid],shared[tid+stride]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ if(tid==0u){groupSumDF[2u*tgid]=shared[0].hi;groupSumDF[2u*tgid+1u]=shared[0].lo;}
+}
+
+kernel void v2_df_subtract_mean(
+ device const float* correctedDF [[buffer(0)]],
+ device const float* groupSumDF [[buffer(1)]],
+ device float* targetOut [[buffer(2)]],
+ constant uint2& counts [[buffer(3)]], // x = cells, y = numGroups
+ uint gid [[thread_position_in_grid]])
+{
+ if(gid>=counts.x)return;
+ V2DF sum=df_make(0.0f);
+ for(uint g=0u;g<counts.y;++g)sum=df_add(sum,df_load(groupSumDF,2u*g));
+ V2DF mean=df_divf(sum,float(counts.x));
+ V2DF val=df_sub(df_load(correctedDF,2u*gid),mean);
+ float out=val.hi;
+ targetOut[gid]=(out==0.0f)?0.0f:out;
+}
+)METAL";
+		}
+
+		struct V2EOSPrefixCacheKey
+		{
+			std::string fuelId;
+			std::uint32_t tMinBits;
+			std::uint32_t tMaxBits;
+			std::uint32_t nodes;
+			bool operator==(const V2EOSPrefixCacheKey& o) const
+			{
+				return fuelId==o.fuelId&&tMinBits==o.tMinBits&&tMaxBits==o.tMaxBits&&nodes==o.nodes;
+			}
+		};
+
+		static FireEOSPrefixTableCache<V2EOSPrefixCacheKey,id<MTLBuffer> >& SharedV2EOSPrefixCache()
+		{
+			static FireEOSPrefixTableCache<V2EOSPrefixCacheKey,id<MTLBuffer> > cache(8u,16u*kV2EOSPrefixBytes);
+			return cache;
+		}
+
+		struct V2MetalContext
+		{
+			id<MTLDevice> device;
+			id<MTLCommandQueue> queue;
+			// From SingleStageFCTV2Source
+			id<MTLComputePipelineState> fctLow;
+			id<MTLComputePipelineState> fctRatio;
+			id<MTLComputePipelineState> fctAlpha;
+			id<MTLComputePipelineState> fctAccept;
+			id<MTLComputePipelineState> fctCarriers;
+			id<MTLComputePipelineState> buildCarrier;
+			id<MTLComputePipelineState> compatAdvect;
+			// From SourceV2
+			id<MTLComputePipelineState> totalDensity;
+			id<MTLComputePipelineState> transport;
+			id<MTLComputePipelineState> physicalFlux;
+			id<MTLComputePipelineState> advectivePair;
+			id<MTLComputePipelineState> composePair;
+			id<MTLComputePipelineState> eosBuildPrefix;
+			id<MTLComputePipelineState> eosCertified;
+			id<MTLComputePipelineState> baseTarget;
+			id<MTLComputePipelineState> r70Drain;
+			id<MTLComputePipelineState> dfReduceGroups;
+			id<MTLComputePipelineState> dfSubtractMean;
+			std::string error;
+
+			V2MetalContext() : device(nil),queue(nil),fctLow(nil),fctRatio(nil),fctAlpha(nil),
+				fctAccept(nil),fctCarriers(nil),buildCarrier(nil),compatAdvect(nil),
+				totalDensity(nil),transport(nil),physicalFlux(nil),advectivePair(nil),
+				composePair(nil),eosBuildPrefix(nil),eosCertified(nil),baseTarget(nil),
+				r70Drain(nil),dfReduceGroups(nil),dfSubtractMean(nil)
+			{
+				@autoreleasepool {
+					device=DiscoverProductionMetalDevice("V2 metal transport",error);
+					if(!device)return;
+					queue=[device newCommandQueue];
+					if(!queue){error="V2 Metal command queue failed";return;}
+					MTLCompileOptions* options=[[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+					if(@available(macOS 15.0,*)){
+						options.mathMode=MTLMathModeSafe;
+						options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+					} else
+#endif
+					{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+						options.fastMathEnabled=NO;
+#pragma clang diagnostic pop
+					}
+					auto compileLib=[&](const char* src,const char* tag)->id<MTLLibrary>{
+						NSError* err=nil;
+						id<MTLLibrary> lib=[device newLibraryWithSource:[NSString stringWithUTF8String:src]
+							options:options error:&err];
+						if(!lib)error=std::string(tag)+" compile failed: "+MetalString([err localizedDescription]);
+						return lib;
+					};
+					auto makePipe=[&](id<MTLLibrary> lib,const char* name)->id<MTLComputePipelineState>{
+						if(!lib)return nil;
+						id<MTLFunction> fn=[lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+						if(!fn){error=std::string("V2 Metal kernel missing: ")+name;return nil;}
+						NSError* err=nil;
+						id<MTLComputePipelineState> p=[device newComputePipelineStateWithFunction:fn error:&err];
+						if(!p)error=std::string("V2 Metal pipeline failed (")+name+"): "+MetalString([err localizedDescription]);
+						return p;
+					};
+					id<MTLLibrary> fctLib=compileLib(SingleStageFCTV2Source(),"SingleStageFCTV2Source");
+					if(!fctLib)return;
+					fctLow=makePipe(fctLib,"v2_fct_low_and_correction");
+					fctRatio=makePipe(fctLib,"v2_fct_limiter_ratio");
+					fctAlpha=makePipe(fctLib,"v2_fct_shared_alpha");
+					fctAccept=makePipe(fctLib,"v2_fct_accept");
+					fctCarriers=makePipe(fctLib,"v2_fct_face_carriers");
+					buildCarrier=makePipe(fctLib,"v2_build_momentum_carrier");
+					compatAdvect=makePipe(fctLib,"v2_compatible_momentum_advection");
+
+					id<MTLLibrary> trLib=compileLib(SourceV2(),"SourceV2");
+					if(!trLib)return;
+					totalDensity=makePipe(trLib,"v2_total_mixture_density");
+					transport=makePipe(trLib,"v2_molecular_transport");
+					physicalFlux=makePipe(trLib,"v2_physical_flux");
+					advectivePair=makePipe(trLib,"v2_advective_pair");
+					composePair=makePipe(trLib,"v2_compose_flux_pair");
+					eosBuildPrefix=makePipe(trLib,"v2_eos_build_prefix");
+					eosCertified=makePipe(trLib,"v2_eos_evaluate_certified");
+					baseTarget=makePipe(trLib,"v2_base_divergence_target");
+					r70Drain=makePipe(trLib,"v2_r70_drain_target");
+					dfReduceGroups=makePipe(trLib,"v2_df_reduce_groups");
+					dfSubtractMean=makePipe(trLib,"v2_df_subtract_mean");
+				}
+			}
+
+			bool Valid() const
+			{
+				return device&&queue&&fctLow&&fctRatio&&fctAlpha&&fctAccept&&fctCarriers&&
+					buildCarrier&&compatAdvect&&totalDensity&&transport&&physicalFlux&&
+					advectivePair&&composePair&&eosBuildPrefix&&eosCertified&&baseTarget&&
+					r70Drain&&dfReduceGroups&&dfSubtractMean&&error.empty();
+			}
+		};
+
+		static V2MetalContext& GetV2MetalContext()
+		{
+			static V2MetalContext ctx;
+			return ctx;
+		}
+
+		static void DispatchV2(id<MTLComputeCommandEncoder> encoder,id<MTLComputePipelineState> pipe,std::size_t count)
+		{
+			if(count==0u)return;
+			const NSUInteger tg=std::min<NSUInteger>(256u,[pipe maxTotalThreadsPerThreadgroup]);
+			[encoder setComputePipelineState:pipe];
+			[encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
+		}
+
+		static bool AcquireV2EOSPrefixTable(V2MetalContext& ctx,const FireSimulationMethaneRecord& fuel,
+			const float tMin,const float tMax,id<MTLBuffer> eosDDBuf,
+			__strong id<MTLBuffer>& prefixBuf,std::string* error)
+		{
+			V2EOSPrefixCacheKey key;
+			key.fuelId=fuel.RecordId();
+			std::memcpy(&key.tMinBits,&tMin,sizeof(std::uint32_t));
+			std::memcpy(&key.tMaxBits,&tMax,sizeof(std::uint32_t));
+			key.nodes=kV2EOSPrefixNodes;
+			return SharedV2EOSPrefixCache().Acquire(key,kV2EOSPrefixBytes,
+				[&](__strong id<MTLBuffer>& built)->bool{
+					id<MTLBuffer> table=[ctx.device newBufferWithLength:kV2EOSPrefixBytes
+						options:MTLResourceStorageModePrivate];
+					if(!table){if(error)*error="V2 EOS prefix table allocation failed";return false;}
+					V2EOSParams ep={0u,kV2EOSPrefixNodes,kV2EOSPrefixLevels,0u,tMin,tMax,0.0f,0.0f};
+					id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+					id<MTLComputeCommandEncoder> enc=cmd?[cmd computeCommandEncoder]:nil;
+					if(!enc){if(error)*error="V2 EOS prefix table encoder failed";return false;}
+					[enc setBuffer:eosDDBuf offset:0 atIndex:0];
+					[enc setBuffer:table offset:0 atIndex:1];
+					[enc setBytes:&ep length:sizeof(ep) atIndex:2];
+					DispatchV2(enc,ctx.eosBuildPrefix,kV2EOSPrefixNodes);
+					[enc endEncoding];[cmd commit];[cmd waitUntilCompleted];
+					if([cmd status]!=MTLCommandBufferStatusCompleted){
+						if(error)*error="V2 EOS prefix table build failed";return false;
+					}
+					built=table;return true;
+				},prefixBuf);
+		}
+
+		static std::array<std::size_t,3> V2FaceOffsets(const FireProductionProjectionShape& shape,std::size_t& allFaces)
+		{
+			std::array<std::size_t,3> off={{0u,FireProductionProjectionFaceCount(shape,0u),0u}};
+			off[2]=off[1]+FireProductionProjectionFaceCount(shape,1u);
+			allFaces=off[2]+FireProductionProjectionFaceCount(shape,2u);
+			return off;
+		}
+	}
+
+	std::string FireProductionSingleStageFCTV2MetalKernelSourceSHA256()
+	{
+		const char* s=SingleStageFCTV2Source();
+		return RISECBOR64::SHA256Hex(reinterpret_cast<const unsigned char*>(s),std::strlen(s));
+	}
+
+	std::string FireProductionTransportV2MetalKernelSourceSHA256()
+	{
+		const char* s=SourceV2();
+		return RISECBOR64::SHA256Hex(reinterpret_cast<const unsigned char*>(s),std::strlen(s));
+	}
+
+	bool EvaluateFireProductionMolecularTransportV2Metal(
+		const FireProductionMolecularTransportV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionMolecularTransportV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionMolecularTransportV2Result();
+		if(!manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()){
+			if(error)*error="V2 Metal transport requires a valid V2 FireManifoldDescriptor";
+			return false;
+		}
+		const FireProductionProjectionShape& shape=request.shape;
+		const FireSimulationMethaneRecord* pFuel=request.fuelRecordId.empty()?
+			&FireSimulationMethaneRecord::PhysicalMethaneV2():
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(request.fuelRecordId);
+		if(!pFuel||pFuel->SchemaVersion()!=2u){if(error)*error="V2 Metal transport fuel record invalid";return false;}
+		const std::size_t cells=shape.CellCount();
+		if(cells==0u||request.conservativeValues.size()!=kV2D*cells||request.temperatureK.size()!=cells){
+			if(error)*error="V2 Metal transport cell input invalid";return false;
+		}
+		std::size_t allFaces=0u;
+		const auto off=V2FaceOffsets(shape,allFaces);
+		for(unsigned int a=0u;a<3u;++a)
+			if(request.velocityMPerS[a].size()!=FireProductionProjectionFaceCount(shape,a)){
+				if(error)*error="V2 Metal transport velocity shape invalid";return false;
+			}
+		V2MetalContext& ctx=GetV2MetalContext();
+		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
+		std::array<float,kV2ThermoWords> thermo;
+		std::array<float,kV2TransportWords> trTable;
+		V2TransportParams params={};
+		if(!PackV2ThermoFP32(*pFuel,thermo,error)||!PackV2TransportTable(*pFuel,trTable,params,error))return false;
+		params.nx=static_cast<std::uint32_t>(shape.nx);params.ny=static_cast<std::uint32_t>(shape.ny);
+		params.nz=static_cast<std::uint32_t>(shape.nz);params.cells=static_cast<std::uint32_t>(cells);
+		for(unsigned int a=0u;a<3u;++a)params.faceOffset[a]=static_cast<std::uint32_t>(off[a]);
+		params.allFaces=static_cast<std::uint32_t>(allFaces);
+		for(unsigned int s=0u;s<6u;++s)params.boundary[s]=request.boundary[s];
+		params.sideWallMinZ=static_cast<std::uint32_t>(shape.sideWallMinZ);
+		params.dns=request.dns?1u:0u;params.dx=shape.cellWidthM;
+		std::vector<float> packedVel(allFaces);
+		for(unsigned int a=0u;a<3u;++a)
+			std::copy(request.velocityMPerS[a].begin(),request.velocityMPerS[a].end(),packedVel.begin()+off[a]);
+		@autoreleasepool {
+			auto sb=[&](const void* p,std::size_t n){return [ctx.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];};
+			auto sBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+			id<MTLBuffer> bState=sb(request.conservativeValues.data(),request.conservativeValues.size()*sizeof(float));
+			id<MTLBuffer> bTemp=sb(request.temperatureK.data(),cells*sizeof(float));
+			id<MTLBuffer> bVel=sb(packedVel.data(),allFaces*sizeof(float));
+			id<MTLBuffer> bThermo=sb(thermo.data(),thermo.size()*sizeof(float));
+			id<MTLBuffer> bTr=sb(trTable.data(),trTable.size()*sizeof(float));
+			id<MTLBuffer> bDiff=sBuf(cells*sizeof(float)),bCond=sBuf(cells*sizeof(float)),bNu=sBuf(cells*sizeof(float));
+			id<MTLBuffer> bFail=sBuf(sizeof(std::uint32_t));
+			if(!bState||!bTemp||!bVel||!bThermo||!bTr||!bDiff||!bCond||!bNu||!bFail){
+				if(error)*error="V2 Metal transport buffer allocation failed";return false;
+			}
+			*static_cast<std::uint32_t*>([bFail contents])=0u;
+			id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc=cmd?[cmd computeCommandEncoder]:nil;
+			if(!enc){if(error)*error="V2 Metal transport encoder failed";return false;}
+			[enc setBuffer:bState offset:0 atIndex:0];[enc setBuffer:bTemp offset:0 atIndex:1];
+			[enc setBuffer:bVel offset:0 atIndex:2];[enc setBuffer:bThermo offset:0 atIndex:3];
+			[enc setBuffer:bTr offset:0 atIndex:4];[enc setBuffer:bDiff offset:0 atIndex:5];
+			[enc setBuffer:bCond offset:0 atIndex:6];[enc setBuffer:bNu offset:0 atIndex:7];
+			[enc setBuffer:bFail offset:0 atIndex:8];[enc setBytes:&params length:sizeof(params) atIndex:9];
+			DispatchV2(enc,ctx.transport,cells);
+			[enc endEncoding];[cmd commit];[cmd waitUntilCompleted];
+			if([cmd status]!=MTLCommandBufferStatusCompleted||
+				*static_cast<const std::uint32_t*>([bFail contents])!=0u){
+				if(error)*error="V2 Metal transport evaluation failed";return false;
+			}
+			const float* dPtr=static_cast<const float*>([bDiff contents]);
+			const float* kPtr=static_cast<const float*>([bCond contents]);
+			const float* nPtr=static_cast<const float*>([bNu contents]);
+			result.diffusivityM2PerS.assign(dPtr,dPtr+cells);
+			result.conductivityWPerMK.assign(kPtr,kPtr+cells);
+			result.molecularKinematicViscosityM2PerS.assign(nPtr,nPtr+cells);
+		}
+		if(error)error->clear();return true;
+	}
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2Metal(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionScalarPhysicalFluxPrerequisiteV2Result();
+		if(!manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()){
+			if(error)*error="V2 Metal physical flux requires a valid V2 FireManifoldDescriptor";
+			return false;
+		}
+		const FireProductionProjectionShape& shape=request.shape;
+		const FireSimulationMethaneRecord* pFuel=request.fuelRecordId.empty()?
+			&FireSimulationMethaneRecord::PhysicalMethaneV2():
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(request.fuelRecordId);
+		if(!pFuel||pFuel->SchemaVersion()!=2u){if(error)*error="V2 Metal physical flux fuel invalid";return false;}
+		const FireCertifiedNullspace& proj=pFuel->NonadvectiveFluxProjection();
+		if(proj.stateDimension!=kV2M||proj.nullity==0u||proj.orthonormalBasis.size()!=kV2M*proj.nullity){
+			if(error)*error="V2 Metal physical flux nullspace invalid";return false;
+		}
+		const std::size_t cells=shape.CellCount();
+		if(cells==0u||request.conservativeValues.size()!=kV2D*cells||request.temperatureK.size()!=cells||
+			request.diffusivityM2PerS.size()!=cells||request.conductivityWPerMK.size()!=cells){
+			if(error)*error="V2 Metal physical flux cell input invalid";return false;
+		}
+		std::size_t allFaces=0u;
+		const auto off=V2FaceOffsets(shape,allFaces);
+		V2MetalContext& ctx=GetV2MetalContext();
+		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
+		std::array<float,kV2EOSDDWords> eosDD;
+		if(!PackV2EOSDD(*pFuel,pFuel->TemperatureMinK(),pFuel->TemperatureMaxK(),eosDD,error))return false;
+		std::vector<float> projBasisDD(2u*kV2M*proj.nullity,0.0f);
+		for(std::size_t i=0u;i<proj.orthonormalBasis.size();++i)
+			SplitToDF(proj.orthonormalBasis[i],projBasisDD.data()+2u*i);
+		std::vector<float> packedVel(allFaces);
+		for(unsigned int a=0u;a<3u;++a)
+			std::copy(request.frozenVelocityMPerS[a].begin(),request.frozenVelocityMPerS[a].end(),packedVel.begin()+off[a]);
+		std::vector<unsigned char> packedInflow;
+		V2PhysicalFluxParams params={};
+		params.nx=static_cast<std::uint32_t>(shape.nx);params.ny=static_cast<std::uint32_t>(shape.ny);
+		params.nz=static_cast<std::uint32_t>(shape.nz);params.cells=static_cast<std::uint32_t>(cells);
+		for(unsigned int a=0u;a<3u;++a)params.faceOffset[a]=static_cast<std::uint32_t>(off[a]);
+		params.allFaces=static_cast<std::uint32_t>(allFaces);
+		for(unsigned int s=0u;s<6u;++s){
+			params.boundary[s]=request.boundary[s];
+			params.sideOffset[s]=static_cast<std::uint32_t>(packedInflow.size());
+			packedInflow.insert(packedInflow.end(),request.pressureOpenInflow[s].begin(),request.pressureOpenInflow[s].end());
+		}
+		params.sideWallMinZ=static_cast<std::uint32_t>(shape.sideWallMinZ);
+		params.hasBed=request.bottomBed.Active()?1u:0u;
+		params.projNullity=static_cast<std::uint32_t>(proj.nullity);
+		params.dx=shape.cellWidthM;params.ambientTemperatureK=request.ambientTemperatureK;
+		float ambTot=0.0f;
+		for(std::size_t c=0u;c<kV2D;++c){params.ambient[c]=request.ambient[c];if(c>=2u&&c<10u)ambTot+=request.ambient[c];}
+		params.ambientTotal=ambTot;
+		const std::size_t bedFaces=shape.nx*shape.ny;
+		std::vector<unsigned char> bedMask(bedFaces,0u);
+		std::vector<float> bedFlux(3u*bedFaces,0.0f);
+		if(request.bottomBed.Active()){
+			bedMask=request.bottomBed.inletMask;
+			std::copy(request.bottomBed.fuelMassFluxKGPerM2S.begin(),request.bottomBed.fuelMassFluxKGPerM2S.end(),bedFlux.begin());
+			std::copy(request.bottomBed.waterMassFluxKGPerM2S.begin(),request.bottomBed.waterMassFluxKGPerM2S.end(),bedFlux.begin()+bedFaces);
+			std::copy(request.bottomBed.thermalFluxWPerM2.begin(),request.bottomBed.thermalFluxWPerM2.end(),bedFlux.begin()+2u*bedFaces);
+		}
+		@autoreleasepool {
+			auto sb=[&](const void* p,std::size_t n){return [ctx.device newBufferWithBytes:p length:std::max<std::size_t>(4u,n) options:MTLResourceStorageModeShared];};
+			auto sBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+			id<MTLBuffer> bState=sb(request.conservativeValues.data(),request.conservativeValues.size()*sizeof(float));
+			id<MTLBuffer> bTemp=sb(request.temperatureK.data(),cells*sizeof(float));
+			id<MTLBuffer> bDiff=sb(request.diffusivityM2PerS.data(),cells*sizeof(float));
+			id<MTLBuffer> bCond=sb(request.conductivityWPerMK.data(),cells*sizeof(float));
+			id<MTLBuffer> bVel=sb(packedVel.data(),allFaces*sizeof(float));
+			id<MTLBuffer> bInf=sb(packedInflow.data(),packedInflow.size());
+			id<MTLBuffer> bBM=sb(bedMask.data(),bedMask.size());
+			id<MTLBuffer> bBF=sb(bedFlux.data(),bedFlux.size()*sizeof(float));
+			id<MTLBuffer> bDD=sb(eosDD.data(),eosDD.size()*sizeof(float));
+			id<MTLBuffer> bProj=sb(projBasisDD.data(),projBasisDD.size()*sizeof(float));
+			id<MTLBuffer> bPM=sBuf(kV2M*allFaces*sizeof(float)),bPE=sBuf(allFaces*sizeof(float));
+			id<MTLBuffer> bPG=sBuf(allFaces*sizeof(float)),bPT=sBuf(allFaces*sizeof(float));
+			id<MTLBuffer> bFail=sBuf(sizeof(std::uint32_t));
+			if(!bState||!bTemp||!bDiff||!bCond||!bVel||!bInf||!bBM||!bBF||!bDD||!bProj||!bPM||!bPE||!bPG||!bPT||!bFail){
+				if(error)*error="V2 Metal physical flux allocation failed";return false;
+			}
+			*static_cast<std::uint32_t*>([bFail contents])=0u;
+			id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc=cmd?[cmd computeCommandEncoder]:nil;
+			if(!enc){if(error)*error="V2 Metal physical flux encoder failed";return false;}
+			const id<MTLBuffer> bufs[]={bState,bTemp,bDiff,bCond,bVel,bInf,bBM,bBF,bDD,bProj,bPM,bPE,bPG,bPT,bFail};
+			for(NSUInteger i=0u;i<15u;++i)[enc setBuffer:bufs[i] offset:0 atIndex:i];
+			[enc setBytes:&params length:sizeof(params) atIndex:15];
+			DispatchV2(enc,ctx.physicalFlux,allFaces);
+			[enc endEncoding];[cmd commit];[cmd waitUntilCompleted];
+			if([cmd status]!=MTLCommandBufferStatusCompleted||
+				*static_cast<const std::uint32_t*>([bFail contents])!=0u){
+				if(error)*error="V2 Metal physical flux evaluation failed";return false;
+			}
+			result.shape=shape;result.boundary=request.boundary;result.packedFaceOffset=off;
+			result.methaneRecordId=pFuel->RecordId();
+			const float* pmPtr=static_cast<const float*>([bPM contents]);
+			const float* pePtr=static_cast<const float*>([bPE contents]);
+			const float* pgPtr=static_cast<const float*>([bPG contents]);
+			const float* ptPtr=static_cast<const float*>([bPT contents]);
+			result.physicalMassFluxKGPerM2S.assign(pmPtr,pmPtr+kV2M*allFaces);
+			result.physicalEnergyFluxWPerM2.assign(pePtr,pePtr+allFaces);
+			for(unsigned int a=0u;a<3u;++a){
+				const std::size_t cnt=FireProductionProjectionFaceCount(shape,a);
+				result.physicalGasFluxKGPerM2S[a].assign(pgPtr+off[a],pgPtr+off[a]+cnt);
+				result.physicalTotalMassFluxKGPerM2S[a].assign(ptPtr+off[a],ptPtr+off[a]+cnt);
+			}
+		}
+		if(error)error->clear();return true;
+	}
+
+	bool EvaluateFireProductionScalarFCTV2Metal(
+		const FireProductionScalarFCTV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarFCTV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionScalarFCTV2Result();
+		if(!manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()){
+			if(error)*error="V2 Metal scalar FCT requires a valid V2 FireManifoldDescriptor";
+			return false;
+		}
+		const FireProductionProjectionShape& shape=request.shape;
+		const std::size_t cells=shape.CellCount();
+		if(cells==0u||request.beginning.size()!=kV2D*cells||request.sourceDelta.size()!=kV2D*cells||
+			request.nullity==0u||request.nullspaceBasis.size()!=kV2M*request.nullity||
+			request.coordinateProjector.size()!=request.nullity*request.nullity){
+			if(error)*error="V2 Metal scalar FCT inputs invalid";return false;
+		}
+		std::size_t allFaces=0u;
+		const auto off=V2FaceOffsets(shape,allFaces);
+		V2MetalContext& ctx=GetV2MetalContext();
+		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
+		std::vector<float> packedVel(allFaces);
+		for(unsigned int a=0u;a<3u;++a)
+			std::copy(request.frozenVelocityMPerS[a].begin(),request.frozenVelocityMPerS[a].end(),packedVel.begin()+off[a]);
+		std::vector<unsigned char> packedInflow;
+		V2AdvectiveParams ap={};
+		ap.nx=static_cast<std::uint32_t>(shape.nx);ap.ny=static_cast<std::uint32_t>(shape.ny);
+		ap.nz=static_cast<std::uint32_t>(shape.nz);ap.cells=static_cast<std::uint32_t>(cells);
+		for(unsigned int a=0u;a<3u;++a)ap.faceOffset[a]=static_cast<std::uint32_t>(off[a]);
+		ap.allFaces=static_cast<std::uint32_t>(allFaces);
+		for(unsigned int s=0u;s<6u;++s){
+			ap.boundary[s]=request.boundary[s];
+			ap.sideOffset[s]=static_cast<std::uint32_t>(packedInflow.size());
+			packedInflow.insert(packedInflow.end(),request.pressureOpenInflow[s].begin(),request.pressureOpenInflow[s].end());
+		}
+		ap.sideWallMinZ=static_cast<std::uint32_t>(shape.sideWallMinZ);
+		ap.hasBed=request.bottomBed.Active()?1u:0u;
+		ap.nullity=static_cast<std::uint32_t>(request.nullity);
+		ap.dx=shape.cellWidthM;
+		for(std::size_t c=0u;c<kV2D;++c)ap.ambient[c]=request.ambient[c];
+
+		V2FCTParams fp={};
+		fp.nx=ap.nx;fp.ny=ap.ny;fp.nz=ap.nz;fp.cells=ap.cells;
+		for(unsigned int a=0u;a<3u;++a)fp.faceOffset[a]=ap.faceOffset[a];
+		fp.allFaces=ap.allFaces;
+		for(unsigned int s=0u;s<6u;++s)fp.boundary[s]=ap.boundary[s];
+		fp.sideWallMinZ=ap.sideWallMinZ;fp.hasBed=ap.hasBed;
+		fp.dx=shape.cellWidthM;fp.dt=request.timeStepS;fp.scale=request.timeStepS/shape.cellWidthM;
+		fp.nuH2OMass=request.nuH2OMass;
+		fp.feasibilityFactor=request.feasibilityFactor;
+		fp.assemblyReserveFactor=request.assemblyReserveFactor;
+		for(std::size_t i=0u;i<16u;++i)fp.enthalpyBounds[i]=request.enthalpyBoundsJPerKG[i];
+		const std::size_t bedFaces=shape.nx*shape.ny;
+		std::vector<unsigned char> bedMask=request.bottomBed.Active()?request.bottomBed.inletMask:std::vector<unsigned char>(bedFaces,0u);
+
+		@autoreleasepool {
+			auto sb=[&](const void* p,std::size_t n){return [ctx.device newBufferWithBytes:p length:std::max<std::size_t>(4u,n) options:MTLResourceStorageModeShared];};
+			auto sBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+			auto pBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModePrivate];};
+			id<MTLBuffer> bBeg=sb(request.beginning.data(),kV2D*cells*sizeof(float));
+			id<MTLBuffer> bSrc=sb(request.sourceDelta.data(),kV2D*cells*sizeof(float));
+			id<MTLBuffer> bVel=sb(packedVel.data(),allFaces*sizeof(float));
+			id<MTLBuffer> bInf=sb(packedInflow.data(),packedInflow.size());
+			id<MTLBuffer> bBM=sb(bedMask.data(),bedMask.size());
+			id<MTLBuffer> bNB=sb(request.nullspaceBasis.data(),request.nullspaceBasis.size()*sizeof(float));
+			id<MTLBuffer> bCP=sb(request.coordinateProjector.data(),request.coordinateProjector.size()*sizeof(float));
+			id<MTLBuffer> bLowF=sBuf(kV2D*allFaces*sizeof(float)),bDelF=sBuf(kV2D*allFaces*sizeof(float));
+			id<MTLBuffer> bLowS=sBuf(kV2D*cells*sizeof(float)),bCorr=pBuf(6u*kV2D*cells*sizeof(float));
+			id<MTLBuffer> bRat=sBuf(kV2Rows*cells*sizeof(float)),bAlpha=sBuf(allFaces*sizeof(float));
+			id<MTLBuffer> bAcc=sBuf(kV2D*cells*sizeof(float));
+			id<MTLBuffer> bGas=sBuf(allFaces*sizeof(float)),bTot=sBuf(allFaces*sizeof(float));
+			id<MTLBuffer> bFail=sBuf(sizeof(std::uint32_t));
+			if(!bBeg||!bSrc||!bVel||!bInf||!bBM||!bNB||!bCP||!bLowF||!bDelF||!bLowS||!bCorr||!bRat||!bAlpha||!bAcc||!bGas||!bTot||!bFail){
+				if(error)*error="V2 Metal scalar FCT allocation failed";return false;
+			}
+			*static_cast<std::uint32_t*>([bFail contents])=0u;
+			id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+			auto runEnc=[&](id<MTLComputePipelineState> pipe,const id<MTLBuffer>* bufs,NSUInteger nBuf,
+				const void* pData,std::size_t pLen,std::size_t nThr)->bool{
+				id<MTLComputeCommandEncoder> enc=cmd?[cmd computeCommandEncoder]:nil;
+				if(!enc)return false;
+				for(NSUInteger i=0u;i<nBuf;++i)[enc setBuffer:bufs[i] offset:0 atIndex:i];
+				[enc setBytes:pData length:pLen atIndex:nBuf];
+				DispatchV2(enc,pipe,nThr);[enc endEncoding];return true;
+			};
+			const id<MTLBuffer> advB[]={bBeg,bVel,bInf,bBM,bNB,bCP,bLowF,bDelF,bFail};
+			const id<MTLBuffer> lowB[]={bBeg,bSrc,bLowF,bDelF,bLowS,bCorr,bFail};
+			const id<MTLBuffer> ratB[]={bLowS,bCorr,bRat,bFail};
+			const id<MTLBuffer> alpB[]={bDelF,bRat,bAlpha,bFail};
+			const id<MTLBuffer> accB[]={bLowS,bDelF,bAlpha,bAcc,bFail};
+			const id<MTLBuffer> carB[]={bLowF,bDelF,bAlpha,bGas,bTot,bFail};
+			if(!runEnc(ctx.advectivePair,advB,9u,&ap,sizeof(ap),allFaces)||
+				!runEnc(ctx.fctLow,lowB,7u,&fp,sizeof(fp),cells)||
+				!runEnc(ctx.fctRatio,ratB,4u,&fp,sizeof(fp),cells)||
+				!runEnc(ctx.fctAlpha,alpB,4u,&fp,sizeof(fp),allFaces)||
+				!runEnc(ctx.fctAccept,accB,5u,&fp,sizeof(fp),cells)||
+				!runEnc(ctx.fctCarriers,carB,6u,&fp,sizeof(fp),allFaces)){
+				if(error)*error="V2 Metal scalar FCT encoder failed";return false;
+			}
+			[cmd commit];[cmd waitUntilCompleted];
+			const std::uint32_t failBits=*static_cast<const std::uint32_t*>([bFail contents]);
+			if([cmd status]!=MTLCommandBufferStatusCompleted||failBits!=0u){
+				if((failBits&1u)==0u&&(failBits&2u)!=0u)result.lowStateEnvelopeRefusal=true;
+				if(error)*error=(failBits&2u)?"V2 Metal scalar FCT low state exceeded r60 envelope":
+					"V2 Metal scalar FCT failed";
+				return false;
+			}
+			result.packedFaceOffset=off;
+			const float* lf=static_cast<const float*>([bLowF contents]);
+			const float* df=static_cast<const float*>([bDelF contents]);
+			const float* ls=static_cast<const float*>([bLowS contents]);
+			const float* rt=static_cast<const float*>([bRat contents]);
+			const float* al=static_cast<const float*>([bAlpha contents]);
+			const float* ac=static_cast<const float*>([bAcc contents]);
+			const float* gs=static_cast<const float*>([bGas contents]);
+			const float* tt=static_cast<const float*>([bTot contents]);
+			result.lowFlux.assign(lf,lf+kV2D*allFaces);
+			result.fluxDelta.assign(df,df+kV2D*allFaces);
+			result.lowState.assign(ls,ls+kV2D*cells);
+			result.limiterRatio.assign(rt,rt+kV2Rows*cells);
+			result.accepted.assign(ac,ac+kV2D*cells);
+			for(unsigned int a=0u;a<3u;++a){
+				const std::size_t cnt=FireProductionProjectionFaceCount(shape,a);
+				result.sharedFaceAlpha[a].assign(al+off[a],al+off[a]+cnt);
+				result.acceptedGasFluxKGPerM2S[a].assign(gs+off[a],gs+off[a]+cnt);
+				result.acceptedTotalMassFluxKGPerM2S[a].assign(tt+off[a],tt+off[a]+cnt);
+			}
+		}
+		if(error)error->clear();return true;
+	}
+
+	bool EvaluateFireProductionEOSV2Metal(
+		const FireProductionProjectionShape& shape,
+		const std::vector<float>& conservativeValues,
+		const std::string& fuelRecordId,
+		const float temperatureMinK,
+		const float temperatureMaxK,
+		const RISE::FireManifoldDescriptor& manifold,
+		const bool fastMode,
+		std::vector<float>& temperatureK,
+		std::vector<float>& pressureRatio,
+		std::uint32_t* failureMask,
+		std::string* error )
+	{
+		temperatureK.clear();pressureRatio.clear();
+		if(failureMask)*failureMask=0u;
+		if(fastMode){
+			if(error)*error="V2 Metal fast EOS is implemented in Step 5";
+			return false;
+		}
+		if(!manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()){
+			if(error)*error="V2 Metal EOS requires a valid V2 FireManifoldDescriptor";
+			return false;
+		}
+		const FireSimulationMethaneRecord* pFuel=fuelRecordId.empty()?
+			&FireSimulationMethaneRecord::PhysicalMethaneV2():
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(fuelRecordId);
+		if(!pFuel||pFuel->SchemaVersion()!=2u){if(error)*error="V2 Metal EOS fuel invalid";return false;}
+		const std::size_t cells=shape.CellCount();
+		if(cells==0u||conservativeValues.size()!=kV2D*cells){
+			if(error)*error="V2 Metal EOS state shape invalid";return false;
+		}
+		std::array<float,kV2EOSDDWords> eosDD;
+		if(!PackV2EOSDD(*pFuel,static_cast<double>(temperatureMinK),static_cast<double>(temperatureMaxK),eosDD,error))
+			return false;
+		V2MetalContext& ctx=GetV2MetalContext();
+		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
+		@autoreleasepool {
+			auto sb=[&](const void* p,std::size_t n){return [ctx.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];};
+			auto sBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+			id<MTLBuffer> bState=sb(conservativeValues.data(),kV2D*cells*sizeof(float));
+			id<MTLBuffer> bDD=sb(eosDD.data(),eosDD.size()*sizeof(float));
+			id<MTLBuffer> bPrefix=nil;
+			if(!bState||!bDD||!AcquireV2EOSPrefixTable(ctx,*pFuel,temperatureMinK,temperatureMaxK,bDD,bPrefix,error))
+				return false;
+			id<MTLBuffer> bTemp=sBuf(cells*sizeof(float)),bPr=sBuf(cells*sizeof(float)),bFail=sBuf(sizeof(std::uint32_t));
+			if(!bTemp||!bPr||!bFail){if(error)*error="V2 Metal EOS output allocation failed";return false;}
+			*static_cast<std::uint32_t*>([bFail contents])=0u;
+			V2EOSParams ep={static_cast<std::uint32_t>(cells),kV2EOSPrefixNodes,kV2EOSPrefixLevels,0u,
+				temperatureMinK,temperatureMaxK,0.0f,0.0f};
+			id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc=cmd?[cmd computeCommandEncoder]:nil;
+			if(!enc){if(error)*error="V2 Metal EOS encoder failed";return false;}
+			[enc setBuffer:bState offset:0 atIndex:0];[enc setBuffer:bDD offset:0 atIndex:1];
+			[enc setBuffer:bPrefix offset:0 atIndex:2];[enc setBuffer:bTemp offset:0 atIndex:3];
+			[enc setBuffer:bPr offset:0 atIndex:4];[enc setBuffer:bFail offset:0 atIndex:5];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:6];
+			DispatchV2(enc,ctx.eosCertified,cells);
+			[enc endEncoding];[cmd commit];[cmd waitUntilCompleted];
+			const std::uint32_t failBits=*static_cast<const std::uint32_t*>([bFail contents]);
+			if(failureMask)*failureMask=failBits;
+			if([cmd status]!=MTLCommandBufferStatusCompleted||failBits!=0u){
+				if(error)*error=(failBits&1u)?"V2 Metal EOS nonfinite candidate":"V2 Metal EOS refused state";
+				return false;
+			}
+			const float* tPtr=static_cast<const float*>([bTemp contents]);
+			const float* pPtr=static_cast<const float*>([bPr contents]);
+			temperatureK.assign(tPtr,tPtr+cells);
+			pressureRatio.assign(pPtr,pPtr+cells);
+		}
+		if(error)error->clear();return true;
+	}
+
+	bool ComposeAndCorrectFireProductionDivergenceTargetV2Metal(
+		const FireProductionScalarHeunFluxStageV2& stage,
+		const std::vector<float>& conservativeValues,
+		const std::vector<float>& temperatureK,
+		const std::vector<float>& sourceDivergenceTargetPerS,
+		const std::vector<float>& candidatePressureRatio,
+		const float timeStepS,
+		const RISE::FireManifoldDescriptor& manifold,
+		const bool fastMode,
+		std::vector<float>& baseTargetPerS,
+		std::vector<float>& correctedTargetPerS,
+		std::string* error )
+	{
+		baseTargetPerS.clear();correctedTargetPerS.clear();
+		if(fastMode){
+			if(error)*error="V2 Metal fast divergence target is implemented in Step 5";
+			return false;
+		}
+		if(!manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>()){
+			if(error)*error="V2 Metal target requires a valid V2 FireManifoldDescriptor";
+			return false;
+		}
+		const FireProductionProjectionShape& shape=stage.compositeFluxPair.shape;
+		const std::size_t cells=shape.CellCount();
+		std::size_t allFaces=0u;
+		const auto off=V2FaceOffsets(shape,allFaces);
+		const FireSimulationMethaneRecord* pFuel=
+			FireSimulationMethaneRecord::FindPhysicalFuelV2ByRecordId(stage.methaneRecordId);
+		if(!pFuel||cells==0u||conservativeValues.size()!=kV2D*cells||temperatureK.size()!=cells||
+			sourceDivergenceTargetPerS.size()!=cells||candidatePressureRatio.size()!=cells||
+			stage.physicalMassFluxKGPerM2S.size()!=kV2M*allFaces||
+			stage.physicalEnergyFluxWPerM2.size()!=allFaces||!(timeStepS>0.0f)||!std::isfinite(timeStepS)){
+			if(error)*error="V2 Metal divergence target inputs invalid";return false;
+		}
+		std::array<float,kV2EOSDDWords> eosDD;
+		if(!PackV2EOSDD(*pFuel,pFuel->TemperatureMinK(),pFuel->TemperatureMaxK(),eosDD,error))return false;
+		V2MetalContext& ctx=GetV2MetalContext();
+		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
+		bool hasOpen=false;
+		for(const auto b : stage.compositeFluxPair.boundary)if(b==FireProductionProjectionPressureOpen)hasOpen=true;
+		V2TargetParams tp={static_cast<std::uint32_t>(shape.nx),static_cast<std::uint32_t>(shape.ny),
+			static_cast<std::uint32_t>(shape.nz),static_cast<std::uint32_t>(cells),
+			{static_cast<std::uint32_t>(off[0]),static_cast<std::uint32_t>(off[1]),static_cast<std::uint32_t>(off[2])},
+			static_cast<std::uint32_t>(allFaces),hasOpen?1u:0u,0u,0u,0u,
+			shape.cellWidthM,timeStepS,static_cast<float>(FireProductionMonitoredManifoldPolicy::EngagementThreshold),0.0f};
+		@autoreleasepool {
+			auto sb=[&](const void* p,std::size_t n){return [ctx.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];};
+			auto sBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModeShared];};
+			auto pBuf=[&](std::size_t n){return [ctx.device newBufferWithLength:n options:MTLResourceStorageModePrivate];};
+			id<MTLBuffer> bState=sb(conservativeValues.data(),kV2D*cells*sizeof(float));
+			id<MTLBuffer> bTemp=sb(temperatureK.data(),cells*sizeof(float));
+			id<MTLBuffer> bPM=sb(stage.physicalMassFluxKGPerM2S.data(),kV2M*allFaces*sizeof(float));
+			id<MTLBuffer> bPE=sb(stage.physicalEnergyFluxWPerM2.data(),allFaces*sizeof(float));
+			id<MTLBuffer> bST=sb(sourceDivergenceTargetPerS.data(),cells*sizeof(float));
+			id<MTLBuffer> bPR=sb(candidatePressureRatio.data(),cells*sizeof(float));
+			id<MTLBuffer> bDD=sb(eosDD.data(),eosDD.size()*sizeof(float));
+			id<MTLBuffer> bBase=sBuf(cells*sizeof(float)),bCorr=sBuf(cells*sizeof(float));
+			id<MTLBuffer> bDF=pBuf(2u*cells*sizeof(float));
+			const std::size_t numGroups=(cells+255u)/256u;
+			id<MTLBuffer> bGrp=pBuf(2u*numGroups*sizeof(float));
+			id<MTLBuffer> bFail=sBuf(sizeof(std::uint32_t));
+			if(!bState||!bTemp||!bPM||!bPE||!bST||!bPR||!bDD||!bBase||!bCorr||!bDF||!bGrp||!bFail){
+				if(error)*error="V2 Metal divergence target allocation failed";return false;
+			}
+			*static_cast<std::uint32_t*>([bFail contents])=0u;
+			id<MTLCommandBuffer> cmd=[ctx.queue commandBuffer];
+			{
+				id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
+				const id<MTLBuffer> bs[]={bState,bTemp,bPM,bPE,bST,bDD,bBase,bFail};
+				for(NSUInteger i=0u;i<8u;++i)[enc setBuffer:bs[i] offset:0 atIndex:i];
+				[enc setBytes:&tp length:sizeof(tp) atIndex:8];
+				DispatchV2(enc,ctx.baseTarget,cells);[enc endEncoding];
+			}
+			{
+				id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
+				const id<MTLBuffer> bs[]={bBase,bPR,bDF,bCorr,bFail};
+				for(NSUInteger i=0u;i<5u;++i)[enc setBuffer:bs[i] offset:0 atIndex:i];
+				[enc setBytes:&tp length:sizeof(tp) atIndex:5];
+				DispatchV2(enc,ctx.r70Drain,cells);[enc endEncoding];
+			}
+			if(!hasOpen){
+				const std::uint32_t cnt32=static_cast<std::uint32_t>(cells);
+				id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
+				[enc setComputePipelineState:ctx.dfReduceGroups];
+				[enc setBuffer:bDF offset:0 atIndex:0];[enc setBuffer:bGrp offset:0 atIndex:1];
+				[enc setBytes:&cnt32 length:sizeof(cnt32) atIndex:2];
+				[enc dispatchThreadgroups:MTLSizeMake(numGroups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+				[enc endEncoding];
+				std::uint32_t counts[2]={cnt32,static_cast<std::uint32_t>(numGroups)};
+				enc=[cmd computeCommandEncoder];
+				[enc setBuffer:bDF offset:0 atIndex:0];[enc setBuffer:bGrp offset:0 atIndex:1];
+				[enc setBuffer:bCorr offset:0 atIndex:2];[enc setBytes:counts length:sizeof(counts) atIndex:3];
+				DispatchV2(enc,ctx.dfSubtractMean,cells);[enc endEncoding];
+			}
+			[cmd commit];[cmd waitUntilCompleted];
+			if([cmd status]!=MTLCommandBufferStatusCompleted||
+				*static_cast<const std::uint32_t*>([bFail contents])!=0u){
+				if(error)*error="V2 Metal divergence target evaluation failed";return false;
+			}
+			const float* bPtr=static_cast<const float*>([bBase contents]);
+			const float* cPtr=static_cast<const float*>([bCorr contents]);
+			baseTargetPerS.assign(bPtr,bPtr+cells);
+			correctedTargetPerS.assign(cPtr,cPtr+cells);
+		}
+		if(error)error->clear();return true;
 	}
 }

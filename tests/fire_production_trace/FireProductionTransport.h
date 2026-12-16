@@ -2240,6 +2240,59 @@ namespace RISEFireProductionTrace
 		const FireProductionMolecularTransportV2Request& request,
 		FireProductionMolecularTransportV2Result& result, std::string* error=0 );
 
+	// =========================================================================
+	// Phase 3b: Metal V2 scalar transport, physical flux, 13-row FCT, EOS, and
+	// divergence target comparators (SingleStageFCTV2Source, SourceV2,
+	// FastModeV2Source).  V1 Metal strings and functions remain frozen.
+	// =========================================================================
+
+	std::string FireProductionSingleStageFCTV2MetalKernelSourceSHA256();
+	std::string FireProductionTransportV2MetalKernelSourceSHA256();
+
+	bool EvaluateFireProductionMolecularTransportV2Metal(
+		const FireProductionMolecularTransportV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionMolecularTransportV2Result& result,
+		std::string* error=0 );
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2Metal(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result,
+		std::string* error=0 );
+
+	bool EvaluateFireProductionScalarFCTV2Metal(
+		const FireProductionScalarFCTV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarFCTV2Result& result,
+		std::string* error=0 );
+
+	bool EvaluateFireProductionEOSV2Metal(
+		const FireProductionProjectionShape& shape,
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& conservativeValues,
+		const std::string& fuelRecordId,
+		FireProductionRoundoffTrace::TraceFloat temperatureMinK,
+		FireProductionRoundoffTrace::TraceFloat temperatureMaxK,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool fastMode,
+		std::vector<FireProductionRoundoffTrace::TraceFloat>& temperatureK,
+		std::vector<FireProductionRoundoffTrace::TraceFloat>& pressureRatio,
+		std::uint32_t* failureMask=0,
+		std::string* error=0 );
+
+	bool ComposeAndCorrectFireProductionDivergenceTargetV2Metal(
+		const FireProductionScalarHeunFluxStageV2& stage,
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& conservativeValues,
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& temperatureK,
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& sourceDivergenceTargetPerS,
+		const std::vector<FireProductionRoundoffTrace::TraceFloat>& candidatePressureRatio,
+		FireProductionRoundoffTrace::TraceFloat timeStepS,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool fastMode,
+		std::vector<FireProductionRoundoffTrace::TraceFloat>& baseTargetPerS,
+		std::vector<FireProductionRoundoffTrace::TraceFloat>& correctedTargetPerS,
+		std::string* error=0 );
+
 	//! Test-only probe for represented-binary32 identity comparisons in the
 	//! mechanically scalar-substituted roundoff mirror.
 	bool CalibrationSameRepresentedFloatVectorBits(

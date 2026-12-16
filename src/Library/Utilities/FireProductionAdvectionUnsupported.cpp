@@ -220,4 +220,76 @@ namespace RISE
 			"production scalar physical-flux Metal prerequisite lacks fp64 identity qualification";
 		return false;
 	}
+
+	std::string FireProductionSingleStageFCTV2MetalKernelSourceSHA256() { return std::string(); }
+	std::string FireProductionTransportV2MetalKernelSourceSHA256() { return std::string(); }
+
+	bool EvaluateFireProductionMolecularTransportV2Metal(
+		const FireProductionMolecularTransportV2Request&,
+		const RISE::FireManifoldDescriptor&,
+		FireProductionMolecularTransportV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionMolecularTransportV2Result();
+		if(error)try{*error="V2 molecular transport Metal unavailable: Metal is not linked";}catch(const std::bad_alloc&){}
+		return false;
+	}
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2Metal(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request&,
+		const RISE::FireManifoldDescriptor&,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionScalarPhysicalFluxPrerequisiteV2Result();
+		if(error)try{*error="V2 physical flux Metal unavailable: Metal is not linked";}catch(const std::bad_alloc&){}
+		return false;
+	}
+
+	bool EvaluateFireProductionScalarFCTV2Metal(
+		const FireProductionScalarFCTV2Request&,
+		const RISE::FireManifoldDescriptor&,
+		FireProductionScalarFCTV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionScalarFCTV2Result();
+		if(error)try{*error="V2 scalar FCT Metal unavailable: Metal is not linked";}catch(const std::bad_alloc&){}
+		return false;
+	}
+
+	bool EvaluateFireProductionEOSV2Metal(
+		const FireProductionProjectionShape&,
+		const std::vector<float>&,
+		const std::string&,
+		float,float,
+		const RISE::FireManifoldDescriptor&,
+		bool,
+		std::vector<float>& temperatureK,
+		std::vector<float>& pressureRatio,
+		std::uint32_t* failureMask,
+		std::string* error )
+	{
+		temperatureK.clear();pressureRatio.clear();
+		if(failureMask)*failureMask=0u;
+		if(error)try{*error="V2 EOS Metal unavailable: Metal is not linked";}catch(const std::bad_alloc&){}
+		return false;
+	}
+
+	bool ComposeAndCorrectFireProductionDivergenceTargetV2Metal(
+		const FireProductionScalarHeunFluxStageV2&,
+		const std::vector<float>&,
+		const std::vector<float>&,
+		const std::vector<float>&,
+		const std::vector<float>&,
+		float,
+		const RISE::FireManifoldDescriptor&,
+		bool,
+		std::vector<float>& baseTargetPerS,
+		std::vector<float>& correctedTargetPerS,
+		std::string* error )
+	{
+		baseTargetPerS.clear();correctedTargetPerS.clear();
+		if(error)try{*error="V2 divergence target Metal unavailable: Metal is not linked";}catch(const std::bad_alloc&){}
+		return false;
+	}
 }

@@ -20,6 +20,7 @@
 #include "../src/Library/Utilities/FireManifoldDescriptor.h"
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireProductionProjection.h"
+#include "../src/Library/Utilities/FireProductionSourceV2.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 
@@ -298,11 +299,306 @@ namespace
 		}
 #endif
 	}
+
+	// Build a physically valid V2 conservative state tuple (satisfying 13 rows and A_3s)
+	// at given temperatureK, fuel mass fraction Yf, liquid water mass fraction Yl, and total density rho.
+	std::array<float,11> MakeValidV2State( const FireSimulationMethaneRecord& fuel,
+		const double temperatureK, const double yFuel, const double yWaterVapour,
+		const double yLiquidWater, const double rhoTot )
+	{
+		// Pure air + optional fuel + optional vapour/liquid water, all on A_3s exact affine manifold.
+		const double yAir=std::max(0.0,1.0-yFuel-yWaterVapour-yLiquidWater);
+		// Air composition matching V2 records: O2 = 0.233, N2 = 0.767 (exact oxidized air).
+		double q[11]={};
+		q[2]=rhoTot*yFuel;
+		q[3]=rhoTot*yAir*0.233;
+		q[4]=rhoTot*yAir*0.767;
+		q[5]=0.0; // CO2
+		q[6]=rhoTot*yWaterVapour;
+		q[7]=0.0; // CO
+		q[8]=0.0; // C(gr)
+		q[9]=rhoTot*yLiquidWater;
+		// Exact mixture fractions from species (Z_f = fuel stream, Z_w = external water stream).
+		q[0]=q[2];
+		q[1]=q[6]+q[9];
+		std::array<double,8> h={};
+		std::string err;
+		fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(temperatureK,h.data(),h.size(),&err);
+		double E=0.0;
+		for( std::size_t s=0u;s<8u;++s ) E+=q[2u+s]*h[s];
+		q[10]=E;
+		std::array<float,11> out={};
+		for( std::size_t c=0u;c<11u;++c ) out[c]=static_cast<float>(q[c]);
+		return out;
+	}
+
+	void CheckStep4TransportAndEOSV2Parity()
+	{
+		std::string error;
+		const FireSimulationMethaneRecord& methane=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		const FireSimulationTransportRecord& methaneTr=FireSimulationTransportRecord::OpenMethaneV2();
+		FireManifoldDescriptor v1Desc,v2Desc;
+		Check(FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(),
+			FireSimulationTransportRecord::OpenV1(),v1Desc,&error)&&
+			FireManifoldDescriptor::Build(methane,methaneTr,v2Desc,&error),
+			"Step 4: build descriptors for transport/FCT/EOS/target parity: "+error);
+
+#ifdef __APPLE__
+		const std::string fctSha=FireProductionSingleStageFCTV2MetalKernelSourceSHA256();
+		const std::string trSha=FireProductionTransportV2MetalKernelSourceSHA256();
+		Check(fctSha.size()==64u&&trSha.size()==64u&&fctSha!=trSha,
+			"Step 4: V2 FCT and Transport Metal kernel sources have distinct 64-hex SHA256s");
+
+		FireProductionProjectionShape shape;
+		shape.nx=6u;shape.ny=5u;shape.nz=4u;shape.cellWidthM=0.05f;
+		const std::size_t cells=shape.CellCount();
+		const auto ambState=MakeValidV2State(methane,300.0,0.0,0.005,0.0,1.18);
+
+		// Build a heterogeneous 3D state field spanning [250.3 K .. 3800 K], mist, fuel, and air.
+		std::vector<float> state(11u*cells,0.0f),temp(cells,300.0f);
+		for( std::size_t z=0u;z<shape.nz;++z )
+			for( std::size_t y=0u;y<shape.ny;++y )
+				for( std::size_t x=0u;x<shape.nx;++x ) {
+					const std::size_t c=CellIndex(shape,x,y,z);
+					double T=300.0+120.0*static_cast<double>(x)+40.0*static_cast<double>(y)+200.0*static_cast<double>(z);
+					double yf=0.02*static_cast<double>((x+y)%3u);
+					double yv=0.01+0.015*static_cast<double>(z);
+					double yl=(x==2u&&y==2u&&z>=1u)?0.08:0.0;
+					double rho=1.18/(T/300.0)+yl*0.5;
+					if( x==0u&&y==0u&&z==0u ) { T=250.35; yf=0.0; yv=0.001; yl=0.0; rho=1.40; }
+					if( x==5u&&y==4u&&z==3u ) { T=3800.0; yf=0.04; yv=0.05; yl=0.0; rho=0.12; } // tests [250,3000] clamp!
+					const auto st=MakeValidV2State(methane,T,yf,yv,yl,rho);
+					for( std::size_t k=0u;k<11u;++k ) state[k*cells+c]=st[k];
+					temp[c]=static_cast<float>(T);
+				}
+
+		std::array<std::vector<float>,3> vel;
+		for( unsigned int a=0u;a<3u;++a ) {
+			const std::size_t cnt=FireProductionProjectionFaceCount(shape,a);
+			vel[a].resize(cnt,0.0f);
+			for( std::size_t i=0u;i<cnt;++i )
+				vel[a][i]=0.35f*std::sin(0.25f*static_cast<float>(i+1u+7u*a));
+		}
+		std::array<FireProductionProjectionBoundary,6> openB={{
+			FireProductionProjectionPressureOpen,FireProductionProjectionPressureOpen,
+			FireProductionProjectionPressureOpen,FireProductionProjectionPressureOpen,
+			FireProductionProjectionWall,FireProductionProjectionPressureOpen}};
+		std::array<std::vector<unsigned char>,6> inflow;
+		for( unsigned int side=0u;side<6u;++side ) {
+			const std::size_t sc=side<2u?shape.ny*shape.nz:(side<4u?shape.nx*shape.nz:shape.nx*shape.ny);
+			inflow[side].assign(sc,0u);
+			if( openB[side]==FireProductionProjectionPressureOpen )
+				for( std::size_t i=0u;i<sc;++i ) inflow[side][i]=(i%2u==0u)?1u:0u;
+		}
+		FireProductionBottomBedV2 bed;
+		bed.inletMask.assign(shape.nx*shape.ny,0u);
+		bed.fuelMassFluxKGPerM2S.assign(shape.nx*shape.ny,0.0f);
+		bed.waterMassFluxKGPerM2S.assign(shape.nx*shape.ny,0.0f);
+		bed.thermalFluxWPerM2.assign(shape.nx*shape.ny,0.0f);
+		const std::size_t fFuelWater=2u*shape.nx+2u,fWaterOnly=1u*shape.nx+4u,fCondWall=0u*shape.nx+1u;
+		bed.inletMask[fFuelWater]=1u;bed.fuelMassFluxKGPerM2S[fFuelWater]=0.025f;
+		bed.waterMassFluxKGPerM2S[fFuelWater]=0.012f;bed.thermalFluxWPerM2[fFuelWater]=450.0f;
+		bed.inletMask[fWaterOnly]=1u;bed.fuelMassFluxKGPerM2S[fWaterOnly]=0.0f;
+		bed.waterMassFluxKGPerM2S[fWaterOnly]=0.018f;bed.thermalFluxWPerM2[fWaterOnly]=200.0f;
+		bed.thermalFluxWPerM2[fCondWall]=-125.0f; // unmasked conductive wall!
+
+		// 1. V2 Molecular Transport parity (LES and DNS, including T=3800 K clamped to 3000 K).
+		FireProductionMolecularTransportV2Result trCPU,trMetal;
+		{
+			FireProductionMolecularTransportV2Request req;
+			req.shape=shape;req.boundary=openB;req.conservativeValues=state;
+			req.temperatureK=temp;req.velocityMPerS=vel;req.fuelRecordId=methane.RecordId();
+			req.dns=false;
+			const bool okC=EvaluateFireProductionMolecularTransportV2CPU(req,trCPU,&error);
+			const bool okM=EvaluateFireProductionMolecularTransportV2Metal(req,v2Desc,trMetal,&error);
+			if( !okM ) std::cerr<<"Step 4 Metal transport detail: "<<error<<'\n';
+			Check(okC&&okM&&
+				MaxRelDiff(trCPU.diffusivityM2PerS,trMetal.diffusivityM2PerS)<=2.0e-5f&&
+				MaxRelDiff(trCPU.conductivityWPerMK,trMetal.conductivityWPerMK)<=2.0e-5f&&
+				MaxRelDiff(trCPU.molecularKinematicViscosityM2PerS,trMetal.molecularKinematicViscosityM2PerS)<=2.0e-5f,
+				"Step 4: Metal V2 molecular+Vreman transport matches CPU V2 (including T>3000K clamp & 8-species cp)");
+			req.dns=true;
+			FireProductionMolecularTransportV2Result dnsC,dnsM;
+			Check(EvaluateFireProductionMolecularTransportV2CPU(req,dnsC,&error)&&
+				EvaluateFireProductionMolecularTransportV2Metal(req,v2Desc,dnsM,&error)&&
+				MaxRelDiff(dnsC.diffusivityM2PerS,dnsM.diffusivityM2PerS)<=2.0e-5f&&
+				MaxRelDiff(dnsC.conductivityWPerMK,dnsM.conductivityWPerMK)<=2.0e-5f,
+				"Step 4: Metal V2 DNS molecular transport matches CPU V2");
+		}
+
+		// 2. V2 Physical Flux parity (bed inlet carrier subtraction, conductive wall, ker(C_3s) FMDF projection).
+		FireProductionScalarPhysicalFluxPrerequisiteV2Request pfReq;
+		pfReq.shape=shape;pfReq.boundary=openB;pfReq.conservativeValues=state;
+		pfReq.temperatureK=temp;pfReq.diffusivityM2PerS=trCPU.diffusivityM2PerS;
+		pfReq.conductivityWPerMK=trCPU.conductivityWPerMK;pfReq.frozenVelocityMPerS=vel;
+		pfReq.pressureOpenInflow=inflow;pfReq.ambient=ambState;pfReq.ambientTemperatureK=300.0f;
+		pfReq.bottomBed=bed;pfReq.fuelRecordId=methane.RecordId();
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result pfCPU,pfMetal;
+		{
+			const bool okC=BuildFireProductionScalarPhysicalFluxPrerequisiteV2CPU(pfReq,pfCPU,&error);
+			const bool okM=BuildFireProductionScalarPhysicalFluxPrerequisiteV2Metal(pfReq,v2Desc,pfMetal,&error);
+			if( !okM ) std::cerr<<"Step 4 Metal physical flux detail: "<<error<<'\n';
+			float worstGas=0.0f,worstTot=0.0f;
+			if( okC&&okM ) for( unsigned int a=0u;a<3u;++a ) {
+				worstGas=std::max(worstGas,MaxRelDiff(pfCPU.physicalGasFluxKGPerM2S[a],pfMetal.physicalGasFluxKGPerM2S[a]));
+				worstTot=std::max(worstTot,MaxRelDiff(pfCPU.physicalTotalMassFluxKGPerM2S[a],pfMetal.physicalTotalMassFluxKGPerM2S[a]));
+			}
+			const std::size_t zOff=pfMetal.packedFaceOffset[2];
+			Check(okC&&okM&&
+				MaxRelDiff(pfCPU.physicalMassFluxKGPerM2S,pfMetal.physicalMassFluxKGPerM2S)<=2.0e-5f&&
+				MaxRelDiff(pfCPU.physicalEnergyFluxWPerM2,pfMetal.physicalEnergyFluxWPerM2)<=2.0e-5f&&
+				worstGas<=2.0e-5f&&worstTot<=2.0e-5f&&
+				pfMetal.physicalEnergyFluxWPerM2[zOff+fCondWall]==-125.0f,
+				"Step 4: Metal V2 physical flux matches CPU V2 (bed inlets, conductive walls, ker(C_3s) FMDF projection)");
+		}
+
+		// 3. V2 13-row Scalar FCT parity (active limiter, shared mass/energy scales, methane & wood nu<1).
+		FireProductionScalarFCTV2Request fctReq;
+		{
+			fctReq.shape=shape;fctReq.timeStepS=0.002f;fctReq.boundary=openB;
+			fctReq.beginning=state;fctReq.sourceDelta.assign(11u*cells,0.0f);
+			fctReq.frozenVelocityMPerS=vel;fctReq.pressureOpenInflow=inflow;
+			fctReq.ambient=ambState;fctReq.bottomBed=bed;
+			const FireCertifiedNullspace& advNull=methane.ConservativeReconstruction();
+			fctReq.nullity=advNull.nullity;
+			fctReq.nullspaceBasis.assign(advNull.orthonormalBasis.begin(),advNull.orthonormalBasis.end());
+			fctReq.coordinateProjector.assign(advNull.nullity*advNull.nullity,0.0f);
+			for( std::size_t i=0u;i<advNull.nullity;++i ) fctReq.coordinateProjector[i*advNull.nullity+i]=1.0f;
+			const auto& ab=methane.AdmissibilityBoundsV2().coefficients;
+			for( std::size_t s=0u;s<8u;++s ) {
+				fctReq.enthalpyBoundsJPerKG[s]=static_cast<float>(ab[11u*11u+2u+s]);
+				fctReq.enthalpyBoundsJPerKG[8u+s]=static_cast<float>(-ab[12u*11u+2u+s]);
+			}
+			fctReq.nuH2OMass=static_cast<float>(methane.WaterProductMassPerFuelMass());
+			fctReq.feasibilityFactor=static_cast<float>(FireSim::kFireV2AcceptedStateKappaEpsilon32*
+				static_cast<double>(std::numeric_limits<float>::epsilon()));
+			fctReq.assemblyReserveFactor=0.5f*fctReq.feasibilityFactor;
+
+			FireProductionScalarFCTV2Result fCPU,fMetal;
+			const bool okC=EvaluateFireProductionScalarFCTV2CPU(fctReq,fCPU,&error);
+			const bool okM=EvaluateFireProductionScalarFCTV2Metal(fctReq,v2Desc,fMetal,&error);
+			if( !okM ) std::cerr<<"Step 4 Metal FCT detail: "<<error<<'\n';
+			float worstAlpha=0.0f,worstGas=0.0f,worstTot=0.0f;
+			if( okC&&okM ) for( unsigned int a=0u;a<3u;++a ) {
+				worstAlpha=std::max(worstAlpha,MaxRelDiff(fCPU.sharedFaceAlpha[a],fMetal.sharedFaceAlpha[a]));
+				worstGas=std::max(worstGas,MaxRelDiff(fCPU.acceptedGasFluxKGPerM2S[a],fMetal.acceptedGasFluxKGPerM2S[a]));
+				worstTot=std::max(worstTot,MaxRelDiff(fCPU.acceptedTotalMassFluxKGPerM2S[a],fMetal.acceptedTotalMassFluxKGPerM2S[a]));
+			}
+			Check(okC&&okM&&
+				MaxRelDiff(fCPU.lowFlux,fMetal.lowFlux)<=2.0e-6f&&
+				MaxRelDiff(fCPU.fluxDelta,fMetal.fluxDelta)<=2.0e-6f&&
+				MaxRelDiff(fCPU.lowState,fMetal.lowState)<=2.0e-6f&&
+				MaxRelDiff(fCPU.limiterRatio,fMetal.limiterRatio)<=2.0e-6f&&
+				MaxRelDiff(fCPU.accepted,fMetal.accepted)<=2.0e-6f&&
+				worstAlpha<=2.0e-6f&&worstGas<=2.0e-6f&&worstTot<=2.0e-6f,
+				"Step 4: Metal V2 13-row scalar FCT matches CPU V2 within binary32 rounding bound");
+
+			// Low-state envelope refusal check (poison sourceDelta to drive Q[2] strongly negative).
+			auto badLow=fctReq;badLow.sourceDelta[2u*cells+0u]=-5.0f;
+			FireProductionScalarFCTV2Result badCPU,badMetal;
+			Check(!EvaluateFireProductionScalarFCTV2CPU(badLow,badCPU,&error)&&badCPU.lowStateEnvelopeRefusal&&
+				!EvaluateFireProductionScalarFCTV2Metal(badLow,v2Desc,badMetal,&error)&&badMetal.lowStateEnvelopeRefusal,
+				"Step 4: Metal V2 FCT reports retryable lowStateEnvelopeRefusal matching CPU V2");
+		}
+
+		// 4. V2 Certified EOS parity (all 3 V2 fuels + fixed InvertEnergy endpoint rules [250, 250.7] & [4999, 5000]).
+		{
+			const char* fuels[3]={"methane","propane","wood"};
+			const double testTemps[12]={250.0, 250.05, 250.35, 250.65, 300.0, 373.15,
+				1200.0, 2300.0, 3500.0, 4999.2, 4999.7, 5000.0};
+			for( const char* fid : fuels ) {
+				const FireSimulationMethaneRecord& fuel=*FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fid);
+				FireManifoldDescriptor desc;
+				Check(FireManifoldDescriptor::Build(fuel,FireSimulationTransportRecord::ForFuel(fuel),desc,&error),
+					std::string("Step 4: build V2 descriptor for ")+fid);
+				FireProductionProjectionShape eosShape;
+				eosShape.nx=4u;eosShape.ny=4u;eosShape.nz=4u;eosShape.cellWidthM=0.05f;
+				const std::size_t nCells=eosShape.CellCount();
+				std::vector<float> eosState(11u*nCells,0.0f);
+				std::vector<float> cpuT(nCells,0.0f),cpuP(nCells,0.0f);
+				for( std::size_t c=0u;c<nCells;++c ) {
+					const double T=testTemps[c%12u];
+					const double yl=(c%4u==1u&&T<370.0)?0.05:0.0;
+					const auto st=MakeValidV2State(fuel,T,0.03,0.02,yl,1.10);
+					for( std::size_t k=0u;k<11u;++k ) eosState[k*nCells+c]=st[k];
+					double q64[11];for( std::size_t k=0u;k<11u;++k ) q64[k]=static_cast<double>(st[k]);
+					double tOut=0.0,pOut=0.0;
+					Check(FireSim::InvertAcceptedConservativeStateV2(fuel,q64,11u,250.0,5000.0,
+						FireStateProducerPrecision::Binary32,tOut,pOut,&error),
+						std::string("Step 4: CPU V2 EOS accepts valid state for ")+fid);
+					cpuT[c]=static_cast<float>(tOut);cpuP[c]=static_cast<float>(pOut);
+				}
+				std::vector<float> metalT,metalP;
+				std::uint32_t failMask=99u;
+				const bool okM=EvaluateFireProductionEOSV2Metal(eosShape,eosState,fuel.RecordId(),
+					250.0f,5000.0f,desc,false,metalT,metalP,&failMask,&error);
+				if( !okM ) std::cerr<<"Step 4 Metal EOS ("<<fid<<") detail: "<<error<<" mask="<<failMask<<'\n';
+				// Check interior near-endpoint states are NOT snapped to 250 K or 5000 K!
+				const bool noSnap=okM&&metalT[1]>250.02f&&metalT[2]>250.30f&&metalT[3]>250.60f&&
+					metalT[9]<4999.5f&&metalT[10]<4999.9f;
+				Check(okM&&failMask==0u&&noSnap&&
+					MaxRelDiff(cpuT,metalT)<=1.0e-5f&&MaxRelDiff(cpuP,metalP)<=2.0e-6f,
+					std::string("Step 4: Metal V2 certified EOS matches CPU V2 across [250, 5000] K without endpoint snapping for ")+fid);
+
+				// Refusal checks: out-of-bracket energy -> bit 1 (StateRefused); NaN -> bit 0 (hard).
+				auto outOfBracket=eosState;outOfBracket[10u*nCells+0u]-=5.0e6f;
+				std::uint32_t maskRef=0u;
+				Check(!EvaluateFireProductionEOSV2Metal(eosShape,outOfBracket,fuel.RecordId(),
+					250.0f,5000.0f,desc,false,metalT,metalP,&maskRef,&error)&&(maskRef&2u)!=0u&&(maskRef&1u)==0u,
+					std::string("Step 4: Metal V2 EOS classifies out-of-bracket state as StateRefused (bit 1) for ")+fid);
+				auto nanState=eosState;nanState[10u*nCells+0u]=std::numeric_limits<float>::quiet_NaN();
+				std::uint32_t maskNan=0u;
+				Check(!EvaluateFireProductionEOSV2Metal(eosShape,nanState,fuel.RecordId(),
+					250.0f,5000.0f,desc,false,metalT,metalP,&maskNan,&error)&&(maskNan&1u)!=0u,
+					std::string("Step 4: Metal V2 EOS classifies NaN candidate as hard failure (bit 0) for ")+fid);
+			}
+		}
+
+		// 5. V2 Divergence Target parity (S_src + D(f_N) + r70 drain + open & closed-box mean removal).
+		{
+			FireProductionScalarHeunFluxStageV2 stage;
+			Check(ComposeFireProductionScalarHeunFluxStageV2CPU(FireProductionScalarHeunFluxRole::R0,
+				fctReq,pfReq,stage,&error),
+				"Step 4: compose CPU flux stage for divergence target parity");
+			std::vector<float> srcDiv(cells,0.0f),candPR(cells,1.0f);
+			for( std::size_t c=0u;c<cells;++c ) {
+				srcDiv[c]=0.2f*std::sin(0.3f*static_cast<float>(c+1u));
+				// Exercise bulk (|p/p0-1|<=0.0625), positive tail (1.12), and negative tail (0.85).
+				candPR[c]=(c%7u==0u)?1.12f:((c%7u==3u)?0.85f:1.02f);
+			}
+			const float dt=0.002f;
+			// Open box (no mean removal).
+			std::vector<float> baseC,corrC,baseM,corrM;
+			Check(ComposeFireProductionBaseDivergenceTargetV2CPU(stage,state,temp,srcDiv,baseC,&error)&&
+				CorrectFireProductionDivergenceTargetV2CPU(baseC,candPR,dt,openB,corrC,&error)&&
+				ComposeAndCorrectFireProductionDivergenceTargetV2Metal(stage,state,temp,srcDiv,candPR,dt,
+					v2Desc,false,baseM,corrM,&error)&&
+				MaxRelDiff(baseC,baseM)<=2.0e-6f&&MaxRelDiff(corrC,corrM)<=2.0e-6f,
+				"Step 4: Metal V2 divergence target + r70 drain matches CPU V2 on open box");
+
+			// Closed box (DF mean removal).
+			auto closedStage=stage;
+			closedStage.compositeFluxPair.boundary.fill(FireProductionProjectionWall);
+			std::vector<float> cBaseC,cCorrC,cBaseM,cCorrM;
+			Check(ComposeFireProductionBaseDivergenceTargetV2CPU(closedStage,state,temp,srcDiv,cBaseC,&error)&&
+				CorrectFireProductionDivergenceTargetV2CPU(cBaseC,candPR,dt,closedStage.compositeFluxPair.boundary,cCorrC,&error)&&
+				ComposeAndCorrectFireProductionDivergenceTargetV2Metal(closedStage,state,temp,srcDiv,candPR,dt,
+					v2Desc,false,cBaseM,cCorrM,&error)&&
+				MaxRelDiff(cBaseC,cBaseM)<=2.0e-6f&&MaxRelDiff(cCorrC,cCorrM)<=2.0e-6f,
+				"Step 4: Metal V2 closed-box divergence target + r70 drain + DF mean removal matches CPU V2");
+			double meanM=0.0;for( const float v : cCorrM ) meanM+=static_cast<double>(v);
+			meanM/=static_cast<double>(cells);
+			Check(std::fabs(meanM)<=1.0e-4,
+				"Step 4: Metal V2 closed-box corrected divergence target has near-zero mean");
+		}
+#endif
+	}
 }
 
 int main()
 {
 	CheckForceV2Parity();
+	CheckStep4TransportAndEOSV2Parity();
 	if( failures ) {
 		std::cerr << "FireV2MetalParityTest: " << failures << " failure(s)\n";
 		return 1;

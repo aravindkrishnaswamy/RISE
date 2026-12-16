@@ -2275,6 +2275,59 @@ namespace RISEFireProductionFP64
 	bool EvaluateFireProductionMolecularTransportV2CPU(
 		const FireProductionMolecularTransportV2Request& request,
 		FireProductionMolecularTransportV2Result& result, std::string* error=0 );
+
+	// =========================================================================
+	// Phase 3b: Metal V2 scalar transport, physical flux, 13-row FCT, EOS, and
+	// divergence target comparators (SingleStageFCTV2Source, SourceV2,
+	// FastModeV2Source).  V1 Metal strings and functions remain frozen.
+	// =========================================================================
+
+	std::string FireProductionSingleStageFCTV2MetalKernelSourceSHA256();
+	std::string FireProductionTransportV2MetalKernelSourceSHA256();
+
+	bool EvaluateFireProductionMolecularTransportV2Metal(
+		const FireProductionMolecularTransportV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionMolecularTransportV2Result& result,
+		std::string* error=0 );
+
+	bool BuildFireProductionScalarPhysicalFluxPrerequisiteV2Metal(
+		const FireProductionScalarPhysicalFluxPrerequisiteV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarPhysicalFluxPrerequisiteV2Result& result,
+		std::string* error=0 );
+
+	bool EvaluateFireProductionScalarFCTV2Metal(
+		const FireProductionScalarFCTV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		FireProductionScalarFCTV2Result& result,
+		std::string* error=0 );
+
+	bool EvaluateFireProductionEOSV2Metal(
+		const FireProductionProjectionShape& shape,
+		const std::vector<double>& conservativeValues,
+		const std::string& fuelRecordId,
+		double temperatureMinK,
+		double temperatureMaxK,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool fastMode,
+		std::vector<double>& temperatureK,
+		std::vector<double>& pressureRatio,
+		std::uint32_t* failureMask=0,
+		std::string* error=0 );
+
+	bool ComposeAndCorrectFireProductionDivergenceTargetV2Metal(
+		const FireProductionScalarHeunFluxStageV2& stage,
+		const std::vector<double>& conservativeValues,
+		const std::vector<double>& temperatureK,
+		const std::vector<double>& sourceDivergenceTargetPerS,
+		const std::vector<double>& candidatePressureRatio,
+		double timeStepS,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool fastMode,
+		std::vector<double>& baseTargetPerS,
+		std::vector<double>& correctedTargetPerS,
+		std::string* error=0 );
 }
 
 #endif
