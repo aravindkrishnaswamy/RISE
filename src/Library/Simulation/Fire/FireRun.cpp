@@ -305,12 +305,9 @@ namespace RISE
 				r246TopDouble,probe.portedProductionTransport,authored,caseRecord,error,options.manifoldV2)){
 				structuredError="case_derivation_failure:"+error;return false;}
 			if(options.manifoldV2){
-				// RunFireMethaneDriverV2's admissions: the CPU options and the V2 working set
-				// sized from the V2 descriptor (no V1 owner certificate).
-				if(!probe.cpuBackend)return true;
+				// RunFireMethaneDriverV2's admissions: CPU or Metal options and the V2 working
+				// set sized from the V2 descriptor (no V1 owner certificate).
 				std::string reason;
-				if(!FireCPUBackendOptionsSupported(config,reason)){
-					structuredError="cpu_backend_option_unsupported:"+reason;return false;}
 				const FireSimulationMethaneRecord* fuelV2=FireRunFuelRecord(options.fuelId,true);
 				FireManifoldDescriptor manifold;
 				if(!fuelV2||!FireManifoldDescriptor::Build(*fuelV2,FireSimulationTransportRecord::ForFuel(*fuelV2),
@@ -320,10 +317,17 @@ namespace RISE
 				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
 				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
 				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
-				// The planner has no coupling: the bed is the solver's char_bed, unknown here, so
-				// it admits the larger (bed) working set the driver may need.
-				if(!FireRunV2AdmitsSubstep(shape,manifold,true,reason)){
-					structuredError="host_memory_preflight_refused:"+reason;return false;}
+				if(probe.cpuBackend){
+					if(!FireCPUBackendOptionsSupported(config,reason)){
+						structuredError="cpu_backend_option_unsupported:"+reason;return false;}
+					// The planner has no coupling: the bed is the solver's char_bed, unknown here, so
+					// it admits the larger (bed) working set the driver may need.
+					if(!FireRunV2AdmitsSubstep(shape,manifold,true,reason)){
+						structuredError="host_memory_preflight_refused:"+reason;return false;}
+				}else{
+					if(!FireRunV2AdmitsSubstepMetal(shape,manifold,true,true,false,reason)){
+						structuredError="host_memory_preflight_refused:"+reason;return false;}
+				}
 				return true;
 			}
 

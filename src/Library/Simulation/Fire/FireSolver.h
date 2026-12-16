@@ -87,9 +87,10 @@ bool FireSolverIsPhase2Parameter(const std::string& parameter);
 bool FireSolverIsPhase3Parameter(const std::string& parameter);
 bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const RISECBOR64::Value& authored,
 	RISECBOR64::Value& canonical,bool& keep,std::string& error);
-//! Phase 3a admission of (manifold, backend, ambient_rh), shared by Configure and the
-//! completion: ambient_rh > 0 needs manifold v2; manifold v2 needs backend cpu until
-//! Phase 3b; and manifold v2 is refused until FireSolverManifoldV2Available().
+//! Phase 3 admission of (manifold, backend, ambient_rh), shared by Configure and the
+//! completion: ambient_rh > 0 needs manifold v2; manifold v2 is admitted on both
+//! Metal (Phase 3b) and CPU (Phase 3a) once FireSolverManifoldV2Available() holds
+//! (Start still fails closed if backend metal is selected on a host without Metal).
 bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,
 	std::string& error);
 //! Phase 3: `ambient_temperature_k` (K, default 300 = the fuel records' reference) is the

@@ -49,8 +49,9 @@ const ParameterSchema& FireParameterSchema();
 //! `grid` is the case's (nx, ny, nz) when known (Configure's launch case);
 //! zeros use the tier's capstone grid (52x52x80, 69x69x106, 86x86x132).
 //! M8b: `cpu` estimates the CPU backend: memory from its host certificate, cost unknown (0).
+//! Phase 3b: `manifoldV2` estimates the V2 manifold working set (CPU or Metal) from the V2 descriptor.
 void FireEstimateCapabilities(double tier, bool fast, std::array<std::size_t, 3> grid, Capabilities& caps,
-	bool cpu = false);
+	bool cpu = false, bool manifoldV2 = false);
 
 } }
 

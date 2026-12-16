@@ -18082,7 +18082,7 @@ kernel void v2_base_divergence_target_fast(
 		V2MetalContext& ctx=GetV2MetalContext();
 		if(!ctx.Valid()){if(error)*error=ctx.error;return false;}
 		const std::uint64_t rec=static_cast<std::uint64_t>([ctx.device recommendedMaxWorkingSetSize]);
-		const std::uint64_t hostCap=UINT64_C(2)<<30u;
+		const std::uint64_t hostCap=UINT64_C(32)<<30u;
 		deviceLimitBytes=rec>0u?std::min(rec,hostCap):hostCap;
 		if(certifiedBytes>deviceLimitBytes){
 			if(error)*error="V2 Metal projected-Heun working set exceeds device admission limit";
@@ -18807,6 +18807,24 @@ kernel void v2_base_divergence_target_fast(
 					return false;
 
 				// === Single Terminal Staging Readback ===
+				const std::size_t compFaceBytes=kV2D*faceBytes;
+				id<MTLBuffer> stAvgLow=nil,stAvgDel=nil;
+				if(request.captureAcceptedScalarFluxes){
+					// Release the four finished stage flux buffers (44*F) before allocating the
+					// two averaged flux staging buffers (22*F) so peak Metal memory never rises.
+					auto dropBuf=[&](id<MTLBuffer> __strong & b){
+						if(b){
+							const std::uint64_t sz=static_cast<std::uint64_t>([b length]);
+							liveMetalBytes=liveMetalBytes>=sz?(liveMetalBytes-sz):0u;
+							b=nil;
+						}
+					};
+					dropBuf(bCompLow0);dropBuf(bCompDel0);dropBuf(bCompLow1);dropBuf(bCompDel1);
+					stAvgLow=sBuf(compFaceBytes);stAvgDel=sBuf(compFaceBytes);
+					if(!stAvgLow||!stAvgDel){
+						if(error)*error="V2 Metal step flux staging allocation failed";return false;
+					}
+				}
 				id<MTLBuffer> stQ=sBuf(stateBytes),stT=sBuf(cellBytes),stPr=sBuf(cellBytes),stP=sBuf(cellBytes);
 				id<MTLBuffer> stT0=sBuf(cellBytes),stT1=sBuf(cellBytes),stT2=sBuf(cellBytes);
 				id<MTLBuffer> stMom=sBuf(faceBytes),stVel=sBuf(faceBytes),stFR=sBuf(faceBytes);
@@ -18838,6 +18856,10 @@ kernel void v2_base_divergence_target_fast(
 				[bl copyFromBuffer:bAccGas sourceOffset:0 toBuffer:stAG destinationOffset:0 size:faceBytes];
 				[bl copyFromBuffer:bAccTot sourceOffset:0 toBuffer:stAT destinationOffset:0 size:faceBytes];
 				[bl copyFromBuffer:bInfTmp sourceOffset:0 toBuffer:stInf destinationOffset:0 size:boundaryCount];
+				if(request.captureAcceptedScalarFluxes){
+					[bl copyFromBuffer:bAdvLo sourceOffset:0 toBuffer:stAvgLow destinationOffset:0 size:compFaceBytes];
+					[bl copyFromBuffer:bAdvDel sourceOffset:0 toBuffer:stAvgDel destinationOffset:0 size:compFaceBytes];
+				}
 				[bl endEncoding];[stCmd commit];[stCmd waitUntilCompleted];
 				if([stCmd status]!=MTLCommandBufferStatusCompleted){
 					if(error)*error="V2 Metal step terminal staging command failed";return false;
@@ -18868,6 +18890,12 @@ kernel void v2_base_divergence_target_fast(
 				result.projectionTargetPerS[2].assign(t2Ptr,t2Ptr+cells);
 				result.scalar.packedFaceOffset=off;
 				result.scalar.accepted=result.acceptedConservativeValues;
+				if(request.captureAcceptedScalarFluxes){
+					const float* loPtr=static_cast<const float*>([stAvgLow contents]);
+					const float* dlPtr=static_cast<const float*>([stAvgDel contents]);
+					result.scalar.lowFlux.assign(loPtr,loPtr+kV2D*allFaces);
+					result.scalar.fluxDelta.assign(dlPtr,dlPtr+kV2D*allFaces);
+				}
 				result.scalar.commutingIdentityAvailable=true;
 				result.scalar.maximumCommutingResidualKGPerM3=maxCommRes;
 				result.scalar.commutingIdentityScaleKGPerM3=maxCommScale;

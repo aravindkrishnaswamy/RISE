@@ -85,6 +85,7 @@
 #include "../src/Library/Simulation/SimulationWorker.h"
 #include "../src/Library/Utilities/FireCase.h"
 #include "../src/Library/Utilities/FireOptics.h"
+#include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireProductionSourceV2.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
@@ -1049,7 +1050,7 @@ namespace
 
 	// ================================================================ case A: build, write
 
-	bool StepMistBox( Box& box, const unsigned n, std::string& error )
+	bool StepMistBox( Box& box, const unsigned n, std::string& error, const bool useMetal = false )
 	{
 		const double dx = 0.1;
 		double ps288 = 0.0, ps265 = 0.0;
@@ -1059,6 +1060,7 @@ namespace
 		std::array<double,D> air{}, wet{};
 		if( !AirAt( 265.0, 0.5*ps265/p0, air, error ) || !AirAt( 265.0, ps288/p0, wet, error ) ) return false;
 		if( !box.Init( n, dx, {{Wall,Wall,Wall,Wall,Wall,Open}}, air, 265.0, error ) ) return false;
+		box.domain.useMetalBackend = useMetal;
 		const double c = 0.5*( n - 1.0 ), cz = 0.4*( n - 1.0 ), radius = 0.3*n;
 		for( std::size_t z = 0; z < n; ++z ) for( std::size_t y = 0; y < n; ++y ) for( std::size_t x = 0; x < n; ++x ) {
 			const double r = std::sqrt( ( x - c )*( x - c ) + ( y - c )*( y - c ) + ( z - cz )*( z - cz ) );
@@ -1201,15 +1203,16 @@ namespace
 		return Simulation::WorkerMain( args, std::cout, std::cerr );
 	}
 
-	bool BakeFire( const fs::path& root, const fs::path& cache, const double endS, std::string& error )
+	bool BakeFire( const fs::path& root, const fs::path& cache, const double endS, std::string& error,
+		const char* backend = "cpu" )
 	{
-		const fs::path params = root/"fire_v2.json";
+		const fs::path params = root/( std::string( "fire_v2_" ) + backend + ".json" );
 		{
 			std::ofstream f( params );
-			f << "{\"manifold\":\"v2\",\"backend\":\"cpu\",\"tier\":4,\"ambient_rh\":1.0,\"workers\":8,\"methane_soot_yield\":\"0.03\","
+			f << "{\"manifold\":\"v2\",\"backend\":\"" << backend << "\",\"tier\":4,\"ambient_rh\":1.0,\"workers\":8,\"methane_soot_yield\":\"0.03\","
 			  << "\"frame_origin_s\":" << endS << ",\"end_time_s\":" << endS << "}";
 		}
-		const fs::path log = root/"fire_v2_bake.log";
+		const fs::path log = root/( std::string( "fire_v2_bake_" ) + backend + ".log" );
 		const int code = TestSupport::WaitChild( TestSupport::SpawnChild( self,
 			{ "--worker", "bake", "fire.methane", params.string(), cache.string(), "--checkpoint-seconds", "0" },
 			{ "RISE_FIRE_", "RISE_R27" }, { "RISE_SIMULATION_TRUSTED_ROOTS=" + root.string() }, log ) );
@@ -1489,13 +1492,14 @@ int main( int argc, char** argv )
 	}
 
 	// ---------------------------------------------------------------- B: the methane fire (rise-sim)
-	const auto tB = std::chrono::steady_clock::now();
-	const fs::path cacheB = root/"cache_b";
-	const double endB = extended ? 0.5 : 0.25;
-	error.clear();
-	const bool baked = BakeFire( root, cacheB, endB, error );
-	Check( baked, "B: rise-sim bakes a V2 methane fire in saturated air (tier 4, CPU)", error );
-	if( baked ) {
+	auto runCaseB = [&]( const char* label, const char* backend ) {
+		const auto tB = std::chrono::steady_clock::now();
+		const fs::path cacheB = root/( std::string( "cache_" ) + label );
+		const double endB = extended ? 0.5 : 0.25;
+		error.clear();
+		const bool baked = BakeFire( root, cacheB, endB, error, backend );
+		Check( baked, std::string( label ) + ": rise-sim bakes a V2 methane fire in saturated air (tier 4, " + backend + ")", error );
+		if( !baked ) return;
 		GridField fieldB; FireSequenceManifest mB;
 		const bool read = CacheField( cacheB, fieldB, mB, error );
 		double maxT = 0, maxSteam = 0, maxCarbon = 0;
@@ -1506,13 +1510,13 @@ int main( int argc, char** argv )
 		char text[240];
 		std::snprintf( text, sizeof text, "to %.3f s in %.1f s; max T %.0f K, max soot %.3g g/m3, max mist %.3g g/m3", endB, Seconds( tB ),
 			maxT, maxCarbon, maxSteam );
-		Check( read && maxT > 1000.0 && maxCarbon > 0.0, "B: the V2 cache reads back a hot, sooty frame", text + std::string( " " ) + error );
+		Check( read && maxT > 1000.0 && maxCarbon > 0.0, std::string( label ) + ": the V2 cache reads back a hot, sooty frame", text + std::string( " " ) + error );
 		// Methane products mixed into 300 K saturated air stay below saturation (the mixing
 		// line's slope, ~0.1 kg/kg of water per 1100 K, is far under dw_sat/dT ~ 1.3e-3 /K).
-		Check( read && maxSteam < 1.0e-3, "B: a methane fire in 300 K saturated air makes no visible mist (< 1 mg/m3)", text );
+		Check( read && maxSteam < 1.0e-3, std::string( label ) + ": a methane fire in 300 K saturated air makes no visible mist (< 1 mg/m3)", text );
 		if( read ) {
 			Scenario B;
-			B.name = "B"; B.cache = cacheB; B.physics = &fieldB; B.emissive = true;
+			B.name = label; B.cache = cacheB; B.physics = &fieldB; B.emissive = true;
 			B.salts = extended ? 16u : 10u; B.spp = extended ? 64u : 32u;
 			const double cx = 0.5*( fieldB.lo[0] + fieldB.hi[0] ), cy = 0.5*( fieldB.lo[1] + fieldB.hi[1] );
 			// The view spans z ~-0.10 to 0.20 m over the burner (the 0.25 s flame sits on the
@@ -1524,8 +1528,32 @@ int main( int argc, char** argv )
 			B.view.backlightY = fieldB.hi[1] + 0.5; B.view.backlightHalf = 4.0; B.view.backlightCentre = Point3( cx, fieldB.hi[1] + 0.5, 0.05 );
 			B.spectralSpp = extended ? 128u : 64u; B.sub = 8;
 			TransmittanceAndEmission( work, B );
-			FidelityChecks( work, "B", cacheB, B.view );
+			FidelityChecks( work, label, cacheB, B.view );
 		}
+	};
+	runCaseB( "B", "cpu" );
+	FireProductionComputeCapability cap;
+	QueryFireProductionComputeCapability( cap );
+	if( cap.available ) {
+		// Phase 3b: Metal-stepped mist box parity & Metal-baked V2 methane fire PT render gate.
+		Box boxMetal;
+		error.clear();
+		const bool steppedMetal = StepMistBox( boxMetal, nA, error, true );
+		double maxMistDiff = 0.0, maxLiquidMetal = 0.0;
+		if( steppedMetal ) {
+			for( std::size_t c = 0; c < boxMetal.Cells(); ++c ) {
+				const double lM = boxMetal.Q( FireManifoldV2::LiquidWaterComponent, c );
+				const double lC = box.Q( FireManifoldV2::LiquidWaterComponent, c );
+				maxLiquidMetal = std::max( maxLiquidMetal, lM );
+				maxMistDiff = std::max( maxMistDiff, std::fabs( lM - lC ) );
+			}
+		}
+		char mistText[180];
+		std::snprintf( mistText, sizeof mistText, "max H2O(l) Metal %.3f g/m3, max |Metal - CPU| %.3e g/m3",
+			maxLiquidMetal*1000.0, maxMistDiff*1000.0 );
+		Check( steppedMetal && maxLiquidMetal > 1.0e-3 && maxMistDiff <= 1.0e-3*maxLiquidMetal,
+			"A_metal: Metal V2 mist box condenses and matches CPU V2 within 1e-3 relative", mistText + std::string( " " ) + error );
+		runCaseB( "B_metal", "metal" );
 	}
 
 	std::printf( "FireV2CachePTRenderGateTest: %d checks, %d failed, %.1f s\n", checks, failures, Seconds( start ) );

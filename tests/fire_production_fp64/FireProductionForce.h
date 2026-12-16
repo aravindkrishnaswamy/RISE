@@ -1628,6 +1628,9 @@ namespace RISEFireProductionFP64
 		//! default).  Off: every face carries the FCT's accepted total flux, which
 		//! the step then checks against the Heun solve's (carrierIdentityPassed).
 		bool centeredMomentumCarrier=true;
+		//! When true on Metal, also read back the Heun averaged scalar lowFlux and
+		//! fluxDelta into result.scalar for open-boundary ledger observers.
+		bool captureAcceptedScalarFluxes=false;
 		//! The V2 fuel record id (empty: methane V2).
 		std::string fuelRecordId;
 		//! Binds the source increment, its S_div target and the bed operands to
@@ -1703,7 +1706,7 @@ namespace RISEFireProductionFP64
 		bool hasExternalRate );
 
 	//! Phase 3b: Metal memory admission check for one V2 step against both the
-	//! 2 GiB ceiling and the Metal device's recommendedMaxWorkingSetSize.
+	//! 32 GiB host ceiling and the Metal device's recommendedMaxWorkingSetSize.
 	bool FireProductionProjectedHeunV2MetalAdmitsWorkingSet(
 		const FireProductionProjectionShape& shape,
 		const RISE::FireManifoldDescriptor& manifold,

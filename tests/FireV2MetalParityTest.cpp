@@ -18,17 +18,22 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Simulation/Fire/FireCPUBackend.h"
+#include "../src/Library/Simulation/Fire/FireRunDriver.h"
+#include "../src/Library/Simulation/Fire/FireRunV2.h"
 #include "../src/Library/Utilities/FireManifoldDescriptor.h"
+#include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireProductionProjection.h"
 #include "../src/Library/Utilities/FireProductionSourceV2.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "TestTempDir.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -879,6 +884,93 @@ namespace
 		}
 #endif
 	}
+
+	void CheckStep6DriverParityAndStopResumeV2()
+	{
+#if defined(__APPLE__)
+		FireProductionComputeCapability cap;
+		QueryFireProductionComputeCapability(cap);
+		if( !cap.available ) return;
+		using namespace RISE::FireRun;
+		const std::filesystem::path scratch=TestSupport::ScratchRunDir("FireV2MetalParityTest_","step6");
+		std::error_code ec;
+		std::filesystem::create_directories(scratch,ec);
+		const double tier=4.0,pool=0.3,hrr=33.0;
+
+		auto makeOpts=[&](const bool cpu,const bool fast){
+			FireRunPersistenceOptions p;
+			p.cpuBackend=cpu;p.productionMetal=true;p.portedProductionTransport=true;
+			p.manifoldV2=true;p.fuelId="methane";p.ambientRelativeHumidity=0.5;
+			if( fast ) p.config.Set(FireRunSetting::FastMode,"1");
+			return p;
+		};
+
+		// 1. 4-step tier-4 driver parity: CPU V2 vs Metal V2 (certified and fast).
+		const std::filesystem::path ckptCPU=scratch/"cpu_4.checkpoint";
+		const std::filesystem::path ckptMetCert=scratch/"metal_cert_4.checkpoint";
+		const std::filesystem::path ckptMetFast=scratch/"metal_fast_4.checkpoint";
+		FireRunPersistenceOptions pCPU=makeOpts(true,false);pCPU.finalCheckpointPath=ckptCPU;
+		FireRunPersistenceOptions pMetCert=makeOpts(false,false);pMetCert.finalCheckpointPath=ckptMetCert;
+		FireRunPersistenceOptions pMetFast=makeOpts(false,true);pMetFast.finalCheckpointPath=ckptMetFast;
+		const SolverFrameValues vCPU=RunFireMethaneDriver(4u,4u,0.0,1.0,1.0,tier,pool,hrr,pCPU);
+		const SolverFrameValues vMetCert=RunFireMethaneDriver(4u,4u,0.0,1.0,1.0,tier,pool,hrr,pMetCert);
+		const SolverFrameValues vMetFast=RunFireMethaneDriver(4u,4u,0.0,1.0,1.0,tier,pool,hrr,pMetFast);
+		FireRunV2Checkpoint cCPU,cMetCert,cMetFast;
+		std::string err;
+		const bool loadedAll=vCPU.succeeded&&vMetCert.succeeded&&vMetFast.succeeded&&
+			LoadFireRunV2Checkpoint(ckptCPU,cCPU,err)&&
+			LoadFireRunV2Checkpoint(ckptMetCert,cMetCert,err)&&
+			LoadFireRunV2Checkpoint(ckptMetFast,cMetFast,err);
+		auto maxRelD=[](const std::vector<double>& a,const std::vector<double>& b){
+			if( a.size()!=b.size() ) return 1.0e30;
+			double mx=0.0;
+			for( std::size_t i=0u;i<a.size();++i )
+				mx=std::max(mx,std::fabs(a[i]-b[i])/std::max(1.0,std::max(std::fabs(a[i]),std::fabs(b[i]))));
+			return mx;
+		};
+		const double qCertDiff=loadedAll?maxRelD(cCPU.v2.conservativeV2,cMetCert.v2.conservativeV2):1.0;
+		const double tCertDiff=loadedAll?maxRelD(cCPU.v2.temperatureK,cMetCert.v2.temperatureK):1.0;
+		const double qFastDiff=loadedAll?maxRelD(cCPU.v2.conservativeV2,cMetFast.v2.conservativeV2):1.0;
+		const double tFastDiff=loadedAll?maxRelD(cCPU.v2.temperatureK,cMetFast.v2.temperatureK):1.0;
+		std::printf("  [Step 6] 4-step tier-4 driver parity: cert maxRel(Q)=%.3e maxRel(T)=%.3e; fast maxRel(Q)=%.3e maxRel(T)=%.3e\n",
+			qCertDiff,tCertDiff,qFastDiff,tFastDiff);
+		Check(loadedAll&&qCertDiff<=1.0e-3&&tCertDiff<=1.0e-3&&qFastDiff<=2.0e-3&&tFastDiff<=2.0e-3,
+			"Step 6: 4-step tier-4 V2 driver matches CPU on Metal (certified & fast)");
+
+		// 2. Stop/resume exact byte identity on Metal V2 (certified):
+		//    4 steps uninterrupted vs 2 steps + save version-16 checkpoint + resume 2 steps.
+		const std::filesystem::path ckptMet2=scratch/"metal_cert_2.checkpoint";
+		const std::filesystem::path ckptMetResumed=scratch/"metal_cert_resumed_4.checkpoint";
+		FireRunPersistenceOptions pMet2=makeOpts(false,false);pMet2.finalCheckpointPath=ckptMet2;
+		const SolverFrameValues vMet2=RunFireMethaneDriver(4u,2u,0.0,1.0,1.0,tier,pool,hrr,pMet2);
+		FireRunPersistenceOptions pMetResume=makeOpts(false,false);
+		pMetResume.generalResume=true;
+		pMetResume.generalResumeCheckpointPath=ckptMet2;
+		pMetResume.finalCheckpointPath=ckptMetResumed;
+		pMetResume.restoreValues=[](SolverFrameValues&,std::string&){return true;};
+		const SolverFrameValues vMetResumed=RunFireMethaneDriver(4u,4u,0.0,1.0,1.0,tier,pool,hrr,pMetResume);
+		FireRunV2Checkpoint cResumed;
+		const bool resumeLoaded=vMet2.succeeded&&vMetResumed.succeeded&&
+			LoadFireRunV2Checkpoint(ckptMetResumed,cResumed,err);
+		bool byteIdentical=resumeLoaded&&
+			cMetCert.run.acceptedSteps==4u&&cResumed.run.acceptedSteps==4u&&
+			cMetCert.run.simulationTimeS==cResumed.run.simulationTimeS&&
+			cMetCert.run.values.acceptedTimeStepHistoryS==cResumed.run.values.acceptedTimeStepHistoryS&&
+			cMetCert.v2.conservativeV2==cResumed.v2.conservativeV2&&
+			cMetCert.v2.temperatureK==cResumed.v2.temperatureK&&
+			cMetCert.v2.interphaseCarry==cResumed.v2.interphaseCarry&&
+			cMetCert.v2.interphaseMomentumCarryKGPerM2S==cResumed.v2.interphaseMomentumCarryKGPerM2S&&
+			cMetCert.v2.radSyncCarryJPerM3==cResumed.v2.radSyncCarryJPerM3&&
+			cMetCert.binding.SameAs(cResumed.binding);
+		for( unsigned int a=0u;byteIdentical&&a<3u;++a )
+			byteIdentical=byteIdentical&&
+				cMetCert.run.momentum.component[a]==cResumed.run.momentum.component[a]&&
+				cMetCert.run.velocity.component[a]==cResumed.run.velocity.component[a];
+		Check(byteIdentical,
+			"Step 6: Metal V2 stop/resume at step 2->4 is exact byte-identical to uninterrupted 4-step Metal run");
+		std::filesystem::remove_all(TestSupport::ScratchTestRoot("FireV2MetalParityTest_"),ec);
+#endif
+	}
 }
 
 int main()
@@ -886,6 +978,7 @@ int main()
 	CheckForceV2Parity();
 	CheckStep4TransportAndEOSV2Parity();
 	CheckStep5FastAndResidentStepV2Parity();
+	CheckStep6DriverParityAndStopResumeV2();
 	if( failures ) {
 		std::cerr << "FireV2MetalParityTest: " << failures << " failure(s)\n";
 		return 1;

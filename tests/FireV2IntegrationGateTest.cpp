@@ -43,11 +43,13 @@
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
 #include "../src/Library/Utilities/FireCase.h"
+#include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <new>
@@ -95,6 +97,8 @@ using namespace RISE::FireRun;
 namespace
 {
 	int passed=0,failed=0,skipped=0,checks=0,failures=0;
+	bool g_useMetal=false;
+	bool g_fastMode=false;
 	constexpr std::size_t D=FireManifoldV2::ComponentCount;
 	constexpr double Ru=8314.46261815324;
 
@@ -165,6 +169,9 @@ namespace
 			const std::size_t cells=Cells();
 			domain.pilotCommandMask.assign(cells,0u);domain.sourceBoundaryContactMask.assign(cells,0u);
 			domain.workerCount=4u;
+			domain.useMetalBackend=g_useMetal;
+			domain.fastMode=g_useMetal&&g_fastMode;
+			domain.fastAdaptiveVCycles=g_useMetal&&g_fastMode;
 			state=FireRunV2CheckpointState();
 			state.producerPrecision=FireStateProducerPrecision::Binary32;
 			state.conservativeV2.assign(D*cells,0.0);state.temperatureK.assign(cells,0.0);
@@ -287,8 +294,10 @@ namespace
 
 	void Report(const char* gate,const bool ok,const std::string& detail)
 	{
-		if(ok){++passed;std::printf("PASS: %s: %s\n",gate,detail.c_str());}
-		else{++failed;std::printf("FAIL: %s: %s\n",gate,detail.c_str());}
+		const char* tag=g_useMetal?(g_fastMode?"[Metal-fast] ":"[Metal] "):"[CPU] ";
+		if(ok){++passed;std::printf("PASS: %s%s: %s\n",tag,gate,detail.c_str());}
+		else{++failed;std::printf("FAIL: %s%s: %s\n",tag,gate,detail.c_str());}
+		std::fflush(stdout);
 	}
 
 	// ------------------------------------------------------------------ 1. isobaric CV
@@ -718,8 +727,9 @@ namespace
 	{
 		const char* gate="driver ports gate (tier-4 fire, condensing port + drag; staggered carry, implicit veto, resume)";
 		FireRunPersistenceOptions p;
-		p.cpuBackend=true;p.productionMetal=true;p.portedProductionTransport=true;
+		p.cpuBackend=!g_useMetal;p.productionMetal=true;p.portedProductionTransport=true;
 		p.manifoldV2=true;p.fuelId="methane";
+		if(g_useMetal&&g_fastMode)p.config.Set(FireRunSetting::FastMode,"1");
 		const double tier=4.0,pool=0.3,hrr=33.0;
 		const SolverFrameValues probe=RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,p);
 		if(!probe.succeeded){Report(gate,false,"probe: "+probe.structuredError);return;}
@@ -842,20 +852,26 @@ namespace
 		// heap (every allocation from before the box exists) and the process RSS.
 		const std::uint64_t heapBefore=g_liveHeap.load();g_peakHeap.store(heapBefore);
 		const FireRunHostMemory::Sample before=FireRunHostMemory::Read();
+		const auto tStart=std::chrono::steady_clock::now();
 		Box box;
 		const double dx=0.4/static_cast<double>(n);
 		// Walled sides and an open top: nothing leaves before the plume reaches the top.
 		if(!box.Init(n,n,n,dx,{{Wall,Wall,Wall,Wall,Wall,Open}},air,900.0,error)||!box.Invert(error)){
 			Report(gate,false,error);return;}
+		box.domain.captureAcceptedScalarFluxes=g_useMetal;
 		FireSim::FireCharBedConfig config;
 		config.enabled=true;config.initialTemperatureK=bedTemperatureK;config.initialCharKGPerM2=4.0;
 		config.initialWaterKGPerM2=0.5;config.initialFuelKGPerM2=fuelKGPerM2;
 		box.state.bedState.Reset(n,n,dx,config);
 		FireProductionProjectionShape shape;shape.nx=shape.ny=shape.nz=n;shape.cellWidthM=static_cast<float>(dx);
 		FireRunV2WorkingSet workingSet;
-		const bool certified=FireRunV2SubstepWorkingSetBytes(shape,box.manifold,true,workingSet)&&
-			workingSet.totalBytes<=FireCPUBackendHostCeilingBytes();
+		const bool certified=g_useMetal?
+			(FireRunV2SubstepWorkingSetBytesMetal(shape,box.manifold,true,false,workingSet)&&
+				workingSet.totalBytes<=FireCPUBackendHostCeilingBytes()):
+			(FireRunV2SubstepWorkingSetBytes(shape,box.manifold,true,workingSet)&&
+				workingSet.totalBytes<=FireCPUBackendHostCeilingBytes());
 		const std::uint64_t certificate=workingSet.totalBytes;
+		std::uint64_t maxMetalActual=0u,maxMetalCert=0u,totalInterstageD2H=0u;
 		std::uint64_t peakRSS=before.valid?before.rss:0u;
 		const double area=dx*dx;
 		double injectedWater=0.0,injectedFuel=0.0;
@@ -885,6 +901,11 @@ namespace
 		box.observe=[&](const FireRunV2CheckpointState& before,const FireRunV2SubstepResult& r,const double dt){
 			const FireRunHostMemory::Sample now=FireRunHostMemory::Read();
 			if(now.valid)peakRSS=std::max(peakRSS,now.rss);
+			if(g_useMetal){
+				maxMetalActual=std::max(maxMetalActual,r.transport.step.residentActualMetalAllocationBytes);
+				maxMetalCert=std::max(maxMetalCert,r.transport.step.residentCertifiedWorkingSetBytes);
+				totalInterstageD2H+=r.transport.step.residentInterstageDeviceToHostTransferCount;
+			}
 			const std::size_t cells=box.Cells();
 			double radiation=0.0;
 			for(const double w:lastInflow)radiation+=w*dt;
@@ -927,20 +948,23 @@ namespace
 		const double energyChange=ledgerEnergy(box.state)-energy0,energyResidual=energyChange-expectedEnergy;
 		const double bedWater=bedWater0-box.state.bedState.TotalWaterMassKG();
 		const double bedFuel=bedFuel0-box.state.bedState.TotalFuelMassKG();
+		const double elapsedS=std::chrono::duration<double>(std::chrono::steady_clock::now()-tStart).count();
 		const std::uint64_t growth=before.valid&&peakRSS>before.rss?peakRSS-before.rss:0u;
-		char text[800];
-		std::snprintf(text,sizeof(text),"%llu steps, energy: dE %.6e J expected %.6e J (residual %.3e, bound %.3e, "
+		char text[900];
+		std::snprintf(text,sizeof(text),"%llu steps in %.2f s, energy: dE %.6e J expected %.6e J (residual %.3e, bound %.3e, "
 			"banked %.3e J); water: bed %.6e gas %.6e inlet %.6e kg; fuel: bed %.6e gas %.6e "
 			"inlet %.6e kg; certificate %.1f MiB (state %.1f, controls %.1f, authority %.1f + %.1f, 6-flux %.1f, bed %.1f, "
-			"transport %.1f + %.1f), heap peak %.1f MiB (%.3f of it), RSS peak growth %.1f MiB (%.3f)",
-			static_cast<unsigned long long>(box.steps),energyChange,expectedEnergy,energyResidual,
+			"transport %.1f + %.1f), heap peak %.1f MiB (%.3f of it), RSS peak growth %.1f MiB (%.3f)"
+			"%s",
+			static_cast<unsigned long long>(box.steps),elapsedS,energyChange,expectedEnergy,energyResidual,
 			kEnergyLedgerFactor*energyScale,bankedJ,bedWater,gasWater,injectedWater,bedFuel,gasFuel,injectedFuel,
 			certificate/1048576.0,workingSet.stateBytes/1048576.0,workingSet.controlBytes/1048576.0,
 			workingSet.authorityPublicationBytes/1048576.0,workingSet.authorityInternalBytes/1048576.0,
 			workingSet.radiationBytes/1048576.0,workingSet.bedBytes/1048576.0,workingSet.transportWrapperBytes/1048576.0,
 			workingSet.transportStepBytes/1048576.0,heapPeak/1048576.0,
 			certificate?static_cast<double>(heapPeak)/certificate:0.0,growth/1048576.0,
-			certificate?static_cast<double>(growth)/certificate:0.0);
+			certificate?static_cast<double>(growth)/certificate:0.0,
+			g_useMetal?((maxMetalActual<=maxMetalCert&&totalInterstageD2H==0u)?", metal-resident ok":", metal-resident FAIL"):"");
 		// A bed that releases no water (the mixed case's first stage) is held to the run's
 		// injected mass: the gas water may only differ by rounding.
 		const double waterScale=std::max(injectedWater,injectedFuel);
@@ -958,7 +982,9 @@ namespace
 			// tables and magazines, 5% the page rounding of the large arrays.
 			Check(certified&&heapPeak<=certificate,"the V2 substep certificate bounds the exact heap peak")&&
 			Check(growth<=certificate+certificate/20u+(UINT64_C(32)<<20u),
-				"the V2 substep certificate bounds the process's RSS peak growth (5% + 32 MiB allocator slack)");
+				"the V2 substep certificate bounds the process's RSS peak growth (5% + 32 MiB allocator slack)")&&
+			Check(!g_useMetal||(maxMetalCert>0u&&maxMetalActual<=maxMetalCert&&totalInterstageD2H==0u),
+				"Metal V2 resident allocation fits its certificate with zero interstage D2H");
 		if(fuelKGPerM2>0.0)
 			ok=ok&&Check(injectedFuel>0.0&&std::fabs(gasFuel-injectedFuel)<=1.0e-5*injectedFuel&&
 				std::fabs(bedFuel-injectedFuel)<=1.0e-6*injectedFuel,
@@ -975,33 +1001,53 @@ int main()
 		std::printf("SKIP: the V2 manifold is not available in this build\n");
 		return 0;
 	}
-	IsobaricCV();
-	FirstSecondLaw(false);
-	FirstSecondLaw(true);
-	TranslatingFog();
-	MovingPlume();
-	CondenseReevaporate();
-	MomentumLedger();
-	GalileanInvariance();
-	{
-		const std::filesystem::path scratch=TestSupport::ScratchRunDir("FireV2IntegrationGateTest_","driver");
-		std::error_code ec;std::filesystem::create_directories(scratch,ec);
-		DriverPortsGate(scratch.string().c_str());
-		std::filesystem::remove_all(TestSupport::ScratchTestRoot("FireV2IntegrationGateTest_"),ec);
+	auto runSuite=[&](const bool useMetal){
+		g_useMetal=useMetal;
+		g_fastMode=false;
+		IsobaricCV();
+		FirstSecondLaw(false);
+		FirstSecondLaw(true);
+		TranslatingFog();
+		MovingPlume();
+		CondenseReevaporate();
+		MomentumLedger();
+		GalileanInvariance();
+		{
+			const std::filesystem::path scratch=TestSupport::ScratchRunDir("FireV2IntegrationGateTest_",
+				useMetal?"driver_metal":"driver_cpu");
+			std::error_code ec;std::filesystem::create_directories(scratch,ec);
+			DriverPortsGate(scratch.string().c_str());
+			std::filesystem::remove_all(TestSupport::ScratchTestRoot("FireV2IntegrationGateTest_"),ec);
+		}
+		WetBed("16^3 fuel-free wet bed (1x steam ledger, working-set certificate)",16u,6,0.0,373.15);
+		{
+			// The bed's fuel proxy (Phase 2 heptane) boils first: start the wet char at its boiling point.
+			Simulation::Parcels::SubstanceRecord heptane;std::string error;
+			Simulation::Parcels::FindSubstance("heptane",heptane,error);
+			WetBed("16^3 mixed pyrolysis + wet char",16u,6,0.5,heptane.boilingTemperature);
+		}
+		if(extendedTier){
+			// 32^3 first: the certificate's calibration point between 16^3 and 64^3.
+			WetBed("32^3 wet bed, 8 steps (working-set certificate calibration)",32u,8,0.0,373.15);
+			WetBed("64^3 wet bed, 32 steps (working-set certificate, steam ledger)",64u,32,0.0,373.15);
+			if(useMetal){
+				g_fastMode=true;
+				WetBed("64^3 wet bed, 32 steps (fast mode, working-set certificate, steam ledger)",64u,32,0.0,373.15);
+				g_fastMode=false;
+			}
+		}
+		else{++skipped;std::printf("SKIP: %s64^3 wet bed, 32 steps: extended tier only (RISE_TEST_EXTENDED=1)\n",
+			useMetal?"[Metal] ":"[CPU] ");}
+	};
+	runSuite(false);
+	FireProductionComputeCapability cap;
+	QueryFireProductionComputeCapability(cap);
+	if(cap.available){
+		runSuite(true);
+	}else{
+		++skipped;
+		std::printf("SKIP: [Metal] V2 integration gates: Metal unavailable (%s)\n",cap.structuredError.c_str());
 	}
-	WetBed("16^3 fuel-free wet bed (1x steam ledger, working-set certificate)",16u,6,0.0,373.15);
-	{
-		// The bed's fuel proxy (Phase 2 heptane) boils first: start the wet char at its boiling point.
-		Simulation::Parcels::SubstanceRecord heptane;std::string error;
-		Simulation::Parcels::FindSubstance("heptane",heptane,error);
-		WetBed("16^3 mixed pyrolysis + wet char",16u,6,0.5,heptane.boilingTemperature);
-	}
-	if(extendedTier){
-		// 32^3 first: the certificate's calibration point between 16^3 and 64^3.
-		WetBed("32^3 wet bed, 8 steps (working-set certificate calibration)",32u,8,0.0,373.15);
-		WetBed("64^3 wet bed, 32 steps (working-set certificate, steam ledger)",64u,32,0.0,373.15);
-	}
-	else{++skipped;std::printf("SKIP: 64^3 wet bed, 32 steps: extended tier only (RISE_TEST_EXTENDED=1)\n");}
 	std::printf("FireV2IntegrationGateTest: %d passed, %d skipped, %d failed (%d of %d checks failed)\n",
 		passed,skipped,failed,failures,checks);
 	return failed?1:0;

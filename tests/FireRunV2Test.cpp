@@ -28,6 +28,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Simulation/Fire/FireRunV2.h"
+#include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Simulation/Fire/FireRunDriver.h"
 #include "../src/Library/Simulation/Fire/FireRunCheckpoint.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
@@ -474,10 +475,19 @@ namespace
 		FireRunManifoldPath path=FireRunManifoldPath::V2CPU;
 		Check(SelectFireRunManifoldPath(false,false,path,&error)&&path==FireRunManifoldPath::V1&&
 			SelectFireRunManifoldPath(false,true,path,&error)&&path==FireRunManifoldPath::V1,"V1 is always selectable");
-		Check(!SelectFireRunManifoldPath(true,false,path,&error)&&error.find("backend cpu")!=std::string::npos,
-			"V2 with Metal is refused until Phase 3b");
+		{
+			FireProductionComputeCapability cap;
+			QueryFireProductionComputeCapability(cap);
+			if(cap.available){
+				Check(SelectFireRunManifoldPath(true,false,path,&error)&&path==FireRunManifoldPath::V2Metal,
+					"V2 with Metal selects V2Metal when Metal is available");
+			}else{
+				Check(!SelectFireRunManifoldPath(true,false,path,&error)&&error.find("unavailable")!=std::string::npos,
+					"V2 with Metal fails closed when Metal is unavailable");
+			}
+		}
 		Check(SelectFireRunManifoldPath(true,true,path,&error)&&path==FireRunManifoldPath::V2CPU,"V2 with cpu selects V2CPU");
-		Check(Simulation::FireSolverManifoldV2Available(),"manifold v2 is available after the Phase 3a integration (CPU only)");
+		Check(Simulation::FireSolverManifoldV2Available(),"manifold v2 is available after Phase 3a/3b integration");
 		Check(FireRunFuelRecord("propane",true)==&FireSimulationMethaneRecord::PhysicalPropaneV2()&&
 			FireRunFuelRecord("",false)==&FireSimulationMethaneRecord::PhysicalV1()&&!FireRunFuelRecord("coal",true),
 			"the run's fuel record follows the manifold");
@@ -759,10 +769,20 @@ namespace
 			Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,q).structuredError=="manifold_v2_scope_conflict",
 				"V1 test hooks are refused with V2");
 		}
-		// Scope: V2 + Metal, ambient_rh on V1, the wet companion, a diagnostic.
-		FireRunPersistenceOptions metal=p;metal.cpuBackend=false;
-		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,metal).structuredError.rfind("manifold_v2_path_refused:",0)==0,
-			"a V2 step on Metal is refused");
+		// Scope: V2 + Metal (runs when Metal is available, fails closed otherwise), ambient_rh on V1,
+		// the wet companion, a diagnostic.
+		{
+			FireRunPersistenceOptions metal=p;metal.cpuBackend=false;
+			FireProductionComputeCapability cap;
+			QueryFireProductionComputeCapability(cap);
+			const SolverFrameValues mr=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,metal);
+			if(cap.available){
+				Check(mr.succeeded,"a V2 step on Metal succeeds when Metal is available: "+mr.structuredError);
+			}else{
+				Check(mr.structuredError.rfind("manifold_v2_path_refused:",0)==0,
+					"a V2 step on Metal fails closed when Metal is unavailable");
+			}
+		}
 		FireRunPersistenceOptions humidV1=v1;humidV1.ambientRelativeHumidity=0.5;
 		Check(RunFireMethaneDriver(2u,0u,0.0,1.0,1.0,tier,pool,hrr,humidV1).structuredError=="ambient_rh_requires_manifold_v2",
 			"ambient_rh on the V1 driver is refused");

@@ -1334,14 +1334,14 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	out.capabilities.threadCountInvariant=cpu_ || !fast_;
 	out.capabilities.modes={"certified","fast"};
 	out.capabilities.backend=cpu_ ? "cpu" : "metal";   // M4: the backend this configuration runs on (not keyed)
-	FireEstimateCapabilities(tier_,fast_,launch_.launchCase.dimensions,out.capabilities,cpu_);   // M5c: not keyed
+	FireEstimateCapabilities(tier_,fast_,launch_.launchCase.dimensions,out.capabilities,cpu_,manifoldV2_);   // M5c: not keyed
 	out.capabilities.earnableFidelity={"preview"};
 	out.capabilities.fidelityLimit=manifoldV2_ ?
 		"manifold v2 is preview: which computed, digest-bound evidence cases qualify a V2 run as predictive "
 		"is an owner decision still pending (Phase 3), so predictive stays refused" :
 		"no computed, digest-bound validation case exists for a fire configuration yet";
-	if (manifoldV2_) notes.push_back("manifold v2: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on "
-		"[250, 5000] K (CPU backend, Phase 3a)"+std::string(ambientRelativeHumidity_>0.0 ?
+	if (manifoldV2_) notes.push_back(std::string("manifold v2: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on "
+		"[250, 5000] K (")+(cpu_ ? "CPU backend" : "Metal backend")+")"+std::string(ambientRelativeHumidity_>0.0 ?
 		"; humid ambient along Z_w" : "")+std::string(charBedConfig_.enabled ?
 		"; the char bed replaces the burner and its pilot (bed-only case)" : ""));
 	// The sealed fire sequences are preview_only; no computed, digest-bound
@@ -2112,8 +2112,7 @@ bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& au
 
 bool FireSolverManifoldV2Available()
 {
-	// Phase 3a integration: the CPU V2 path (Lanes A, B, C wired by Lane E).  Metal V2
-	// is Phase 3b (FireSolverAdmitManifold still refuses it); predictive stays refused.
+	// Phase 3a/3b: CPU V2 and Metal V2 paths are integrated; predictive stays refused.
 	return true;
 }
 
@@ -2127,14 +2126,13 @@ bool FireSolverAdmitManifoldCompanion(const bool manifoldV2,const bool wetCompan
 
 bool FireSolverAdmitManifold(bool manifoldV2,bool cpuBackend,double ambientRelativeHumidity,std::string& error)
 {
+	(void)cpuBackend;
 	if (!std::isfinite(ambientRelativeHumidity) || ambientRelativeHumidity<0.0 || ambientRelativeHumidity>1.0)
 		return Fail(error,"parameter ambient_rh must be a number in [0, 1]");
 	if (ambientRelativeHumidity>0.0 && !manifoldV2)
 		return Fail(error,"parameter ambient_rh > 0 requires manifold v2 (the V1 manifold carries no water mixture fraction)");
-	if (manifoldV2 && !cpuBackend)
-		return Fail(error,"parameter manifold v2 needs backend cpu until Phase 3b (no V2 Metal kernels yet)");
 	if (manifoldV2 && !FireSolverManifoldV2Available())
-		return Fail(error,"parameter manifold v2 is not available yet (Phase 3a integration)");
+		return Fail(error,"parameter manifold v2 is not available yet");
 	return true;
 }
 

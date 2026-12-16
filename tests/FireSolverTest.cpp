@@ -1039,8 +1039,8 @@ void Configuration(const fs::path& root, bool metal)
 
 	// Phase 3 parameters: manifold (v1 default) and ambient_rh (0 default) enter the key only
 	// when non-default, so stating the defaults keeps the V1 key and effective parameters.
-	// Phase 3a admits manifold v2 on the CPU backend (keyed; ambient_rh keyed when > 0) and
-	// refuses it on Metal (Phase 3b), and a humid ambient on the V1 manifold.
+	// Phase 3a/3b admit manifold v2 on both Metal and CPU (keyed; ambient_rh keyed when > 0)
+	// and refuse a humid ambient on the V1 manifold.
 	const auto manifoldDefaults = Configure(root, Window({{"manifold", V::String("v1")}, {"ambient_rh", V::Float(0.0)}}));
 	const auto manifoldV2Cpu = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")}}));
 	const auto manifoldV2Metal = Configure(root, Window({{"manifold", V::String("v2")}}));
@@ -1050,20 +1050,25 @@ void Configuration(const fs::path& root, bool metal)
 		{"ambient_rh", V::Float(1.5)}}));
 	const auto humidV2 = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
 		{"ambient_rh", V::Float(0.5)}}));
+	const auto humidV2Metal = Configure(root, Window({{"manifold", V::String("v2")},
+		{"ambient_rh", V::Float(0.5)}}));
 	const auto cpuV1 = Configure(root, Window({{"backend", V::String("cpu")}}));
 	Check(manifoldDefaults.code == 0 && manifoldDefaults.key == base.key && manifoldDefaults.effective == base.effective,
 		"manifold v1 and ambient_rh 0 (the defaults) key like leaving them out", manifoldDefaults.output);
-	Check(manifoldV2Cpu.code == 0 && humidV2.code == 0 && cpuV1.code == 0 && manifoldV2Cpu.key.size() == 64u &&
-		manifoldV2Cpu.key != cpuV1.key && humidV2.key != manifoldV2Cpu.key &&
+	Check(manifoldV2Cpu.code == 0 && manifoldV2Metal.code == 0 && humidV2.code == 0 && humidV2Metal.code == 0 &&
+		cpuV1.code == 0 && manifoldV2Cpu.key.size() == 64u && manifoldV2Metal.key.size() == 64u &&
+		manifoldV2Cpu.key != cpuV1.key && manifoldV2Metal.key != base.key && manifoldV2Metal.key != manifoldV2Cpu.key &&
+		humidV2.key != manifoldV2Cpu.key && humidV2Metal.key != manifoldV2Metal.key &&
 		// effective is the CBOR effective parameters in hex: "manifold" and "ambient_rh" keys.
 		manifoldV2Cpu.effective.find("6d616e69666f6c64") != std::string::npos &&
+		manifoldV2Metal.effective.find("6d616e69666f6c64") != std::string::npos &&
 		humidV2.effective.find("616d6269656e745f7268") != std::string::npos &&
-		manifoldV2Metal.code != 0 && manifoldV2Metal.output.find("needs backend cpu until Phase 3b") != std::string::npos &&
+		humidV2Metal.effective.find("616d6269656e745f7268") != std::string::npos &&
 		humidV1.code != 0 && humidV1.output.find("ambient_rh > 0 requires manifold v2") != std::string::npos &&
 		badManifold.code != 0 && badHumidity.code != 0,
-		"manifold v2 configures on the CPU backend under its own key (ambient_rh keyed too); Metal V2 and a humid "
-		"V1 ambient are refused",
-		manifoldV2Cpu.output + humidV2.output + manifoldV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
+		"manifold v2 configures on both Metal and CPU under distinct keys (ambient_rh keyed too); a humid "
+		"V1 ambient is refused",
+		manifoldV2Cpu.output + humidV2.output + manifoldV2Metal.output + humidV2Metal.output + humidV1.output + badManifold.output + badHumidity.output);
 	// Lane E: the V1-only Phase 2 wet companion is refused beside manifold v2 (which carries its
 	// water in the state), before the availability refusal, so the reason is the conflict.
 	const auto manifoldV2Wet = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},

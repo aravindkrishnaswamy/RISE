@@ -127,13 +127,13 @@ namespace RISE
 		//! The step path a run takes.
 		enum class FireRunManifoldPath : std::uint8_t
 		{
-			V1=1u,      // the byte-frozen 9-component path (Metal or CPU)
-			V2CPU=2u    // the 11-component CPU path (Phase 3a; Metal V2 is Phase 3b)
+			V1=1u,       // the byte-frozen 9-component path (Metal or CPU)
+			V2CPU=2u,    // the 11-component CPU path (Phase 3a)
+			V2Metal=3u   // the 11-component Metal path (Phase 3b)
 		};
 
 		//! Selects the path from the configured manifold and backend: V1 always, V2
-		//! only with the CPU backend.  (Admission of V2 for a scene stays with
-		//! FireSolverAdmitManifold, which refuses it until FireSolverManifoldV2Available.)
+		//! on CPU or Metal (failing closed if Metal is unavailable on the host).
 		bool SelectFireRunManifoldPath(bool manifoldV2,bool cpuBackend,
 			FireRunManifoldPath& path,std::string* error=nullptr);
 
@@ -270,6 +270,10 @@ namespace RISE
 			std::vector<float> bottomInjectionDensityKGPerM3;    // rho_inj per masked face
 			float projectionTolerancePerS=0.0f;
 			unsigned int workerCount=1u;
+			bool useMetalBackend=false;
+			bool fastMode=false;
+			bool fastAdaptiveVCycles=false;
+			bool captureAcceptedScalarFluxes=false;
 		};
 		struct FireRunV2TransportStepResult
 		{
@@ -321,6 +325,10 @@ namespace RISE
 			bool staggeredPolicy=true;                          // false: implicit coupling (vetoes)
 			const FireRunConfig* runConfig=nullptr;
 			unsigned int workerCount=1u;
+			bool useMetalBackend=false;
+			bool fastMode=false;
+			bool fastAdaptiveVCycles=false;
+			bool captureAcceptedScalarFluxes=false;
 			//! Test-only 6-flux replacement (empty: Lane B's solver).
 			std::function<bool(const FireSim::FireSixFluxRadiationV2Input&,FireSim::FireSixFluxRadiationV2Result&,
 				std::string*)> radiationSolver;
@@ -341,10 +349,22 @@ namespace RISE
 		};
 		bool FireRunV2SubstepWorkingSetBytes(const FireProductionProjectionShape& shape,
 			const FireManifoldDescriptor& manifold,bool bed,FireRunV2WorkingSet& workingSet);
+		//! Phase 3b: whole-substep working set with the resident Metal V2 transport step
+		//! (FireProductionProjectedHeunV2MetalWorkingSetBytes).
+		bool FireRunV2SubstepWorkingSetBytesMetal(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,bool bed,bool hasExternalRate,
+			FireRunV2WorkingSet& workingSet);
 		//! Admission of a V2 run: the whole-substep working set plus the CPU backend's 2 GiB
 		//! scratch reserve under FireCPUBackendHostCeilingBytes (a clear refusal otherwise).
 		bool FireRunV2AdmitsSubstep(const FireProductionProjectionShape& shape,
 			const FireManifoldDescriptor& manifold,bool bed,std::string& reason);
+		//! Phase 3b: admission of a Metal V2 run against both the host RAM ceiling (+ 2 GiB
+		//! scratch) and FireProductionProjectedHeunV2MetalAdmitsWorkingSet.  When
+		//! `requireDevice` is false (planner probe), a host without Metal still checks the
+		//! host RAM ceiling without failing device discovery.
+		bool FireRunV2AdmitsSubstepMetal(const FireProductionProjectionShape& shape,
+			const FireManifoldDescriptor& manifold,bool bed,bool hasExternalRate,
+			bool requireDevice,std::string& reason);
 		//! tau_sat = max(1 ms, 2 dt_acoustic) (§4.1.3; tau_sat,min = 1 ms, integrator default),
 		//! dt_acoustic the ambient sound crossing time of one cell (gamma 1.4).
 		double FireRunV2SaturationTimeScaleS(double cellWidthM,double pressurePa,double ambientGasDensityKGPerM3);

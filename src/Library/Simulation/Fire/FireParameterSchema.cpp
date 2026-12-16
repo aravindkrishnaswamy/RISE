@@ -13,6 +13,7 @@
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireProductionForce.h"   // M5c: the owner working-set certificate
 #include "FireCPUBackend.h"                          // M8b
+#include "FireRunV2.h"                               // Phase 3b: V2 working-set estimate
 #include "../../Utilities/FireSimulationRecords.h"
 
 #include <algorithm>
@@ -282,7 +283,9 @@ void DescribeUnkeyed(const V& effective, SolverDescription& d)
 	const bool fast = mode && mode->GetType() == V::Text && mode->GetText() == "fast";
 	const V* backend = effective.Find("backend");
 	const bool cpu = backend && backend->GetType() == V::Text && backend->GetText() == "cpu";
-	FireEstimateCapabilities(tier, fast, {{0, 0, 0}}, d.capabilities, cpu);
+	const V* manifold = effective.Find("manifold");
+	const bool manifoldV2 = manifold && manifold->GetType() == V::Text && manifold->GetText() == "v2";
+	FireEstimateCapabilities(tier, fast, {{0, 0, 0}}, d.capabilities, cpu, manifoldV2);
 }
 
 ParameterSchema Build()
@@ -358,9 +361,8 @@ ParameterSchema Build()
 	// Phase 3: the conservative manifold and the humid ambient (keyed only when non-default).
 	{ auto& p = P("manifold", SchemaType::Enum, "v1", "",
 		"Conservative manifold: v1 (default; the 9-component dry methane manifold, byte-frozen) or v2 (Phase 3 "
-		"preview: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l), on [250, 5000] K; requires backend "
-		"cpu until Phase 3b, and is refused until the V2 solver path is integrated).  Enters the cache key only "
-		"as v2");
+		"preview: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l), on [250, 5000] K; runs on Metal or "
+		"CPU).  Enters the cache key only as v2");
 	  p.values = {"v1", "v2"}; }
 	{ auto& p = P("ambient_rh", SchemaType::Real, "0", "1",
 		"Ambient relative humidity in [0, 1] (default 0, dry air): the ambient and inflow carry water vapour along "
@@ -450,7 +452,7 @@ ParameterSchema Build()
 } // namespace
 
 void FireEstimateCapabilities(double tier, bool fast, std::array<std::size_t, 3> grid, Capabilities& caps,
-	bool cpu)
+	bool cpu, bool manifoldV2)
 {
 	if (grid[0] == 0 || grid[1] == 0 || grid[2] == 0) {
 		if (tier == 6) grid = {{52, 52, 80}};
@@ -461,6 +463,20 @@ void FireEstimateCapabilities(double tier, bool fast, std::array<std::size_t, 3>
 	FireProductionProjectionShape shape;
 	shape.nx = grid[0]; shape.ny = grid[1]; shape.nz = grid[2];
 	shape.cellWidthM = static_cast<float>(0.2448/tier);   // D*/tier; the byte counts do not depend on it
+	if (manifoldV2) {
+		const FireSimulationMethaneRecord& fuelV2 = FireSimulationMethaneRecord::PhysicalMethaneV2();
+		FireManifoldDescriptor desc;
+		if (FireManifoldDescriptor::Build(fuelV2, FireSimulationTransportRecord::ForFuel(fuelV2), desc)) {
+			FireRun::FireRunV2WorkingSet w;
+			const bool ok = cpu ?
+				FireRun::FireRunV2SubstepWorkingSetBytes(shape, desc, true, w) :
+				FireRun::FireRunV2SubstepWorkingSetBytesMetal(shape, desc, true, true, w);
+			if (ok && w.totalBytes > 0)
+				caps.memoryEstimate = w.totalBytes + (std::uint64_t(2) << 30);
+		}
+		caps.costEstimate = 0.0;
+		return;
+	}
 	std::uint64_t owner = 0;
 	if (cpu) {
 		// M8b: the CPU step's host certificate plus the driver's 2 GiB scratch reserve;
