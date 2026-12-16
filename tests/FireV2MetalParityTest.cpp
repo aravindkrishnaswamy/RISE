@@ -17,6 +17,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Utilities/FireManifoldDescriptor.h"
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireProductionProjection.h"
@@ -593,12 +594,298 @@ namespace
 		}
 #endif
 	}
+
+	void CheckStep5FastAndResidentStepV2Parity()
+	{
+		std::string error;
+		const FireSimulationMethaneRecord& methane=FireSimulationMethaneRecord::PhysicalMethaneV2();
+		const FireSimulationTransportRecord& methaneTr=FireSimulationTransportRecord::OpenMethaneV2();
+		FireManifoldDescriptor v1Desc,v2Desc;
+		Check(FireManifoldDescriptor::Build(FireSimulationMethaneRecord::PhysicalV1(),
+			FireSimulationTransportRecord::OpenV1(),v1Desc,&error)&&
+			FireManifoldDescriptor::Build(methane,methaneTr,v2Desc,&error),
+			"Step 5: build V1 and V2 descriptors");
+
+		// 1. Working-set certificate & admission checks.
+		{
+			FireProductionProjectionShape s64;s64.nx=64u;s64.ny=64u;s64.nz=64u;s64.cellWidthM=0.05f;
+			FireProductionProjectionShape sBig;sBig.nx=256u;sBig.ny=256u;sBig.nz=256u;sBig.cellWidthM=0.05f;
+			std::uint64_t bytes64=0u,bad=9u;
+			Check(FireProductionProjectedHeunV2MetalWorkingSetBytes(s64,v2Desc,bytes64,true,true)&&
+				bytes64>0u&&bytes64<(UINT64_C(2)<<30u),
+				"Step 5: 64^3 Metal V2 projected-Heun working set fits well under 2 GiB");
+			Check(!FireProductionProjectedHeunV2MetalWorkingSetBytes(s64,v1Desc,bad,false,false)&&bad==0u,
+				"Step 5: Metal V2 working-set certificate refuses V1 descriptor");
+#ifdef __APPLE__
+			std::uint64_t cert=0u,limit=0u;
+			Check(FireProductionProjectedHeunV2MetalAdmitsWorkingSet(s64,v2Desc,true,true,cert,limit,&error)&&
+				cert==bytes64&&cert<=limit,
+				"Step 5: Metal V2 admission admits 64^3 within device recommendedMaxWorkingSetSize");
+			Check(!FireProductionProjectedHeunV2MetalAdmitsWorkingSet(sBig,v2Desc,false,false,cert,limit,&error),
+				"Step 5: Metal V2 admission refuses oversized 256^3 working set (> 2 GiB)");
+#endif
+		}
+
+#ifdef __APPLE__
+		const std::string fastSha=FireProductionFastModeV2MetalKernelSourceSHA256();
+		const std::string certSha=FireProductionTransportV2MetalKernelSourceSHA256();
+		Check(fastSha.size()==64u&&fastSha!=certSha,
+			"Step 5: FastModeV2Source has a distinct 64-hex SHA256 (certified SourceV2 untouched)");
+
+		// 2. Fast-mode EOS parity across all 3 fuels (including [250.05..250.65] and [4999.2..4999.7] K).
+		{
+			const char* fuels[3]={"methane","propane","wood"};
+			const double testTemps[12]={250.0, 250.05, 250.35, 250.65, 300.0, 373.15,
+				1200.0, 2300.0, 3500.0, 4999.2, 4999.7, 5000.0};
+			for( const char* fid : fuels ) {
+				const FireSimulationMethaneRecord& fuel=*FireSimulationMethaneRecord::FindPhysicalFuelV2ById(fid);
+				FireManifoldDescriptor desc;
+				FireManifoldDescriptor::Build(fuel,FireSimulationTransportRecord::ForFuel(fuel),desc,&error);
+				FireProductionProjectionShape eosShape;
+				eosShape.nx=4u;eosShape.ny=4u;eosShape.nz=4u;eosShape.cellWidthM=0.05f;
+				const std::size_t nCells=eosShape.CellCount();
+				std::vector<float> eosState(11u*nCells,0.0f),cpuT(nCells,0.0f),cpuP(nCells,0.0f);
+				for( std::size_t c=0u;c<nCells;++c ) {
+					const double T=testTemps[c%12u];
+					const double yl=(c%4u==1u&&T<370.0)?0.05:0.0;
+					const auto st=MakeValidV2State(fuel,T,0.03,0.02,yl,1.10);
+					for( std::size_t k=0u;k<11u;++k ) eosState[k*nCells+c]=st[k];
+					double q64[11];for( std::size_t k=0u;k<11u;++k ) q64[k]=static_cast<double>(st[k]);
+					double tOut=0.0,pOut=0.0;
+					FireSim::InvertAcceptedConservativeStateV2(fuel,q64,11u,250.0,5000.0,
+						FireStateProducerPrecision::Binary32,tOut,pOut,&error);
+					cpuT[c]=static_cast<float>(tOut);cpuP[c]=static_cast<float>(pOut);
+				}
+				std::vector<float> fastT,fastP;
+				std::uint32_t mask=99u;
+				const bool okF=EvaluateFireProductionEOSV2Metal(eosShape,eosState,fuel.RecordId(),
+					250.0f,5000.0f,desc,true,fastT,fastP,&mask,&error);
+				const bool noSnap=okF&&fastT[1]>250.02f&&fastT[2]>250.30f&&fastT[3]>250.60f&&
+					fastT[9]<4999.5f&&fastT[10]<4999.9f;
+				Check(okF&&mask==0u&&noSnap&&
+					MaxRelDiff(cpuT,fastT)<=2.0e-5f&&MaxRelDiff(cpuP,fastP)<=5.0e-6f,
+					std::string("Step 5: Metal V2 fast-mode EOS matches CPU V2 without endpoint snapping for ")+fid);
+			}
+		}
+
+		// Helper to build a complete FireProductionProjectedHeunV2Request.
+		auto buildStepReq=[&](const FireProductionProjectionShape& shape,
+			const std::array<FireProductionProjectionBoundary,6>& boundary,
+			const bool withMistAndBed, const bool withExternal, const bool centered){
+			const std::size_t cells=shape.CellCount();
+			const auto amb=MakeValidV2State(methane,300.0,0.0,0.005,0.0,1.18);
+			FireProductionProjectedHeunV2Request req;
+			req.scalarContract.shape=shape;
+			req.scalarContract.timeStepS=0.002f;
+			req.scalarContract.boundary=boundary;
+			req.scalarContract.ambient=amb;
+			const FireCertifiedNullspace& advNull=methane.ConservativeReconstruction();
+			req.scalarContract.nullity=advNull.nullity;
+			req.scalarContract.nullspaceBasis.assign(advNull.orthonormalBasis.begin(),advNull.orthonormalBasis.end());
+			req.scalarContract.coordinateProjector.assign(advNull.nullity*advNull.nullity,0.0f);
+			for( std::size_t i=0u;i<advNull.nullity;++i ) req.scalarContract.coordinateProjector[i*advNull.nullity+i]=1.0f;
+			const auto& ab=methane.AdmissibilityBoundsV2().coefficients;
+			for( std::size_t s=0u;s<8u;++s ) {
+				req.scalarContract.enthalpyBoundsJPerKG[s]=static_cast<float>(ab[11u*11u+2u+s]);
+				req.scalarContract.enthalpyBoundsJPerKG[8u+s]=static_cast<float>(-ab[12u*11u+2u+s]);
+			}
+			req.scalarContract.nuH2OMass=static_cast<float>(methane.WaterProductMassPerFuelMass());
+			req.scalarContract.feasibilityFactor=static_cast<float>(FireSim::kFireV2AcceptedStateKappaEpsilon32*
+				static_cast<double>(std::numeric_limits<float>::epsilon()));
+			req.scalarContract.assemblyReserveFactor=0.5f*req.scalarContract.feasibilityFactor;
+
+			req.beginningConservativeValues.assign(11u*cells,0.0f);
+			req.beginningTemperatureK.assign(cells,300.0f);
+			for( std::size_t z=0u;z<shape.nz;++z )
+				for( std::size_t y=0u;y<shape.ny;++y )
+					for( std::size_t x=0u;x<shape.nx;++x ) {
+						const std::size_t c=CellIndex(shape,x,y,z);
+						double T=300.0,yf=0.0,yv=0.005,yl=0.0,rho=1.18;
+						if( withMistAndBed ) {
+							if( x>=2u&&x<=3u&&y>=2u&&y<=3u&&z>=2u ) { T=295.0; yv=0.015; yl=0.12; rho=1.35; }
+							else if( x==4u&&y==3u&&z>=1u ) { T=650.0; yf=0.02; yv=0.02; rho=0.55; }
+						}
+						const auto st=MakeValidV2State(methane,T,yf,yv,yl,rho);
+						for( std::size_t k=0u;k<11u;++k ) req.beginningConservativeValues[k*cells+c]=st[k];
+						req.beginningTemperatureK[c]=static_cast<float>(T);
+					}
+			req.sourceDelta.assign(11u*cells,0.0f);
+			req.divergenceTargetPerS.assign(cells,0.0f);
+			for( unsigned int a=0u;a<3u;++a )
+				req.beginningMomentumKGPerM2S[a].assign(FireProductionProjectionFaceCount(shape,a),0.0f);
+			if( withExternal ) {
+				for( unsigned int a=0u;a<3u;++a ) {
+					const std::size_t fc=FireProductionProjectionFaceCount(shape,a);
+					req.externalMomentumRateKGPerM2S2[a].assign(fc,0.0f);
+					if( a==2u ) for( std::size_t f=0u;f<fc;++f ) req.externalMomentumRateKGPerM2S2[a][f]=-0.05f;
+				}
+			}
+			if( withMistAndBed && boundary[4]==FireProductionProjectionWall ) {
+				const std::size_t bf=shape.nx*shape.ny;
+				req.scalarContract.bottomBed.inletMask.assign(bf,0u);
+				req.scalarContract.bottomBed.fuelMassFluxKGPerM2S.assign(bf,0.0f);
+				req.scalarContract.bottomBed.waterMassFluxKGPerM2S.assign(bf,0.0f);
+				req.scalarContract.bottomBed.thermalFluxWPerM2.assign(bf,0.0f);
+				req.bottomInjectionDensityKGPerM3.assign(bf,0.0f);
+				const std::size_t fIn=2u*shape.nx+2u;
+				req.scalarContract.bottomBed.inletMask[fIn]=1u;
+				req.scalarContract.bottomBed.fuelMassFluxKGPerM2S[fIn]=0.015f;
+				req.scalarContract.bottomBed.waterMassFluxKGPerM2S[fIn]=0.008f;
+				req.scalarContract.bottomBed.thermalFluxWPerM2[fIn]=150.0f;
+				req.bottomInjectionDensityKGPerM3[fIn]=0.62f;
+				req.scalarContract.bottomBed.thermalFluxWPerM2[0u]=-20.0f; // conductive wall
+			}
+			req.forceContract.shape=shape;
+			req.forceContract.timeStepS=req.scalarContract.timeStepS;
+			req.forceContract.ambientDensityKGPerM3=1.18f;
+			req.forceContract.vremanCoefficient=0.07f;
+			req.forceContract.gravityMPerS2={{0.0f,0.0f,-9.81f}};
+			req.forceContract.boundary=boundary;
+			req.ambientTemperatureK=300.0f;
+			req.projectionTolerancePerS=1.0e-3f;
+			req.centeredMomentumCarrier=centered;
+			req.fuelRecordId=methane.RecordId();
+			req.sourceIdentity=FireProductionV2SourceIdentity(req);
+			return req;
+		};
+
+		const auto cpuEOS=FireRun::MakeFireProductionV2AcceptedStateEOS(v2Desc,250.0,5000.0);
+
+		// 3. Quiescent closed mist box: zero-drift parity (certified & fast).
+		{
+			FireProductionProjectionShape sh;sh.nx=6u;sh.ny=6u;sh.nz=6u;sh.cellWidthM=0.05f;
+			std::array<FireProductionProjectionBoundary,6> closedB;closedB.fill(FireProductionProjectionWall);
+			auto req=buildStepReq(sh,closedB,false,false,true);
+			FireProductionProjectedHeunV2Result cpuRes,metalCert,metalFast;
+			Check(AdvanceFireProductionProjectedHeunV2CPU(req,cpuEOS,cpuRes,&error),
+				"Step 5: quiescent closed CPU V2 step succeeds: "+error);
+			const bool okCert=AttemptFireProductionProjectedHeunV2StepMetal(req,v2Desc,false,metalCert,&error);
+			if( !okCert ) std::cerr<<"Step 5 quiescent cert detail: "<<error<<'\n';
+			const bool okFast=AttemptFireProductionProjectedHeunV2StepMetal(req,v2Desc,true,metalFast,&error);
+			if( !okFast ) std::cerr<<"Step 5 quiescent fast detail: "<<error<<'\n';
+			Check(okCert&&okFast&&metalCert.accepted&&metalFast.accepted&&
+				metalCert.commutingIdentityPassed&&metalCert.carrierIdentityPassed&&
+				metalFast.commutingIdentityPassed&&metalFast.carrierIdentityPassed&&
+				metalCert.residentInterstageDeviceToHostTransferCount==0u&&
+				metalCert.residentActualMetalAllocationBytes<=metalCert.residentCertifiedWorkingSetBytes&&
+				MaxRelDiff(cpuRes.acceptedConservativeValues,metalCert.acceptedConservativeValues)<=2.0e-5f&&
+				MaxRelDiff(cpuRes.acceptedTemperatureK,metalCert.acceptedTemperatureK)<=2.0e-5f&&
+				MaxRelDiff(cpuRes.acceptedConservativeValues,metalFast.acceptedConservativeValues)<=5.0e-5f,
+				"Step 5: quiescent closed-box Metal V2 (certified & fast) matches CPU V2 with zero interstage D2H");
+		}
+
+		// 4. Open box with sinking mist column + hot plume + V2 bed inlet + external momentum rate
+		//    (both centeredMomentumCarrier=true and false, both certified & fast, plus 5-step run!).
+		for( const bool centered : {true, false} ) {
+			FireProductionProjectionShape sh;sh.nx=6u;sh.ny=6u;sh.nz=6u;sh.cellWidthM=0.05f;
+			std::array<FireProductionProjectionBoundary,6> openB={{
+				FireProductionProjectionPressureOpen,FireProductionProjectionPressureOpen,
+				FireProductionProjectionPressureOpen,FireProductionProjectionPressureOpen,
+				FireProductionProjectionWall,FireProductionProjectionPressureOpen}};
+			auto req=buildStepReq(sh,openB,true,true,centered);
+			FireProductionProjectedHeunV2Result cpuRes,metalCert,metalFast;
+			const bool okC=AdvanceFireProductionProjectedHeunV2CPU(req,cpuEOS,cpuRes,&error);
+			const bool okMC=AttemptFireProductionProjectedHeunV2StepMetal(req,v2Desc,false,metalCert,&error);
+			if( !okMC ) std::cerr<<"Step 5 open cert (centered="<<centered<<") detail: "<<error<<'\n';
+			const bool okMF=AttemptFireProductionProjectedHeunV2StepMetal(req,v2Desc,true,metalFast,&error);
+			if( !okMF ) std::cerr<<"Step 5 open fast (centered="<<centered<<") detail: "<<error<<'\n';
+			float maxVelC=0.0f,maxVelF=0.0f;
+			if( okC&&okMC&&okMF ) for( unsigned int a=0u;a<3u;++a ) {
+				maxVelC=std::max(maxVelC,MaxRelDiff(cpuRes.acceptedVelocityMPerS[a],metalCert.acceptedVelocityMPerS[a]));
+				maxVelF=std::max(maxVelF,MaxRelDiff(cpuRes.acceptedVelocityMPerS[a],metalFast.acceptedVelocityMPerS[a]));
+			}
+			// Rounding analysis for full 3-stage projected-Heun step:
+			// Transport runs PCHIP/Wilke in fp32 on Metal vs double on CPU (~1e-5); coupled
+			// through R0->R1->Heun->R2 projections and FCT, single-step state/T/u agree within <= 2e-4.
+			Check(okC&&okMC&&okMF&&
+				metalCert.accepted&&metalFast.accepted&&
+				metalCert.commutingIdentityPassed&&metalCert.carrierIdentityPassed&&
+				metalFast.commutingIdentityPassed&&metalFast.carrierIdentityPassed&&
+				metalCert.residentInterstageDeviceToHostTransferCount==0u&&
+				metalCert.residentActualMetalAllocationBytes<=metalCert.residentCertifiedWorkingSetBytes&&
+				MaxRelDiff(cpuRes.acceptedConservativeValues,metalCert.acceptedConservativeValues)<=2.0e-4f&&
+				MaxRelDiff(cpuRes.acceptedTemperatureK,metalCert.acceptedTemperatureK)<=2.0e-4f&&
+				MaxRelDiff(cpuRes.acceptedPressureRatio,metalCert.acceptedPressureRatio)<=2.0e-4f&&
+				maxVelC<=2.0e-4f&&
+				MaxRelDiff(cpuRes.acceptedConservativeValues,metalFast.acceptedConservativeValues)<=2.0e-4f&&
+				MaxRelDiff(cpuRes.acceptedTemperatureK,metalFast.acceptedTemperatureK)<=2.0e-4f&&
+				maxVelF<=2.0e-4f,
+				std::string("Step 5: open mist+plume+bed+external Metal V2 (centered=")+(centered?"1":"0")+
+				") matches CPU V2 in certified & fast modes");
+
+			// Multi-step short run (5 steps) for production default centered=true.
+			if( centered ) {
+				auto reqC=req,reqMC=req,reqMF=req;
+				bool allOK=true;
+				for( int step=0;step<5&&allOK;++step ) {
+					FireProductionProjectedHeunV2Result rC,rMC,rMF;
+					allOK=AdvanceFireProductionProjectedHeunV2CPU(reqC,cpuEOS,rC,&error)&&
+						AttemptFireProductionProjectedHeunV2StepMetal(reqMC,v2Desc,false,rMC,&error)&&
+						AttemptFireProductionProjectedHeunV2StepMetal(reqMF,v2Desc,true,rMF,&error);
+					if( !allOK ) break;
+					reqC.beginningConservativeValues=rC.acceptedConservativeValues;
+					reqC.beginningTemperatureK=rC.acceptedTemperatureK;
+					reqC.beginningMomentumKGPerM2S=rC.acceptedMomentumKGPerM2S;
+					reqMC.beginningConservativeValues=rMC.acceptedConservativeValues;
+					reqMC.beginningTemperatureK=rMC.acceptedTemperatureK;
+					reqMC.beginningMomentumKGPerM2S=rMC.acceptedMomentumKGPerM2S;
+					reqMF.beginningConservativeValues=rMF.acceptedConservativeValues;
+					reqMF.beginningTemperatureK=rMF.acceptedTemperatureK;
+					reqMF.beginningMomentumKGPerM2S=rMF.acceptedMomentumKGPerM2S;
+				}
+				// Verify mist column actually sinks (negative z-velocity at mist face (2,2,2)) and
+				// 5-step CPU vs Metal trajectories stay tightly aligned (<= 1e-3 relative).
+				const std::size_t mistZ=FaceIndex(sh,2u,2u,2u,2u);
+				const bool mistSinks=reqMC.beginningMomentumKGPerM2S[2][mistZ]<0.0f&&
+					reqMF.beginningMomentumKGPerM2S[2][mistZ]<0.0f;
+				Check(allOK&&mistSinks&&
+					MaxRelDiff(reqC.beginningConservativeValues,reqMC.beginningConservativeValues)<=1.0e-3f&&
+					MaxRelDiff(reqC.beginningTemperatureK,reqMC.beginningTemperatureK)<=1.0e-3f&&
+					MaxRelDiff(reqC.beginningConservativeValues,reqMF.beginningConservativeValues)<=1.0e-3f&&
+					MaxRelDiff(reqC.beginningTemperatureK,reqMF.beginningTemperatureK)<=1.0e-3f,
+					"Step 5: 5-step V2 Metal short run (certified & fast) matches CPU V2 and sinks mist column");
+			}
+		}
+
+		// 5. Typed retryable rejections: LowStateEnvelope, StateRefused, and hard sourceIdentity mismatch.
+		{
+			FireProductionProjectionShape sh;sh.nx=4u;sh.ny=4u;sh.nz=4u;sh.cellWidthM=0.05f;
+			std::array<FireProductionProjectionBoundary,6> closedB;closedB.fill(FireProductionProjectionWall);
+			auto lowRej=buildStepReq(sh,closedB,false,false,true);
+			lowRej.sourceDelta[2u*sh.CellCount()+0u]=-5.0f;
+			lowRej.sourceIdentity=FireProductionV2SourceIdentity(lowRej);
+			FireProductionProjectedHeunV2Result resLow;
+			Check(!AttemptFireProductionProjectedHeunV2StepMetal(lowRej,v2Desc,false,resLow,&error)&&
+				resLow.retryableRejection==FireProductionV2StepRejection::LowStateEnvelope,
+				"Step 5: Metal V2 step classifies FCT low-state violation as retryable LowStateEnvelope");
+
+			auto eosRej=buildStepReq(sh,closedB,false,false,true);
+			// Violate A_3s affine rows while keeping 13-row FCT bounds satisfied -> finite EOS StateRefused.
+			eosRej.sourceDelta[0u*sh.CellCount()+0u]=0.05f;
+			eosRej.sourceDelta[2u*sh.CellCount()+0u]=0.0f;
+			eosRej.sourceDelta[3u*sh.CellCount()+0u]=0.05f;
+			eosRej.sourceIdentity=FireProductionV2SourceIdentity(eosRej);
+			FireProductionProjectedHeunV2Result resEOS;
+			Check(!AttemptFireProductionProjectedHeunV2StepMetal(eosRej,v2Desc,false,resEOS,&error)&&
+				resEOS.retryableRejection==FireProductionV2StepRejection::StateRefused,
+				"Step 5: Metal V2 step classifies finite EOS refusal as retryable StateRefused");
+
+			auto badId=buildStepReq(sh,closedB,false,false,true);
+			badId.sourceIdentity^=UINT64_C(1);
+			FireProductionProjectedHeunV2Result resHard;
+			Check(!AttemptFireProductionProjectedHeunV2StepMetal(badId,v2Desc,false,resHard,&error)&&
+				resHard.retryableRejection==FireProductionV2StepRejection::None,
+				"Step 5: Metal V2 step classifies sourceIdentity mismatch as hard failure (None)");
+		}
+#endif
+	}
 }
 
 int main()
 {
 	CheckForceV2Parity();
 	CheckStep4TransportAndEOSV2Parity();
+	CheckStep5FastAndResidentStepV2Parity();
 	if( failures ) {
 		std::cerr << "FireV2MetalParityTest: " << failures << " failure(s)\n";
 		return 1;

@@ -2466,12 +2466,31 @@ kernel void cell_validation_metrics_v2(device const float* px [[buffer(0)]],
 					if( error ) *error="V2 Metal projection requires multiphaseEscalation";
 					return false;
 				}
-				if( !ValidateFireProductionProjectionRequest(request,error) ) return false;
 				const bool resident=residentInput!=nullptr;
 				const bool stateOnly=residentState!=nullptr;
 				if( resident!=stateOnly ) {
 					if( error ) *error="V2 Metal projection resident input/state mismatch";
 					return false;
+				}
+				if( !resident ) {
+					if( !ValidateFireProductionProjectionRequest(request,error) ) return false;
+				} else {
+					const FireProductionProjectionShape& s=request.shape;
+					if( s.nx<4u||s.nx>1024u||s.ny<4u||s.ny>1024u||s.nz<4u||s.nz>1024u||
+						!std::isfinite(s.cellWidthM)||!(s.cellWidthM>0.0f)||
+						!std::isfinite(request.timeStepS)||!(request.timeStepS>0.0f)||
+						!std::isfinite(request.ambientDensityKGPerM3)||!(request.ambientDensityKGPerM3>0.0f) ) {
+						if( error ) *error="V2 Metal resident projection metadata is invalid";
+						return false;
+					}
+					for( unsigned int axis=0u;axis<3u;++axis ) {
+						const bool lo=request.boundary[2u*axis]==FireProductionProjectionPeriodic;
+						const bool hi=request.boundary[2u*axis+1u]==FireProductionProjectionPeriodic;
+						if( lo!=hi ) {
+							if( error ) *error="V2 Metal resident projection periodic boundary is unpaired";
+							return false;
+						}
+					}
 				}
 				const std::uint64_t beginningCommandCommits=projectionCommandCommitCount;
 				const std::uint64_t beginningInterstageReads=projectionInterstageFullGridReadCount;

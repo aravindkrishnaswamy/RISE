@@ -1923,6 +1923,9 @@ namespace RISE
 		bool carrierIdentityPassed=false;
 		bool accepted=false;
 		FireProductionV2StepRejection retryableRejection=FireProductionV2StepRejection::None;
+		std::uint64_t residentCertifiedWorkingSetBytes=0u;
+		std::uint64_t residentActualMetalAllocationBytes=0u;
+		std::uint32_t residentInterstageDeviceToHostTransferCount=0u;
 	};
 
 	//! R0 (projection, V2 transport, flux stage, base target + r70 correction,
@@ -1935,6 +1938,35 @@ namespace RISE
 		const FireProductionProjectedHeunV2Request& request,
 		const FireProductionV2TemperatureInversion& eos,
 		FireProductionProjectedHeunV2Result& result, std::string* error=0 );
+
+	//! Phase 3b (Appendix A §2.2.4): conservative working-set bytes of one
+	//! resident Metal V2 projected-Heun step, sized from `manifold`.
+	bool FireProductionProjectedHeunV2MetalWorkingSetBytes(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		bool hasBottomInlet,
+		bool hasExternalRate );
+
+	//! Phase 3b: Metal memory admission check for one V2 step against both the
+	//! 2 GiB ceiling and the Metal device's recommendedMaxWorkingSetSize.
+	bool FireProductionProjectedHeunV2MetalAdmitsWorkingSet(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool hasBottomInlet,
+		bool hasExternalRate,
+		std::uint64_t& certifiedBytes,
+		std::uint64_t& deviceLimitBytes,
+		std::string* error=0 );
+
+	//! Phase 3b: complete 3-stage (R0/R1/Heun/R2) resident Metal V2 projected-Heun
+	//! step matching AdvanceFireProductionProjectedHeunV2CPU in certified or fast mode.
+	bool AttemptFireProductionProjectedHeunV2StepMetal(
+		const FireProductionProjectedHeunV2Request& request,
+		const RISE::FireManifoldDescriptor& manifold,
+		bool fastMode,
+		FireProductionProjectedHeunV2Result& result,
+		std::string* error=0 );
 }
 
 #endif

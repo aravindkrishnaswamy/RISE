@@ -866,6 +866,70 @@ namespace RISE
 		return true;
 	}
 
+	bool FireProductionProjectedHeunV2MetalWorkingSetBytes(
+		const FireProductionProjectionShape& shape,
+		const RISE::FireManifoldDescriptor& manifold,
+		std::uint64_t& bytes,
+		const bool hasBottomInlet,
+		const bool hasExternalRate )
+	{
+		bytes=0u;
+		if( !manifold.IsV2()||!manifold.Matches<RISE::FireManifoldV2>() ) return false;
+		if( shape.nx<4u||shape.nx>1024u||shape.ny<4u||shape.ny>1024u||
+			shape.nz<4u||shape.nz>1024u ) return false;
+		std::uint64_t projBytes=0u,forceBytes=0u;
+		if( !FireProductionProjectionWorkingSetBytesV2(shape,manifold,projBytes,hasBottomInlet)||
+			!FireProductionNonpressureMomentumRHSV2MetalWorkingSetBytes(
+				shape,manifold,forceBytes,hasBottomInlet,hasExternalRate) ) return false;
+		const std::uint64_t nx=shape.nx,ny=shape.ny,nz=shape.nz;
+		const std::uint64_t cells=nx*ny*nz;
+		const std::uint64_t faces=(nx+1u)*ny*nz+nx*(ny+1u)*nz+nx*ny*(nz+1u);
+		const std::uint64_t boundaryFaces=2u*(ny*nz+nx*nz+nx*ny);
+		const std::uint64_t D=manifold.componentCount;
+		const std::uint64_t M=manifold.massStateDimension;
+		const std::uint64_t R=manifold.inequalityRows;
+		const std::uint64_t quantum=UINT64_C(16384);
+		auto rounded=[&](std::uint64_t count) -> std::uint64_t {
+			const std::uint64_t raw=count*sizeof(float);
+			return ((raw+quantum-1u)/quantum)*quantum;
+		};
+		auto roundedBytes=[&](std::uint64_t raw) -> std::uint64_t {
+			return ((raw+quantum-1u)/quantum)*quantum;
+		};
+		auto addSafe=[&](std::uint64_t delta) -> bool {
+			if( bytes>std::numeric_limits<std::uint64_t>::max()-delta ) return false;
+			bytes+=delta;return true;
+		};
+		// Resident Metal V2 buffers:
+		// - Inputs (Private): qBeg(D*C), tBeg(C), srcDelta(D*C), srcDiv(C), mBeg(F)
+		// - R0+R1 kept (Private): 2*(2*D*F + 5*F + 2*C + boundaryFaces)
+		// - Stage states & FCT/transport/flux/target scratch (Private):
+		//   qStar(D*C), qNext(D*C), lowState(D*C), corr(6*D*C), ratio(R*C),
+		//   tStar,prStar,tNext,prNext,tCand,prCand,diff,cond,nu,rhoTotTmp,baseT,corrDF(2C),grpDF(2C),target2 (15*C),
+		//   advLow(D*F), advDelta(D*F), physMass(M*F), physEnergy(F), physGas(F), physTotTmp(F),
+		//   mWork(F), mHeun(F), alpha(F), accGas(F), accTot(F), car0(F), car1(F), adv0(F), adv1(F), momCar(F),
+		//   commRate(F), velTmp(F) -> (2*D + M + 15)*F
+		// - Upload & terminal staging (Shared, peak of upload vs terminal):
+		//   terminal: qNext(D*C), tNext(C), prNext(C), p(C), target0..2(3*C),
+		//             mOut(F), uOut(F), rhoF(F), momCar(F), alpha(F), accGas(F), accTot(F), inflow(boundaryFaces)
+		// - Fixed tables & prefix cache (thermo, eosDD, transport, projBasis, nullspace, prefix 64 KiB, params): 16*Q
+		const std::uint64_t cellPriv=
+			6u*rounded(D*cells)+rounded(6u*D*cells)+rounded(R*cells)+23u*rounded(cells);
+		const std::uint64_t facePriv=
+			6u*rounded(D*faces)+rounded(M*faces)+32u*rounded(faces);
+		const std::uint64_t staging=
+			rounded(D*cells)+6u*rounded(cells)+7u*rounded(faces)+roundedBytes(boundaryFaces);
+		const std::uint64_t tables=16u*quantum+roundedBytes(65536u)+4u*roundedBytes(boundaryFaces);
+		const std::uint64_t bedExtra=hasBottomInlet?
+			(4u*roundedBytes(nx*ny*sizeof(float)*manifold.wordsPerInletFace)+2u*roundedBytes(nx*ny)):0u;
+		const std::uint64_t extExtra=hasExternalRate?2u*rounded(faces):0u;
+		if( !addSafe(projBytes)||!addSafe(forceBytes)||!addSafe(cellPriv)||!addSafe(facePriv)||
+			!addSafe(staging)||!addSafe(tables)||!addSafe(bedExtra)||!addSafe(extExtra) ) {
+			bytes=0u;return false;
+		}
+		return true;
+	}
+
 	bool FireProductionNonpressureMomentumRHSWorkingSetBytes(
 		const FireProductionProjectionShape& shape,
 		std::uint64_t& bytes )

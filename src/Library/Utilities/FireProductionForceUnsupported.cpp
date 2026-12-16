@@ -235,4 +235,33 @@ namespace RISE
 		sample=FireProductionPreconstructionResourceSample();
 		return false;
 	}
+
+	bool FireProductionProjectedHeunV2MetalAdmitsWorkingSet(
+		const FireProductionProjectionShape&,
+		const RISE::FireManifoldDescriptor&,
+		bool,bool,
+		std::uint64_t& certifiedBytes,
+		std::uint64_t& deviceLimitBytes,
+		std::string* error )
+	{
+		certifiedBytes=0u;deviceLimitBytes=0u;
+		if( error ) try {
+			*error="V2 Metal projected-Heun admission unavailable: Metal is not linked";
+		} catch( const std::bad_alloc& ) { error->clear(); }
+		return false;
+	}
+
+	bool AttemptFireProductionProjectedHeunV2StepMetal(
+		const FireProductionProjectedHeunV2Request&,
+		const RISE::FireManifoldDescriptor&,
+		bool,
+		FireProductionProjectedHeunV2Result& result,
+		std::string* error )
+	{
+		result=FireProductionProjectedHeunV2Result();
+		if( error ) try {
+			*error="V2 Metal projected-Heun step unavailable: Metal is not linked";
+		} catch( const std::bad_alloc& ) { error->clear(); }
+		return false;
+	}
 }

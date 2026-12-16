@@ -223,6 +223,7 @@ namespace RISE
 
 	std::string FireProductionSingleStageFCTV2MetalKernelSourceSHA256() { return std::string(); }
 	std::string FireProductionTransportV2MetalKernelSourceSHA256() { return std::string(); }
+	std::string FireProductionFastModeV2MetalKernelSourceSHA256() { return std::string(); }
 
 	bool EvaluateFireProductionMolecularTransportV2Metal(
 		const FireProductionMolecularTransportV2Request&,
