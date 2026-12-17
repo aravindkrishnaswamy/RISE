@@ -839,7 +839,8 @@ void SegmentTriangleClosestOrHit(const Vec3& p0, const Vec3& p1, double radius,
 		} else {
 			const double vc = d1 * d4 - d3 * d2;
 			if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-				const double v = d1 / (d1 - d3);
+				const double denomE = d1 - d3;
+				const double v = denomE > 0.0 ? (d1 / denomE) : 0.0;
 				w0 = 1.0 - v;
 				w1 = v;
 			} else {
@@ -851,20 +852,27 @@ void SegmentTriangleClosestOrHit(const Vec3& p0, const Vec3& p1, double radius,
 				} else {
 					const double vb = d5 * d2 - d1 * d6;
 					if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-						const double w = d2 / (d2 - d6);
+						const double denomE = d2 - d6;
+						const double w = denomE > 0.0 ? (d2 / denomE) : 0.0;
 						w0 = 1.0 - w;
 						w2 = w;
 					} else {
 						const double va = d3 * d6 - d5 * d4;
 						if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-							const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+							const double denomE = (d4 - d3) + (d5 - d6);
+							const double w = denomE > 0.0 ? ((d4 - d3) / denomE) : 0.0;
 							w1 = 1.0 - w;
 							w2 = w;
 						} else {
-							const double denom = 1.0 / (va + vb + vc);
-							w1 = vb * denom;
-							w2 = vc * denom;
-							w0 = 1.0 - w1 - w2;
+							const double sumV = va + vb + vc;
+							if (sumV > 0.0) {
+								const double denom = 1.0 / sumV;
+								w1 = vb * denom;
+								w2 = vc * denom;
+								w0 = 1.0 - w1 - w2;
+							} else {
+								w0 = 1.0;
+							}
 						}
 					}
 				}
@@ -1242,15 +1250,21 @@ bool ParcelSolver::AcceptBreakupParcels(IPortExchange* ports, std::string& error
 			for (unsigned a = 0; a < 3; ++a) {
 				bp.position[a] = FromF32(pf.positions[3 * k + a]);
 				bp.velocity[a] = pf.velocities.size() == 3 * n ? FromF32(pf.velocities[3 * k + a]) : 0.0;
+				if (!std::isfinite(bp.position[a]) || !std::isfinite(bp.velocity[a]))
+					return Fail(error, "breakup_parcels carries nonfinite position or velocity");
 			}
 			bp.mass = FromF32(massAttr->values[k]);
 			bp.multiplicity = FromF32(multAttr->values[k]);
 			const double temp = FromF32(tempAttr->values[k]);
-			if (!(bp.mass > 0.0) || !(bp.multiplicity >= 1.0 && bp.multiplicity <= 1e12) || !std::isfinite(temp))
+			if (!std::isfinite(bp.mass) || !(bp.mass > 0.0) || !std::isfinite(bp.multiplicity) ||
+			    !(bp.multiplicity >= 1.0 && bp.multiplicity <= 1e12) || !std::isfinite(temp))
 				return Fail(error, "breakup_parcels carries nonphysical parcel entry");
 			const double maxT = c_.substance.hasVaporPhase ? c_.substance.boilingTemperature : c_.substance.maximumTemperature;
 			const double clampedT = std::clamp(temp, c_.substance.minimumTemperature, maxT);
-			bp.specificEnthalpy = c_.substance.CondensedEnthalpy(clampedT, 1.0);
+			const double liqFrac = c_.substance.phase == SubstancePhase::MeltableSolid
+			                           ? (clampedT >= c_.substance.meltingTemperature ? 1.0 : 0.0)
+			                           : 1.0;
+			bp.specificEnthalpy = c_.substance.CondensedEnthalpy(clampedT, liqFrac);
 			incoming.push_back(bp);
 		}
 	}
@@ -1347,6 +1361,9 @@ bool ParcelSolver::BeginMacro(double end, IPortExchange* ports, std::string& err
 	s_.macroActive = true;
 	s_.segmentCount = s_.segmentIndex = 0;
 	s_.parcels.macroElapsed = 0;
+	s_.parcels.macroStartMass.clear();
+	for (auto& g : s_.parcels.macroGravityImpulse) g.clear();
+	s_.parcels.macroBirthOffset.clear();
 	s_.parcels.macroDepositedMass.clear();
 	for (auto& g : s_.parcels.macroDepositedRemainingGravity) g.clear();
 	if (c_.liquidCoupled) {
@@ -1487,6 +1504,11 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 				return false;
 			s_.macroActive = false;
 			s_.segmentCount = s_.segmentIndex = 0;
+			s_.parcels.macroStartMass.clear();
+			for (auto& g : s_.parcels.macroGravityImpulse) g.clear();
+			s_.parcels.macroBirthOffset.clear();
+			s_.parcels.macroDepositedMass.clear();
+			for (auto& g : s_.parcels.macroDepositedRemainingGravity) g.clear();
 			if (c_.liquidCoupled && s_.hasHeldBreakup) {
 				if (!SpawnBreakupParcels(s_.heldBreakupParcels, error)) return false;
 				s_.lastConsumedBreakupTime = s_.heldBreakupOfferTime;
@@ -2102,8 +2124,25 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 		if (!readFloats(candidate.liquidPhi) || !readFloats(candidate.liquidPuddleFlag) ||
 		    !readDoubles(candidate.liquidDepMass) || !readDoubles(candidate.liquidDepEnthalpy))
 			return Fail(error, "malformed liquid_bridge payload");
-		for (unsigned a = 0; a < 3; ++a)
-			if (!readDoubles(candidate.liquidDepMomentum[a])) return Fail(error, "malformed liquid_bridge momentum");
+		if (candidate.liquidPhi.size() != candidate.liquidPuddleFlag.size())
+			return Fail(error, "mismatched liquid_bridge phi/puddle_flag lengths");
+		for (float x : candidate.liquidPhi)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite liquid_bridge phi");
+		for (float x : candidate.liquidPuddleFlag)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite liquid_bridge puddle_flag");
+		const std::size_t depLen = candidate.liquidDepMass.size();
+		if (candidate.liquidDepEnthalpy.size() != depLen)
+			return Fail(error, "mismatched liquid_bridge deposition lengths");
+		for (double x : candidate.liquidDepMass)
+			if (!std::isfinite(x) || x < 0.0) return Fail(error, "invalid liquid_bridge deposition mass");
+		for (double x : candidate.liquidDepEnthalpy)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite liquid_bridge deposition enthalpy");
+		for (unsigned a = 0; a < 3; ++a) {
+			if (!readDoubles(candidate.liquidDepMomentum[a]) || candidate.liquidDepMomentum[a].size() != depLen)
+				return Fail(error, "malformed liquid_bridge momentum");
+			for (double x : candidate.liquidDepMomentum[a])
+				if (!std::isfinite(x)) return Fail(error, "nonfinite liquid_bridge deposition momentum");
+		}
 		if (!r.Done()) return Fail(error, "trailing bytes in liquid_bridge payload");
 		candidate.lastLiquidDeposition = lastLiqField->GetBytes();
 	}
@@ -2157,22 +2196,48 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 		const std::size_t maxV3 = 3u * static_cast<std::size_t>(nVerts);
 		if (!readD(candidate.surfacePositions, maxV3) || !readD(candidate.surfaceVelocities, maxV3))
 			return Fail(error, "malformed surface_bridge vertex arrays");
+		const std::size_t expectedV3 = candidate.surfaceBound ? maxV3 : 0u;
+		if (candidate.surfacePositions.size() != expectedV3 || candidate.surfaceVelocities.size() != expectedV3)
+			return Fail(error, "surface_bridge vertex array length mismatch");
+		for (double x : candidate.surfacePositions)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge position");
+		for (double x : candidate.surfaceVelocities)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge velocity");
 		const auto nIdx = r.Word();
-		if (nIdx > (std::uint64_t(1) << 28)) return Fail(error, "invalid surface_bridge index count");
+		if (nIdx > (std::uint64_t(1) << 28) || (nIdx > 0 && nVerts == 0))
+			return Fail(error, "invalid surface_bridge index count");
 		candidate.surfaceIndices.resize(static_cast<std::size_t>(nIdx));
 		for (std::uint32_t& idx : candidate.surfaceIndices) {
 			const auto v = r.Word();
-			if (v >= nVerts && nVerts > 0) return Fail(error, "surface_bridge index out of range");
+			if (v >= nVerts) return Fail(error, "surface_bridge index out of range");
 			idx = static_cast<std::uint32_t>(v);
 		}
-		for (double& x : candidate.surfaceAabbMin) x = r.Real();
-		for (double& x : candidate.surfaceAabbMax) x = r.Real();
+		for (double& x : candidate.surfaceAabbMin) {
+			x = r.Real();
+			if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge aabb min");
+		}
+		for (double& x : candidate.surfaceAabbMax) {
+			x = r.Real();
+			if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge aabb max");
+		}
 		if (!readD(candidate.surfaceDepMass, static_cast<std::size_t>(nVerts)) ||
 		    !readD(candidate.surfaceDepEnthalpy, static_cast<std::size_t>(nVerts)))
 			return Fail(error, "malformed surface_bridge deposition arrays");
-		for (unsigned a = 0; a < 3; ++a)
-			if (!readD(candidate.surfaceDepMomentum[a], static_cast<std::size_t>(nVerts)))
+		const std::size_t sDepLen = candidate.surfaceDepMass.size();
+		if ((sDepLen != 0 && sDepLen != static_cast<std::size_t>(nVerts)) ||
+		    candidate.surfaceDepEnthalpy.size() != sDepLen)
+			return Fail(error, "mismatched surface_bridge deposition array lengths");
+		for (double x : candidate.surfaceDepMass)
+			if (!std::isfinite(x) || x < 0.0) return Fail(error, "invalid surface_bridge deposition mass");
+		for (double x : candidate.surfaceDepEnthalpy)
+			if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge deposition enthalpy");
+		for (unsigned a = 0; a < 3; ++a) {
+			if (!readD(candidate.surfaceDepMomentum[a], static_cast<std::size_t>(nVerts)) ||
+			    candidate.surfaceDepMomentum[a].size() != sDepLen)
 				return Fail(error, "malformed surface_bridge momentum arrays");
+			for (double x : candidate.surfaceDepMomentum[a])
+				if (!std::isfinite(x)) return Fail(error, "nonfinite surface_bridge deposition momentum");
+		}
 		if (!r.Done()) return Fail(error, "trailing bytes in surface_bridge payload");
 	}
 	if (c_.fireCoupled) {

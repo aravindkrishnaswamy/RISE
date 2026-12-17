@@ -3231,6 +3231,24 @@ void LiquidModel::ExtractBreakupParcels(std::vector<BreakupParcel>& out, double&
 		for (std::size_t c : comp.cells)
 			phi[c] = std::max(std::fabs(phi[c]), 1.6 * h);
 	}
+	// Clear face validity on air-air faces touching removed cells so OutputVelocity
+	// does not seed extrapolation from stale extracted-droplet velocities.
+	for (int a = 0; a < 3; ++a) {
+		if (g.n[a] == 1) continue;
+		const auto d = g.FaceDims(a);
+		for (int k = 0; k < d[2]; ++k)
+			for (int j = 0; j < d[1]; ++j)
+				for (int i = 0; i < d[0]; ++i) {
+					const int idx[3] = {i, j, k};
+					if (idx[a] == 0 || idx[a] == g.n[a]) continue;
+					int lo[3] = {i, j, k};
+					--lo[a];
+					const std::size_t cL = g.C(lo[0], lo[1], lo[2]), cR = g.C(i, j, k);
+					if ((removedCell[cL] || removedCell[cR]) && phi[cL] >= 0.0 && phi[cR] >= 0.0) {
+						valid[a][g.F(a, i, j, k)] = 0u;
+					}
+				}
+	}
 
 	// Remove negative (liquid) marker particles inside cleared cells so particle
 	// level-set correction cannot resurrect an extracted breakup droplet.
@@ -3366,11 +3384,22 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	if (evalShift(hi) < targetV) {
 		// Expand support to all open cells in the domain if local interface saturated.
 		support.clear();
-		for (std::size_t c = 0; c < nCells; ++c)
-			if (openCell(c)) support.push_back(c);
+		double maxPhi = 0.0;
+		for (std::size_t c = 0; c < nCells; ++c) {
+			if (openCell(c)) {
+				support.push_back(c);
+				if (phiOrig[c] > maxPhi) maxPhi = phiOrig[c];
+			}
+		}
 		phi = phiOrig;
+		const double hiCap = std::max(32.0 * h, maxPhi + 2.0 * eps);
 		hi = 0.25 * h;
-		while (hi < 32.0 * h && evalShift(hi) < targetV) hi *= 2.0;
+		while (hi < hiCap && evalShift(hi) < targetV) hi = std::min(hiCap, hi * 2.0);
+		if (evalShift(hi) < targetV) {
+			phi = phiOrig;
+			error = "liquid_deposition exceeds open domain liquid capacity";
+			return false;
+		}
 	}
 	for (int iter = 0; iter < 56; ++iter) {
 		const double mid = 0.5 * (lo + hi);
@@ -3379,6 +3408,7 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	}
 	const double vAfter = evalShift(0.5 * (lo + hi));
 	absorbedVolume = vAfter - vBefore;
+	const double targetVolBefore = targetVolume_;
 	targetVolume_ += absorbedVolume;
 
 	// Clear any positive (air) marker particles that became submerged so particle
@@ -3448,6 +3478,12 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 		} else if (allMass > 0.0) {
 			const double du = residual / allMass;
 			for (std::size_t f : allFaces) u.u[a][f] += du;
+		} else if (std::fabs(residual) > 1.0e-12) {
+			phi = phiOrig;
+			targetVolume_ = targetVolBefore;
+			absorbedVolume = 0.0;
+			error = "liquid_deposition has no wet face support to carry deposited momentum";
+			return false;
 		}
 	}
 	const V3 pAfter = FluidMomentum();

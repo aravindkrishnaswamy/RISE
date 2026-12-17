@@ -1321,17 +1321,26 @@ bool SimulationGroup::Start(std::string& error)
 	return true;
 }
 
-bool SimulationGroup::Latest(const Member& m, const std::string& port, double limit, std::shared_ptr<const Bytes>& value) const
+bool SimulationGroup::Latest(const Member& m, const std::string& port, double limit, std::shared_ptr<const Bytes>& value,
+	double* offerTime) const
 {
 	value.reset();
 	if (m.cached) {
 		std::string ignored;
-		return m.feed->Accept(port, limit + m.timeOffset, value, ignored) == PortStatus::Ready;
+		double sampleTime = limit + m.timeOffset;
+		if (m.feed->AcceptWithOfferTime(port, limit + m.timeOffset, value, sampleTime, ignored) != PortStatus::Ready)
+			return false;
+		if (offerTime) *offerTime = sampleTime - m.timeOffset;
+		return true;
 	}
 	const auto it = m.offers.find(port);
 	if (it == m.offers.end()) return false;
 	for (auto e = it->second.rbegin(); e != it->second.rend(); ++e)
-		if (e->first <= limit) { value = e->second; return true; }
+		if (e->first <= limit) {
+			value = e->second;
+			if (offerTime) *offerTime = e->first;
+			return true;
+		}
 	return false;
 }
 
@@ -1413,16 +1422,11 @@ bool SimulationGroup::ServeRawAdapted(Link& l, std::shared_ptr<const Bytes>& val
 			bracket.holdEnd = stepEnd_;
 		}
 		raw = bracket.before;
-	} else if (!Latest(*members_[l.from], l.c.fromPort, limit, raw)) return true;   // nothing yet: Unavailable
-	l.rawOfferTime = limit;
-	if (!members_[l.from]->cached) {
-		const auto it = members_[l.from]->offers.find(l.c.fromPort);
-		if (it != members_[l.from]->offers.end())
-			for (auto e = it->second.rbegin(); e != it->second.rend(); ++e)
-				if (e->first <= limit) {
-					l.rawOfferTime = e->first;
-					break;
-				}
+		l.rawOfferTime = bracket.beforeTime;
+	} else {
+		double rawTime = limit;
+		if (!Latest(*members_[l.from], l.c.fromPort, limit, raw, &rawTime)) return true;   // nothing yet: Unavailable
+		l.rawOfferTime = rawTime;
 	}
 	if (!l.adapter) {
 		l.memoRaw = raw;

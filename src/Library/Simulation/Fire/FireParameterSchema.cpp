@@ -359,8 +359,8 @@ ParameterSchema Build()
 		"2D char-bed convective heat transfer coefficient in [0, 500] W/(m2*K) (default 15.0; keyed only when char_bed is TRUE)");
 	P("char_bed_isothermal_init", SchemaType::Bool, "FALSE", "",
 		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
-		"(requires char_bed TRUE and inert_plume TRUE, so manifold v1 only; keyed only when TRUE).  With manifold v2 "
-		"a char bed replaces the burner and its pilot; ambient_temperature_k sets the gas");
+		"(requires char_bed TRUE and inert_plume TRUE, so manifold v1 only; keyed only when TRUE).  With manifold v2, "
+		"char_bed_bed_only turns off the burner and pilot while ambient_temperature_k sets the gas");
 	P("char_bed_bed_only", SchemaType::Bool, "FALSE", "",
 		"With manifold v2 and char_bed TRUE, turn off the burner and pilot so the char bed is the sole floor source "
 		"(keyed only when TRUE; default FALSE runs the 2D char bed beside the active burner)");

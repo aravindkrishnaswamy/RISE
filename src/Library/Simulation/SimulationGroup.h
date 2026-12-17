@@ -200,7 +200,8 @@ private:
  bool CommitCarryDose(std::string& error);
  bool CarryDoseValue(RISECBOR64::Value& value, std::string& error) const;
  bool RestoreCarryDose(const RISECBOR64::Value* value, std::string& error);
-	bool Latest(const Member& m, const std::string& port, double limit, std::shared_ptr<const Bytes>& value) const;
+	bool Latest(const Member& m, const std::string& port, double limit, std::shared_ptr<const Bytes>& value,
+		double* offerTime = nullptr) const;
 	PortStatus ResolveStatic(const std::string& digest, std::size_t budget, std::shared_ptr<const Bytes>& payload,
 		std::string& error) const;
 	void Prune(double t);

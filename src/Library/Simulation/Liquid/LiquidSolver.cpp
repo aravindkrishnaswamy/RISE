@@ -2554,8 +2554,15 @@ bool LiquidSolver::AcceptLiquidDeposition(IPortExchange* ports, double tStart, d
 	for (const GridChannel& ch : frame.channels) {
 		if (ch.name != "mass_rate" && ch.name != "momentum_rate") continue;
 		if (ch.dimensions[0] != std::uint32_t(g.n[0]) || ch.dimensions[1] != std::uint32_t(g.n[1]) ||
-			ch.dimensions[2] != std::uint32_t(g.n[2]))
-			return Fail(error, "liquid_deposition grid dimensions do not match liquid.mac");
+			ch.dimensions[2] != std::uint32_t(g.n[2]) || ch.origin[0] != 0 || ch.origin[1] != 0 || ch.origin[2] != 0)
+			return Fail(error, "liquid_deposition grid dimensions or origin do not match liquid.mac");
+		const double tol = 1e-4 * g.h;
+		for (int a = 0; a < 3; ++a) {
+			const double diag = ch.indexToWorld[std::size_t(a * 4 + a)];
+			const double orig = ch.indexToWorld[std::size_t(a * 4 + 3)];
+			if (std::fabs(diag - g.h) > tol || std::fabs(orig - (g.origin[std::size_t(a)] + 0.5 * g.h)) > tol)
+				return Fail(error, "liquid_deposition grid transform does not match liquid.mac");
+		}
 		const bool isMass = (ch.name == "mass_rate");
 		if ((isMass && ch.components != 1u) || (!isMass && ch.components != 3u))
 			return Fail(error, "liquid_deposition channel component mismatch");
@@ -2726,7 +2733,7 @@ bool LiquidSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		if (implicitSheets_) SheetRotationDiagnostic(request.macroEnd - s_.t);   // M7f
 	}
 	if (parcelBridge_ && macro && !depOpen_ && s_.t < request.macroEnd && !s_.finished) {
-		if (!AcceptLiquidDeposition(ports, s_.t, request.macroEnd, error)) return false;
+		if (!AcceptLiquidDeposition(ports, s_.t, std::min(request.macroEnd, end), error)) return false;
 		depOpen_ = true;
 	}
 	auto closeBridge = [&]() {

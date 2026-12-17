@@ -1085,7 +1085,7 @@ private:
 	std::uint64_t stepCursor_ = 0, segmentOrdinal_ = 0;
 	bool AcceptLoads(double time, IPortExchange* ports, std::string& error);
 	bool AcceptAir(double time, IPortExchange* ports, std::string& error);   // m3a.11
-	bool AcceptDeposition(double time, IPortExchange* ports, std::string& error); // Phase 4 (§6.5)
+	bool AcceptDeposition(double time, double macroEnd, double endTime, IPortExchange* ports, std::string& error); // Phase 4 (§6.5)
 	ClothState Capture() const;
 	bool Apply(ClothState&& state, std::string& error);
 	bool TrackFailure(std::string& error) const;
@@ -1822,9 +1822,13 @@ bool ClothSolver::AcceptAir(double time, IPortExchange* ports, std::string& erro
 }
 
 // Phase 4 (§6.5): surface_deposition (field.v1 over the sheet's vertices: enthalpy_rate W,
-// mass_rate kg/s, momentum_rate N). Accepted once at macro-step start, held across substeps so
-// LiquidSheets::Replay keeps M^-, and committed once at macro-step end BEFORE RoundState/OfferMechanics.
-bool ClothSolver::AcceptDeposition(double time, IPortExchange* ports, std::string& error)
+// mass_rate kg/s, momentum_rate N).
+// - Lagged offer (offerTime <= time, e.g. unowned cloth -> parcels): momentum is already
+//   gravity-closed to t_{n-1}, so apply immediately at tStart^+ before cloth substeps.
+// - Same-step offer (offerTime > time, e.g. parcels -> cloth, required for owned liquid+cloth):
+//   hold across substeps so LiquidSheets::Replay keeps M^-, and commit once at macroEnd^-
+//   BEFORE RoundState/OfferMechanics.
+bool ClothSolver::AcceptDeposition(double time, double macroEnd, double endTime, IPortExchange* ports, std::string& error)
 {
 	depHasData_ = false;
 	depMassRate_.clear();
@@ -1832,7 +1836,8 @@ bool ClothSolver::AcceptDeposition(double time, IPortExchange* ports, std::strin
 	depEnthalpyRate_.clear();
 	if (!ports) return true;
 	std::shared_ptr<const Bytes> bytes;
-	const auto status = ports->Accept("surface_deposition", time, bytes, error);
+	double offerTime = time;
+	const auto status = ports->AcceptWithOfferTime("surface_deposition", time, bytes, offerTime, error);
 	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) { error.clear(); return true; }
 	if (status != PortStatus::Ready || !bytes) return false;
 	FieldFrame f;
@@ -1866,6 +1871,20 @@ bool ClothSolver::AcceptDeposition(double time, IPortExchange* ports, std::strin
 		}
 	}
 	if (any) {
+		if (offerTime <= time) {
+			const double dtMacro = std::min(macroEnd, endTime) - time;
+			if (dtMacro > 0.0) {
+				std::vector<double> dm(n, 0.0), dP(3*static_cast<std::size_t>(n), 0.0);
+				for (std::uint32_t q = 0; q < n; ++q) {
+					dm[q] = mr[q]*dtMacro;
+					for (int a = 0; a < 3; ++a)
+						dP[3*static_cast<std::size_t>(q) + static_cast<std::size_t>(a)] =
+							pr[3*static_cast<std::size_t>(q) + static_cast<std::size_t>(a)]*dtMacro;
+				}
+				if (!system_.ApplySurfaceDeposition(dm, dP, error)) return false;
+			}
+			return true;
+		}
 		depMassRate_.swap(mr);
 		depMomentumRate_.swap(pr);
 		depEnthalpyRate_.swap(hr);
@@ -1974,7 +1993,7 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 				if (!AcceptAir(segStart_, ports, error)) return false;   // m3a.11
 				if (!AcceptColliders(segStart_, macro ? request.macroEnd : segTarget_, ports, error)) return false;
 				if (!AcceptSteps(macro ? ports : nullptr, segStart_, error)) return false;   // M7e
-				if (!AcceptDeposition(segStart_, macro ? ports : nullptr, error)) return false;   // Phase 4
+				if (!AcceptDeposition(segStart_, request.macroEnd, end, macro ? ports : nullptr, error)) return false;   // Phase 4
 				// M7f: a `force` channel on surface_load is an implicitly coupled sheet's load (the
 				// liquid's step impulses over the macro step).  Without its steps the cloth would
 				// apply their mean over its own substeps, the exchange that diverges for light cloth
@@ -2206,6 +2225,11 @@ bool ClothSolver::Apply(ClothState&& c, std::string& error)
 			return Fail(error, "cloth solver state holds an invalid surface_air gas (non-finite, negative or a temperature not above 0)");
 	for (double u : c.airVelocity)
 		if (!std::isfinite(u)) return Fail(error, "cloth solver state holds an invalid surface_air gas (non-finite velocity)");
+	for (std::size_t q = 0; q < c.depMassRate.size(); ++q)
+		if (!std::isfinite(c.depMassRate[q]) || c.depMassRate[q] < 0.0 || !std::isfinite(c.depEnthalpyRate[q]))
+			return Fail(error, "cloth solver state holds invalid surface_deposition mass or enthalpy rate");
+	for (double p : c.depMomentumRate)
+		if (!std::isfinite(p)) return Fail(error, "cloth solver state holds non-finite surface_deposition momentum rate");
 	system.x.swap(c.x); system.v.swap(c.v); system.xPrev.swap(c.xPrev); system.vPrev.swap(c.vPrev);
 	system.hPrev = c.hPrev; system.havePrev = c.havePrev; system.time = c.time;
 	system.portPressure.swap(c.pressure); system.portTraction.swap(c.traction);

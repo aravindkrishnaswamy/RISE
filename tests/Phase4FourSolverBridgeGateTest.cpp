@@ -411,6 +411,26 @@ OrderingMassSummary RunLiquidParcelOrderingCase(bool liquidFirst)
 	    {"workers", V::Unsigned(1)}
 	});
 
+	auto makeGroup = [&]() -> std::unique_ptr<SimulationGroup> {
+		auto g = std::make_unique<SimulationGroup>();
+		auto l = CreateSolver(LiquidSolverId, err);
+		auto p = CreateSolver(ParcelSolverId, err);
+		if (!l || !p) return nullptr;
+		if (!g->AddMember("liquid", std::move(l), liqParams, err) ||
+		    !g->AddMember("parcels", std::move(p), parParams, err) ||
+		    !g->Connect({"liquid", "liquid_state", "parcels", "liquid_state", "", V::MapValue({}), {}}, err) ||
+		    !g->Connect({"liquid", "breakup_parcels", "parcels", "breakup_parcels", "", V::MapValue({}), {}}, err) ||
+		    !g->Connect({"parcels", "liquid_deposition", "liquid", "liquid_deposition", "", V::MapValue({}), {}}, err))
+			return nullptr;
+		GroupPolicy pol;
+		pol.order = ExchangeOrder::GaussSeidel;
+		pol.subIterations = 1;
+		pol.macroStep = 1.0 / 32.0;
+		pol.memberOrder = liquidFirst ? std::vector<std::string>{"liquid", "parcels"}
+		                              : std::vector<std::string>{"parcels", "liquid"};
+		if (!g->Configure(pol, EmptySceneInputs(), err)) return nullptr;
+		return g;
+	};
 	Check(group.AddMember("liquid", std::move(liq), liqParams, err), tag + ": add liquid", err);
 	Check(group.AddMember("parcels", std::move(par), parParams, err), tag + ": add parcels", err);
 	Check(group.Connect({"liquid", "liquid_state", "parcels", "liquid_state", "", V::MapValue({}), {}}, err),
@@ -431,6 +451,30 @@ OrderingMassSummary RunLiquidParcelOrderingCase(bool liquidFirst)
 
 	for (int step = 0; step < 4; ++step) {
 		Check(group.StepMacro(err), tag + ": step " + std::to_string(step + 1), err);
+	}
+	// Verify Checkpoint/Restore right after breakup spawns on top of existing parcels (step 1 in
+	// liquid->parcels, step 2 in parcels->liquid) resumes bit-identically on both members.
+	{
+		const int ckptStep = liquidFirst ? 1 : 2;
+		auto split = makeGroup();
+		Check(split != nullptr && split->Start(err), tag + ": start split group", err);
+		for (int s = 0; s < ckptStep; ++s) Check(split->StepMacro(err), tag + ": split step", err);
+		MemoryCheckpointSink sink;
+		Check(split->CheckpointTo(sink, err), tag + ": checkpoint after breakup spawn", err);
+		auto resumed = makeGroup();
+		MemoryCheckpointSource src(sink.bytes);
+		Check(resumed != nullptr && resumed->RestoreFrom(src, err), tag + ": restore after breakup spawn", err);
+		for (int s = ckptStep; s < 4; ++s) Check(resumed->StepMacro(err), tag + ": resumed step", err);
+		for (const char* m : {"liquid", "parcels"}) {
+			const auto dRef = SnapshotDigests(group, m);
+			const auto dRes = SnapshotDigests(*resumed, m);
+			bool same = !dRes.empty();
+			for (const auto& kv : dRes) {
+				const auto it = dRef.find(kv.first);
+				if (it == dRef.end() || it->second != kv.second) same = false;
+			}
+			Check(same, tag + ": breakup checkpoint/restore bit-identical on " + m);
+		}
 	}
 
 	auto liqSnap = group.Snapshot("liquid");
@@ -857,6 +901,130 @@ void Gate2C_OwnedClothDepositionAndStateV3Resume()
 		}
 		Check(same && !dRes.empty(), std::string("2C: resumed frames bit-identical to uninterrupted run: ") + m);
 	}
+
+	// Unowned cloth -> parcels ordering check (MUST-FIX #2 guard): lagged surface_deposition
+	// must apply at tStart^+ so gravity acts on deposited water mass during the receiving step.
+	{
+		SimulationGroup unowned;
+		auto clo = CreateSolver(ClothSolverId, err);
+		auto par = CreateSolver(ParcelSolverId, err);
+		const V cloFree = V::MapValue({
+		    {"frames", V::Unsigned(3)},
+		    {"frame_rate", V::Float(32.0)},
+		    {"substeps", V::Unsigned(4)},
+		    {"size_u", V::Float(0.24)},
+		    {"size_v", V::Float(0.24)},
+		    {"vertices_u", V::Unsigned(5)},
+		    {"vertices_v", V::Unsigned(5)},
+		    {"origin", Vec3Val(0.04, 0.04, 0.20)},
+		    {"axis_u", Vec3Val(1.0, 0.0, 0.0)},
+		    {"axis_v", Vec3Val(0.0, 1.0, 0.0)},
+		    {"gravity", Vec3Val(0.0, 0.0, -9.80665)},
+		    {"drag_coefficient", V::Float(0.0)},
+		    {"air_density", V::Float(0.0)},
+		    {"threads", V::Unsigned(1)}
+		});
+		const V parRain = V::MapValue({
+		    {"substance", V::String("water")},
+		    {"surface_coupled", V::Bool(true)},
+		    {"frames", V::Unsigned(3)},
+		    {"frame_rate", V::Float(32.0)},
+		    {"substeps", V::Unsigned(4)},
+		    {"parcel_count", V::Unsigned(4)},
+		    {"radius", V::Float(0.004)},
+		    {"multiplicity", V::Float(5.0)},
+		    {"temperature", V::Float(285.0)},
+		    {"ambient_temperature", V::Float(285.0)},
+		    {"ambient_vapor_fraction", V::Float(0.008)},
+		    {"position", Vec3Val(0.16, 0.16, 0.215)},
+		    {"velocity", Vec3Val(0.0, 0.0, -2.0)},
+		    {"gravity", Vec3Val(0.0, 0.0, -9.80665)},
+		    {"grid_nx", V::Unsigned(4)},
+		    {"grid_ny", V::Unsigned(4)},
+		    {"grid_nz", V::Unsigned(4)},
+		    {"grid_origin", Vec3Val(0.04, 0.04, 0.04)},
+		    {"cell_width", V::Float(0.08)},
+		    {"workers", V::Unsigned(1)}
+		});
+		Check(unowned.AddMember("cloth", std::move(clo), cloFree, err) &&
+		      unowned.AddMember("parcels", std::move(par), parRain, err) &&
+		      unowned.Connect({"cloth", "surface_state", "parcels", "surface_state", "", V::MapValue({}), {}}, err) &&
+		      unowned.Connect({"parcels", "surface_deposition", "cloth", "surface_deposition", "", V::MapValue({}), {}}, err),
+		      "2C[unowned cloth->parcels]: setup", err);
+		GroupPolicy pol;
+		pol.order = ExchangeOrder::GaussSeidel;
+		pol.subIterations = 1;
+		pol.macroStep = 1.0 / 32.0;
+		pol.memberOrder = {"cloth", "parcels"};
+		Check(unowned.Configure(pol, EmptySceneInputs(), err) && unowned.Start(err) &&
+		      unowned.StepMacro(err) && unowned.StepMacro(err),
+		      "2C[unowned cloth->parcels]: run 2 macro steps", err);
+		// Measure cloth + remaining parcel vertical momentum at t = 2/32 s via cloth surface velocities
+		// and cloth vertex masses (surface_mechanics isn't connected here, so read dry mass + depMass = totalMass,
+		// and compare uniform free-fall mean cloth vz or vertex-weighted momentum).
+		std::shared_ptr<const Bytes> cSurf2, pPts0, pPts2, depServed;
+		Check(unowned.Snapshot("cloth")->Read(2, "surface", kBudget, cSurf2, err) == FrameStatus::Ready &&
+		      unowned.Snapshot("parcels")->Read(0, "parcels", kBudget, pPts0, err) == FrameStatus::Ready &&
+		      unowned.Snapshot("parcels")->Read(2, "parcels", kBudget, pPts2, err) == FrameStatus::Ready,
+		      "2C[unowned cloth->parcels]: read snapshots", err);
+		std::array<double, 3> pm0{}, pm2{};
+		std::size_t pn0 = 0, pn2 = 0;
+		const double mP0 = ParcelPointsTotalMass(*pPts0, pm0, pn0);
+		const double mP2 = ParcelPointsTotalMass(*pPts2, pm2, pn2);
+		// Build wet vertex mass vector from cloth dry mass (uniform 0.15 kg/m^2 on 0.24x0.24, 5x5 grid)
+		// + step-1 surface_deposition mass. Better: compute exact vertex-weighted cloth Pz using
+		// surface_deposition mass_rate from step 1, or simply connect a second observer. Even cleaner:
+		// check mean cloth z-velocity vs exact COM velocity (pMom0[2] + (mCloth + mP0)*g*T)/(mCloth + mP0)!
+		// Wait: uniform dry mass + localized wet mass -> let's read per-vertex wet mass from step 1 ServedValue(1)!
+		// On step 2, ServedValue(1) is step-1's surface_deposition (served to cloth at start of step 2!).
+		depServed = unowned.ServedValue(1);
+		MeshFrame mf;
+		FieldFrame df;
+		std::string derr;
+		auto clothSnap = unowned.Snapshot("cloth");
+		StaticPayloadResolver res = [&](const std::string& digest, std::size_t budget,
+		                                std::shared_ptr<const Bytes>& payload, std::string& e) -> bool {
+			return clothSnap->ReadStatic(digest, budget, payload, e) == FrameStatus::Ready;
+		};
+		Check(cSurf2 && depServed && DecodeMesh(*cSurf2, kBudget, res, mf, derr) &&
+		      DecodeField(*depServed, kBudget, df, derr),
+		      "2C[unowned cloth->parcels]: decode cloth mesh & served deposition", derr);
+		// Dry cotton-plain-weave density = 0.15 kg/m^2 on 0.24x0.24 = 0.00864 kg; compute exact per-vertex dry mass
+		// from mesh triangle areas * 0.15 / 3 + deposited mass from df("mass_rate") * dtMacro!
+		const std::size_t nV = mf.positions.size() / 3;
+		std::vector<double> vMass(nV, 0.0);
+		for (std::size_t t = 0; t + 2 < mf.indices.size(); t += 3) {
+			const std::size_t i0 = mf.indices[t], i1 = mf.indices[t + 1], i2 = mf.indices[t + 2];
+			double a[3], b[3];
+			for (int k = 0; k < 3; ++k) {
+				a[k] = F32(mf.positions[3 * i1 + k]) - F32(mf.positions[3 * i0 + k]);
+				b[k] = F32(mf.positions[3 * i2 + k]) - F32(mf.positions[3 * i0 + k]);
+			}
+			const double cx = a[1] * b[2] - a[2] * b[1];
+			const double cy = a[2] * b[0] - a[0] * b[2];
+			const double cz = a[0] * b[1] - a[1] * b[0];
+			const double area = 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
+			const double dm = area * 0.15 / 3.0;
+			vMass[i0] += dm; vMass[i1] += dm; vMass[i2] += dm;
+		}
+		double dryTotal = 0.0;
+		for (double m : vMass) dryTotal += m;
+		for (const auto& ch : df.channels) {
+			if (ch.name == "mass_rate") {
+				for (std::size_t q = 0; q < nV && q < ch.values.size(); ++q)
+					vMass[q] += F32(ch.values[q]) * (1.0 / 32.0);
+			}
+		}
+		double clothPz2 = 0.0;
+		for (std::size_t q = 0; q < nV; ++q) clothPz2 += vMass[q] * F32(mf.velocities[3 * q + 2]);
+		const double totalPz2 = clothPz2 + pm2[2];
+		const double expectedPz2 = pm0[2] + (dryTotal + mP0) * (-9.80665) * (2.0 / 32.0);
+		const double relErr = std::fabs(totalPz2 - expectedPz2) / std::max(std::fabs(expectedPz2), 1e-12);
+		std::cout << "  2C[unowned cloth->parcels]: Pz2=" << totalPz2 << " vs expected=" << expectedPz2
+		          << " N*s (relErr=" << relErr << ", pn2=" << pn2 << ", mP2=" << mP2 << ")\n";
+		Check(pn2 == 0 && relErr < 1.5e-2,
+		      "2C[unowned cloth->parcels]: lagged deposition applies at tStart^+ with zero lost gravity");
+	}
 }
 
 // =========================================================================
@@ -931,9 +1099,11 @@ void Gate3_FourSolverStaggeredGroup()
 		                   V::MapValue({{"type", V::String("box")},
 		                                {"min", Vec3Val(0.46, 0.46, 0.46)},
 		                                {"max", Vec3Val(0.62, 0.62, 0.52)}}),
+		                   // Centered on grid cell (1, 1, 6) at (0.42, 0.42, 0.5133) clear of both the
+		                   // puddle box and sagging awning so breakup_parcels extracts it on step 1 (< 1.5 dx).
 		                   V::MapValue({{"type", V::String("sphere")},
-		                                {"center", Vec3Val(0.54, 0.54, 0.38)},
-		                                {"radius", V::Float(0.015)}})
+		                                {"center", Vec3Val(0.42, 0.42, 0.5133)},
+		                                {"radius", V::Float(0.018)}})
 		               })},
 		    {"sheets", V::ArrayValue({V::MapValue({{"name", V::String("awning")}, {"motion", V::String("port")},
 		                                           {"coupling", V::String("implicit")}})})}
@@ -1010,14 +1180,21 @@ void Gate3_FourSolverStaggeredGroup()
 	Check(fireSnap && parSnap && liqSnap && cloSnap, "3: all 4 member snapshots present");
 	if (!fireSnap || !parSnap || !liqSnap || !cloSnap) return;
 
-	std::shared_ptr<const Bytes> vol2, bed0, bed2, par4, liq2, clo2;
+	std::shared_ptr<const Bytes> vol2, bed0, bed2, par2, par4, liq2, clo2;
 	Check(fireSnap->Read(2, "volume", kBudget, vol2, err) == FrameStatus::Ready &&
 	      fireSnap->Read(0, "bed", kBudget, bed0, err) == FrameStatus::Ready &&
 	      fireSnap->Read(2, "bed", kBudget, bed2, err) == FrameStatus::Ready &&
+	      parSnap->Read(2, "parcels", kBudget, par2, err) == FrameStatus::Ready &&
 	      parSnap->Read(4, "parcels", kBudget, par4, err) == FrameStatus::Ready &&
 	      liqSnap->Read(2, "surface", kBudget, liq2, err) == FrameStatus::Ready &&
 	      cloSnap->Read(2, "surface", kBudget, clo2, err) == FrameStatus::Ready,
 	      "3: all 4 solvers published their final frames", err);
+	std::array<double, 3> pMom2{};
+	std::size_t nPar2 = 0;
+	const double pMass2 = par2 ? ParcelPointsTotalMass(*par2, pMom2, nPar2) : 0.0;
+	Check(nPar2 >= 1 && pMass2 > 0.0,
+	      "3: liquid breakup spawned live droplet into parcels on step 1 (nPar2=" + std::to_string(nPar2) + ")");
+	if (!vol2 || !bed0 || !bed2) return;
 
 	double tBed0Min = 0, tBed0Max = 0, tBed2Min = 0, tBed2Max = 0, steamMin = 0, steamMax = 0;
 	Check(GridChannelMax(*bed0, "temperature", tBed0Min, tBed0Max) &&
