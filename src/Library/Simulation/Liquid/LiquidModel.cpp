@@ -1330,6 +1330,10 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 			for (std::size_t k = 0; k < sh.v.size(); ++k) sh.dyn.xe[k] += dt*sh.v[k];
 			// The geometry follows the linearised step's positions (it drifted with the step-start
 			// velocity); the next step's closing sweeps the difference (SweepSheetCells).
+			// Record the pre-update positions where sheetFaces_/barrier_ remain closed so checkpoint
+			// restore rebuilds the identical pre-sweep barrier before the next step sweeps it.
+			if (sh.x != sh.dyn.xe) sh.xClosed = sh.x;
+			else sh.xClosed.clear();
 			sh.x = sh.dyn.xe;
 		}
 		SheetCrossingVelocities(sheets, sheetNew, sheetFaces_);
@@ -1766,6 +1770,25 @@ void LiquidModel::UpdateSheetGeometry(bool sweep)
 	if (sweep && CoupledSheets()) SweepSheetCells(before);
 }
 
+void LiquidModel::RestoreSheetGeometry()
+{
+	if (sheets.empty()) return;
+	std::vector<std::vector<double>> savedX(sheets.size());
+	for (std::size_t i = 0; i < sheets.size(); ++i) {
+		if (sheets[i].xClosed.size() == sheets[i].x.size() && !sheets[i].xClosed.empty()) {
+			savedX[i] = std::move(sheets[i].x);
+			sheets[i].x = std::move(sheets[i].xClosed);
+		}
+	}
+	UpdateSheetGeometry(false);
+	for (std::size_t i = 0; i < sheets.size(); ++i) {
+		if (!savedX[i].empty()) {
+			sheets[i].xClosed = std::move(sheets[i].x);
+			sheets[i].x = std::move(savedX[i]);
+		}
+	}
+}
+
 void LiquidModel::MoveSheets(double dt)
 {
 	for (LiquidSheet& sh : sheets) {
@@ -1789,6 +1812,7 @@ void LiquidModel::RestoreSheetFaces()
 
 void LiquidModel::CloseSheetFaces()
 {
+	for (LiquidSheet& sh : sheets) sh.xClosed.clear();
 	FindSheetCrossings(setup_.grid, sheets, sheetFaces_, pool_.get());
 	// m7i: a face beside a free edge that a solid already cuts is left to the solid (its closed part
 	// moves with the solid).

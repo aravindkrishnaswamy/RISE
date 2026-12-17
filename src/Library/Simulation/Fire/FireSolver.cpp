@@ -373,10 +373,16 @@ bool RestoreSupplement(const V& s,SolverFrameValues& v,std::string& error)
 		return Fail(error,"fire solver checkpoint run values are invalid");
 	v.r246InitialFieldsAllocated=initial->GetBoolean();
 	const auto steps=v.acceptedTimeStepHistoryS.size();
-	if (v.monitoredManifoldMaximumHistory.size()!=steps || v.monitoredManifoldP95History.size()!=steps ||
+	// V2 runs do not populate V1's per-step manifold/tail/timing diagnostic histories;
+	// accept either all-matching V1 histories or all-empty V2 histories.
+	const bool allEmpty=v.monitoredManifoldMaximumHistory.empty() && v.monitoredManifoldP95History.empty() &&
+		v.monitoredManifoldP50History.empty() && v.monitoredTailCellHistory.empty() &&
+		v.monitoredTailDrainedVolumeHistoryM3.empty() && v.productionDeviceHistoryMS.empty() &&
+		v.productionWallHistoryMS.empty();
+	if (!allEmpty && (v.monitoredManifoldMaximumHistory.size()!=steps || v.monitoredManifoldP95History.size()!=steps ||
 		v.monitoredManifoldP50History.size()!=steps || v.monitoredTailCellHistory.size()!=steps ||
 		v.monitoredTailDrainedVolumeHistoryM3.size()!=steps || v.productionDeviceHistoryMS.size()!=steps ||
-		v.productionWallHistoryMS.size()!=steps)
+		v.productionWallHistoryMS.size()!=steps))
 		return Fail(error,"fire solver checkpoint run values do not cover the accepted steps");
 	return true;
 }

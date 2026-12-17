@@ -320,6 +320,9 @@ public:
 	//! from outside: a port, a restored state).  m7e, `sweep`: the cells a coupled
 	//! sheet moved over change sides (SweepSheetCells; a port, not a restore).
 	void UpdateSheetGeometry(bool sweep = false);
+	//! Rebuilds sheetFaces_ and barrier_ after restoring a checkpoint/state token:
+	//! closes at xClosed when present (matching the pre-sweep state at step end) while preserving sh.x.
+	void RestoreSheetGeometry();
 	const std::vector<SheetCrossing>& SheetFaces() const { return sheetFaces_; }
 	//! m7e: whether a sheet is coupled implicitly (with its accepted dynamics).
 	bool CoupledSheets() const;

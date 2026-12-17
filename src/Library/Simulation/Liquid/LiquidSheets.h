@@ -146,6 +146,7 @@ struct LiquidSheet {
 	std::vector<std::uint32_t> triangles;   // fixed topology
 	std::vector<std::uint8_t> open;         // m7h, validation only (empty in the solver): per triangle, 1 for one that closes no face (a hole in the barrier)
 	std::vector<double> x, v;               // world positions (m) and velocities (m/s), 3 per vertex
+	std::vector<double> xClosed;            // positions where sheetFaces_/barrier_ were last closed when x subsequently moved to dyn.xe (empty when equal to x)
 	// Prescribed: vertices in the sheet's frame and the frame's motion.
 	std::vector<double> local;
 	LiquidBody path;

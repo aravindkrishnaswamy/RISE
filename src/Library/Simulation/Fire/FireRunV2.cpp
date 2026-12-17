@@ -1855,7 +1855,6 @@ namespace RISE
 				}
 				if(simulationTimeS<pilotEndS)stepS=std::min(stepS,FireCase::PilotCommandMaximumStepS(derived));
 				const double physicalStepS=stepS;
-				bool eventClipped=false;
 				// Align binary32 step to an upcoming event without leaving a microscopic ~1e-10 s
 				// rounding sliver (matches V1 LimitBinary32ProductionStepToEvent).
 				auto limitToEvent=[&](const double event){
@@ -1864,7 +1863,7 @@ namespace RISE
 					if(remaining>stepS&&remaining<2.0*stepS){
 						float half=static_cast<float>(0.5*remaining);
 						if(static_cast<double>(half)>0.5*remaining)half=std::nextafter(half,0.0f);
-						if(half>0.0f){stepS=static_cast<double>(half);eventClipped=true;}
+						if(half>0.0f)stepS=static_cast<double>(half);
 						return;
 					}
 					if(!(remaining<=stepS))return;
@@ -1873,10 +1872,8 @@ namespace RISE
 						simulationTimeS+static_cast<double>(rep)<event)){
 						rep=std::nextafter(rep,std::numeric_limits<float>::infinity());
 					}
-					if(std::isfinite(rep)&&rep>0.0f&&static_cast<double>(rep)<=physicalStepS*(1.0+1.0e-5)){
+					if(std::isfinite(rep)&&rep>0.0f&&static_cast<double>(rep)<=physicalStepS*(1.0+1.0e-5))
 						stepS=static_cast<double>(rep);
-						if(stepS<physicalStepS)eventClipped=true;
-					}
 				};
 				limitToEvent(pilotEndS);
 				if(framesOn)limitToEvent(nextFrameS);
@@ -1909,7 +1906,6 @@ namespace RISE
 				}
 				double trialStep=representedStep;
 				bool accepted=false;
-				unsigned int acceptedHalving=0u;
 				FireRunV2SubstepResult substep;
 				for(unsigned int halving=0u;halving<=16u&&!accepted;++halving){
 					if(!(trialStep>0.0)){values.structuredError="solver_failure:V2 substep halved to zero";return values;}
@@ -1918,7 +1914,7 @@ namespace RISE
 						(static_cast<std::uint64_t>(halving)<<56u);
 					error.clear();
 					if(FireRunV2Substep(domain,v2,momentum,velocity,controls,substep,&error)){
-						accepted=true;acceptedHalving=halving;break;}
+						accepted=true;break;}
 					if(!substep.retryable){
 						values.structuredError=error.find(':')!=std::string::npos&&error.rfind("v2_",0)==0?error:
 							"v2_step_refused:"+(error.empty()?std::string("no reason given"):error);
@@ -1944,11 +1940,10 @@ namespace RISE
 				if(persistence.coupling&&!persistence.coupling->staggeredPolicy&&authority.couplingVeto)
 					persistence.coupling->couplingVeto=true;
 				simulationTimeS+=trialStep;
-				// If an output/frame/event cut shortened an otherwise healthy step (no halving),
-				// keep previousStepS at the pre-clip physical scale so the growth limiter does not
-				// restart from a tiny event step after every frame boundary.
-				previousStepS=(eventClipped&&acceptedHalving==0u)?
-					std::min(physicalStepS,std::max(previousStepS,trialStep)):trialStep;
+				// Keep previousStepS == lastAcceptedStepS == acceptedTimeStepHistoryS.back() so
+				// AcceptedCheckpointTimelineValid always holds across frame/macro checkpoints.
+				// Two-step splitting in limitToEvent already prevents microscopic ~1e-10 s slivers.
+				previousStepS=trialStep;
 				lastAcceptedStepS=trialStep;++acceptedSteps;
 				values.acceptedTimeStepHistoryS.push_back(trialStep);
 				values.acceptedTimeStepS=trialStep;values.selectedTimeStepS=representedStep;

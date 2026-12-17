@@ -2886,6 +2886,9 @@ bool LiquidSolver::CheckpointTo(ICheckpointSink& sink, std::string& error)
 					e.emplace_back("elements", V::Unsigned(sh.dyn.elements.Size()));
 					e.emplace_back("elementsDomain", V::String(sh.dyn.elementsDomain));
 				}
+				if (sh.xClosed.size() == sh.x.size() && !sh.xClosed.empty()) {
+					e.emplace_back("closedPositions", V::Bool(true));
+				}
 			}
 			list.push_back(V::MapValue(e));
 		}
@@ -2934,6 +2937,9 @@ bool LiquidSolver::CheckpointTo(ICheckpointSink& sink, std::string& error)
 		for (std::uint32_t k : sh.triangles) if (!w.U64(k, error)) return false;
 		if (!w.Doubles(sh.x, error) || !w.Doubles(sh.v, error) || !w.Doubles(model_.sheetImpulse[i], error) ||
 			!w.Doubles(sheetLastPressure_[i], error)) return false;
+		if (sh.implicit && sh.xClosed.size() == sh.x.size() && !sh.xClosed.empty()) {
+			if (!w.Doubles(sh.xClosed, error)) return false;
+		}
 		if (!sh.implicit || !sh.dyn.Active()) continue;
 		const SheetDynamics& d = sh.dyn;
 		std::vector<double> fixed(d.fixed.begin(), d.fixed.end()), damping{d.dampingMass, d.dampingStiffness}, values;
@@ -3013,6 +3019,7 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 	} else if (v.Find("bodies")) return Fail(error, "the liquid checkpoint holds bodies the configuration does not have");
 	// M7d: sheets.
 	struct SheetSizes { std::uint64_t vertices = 0, triangles = 0, pressure = 0, dynamics = 0, blocks = 0, history = 0, elements = 0;
+		bool closedPositions = false;
 		std::string topology, stiffness, elementsDomain; };
 	std::vector<SheetSizes> sheetSizes;
 	bool sheetOpen = false;
@@ -3046,6 +3053,11 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 						return Fail(error, "invalid liquid checkpoint fields (implicit sheet elements)");
 					z.elements = en->GetIntegerArgument();
 					z.elementsDomain = ed->GetText();
+				}
+				if (const V* cp = e.Find("closedPositions")) {
+					if (cp->GetType() != V::Boolean)
+						return Fail(error, "invalid liquid checkpoint fields (implicit sheet closedPositions)");
+					z.closedPositions = cp->GetBoolean();
 				}
 			} else if (e.Find("dynamics")) return Fail(error, "the liquid checkpoint holds sheet dynamics the configuration does not have");
 			sheetSizes.push_back(z);
@@ -3127,6 +3139,11 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 		if (!r.Doubles(sh.x, std::size_t(3*z.vertices), error) || !r.Doubles(sh.v, std::size_t(3*z.vertices), error) ||
 			!r.Doubles(sheetImpulse[i], std::size_t(3*z.vertices), error) || !r.Doubles(lastPressure[i], std::size_t(z.pressure), error))
 			return false;
+		if (z.closedPositions) {
+			if (!r.Doubles(sh.xClosed, std::size_t(3*z.vertices), error)) return false;
+		} else {
+			sh.xClosed.clear();
+		}
 		sh.triangles = std::move(tris);
 		sh.topology = z.topology;
 		if (z.dynamics) {
@@ -3211,7 +3228,7 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 		model_.sheetImpulse = std::move(sheetImpulse);
 		model_.sheetHistory = std::move(history);
 		sheetLastPressure_ = std::move(lastPressure);
-		model_.UpdateSheetGeometry();
+		model_.RestoreSheetGeometry();
 		model_.SetTime(seg.t);
 	}
 	sheetOpen_ = sheetOpen;
@@ -3322,7 +3339,7 @@ bool LiquidSolver::RestoreState(const SolverStateToken& token, std::string& erro
 		model_.sheetImpulse = t->sheetImpulse;
 		model_.sheetHistory = t->sheetHistory;
 		sheetLastPressure_ = t->sheetLastPressure;
-		model_.UpdateSheetGeometry();
+		model_.RestoreSheetGeometry();
 		model_.SetTime(t->seg.t);
 	}
 	sheetOpen_ = t->sheetOpen;
