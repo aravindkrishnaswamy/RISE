@@ -40,7 +40,11 @@ ParameterSchema BuildSchema()
 	    false;
 	add("parcel_count", SchemaType::Count, "1", "", "Number of initially co-located super-parcels", 0, 1000000);
 	add("emission_rate", SchemaType::Real, "0", "1/s",
-	    "Super-parcels emitted per second after the initial population, first at 1/rate", 0, 1000000);
+	    "Super-parcels emitted per second after the initial population, first at emission_start + 1/rate", 0, 1000000);
+	add("emission_start", SchemaType::Real, "0", "s",
+	    "Time when continuous emission begins (keyed only when > 0)", 0, 1e9);
+	add("emission_end", SchemaType::Real, "0", "s",
+	    "Optional time when continuous emission stops; 0 means unlimited (keyed only when > 0)", 0, 1e9);
 	add("producer_tag", SchemaType::Count, "0", "", "Low eight bits of stable parcel IDs", 0, 255);
 	add("radius", SchemaType::Real, "0.0001", "m", "Physical radius of one droplet", 1e-9, 10);
 	add("multiplicity", SchemaType::Real, "1", "1", "Droplets represented by one parcel", 1, 1e12);

@@ -155,24 +155,30 @@ struct Config {
 	MediumSample ambient;
 	Vec3 position{}, velocity{};
 	std::uint64_t frames = 121, count = 1, substeps = 8, maximumCount = 1;
-	double emissionRate = 0, frameRate = 30;
+	double emissionRate = 0, emissionStart = 0, emissionEnd = 0, frameRate = 30;
 	DecimalRate outputHz, emissionHz;
 	double BirthTime(std::uint64_t sequence) const
 	{
 		if (sequence < count) return 0;
 		const auto event = sequence - count + 1;
-		const double nominal = static_cast<double>(event) / emissionRate;
-		const double frame = std::round(nominal / interval);
-		if (!(frame > 0 && frame < static_cast<double>(frames))) return nominal;
-		// The host stamps output i with i*(1/fps). Classify n/rate against
-		// i/fps by exact cross products, even when binary timestamps alias.
-		const auto birth = outputHz.Times(event);
-		const auto output = emissionHz.Times(static_cast<std::uint64_t>(frame));
-		const double boundary = frame * interval;
-		if (birth == output) return boundary;
-		if (birth < output && nominal >= boundary) return std::nextafter(boundary, 0.);
-		if (birth > output && nominal <= boundary)
-			return std::nextafter(boundary, std::numeric_limits<double>::infinity());
+		const double offset = static_cast<double>(event) / emissionRate;
+		if (emissionStart == 0 && emissionEnd == 0) {
+			const double nominal = offset;
+			const double frame = std::round(nominal / interval);
+			if (!(frame > 0 && frame < static_cast<double>(frames))) return nominal;
+			// The host stamps output i with i*(1/fps). Classify n/rate against
+			// i/fps by exact cross products, even when binary timestamps alias.
+			const auto birth = outputHz.Times(event);
+			const auto output = emissionHz.Times(static_cast<std::uint64_t>(frame));
+			const double boundary = frame * interval;
+			if (birth == output) return boundary;
+			if (birth < output && nominal >= boundary) return std::nextafter(boundary, 0.);
+			if (birth > output && nominal <= boundary)
+				return std::nextafter(boundary, std::numeric_limits<double>::infinity());
+			return nominal;
+		}
+		const double nominal = emissionStart + offset;
+		if (emissionEnd > 0 && nominal > emissionEnd) return std::numeric_limits<double>::infinity();
 		return nominal;
 	}
 	bool ValidPopulation(std::uint64_t size, std::uint64_t breakupBirthCount, double time) const
@@ -380,6 +386,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		}
 		all.emplace_back(p.name, canonical);
 		if (p.keyed && !(p.name == "emission_rate" && canonical.GetFloat() == 0) &&
+		    !(p.name == "emission_start" && canonical.GetFloat() == 0) &&
+		    !(p.name == "emission_end" && canonical.GetFloat() == 0) &&
 		    !(p.name == "target_species" && canonical.GetText() == "native") &&
 		    !(p.name == "fire_coupled" && !canonical.GetBoolean()) &&
 		    !(p.name == "liquid_coupled" && !canonical.GetBoolean()) &&
@@ -417,10 +425,18 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	c.temperature = real("temperature");
 	c.liquidFraction = real("liquid_fraction");
 	c.emissionRate = real("emission_rate");
+	c.emissionStart = real("emission_start");
+	c.emissionEnd = real("emission_end");
+	if (c.emissionEnd > 0 && c.emissionEnd < c.emissionStart)
+		return Fail(error, "parcel emission_end must be >= emission_start");
 	if (c.emissionRate > 0 && (!c.outputHz.Set(c.frameRate) || !c.emissionHz.Set(c.emissionRate)))
 		return Fail(error, "cannot represent parcel rates as round-trip decimals");
 	// Burnt-out entries retain their stable IDs, so budget the entire run.
-	const double births = std::ceil(c.OutputTime(c.frames - 1) * c.emissionRate);
+	const double runEnd = c.OutputTime(c.frames - 1);
+	const double windowEnd = c.emissionEnd > 0 ? std::min(runEnd, c.emissionEnd) : runEnd;
+	const double activeSpan = std::max(0.0, windowEnd - c.emissionStart);
+	const double births = std::ceil(activeSpan * c.emissionRate) +
+	                      ((c.emissionStart > 0 || c.emissionEnd > 0) && c.emissionRate > 0 ? 1.0 : 0.0);
 	if (!(births >= 0 && births <= std::numeric_limits<std::uint32_t>::max() - c.count))
 		return Fail(error, "parcel emission exceeds the 32-bit deposition index space");
 	c.maximumCount = c.count + static_cast<std::uint64_t>(births);

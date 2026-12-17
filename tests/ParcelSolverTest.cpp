@@ -519,6 +519,32 @@ void ContinuousInjection()
 	};
 	thirdBirth(24., 5, 14.4);
 	thirdBirth(20.1, 1, 60.3);
+	// Keyed-only-when-set emission_start / emission_end window.
+	{
+		SolverDescription d0, d1, dBad;
+		const auto base = Changed(Changed(Changed(parameters, "frames", V::Unsigned(9)),
+			"frame_rate", V::Float(8)), "emission_rate", V::Float(16));
+		const auto windowed = Changed(Changed(Changed(base, "parcel_count", V::Unsigned(0)),
+			"emission_start", V::Float(0.25)), "emission_end", V::Float(0.50));
+		const auto badWindow = Changed(windowed, "emission_end", V::Float(0.10));
+		auto s0 = New(base, d0, error);
+		auto s1 = New(windowed, d1, error);
+		auto sBad = New(badWindow, dBad, error);
+		Check(s0 && s1 && !sBad, "emission_start/emission_end validates end >= start");
+		Check(d0.effectiveParameters.Find("emission_start") == nullptr &&
+			d0.effectiveParameters.Find("emission_end") == nullptr &&
+			d1.effectiveParameters.Find("emission_start") != nullptr &&
+			d1.effectiveParameters.Find("emission_end") != nullptr,
+			"emission_start/emission_end are keyed only when > 0");
+		Sink winSink;
+		PointsFrame f2, f4, f8;
+		const bool ok = s1 && s1->Start(error) && Finish(*s1, winSink, error) &&
+			DecodePoints(winSink.frames[{2, "parcels"}], 1u << 20, f2, error) &&
+			DecodePoints(winSink.frames[{4, "parcels"}], 1u << 20, f4, error) &&
+			DecodePoints(winSink.frames[{8, "parcels"}], 1u << 20, f8, error);
+		Check(ok && f2.Count() == 0 && f4.Count() == 4 && f8.Count() == 4,
+			"emission_start=0.25 emission_end=0.50 at 16 Hz emits 0 before 0.25 s, 4 in (0.25,0.50], 0 after");
+	}
 }
 void PreviewFuelRouting()
 {
