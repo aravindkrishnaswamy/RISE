@@ -11,8 +11,8 @@ so this file is enough to resume the work. If the two ever disagree, change
 this file, not the outside copy.
 
 - Branch: `multi-simulation-molecular-interaction`
-- Status below is as of 2026-12-13: Phase 0 (commits `e7baeac56` onward, on
-  top of master `bc962e0d2`), Phase 1 and Phase 2 are done on macOS.
+- Status below is as of 2026-12-16: Phases 0, 1, 2, 3a (CPU V2) and 3b (Metal
+  V2) are done on macOS.
 - Phases run in order: 0 → 1 → 2 → 3 → 4. Do **not** start Phase 1
   (`dispersed.parcels`) until every Phase 0 gate passes cleanly.
 
@@ -49,8 +49,22 @@ the Phase 2 gaps for V2 (water lives in the conservative state, so its expansion
 is not cancelled; K_i > 1 embers via points multiplicity). The V1 companion stays
 `preview_only`; predictive V2 stays fail-closed until the owner picks evidence.
 
-**Next:** Phase 3b (Metal `V2` kernels and CPU/Metal parity), or the open items
-in the Phase 3a audit.
+**Phase 3b is done on macOS/Metal** (2026-12-16; see [Phase 3b audit](#phase-3b-audit-2026-12-16)):
+`manifold v2` now runs the 11-component $(Z_f, Z_w)$ projected-Heun transport
+step (projection with §4.3 in-place 19→38→64 escalation and §4.4 3-word bed
+inlet, total-mixture force, molecular transport, 13-row FCT, certified & fast
+EOS, divergence target with r70 drain and closed-box mean removal, and resident
+3-stage R0/R1/Heun/R2 execution with zero interstage D2H transfers) on Metal,
+verified against the CPU V2 reference and full integration / PT render gates.
+All 15 V1 raw MSL strings (`ProjectionSource`, `ForceSource`,
+`SingleStageFCTSource`, `Source`, `FastModeSource`, `PayloadMerkleSource`,
+`RemapSource`), `R216KernelAccepted`, `R220KernelSHA`, and frozen contract
+versions remain byte-identical.
+
+**Next:** Smaller open items (V2 char bed beside an active burner, hybrid
+periodic/walled boxes, V2 driver ~1e-10 s final step and frame-cut step-limiter
+restart), owner decisions on predictive V2 evidence and V2 feasibility
+envelopes, or Phase 4 (when authorized).
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
@@ -194,14 +208,14 @@ pre-existing `CstDeriveGoldenTest` coverage gap above); the 16 heavy fire and
 simulation gates pass. `tests/TestChildProcess.h` compiles and runs on POSIX; the
 V1 MSL kernel strings, `R216KernelAccepted` and `R220KernelSHA` are unchanged.
 
-## Status by phase (2026-12-13)
+## Status by phase (2026-12-16)
 
 | Phase | Scope (spec §7) | Status |
 |---|---|---|
 | 0 | Native Windows, OpenVDB-free, reentrant, rollback-capable CPU `fire.methane` v6 | **done on macOS** (slices 1–3); slice 4 and Windows-only work deferred (decision 4) |
 | 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | **done on macOS**, narrowed scope (see below) |
 | 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **done on macOS**, with gaps (see [Phase 2 audit](#phase-2-audit-2026-12-13)) |
-| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | **3a done on the CPU** (with recorded limits); 3b (Metal `V2` kernels, CPU/Metal parity) not started |
+| 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | **3a (CPU) and 3b (Metal) done on macOS** (with recorded limits; predictive V2 pending owner evidence decision) |
 | 4 | Staggered 4-solver `liquid.mac` + PSD-sheet `cloth.shell` bridges + showcase | not started |
 
 ### Phase 0 slices
@@ -752,6 +766,21 @@ Phase 3b moves the V2 projected-Heun transport step (`AttemptFireProductionProje
 
 - **Updated LOC estimate:** ~4,800–5,800 lines total (~3,700–4,400 lines of V2 MSL + Obj-C++ host code across `FireProductionProjectionMac.mm`, `FireProductionForceMac.mm`, `FireProductionAdvectionMac.mm`, and non-Apple `*Unsupported.cpp` stubs, plus ~1,100–1,400 lines of parity/integration tests). This is roughly half of the pre-Phase-3a estimate (8,000–15,000 lines) because Phase 3a established a clean single-pass V2 step (`AdvanceFireProductionProjectedHeunV2CPU`) without V1's Picard/Merkle/diagnostic machinery and already built `FireManifoldDescriptor`.
 - **Spec feasibility:** Meets Appendix A §4.1–§4.4 and §7 Phase 3 as narrowed, incorporating two Phase 3a fixes already verified on CPU: (1) `InvertEnergy` clamps only outside/at `[E_lo, E_hi]` within `tolerance` (never snapping interior `(E_lo, E_lo + tol]` states to `T_min` or refusing `[E_hi - tol, E_hi)`, commit `f6c412003`); (2) V2 molecular transport clamps curve lookups to `[250, 3000]` K (`LookupTemperatureK`) and uses `eff == PressureOpen` for Vreman velocity-gradient boundaries (`FireProductionTransport.cpp:5942-5958`).
+
+### Phase 3b audit (2026-12-16)
+
+| Gate (Phase 3b / §7 Phase 3 on Metal) | Proving test | Status |
+|---|---|---|
+| Metal V2 projection: §4.3 in-place `19 -> 38 -> 64` escalation, `d[4]` `S_max` floor, §4.4 3-word bed inlet, descriptor-driven working set, adaptive fast V-cycles | `FireProductionProjectionTest`, `FireManifoldDescriptorTest` | **passes**; exact parity with CPU V2, zero interstage D2H, byte-identical repeatability; red-proven (broken per-face `rho_inj`, disabled escalation) |
+| Metal V2 nonpressure momentum RHS (`ForceV2Source`): total-mixture inertia/buoyancy, zero phase source, canonicalized external momentum rate | `FireV2MetalParityTest` | **passes**; exact parity with CPU V2 across open/walled/periodic + bed + external rate; red-proven (omitted `externalRate`) |
+| Metal V2 molecular transport, physical flux (bed inlet & wall conduction), 13-row FCT, certified DD EOS (including near-250 K bracket ends), divergence target + r70 drain + closed-box mean removal | `FireV2MetalParityTest` | **passes** across methane, propane, and wood V2 records; red-proven (snapping near-250 K EOS, zeroing unmasked bed wall `thermalFlux`) |
+| Metal V2 fast mode (`FastModeV2Source`), resident 3-stage R0/R1/Heun/R2 step, commuting & carrier identities, typed `FireProductionV2StepRejection`, working-set admission (64³ admitted, 256³ refused) | `FireV2MetalParityTest` | **passes**; single-step and 5-step short runs match CPU V2 in certified & fast modes (centered & FCT carrier), mist column sinks, 0 interstage D2H; red-proven (disabled fast Newton loop, flipped `adv0` sign) |
+| Metal V2 admission, `FireRunV2` driver parity (certified & fast), and stop/resume byte identity | `FireV2MetalParityTest`, `FireRunV2Test`, `FireSolverTest` | **passes**; 4-step tier-4 driver parity `maxRel(Q) = 6.62e-5`, `maxRel(T) = 4.24e-8` (certified) and `maxRel(Q) = 4.51e-4`, `maxRel(T) = 2.47e-6` (fast); stop at step 2 → resume to step 4 is byte-identical; red-proven (inverted Metal gravity sign) |
+| Full `FireV2IntegrationGateTest` on Metal, including 64³ extended wet bed (certified & fast) | `FireV2IntegrationGateTest` (`RISE_TEST_EXTENDED=1`) | **passes** (27/27 gates, 156/156 checks); 64³ wet bed (32 steps): Metal certified `64.07 s` / fast `63.34 s` vs CPU `268.24 s` (~4.2× faster end-to-end), identical 7-digit energy/water ledgers, `metal-resident ok` (0 interstage D2H) |
+| Metal-baked V2 cache through PT (Pel & spectral HWSS) against physics | `FireV2CachePTRenderGateTest` | **passes** (69/69 checks); Metal mist box matches CPU within `1.16e-5 g/m³` (`1.74e-6` rel); tier-4 V2 methane fire bakes on Metal to `0.250 s` in `18.3 s` (`max T 1421 K`, `max soot 0.181 g/m³`, `max mist 9.07e-6 g/m³`), passes transmittance, emission, outer-half-voxel, and preview provenance gates |
+| Dry V1 immutability, mirrors, build parity, zero warnings (`make` + Xcode `Deployment`/`Opto`) | `/Volumes/SSD/RISE/rise-full-gates.sh` (`/Volumes/SSD/gemini-tmp/gates-phase3b`) | **passes**; all 15 V1 raw MSL strings byte-identical, `R216`/`R220` untouched, `mirrors ok`, `make` 0 warnings, Xcode `Deployment`/`Opto` baseline 4 warnings, 407/408 fast tier (only pre-existing `CstDeriveAndResolverSuiteTest`), 26/26 heavy tests + extended 64³ V2 & campfire showcase PASS |
+
+Remaining open items (outside Phase 3b): V2 char bed beside an active burner (merged inlets); hybrid periodic/walled boxes; V2 driver ~1e-10 s final step and frame-cut step-limiter restart; owner decisions on predictive V2 evidence and V2 feasibility envelopes; Phase 4 and bed ice model.
 
 ## Windows test baseline
 
