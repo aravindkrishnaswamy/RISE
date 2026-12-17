@@ -297,6 +297,7 @@ namespace RISE
 		{
 			bool enabled = false;
 			bool isothermalInit = false;
+			bool bedOnly = false;
 			double initialTemperatureK = 300.0;
 			double initialCharKGPerM2 = 5.0;
 			double initialWaterKGPerM2 = 0.0;

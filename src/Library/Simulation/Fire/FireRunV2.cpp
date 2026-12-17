@@ -200,7 +200,8 @@ namespace RISE
 
 			bool WriteBinding(CheckpointWriter& writer,const FireRunV2RunBinding& b)
 			{
-				const unsigned char enabled=b.bedEnabled?1u:0u,isothermal=b.bedIsothermalInit?1u:0u;
+				const unsigned char enabled=static_cast<unsigned char>((b.bedEnabled?1u:0u)|(b.bedOnly?2u:0u));
+				const unsigned char isothermal=b.bedIsothermalInit?1u:0u;
 				return writer.String(b.fuelRecordIdV2)&&writer.Pod(b.ambientTemperatureK)&&
 					writer.Pod(b.ambientRelativeHumidity)&&writer.Pod(enabled)&&writer.Pod(isothermal)&&
 					writer.Pod(b.bedInitialTemperatureK)&&writer.Pod(b.bedInitialCharKGPerM2)&&
@@ -212,12 +213,13 @@ namespace RISE
 			{
 				unsigned char enabled=0u,isothermal=0u;
 				if(!reader.String(b.fuelRecordIdV2)||!reader.Pod(b.ambientTemperatureK)||
-					!reader.Pod(b.ambientRelativeHumidity)||!reader.Pod(enabled)||enabled>1u||
+					!reader.Pod(b.ambientRelativeHumidity)||!reader.Pod(enabled)||enabled>3u||
+					((enabled&2u)!=0u&&(enabled&1u)==0u)||
 					!reader.Pod(isothermal)||isothermal>1u||!reader.Pod(b.bedInitialTemperatureK)||
 					!reader.Pod(b.bedInitialCharKGPerM2)||!reader.Pod(b.bedInitialWaterKGPerM2)||
 					!reader.Pod(b.bedInitialFuelKGPerM2)||!reader.Pod(b.bedEmissivity)||
 					!reader.Pod(b.bedConvectionWPerM2K))return false;
-				b.bedEnabled=enabled!=0u;b.bedIsothermalInit=isothermal!=0u;
+				b.bedEnabled=(enabled&1u)!=0u;b.bedOnly=(enabled&2u)!=0u;b.bedIsothermalInit=isothermal!=0u;
 				return true;
 			}
 
@@ -228,7 +230,7 @@ namespace RISE
 					b.ambientRelativeHumidity<=1.0&&std::isfinite(b.bedInitialTemperatureK)&&
 					std::isfinite(b.bedInitialCharKGPerM2)&&std::isfinite(b.bedInitialWaterKGPerM2)&&
 					std::isfinite(b.bedInitialFuelKGPerM2)&&std::isfinite(b.bedEmissivity)&&
-					std::isfinite(b.bedConvectionWPerM2K)&&(b.bedEnabled||!b.bedIsothermalInit);
+					std::isfinite(b.bedConvectionWPerM2K)&&(b.bedEnabled||(!b.bedIsothermalInit&&!b.bedOnly));
 			}
 
 			// What the payload binds beyond the section's own invariants.
@@ -283,7 +285,7 @@ namespace RISE
 		{
 			return fuelRecordIdV2==o.fuelRecordIdV2&&DoubleBits(ambientTemperatureK)==DoubleBits(o.ambientTemperatureK)&&
 				DoubleBits(ambientRelativeHumidity)==DoubleBits(o.ambientRelativeHumidity)&&
-				bedEnabled==o.bedEnabled&&bedIsothermalInit==o.bedIsothermalInit&&
+				bedEnabled==o.bedEnabled&&bedOnly==o.bedOnly&&bedIsothermalInit==o.bedIsothermalInit&&
 				DoubleBits(bedInitialTemperatureK)==DoubleBits(o.bedInitialTemperatureK)&&
 				DoubleBits(bedInitialCharKGPerM2)==DoubleBits(o.bedInitialCharKGPerM2)&&
 				DoubleBits(bedInitialWaterKGPerM2)==DoubleBits(o.bedInitialWaterKGPerM2)&&
@@ -1069,7 +1071,13 @@ namespace RISE
 			result.inlet=domain.burnerInlet;
 			result.injectionDensityKGPerM3=domain.burnerInjectionDensityKGPerM3;
 			if(bed){
-				if(domain.burnerInlet.Active())return Fail(error,"a V2 bed beside the burner is not supported yet");
+				const bool hasBurner=domain.burnerInlet.Active();
+				if(hasBurner&&(domain.burnerInlet.inletMask.size()!=floorFaces||
+					domain.burnerInlet.fuelMassFluxKGPerM2S.size()!=floorFaces||
+					domain.burnerInlet.waterMassFluxKGPerM2S.size()!=floorFaces||
+					domain.burnerInlet.thermalFluxWPerM2.size()!=floorFaces||
+					domain.burnerInjectionDensityKGPerM3.size()!=floorFaces))
+					return Fail(error,"v2_bed_failure:burner inlet does not match the floor");
 				result.bedColumns=authority.bedColumns;
 				if(result.bedColumns.size()!=floorFaces)
 					return Fail(error,"v2_bed_failure:the authority's bed columns do not cover the floor");
@@ -1106,12 +1114,45 @@ namespace RISE
 				result.inlet.thermalFluxWPerM2.assign(floorFaces,0.0f);
 				result.injectionDensityKGPerM3.assign(floorFaces,0.0f);
 				for(std::size_t face=0u;face<floorFaces;++face){
-					result.inlet.inletMask[face]=faces[face].bottomInletMask!=0.0f?1u:0u;
-					result.inlet.fuelMassFluxKGPerM2S[face]=faces[face].fuelMassFluxKGPerM2S;
-					result.inlet.waterMassFluxKGPerM2S[face]=faces[face].waterMassFluxKGPerM2S;
-					result.inlet.thermalFluxWPerM2[face]=faces[face].wallThermalFluxWPerM2;
-					result.injectionDensityKGPerM3[face]=inletFaces[face].bottomInletMask!=0.0f?
-						inletFaces[face].injectionDensityKGPerM3:0.0f;
+					const bool bActive=hasBurner&&domain.burnerInlet.inletMask[face]!=0u;
+					const double bFuel=bActive?static_cast<double>(domain.burnerInlet.fuelMassFluxKGPerM2S[face]):0.0;
+					const double bWater=bActive?static_cast<double>(domain.burnerInlet.waterMassFluxKGPerM2S[face]):0.0;
+					const double bTherm=hasBurner?static_cast<double>(domain.burnerInlet.thermalFluxWPerM2[face]):0.0;
+					const double bRho=bActive?static_cast<double>(domain.burnerInjectionDensityKGPerM3[face]):0.0;
+					const double bedFuel=static_cast<double>(faces[face].fuelMassFluxKGPerM2S);
+					const double bedWater=static_cast<double>(faces[face].waterMassFluxKGPerM2S);
+					const double bedTherm=static_cast<double>(faces[face].wallThermalFluxWPerM2);
+					const double bedRho=inletFaces[face].bottomInletMask!=0.0f?
+						static_cast<double>(inletFaces[face].injectionDensityKGPerM3):0.0;
+					const float totFuel=static_cast<float>(bFuel+bedFuel);
+					const float totWater=static_cast<float>(bWater+bedWater);
+					const float totTherm=static_cast<float>(bTherm+bedTherm);
+					const bool active=totFuel>0.0f||totWater>0.0f;
+					result.inlet.inletMask[face]=active?1u:0u;
+					result.inlet.fuelMassFluxKGPerM2S[face]=totFuel==0.0f?0.0f:totFuel;
+					result.inlet.waterMassFluxKGPerM2S[face]=totWater==0.0f?0.0f:totWater;
+					result.inlet.thermalFluxWPerM2[face]=totTherm==0.0f?0.0f:totTherm;
+					if(active){
+						// Exact volume-flux-conserving merged injection density:
+						// u_z = (m_burner + m_bed) / rho_inj = m_burner / rho_burner + m_bed / rho_bed.
+						const double bMass=bFuel+bWater,bedMass=bedFuel+bedWater;
+						double volFlux=0.0;
+						if(bMass>0.0){
+							if(!(bRho>0.0)||!std::isfinite(bRho))
+								return Fail(error,"v2_bed_failure:burner injection density is not positive");
+							volFlux+=bMass/bRho;
+						}
+						if(bedMass>0.0){
+							if(!(bedRho>0.0)||!std::isfinite(bedRho))
+								return Fail(error,"v2_bed_failure:bed injection density is not positive");
+							volFlux+=bedMass/bedRho;
+						}
+						const float mergedRho=static_cast<float>((static_cast<double>(totFuel)+
+							static_cast<double>(totWater))/volFlux);
+						if(!(mergedRho>0.0f)||!std::isfinite(mergedRho))
+							return Fail(error,"v2_bed_failure:merged injection density is not positive");
+						result.injectionDensityKGPerM3[face]=mergedRho;
+					}
 				}
 			}
 			// rho_inj exactly when a face injects mass (Lane C's step contract).
@@ -1355,6 +1396,7 @@ namespace RISE
 			// start would make the run ambient the bed's temperature behind the manifest's back, so
 			// V2 refuses it: ambient_temperature_k sets the gas instead.
 			const bool charBedEnabled=persistence.coupling&&persistence.coupling->charBedConfig.enabled;
+			const bool bedOnly=charBedEnabled&&persistence.coupling->charBedConfig.bedOnly;
 			if(charBedEnabled&&persistence.coupling->charBedConfig.isothermalInit){
 				values.structuredError="manifold_v2_isothermal_start_refused:char_bed_isothermal_init is V1 only; with "
 					"manifold v2 the case ambient (ambient_temperature_k) sets the gas temperature";return values;}
@@ -1375,7 +1417,7 @@ namespace RISE
 			binding.ambientRelativeHumidity=persistence.ambientRelativeHumidity;
 			if(charBedEnabled){
 				const FireSim::FireCharBedConfig& bed=persistence.coupling->charBedConfig;
-				binding.bedEnabled=true;binding.bedIsothermalInit=bed.isothermalInit;
+				binding.bedEnabled=true;binding.bedOnly=bed.bedOnly;binding.bedIsothermalInit=bed.isothermalInit;
 				binding.bedInitialTemperatureK=bed.initialTemperatureK;binding.bedInitialCharKGPerM2=bed.initialCharKGPerM2;
 				binding.bedInitialWaterKGPerM2=bed.initialWaterKGPerM2;binding.bedInitialFuelKGPerM2=bed.initialFuelKGPerM2;
 				binding.bedEmissivity=bed.emissivity;binding.bedConvectionWPerM2K=bed.convectionWPerM2K;
@@ -1396,23 +1438,20 @@ namespace RISE
 				values.structuredError="case_derivation_failure:"+error;return values;}
 			openBoundary.bottomFuelMask.assign(shape.nx*shape.ny,false);
 			openBoundary.bottomFuelMassFluxKGPerM2S.assign(shape.nx*shape.ny,0.0);
-			// A V2 char bed is the case's floor source: the burner and its pilot are off (a V2
-			// bed beside an active burner needs merged bed and burner inlets, not built).  The
-			// burner parameters (pool, heat release rate, envelope) still derive the case's domain
-			// (grid, D*, flow-through time and frame window) and its key; they size the domain
-			// only.  A bed-only case has no ignition source (no authored bed fuel, no deposition
-			// source): it boils water and convects, it does not burn.
-			if(!charBedEnabled)for(std::size_t face=0u;face<sourcePattern.size();++face)if(sourcePattern[face]!=0.0){
+			// When char_bed_bed_only is TRUE, the V2 char bed is the sole floor source and the
+			// burner and its pilot are off (the burner parameters only size the domain and key).
+			// Otherwise, a V2 char bed runs beside the active burner via merged bottom inlets.
+			if(!bedOnly)for(std::size_t face=0u;face<sourcePattern.size();++face)if(sourcePattern[face]!=0.0){
 				openBoundary.bottomFuelMask[face]=true;
 				openBoundary.bottomFuelMassFluxKGPerM2S[face]=derived.nominalFuelFluxKGPerM2S*sourcePattern[face];
 			}
-			if(charBedEnabled){
+			if(bedOnly){
 				std::fill(sourcePattern.begin(),sourcePattern.end(),0.0);
 				std::fill(canonicalPilotMask.begin(),canonicalPilotMask.end(),static_cast<std::uint8_t>(0u));
 			}
 			const double scheduleFlowThroughTimeS=FireCase::ScheduleFlowThroughTimeS(derived);
-			// No pilot with the bed: no pilot step cap and no pilot-end event.
-			const double pilotEndS=charBedEnabled?0.0:derived.pilotDurationMultiplier*scheduleFlowThroughTimeS;
+			// No pilot in bed-only mode: no pilot step cap and no pilot-end event.
+			const double pilotEndS=bedOnly?0.0:derived.pilotDurationMultiplier*scheduleFlowThroughTimeS;
 			const double projectionReferenceVelocityMPerS=std::sqrt(9.80665*derived.characteristicDiameterM);
 			const double projectionReferenceLengthM=std::max({derived.extentXM,derived.extentYM,derived.extentZM});
 			const double projectionTolerancePerS=1.0e-3*projectionReferenceVelocityMPerS/projectionReferenceLengthM;
@@ -1814,9 +1853,31 @@ namespace RISE
 						return values;}
 					stepS=std::min(stepS,activeCap);
 				}
-				auto limitToEvent=[&](const double event){
-					if(simulationTimeS<event&&event-simulationTimeS<stepS)stepS=event-simulationTimeS;};
 				if(simulationTimeS<pilotEndS)stepS=std::min(stepS,FireCase::PilotCommandMaximumStepS(derived));
+				const double physicalStepS=stepS;
+				bool eventClipped=false;
+				// Align binary32 step to an upcoming event without leaving a microscopic ~1e-10 s
+				// rounding sliver (matches V1 LimitBinary32ProductionStepToEvent).
+				auto limitToEvent=[&](const double event){
+					if(!std::isfinite(event)||!(simulationTimeS<event))return;
+					const double remaining=event-simulationTimeS;
+					if(remaining>stepS&&remaining<2.0*stepS){
+						float half=static_cast<float>(0.5*remaining);
+						if(static_cast<double>(half)>0.5*remaining)half=std::nextafter(half,0.0f);
+						if(half>0.0f){stepS=static_cast<double>(half);eventClipped=true;}
+						return;
+					}
+					if(!(remaining<=stepS))return;
+					float rep=static_cast<float>(remaining);
+					while(std::isfinite(rep)&&(static_cast<double>(rep)<remaining||
+						simulationTimeS+static_cast<double>(rep)<event)){
+						rep=std::nextafter(rep,std::numeric_limits<float>::infinity());
+					}
+					if(std::isfinite(rep)&&rep>0.0f&&static_cast<double>(rep)<=physicalStepS*(1.0+1.0e-5)){
+						stepS=static_cast<double>(rep);
+						if(stepS<physicalStepS)eventClipped=true;
+					}
+				};
 				limitToEvent(pilotEndS);
 				if(framesOn)limitToEvent(nextFrameS);
 				if(persistence.coupling&&persistence.coupling->macroControl)
@@ -1848,6 +1909,7 @@ namespace RISE
 				}
 				double trialStep=representedStep;
 				bool accepted=false;
+				unsigned int acceptedHalving=0u;
 				FireRunV2SubstepResult substep;
 				for(unsigned int halving=0u;halving<=16u&&!accepted;++halving){
 					if(!(trialStep>0.0)){values.structuredError="solver_failure:V2 substep halved to zero";return values;}
@@ -1855,7 +1917,8 @@ namespace RISE
 					controls.attemptIdentity=(acceptedSteps+1u)*UINT64_C(0x9E3779B97F4A7C15)^
 						(static_cast<std::uint64_t>(halving)<<56u);
 					error.clear();
-					if(FireRunV2Substep(domain,v2,momentum,velocity,controls,substep,&error)){accepted=true;break;}
+					if(FireRunV2Substep(domain,v2,momentum,velocity,controls,substep,&error)){
+						accepted=true;acceptedHalving=halving;break;}
 					if(!substep.retryable){
 						values.structuredError=error.find(':')!=std::string::npos&&error.rfind("v2_",0)==0?error:
 							"v2_step_refused:"+(error.empty()?std::string("no reason given"):error);
@@ -1880,7 +1943,13 @@ namespace RISE
 				// The veto follows the group's policy: a staggered group banks the clip in the carries.
 				if(persistence.coupling&&!persistence.coupling->staggeredPolicy&&authority.couplingVeto)
 					persistence.coupling->couplingVeto=true;
-				simulationTimeS+=trialStep;previousStepS=trialStep;lastAcceptedStepS=trialStep;++acceptedSteps;
+				simulationTimeS+=trialStep;
+				// If an output/frame/event cut shortened an otherwise healthy step (no halving),
+				// keep previousStepS at the pre-clip physical scale so the growth limiter does not
+				// restart from a tiny event step after every frame boundary.
+				previousStepS=(eventClipped&&acceptedHalving==0u)?
+					std::min(physicalStepS,std::max(previousStepS,trialStep)):trialStep;
+				lastAcceptedStepS=trialStep;++acceptedSteps;
 				values.acceptedTimeStepHistoryS.push_back(trialStep);
 				values.acceptedTimeStepS=trialStep;values.selectedTimeStepS=representedStep;
 				values.simulatedTimeS=simulationTimeS;

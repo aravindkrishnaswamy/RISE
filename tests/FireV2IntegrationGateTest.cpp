@@ -842,7 +842,7 @@ namespace
 	constexpr double kEnergyLedgerFactor=4.0*1.1920928955078125e-07;
 
 	void WetBed(const char* gate,const std::size_t n,const int stepCount,const double fuelKGPerM2,
-		const double bedTemperatureK)
+		const double bedTemperatureK,const bool withBurner=false)
 	{
 		std::string error;
 		// Hot dry air over the bed: it heats the bed (convection, radiation) and carries no water.
@@ -859,6 +859,28 @@ namespace
 		if(!box.Init(n,n,n,dx,{{Wall,Wall,Wall,Wall,Wall,Open}},air,900.0,error)||!box.Invert(error)){
 			Report(gate,false,error);return;}
 		box.domain.captureAcceptedScalarFluxes=g_useMetal;
+		if(withBurner){
+			FireRunStateV2 inj;
+			double fuelH=0.0;
+			if(!BuildFireRunInjectedV2(Fuel(),inj,&error)||
+				!Fuel().SensibleEnthalpyBySpeciesOrderJPerKG(0u,Fuel().InjectedTemperatureK(),fuelH,&error)){
+				Report(gate,false,error);return;}
+			const std::size_t floor=n*n;
+			box.domain.burnerInlet.inletMask.assign(floor,0u);
+			box.domain.burnerInlet.fuelMassFluxKGPerM2S.assign(floor,0.0f);
+			box.domain.burnerInlet.waterMassFluxKGPerM2S.assign(floor,0.0f);
+			box.domain.burnerInlet.thermalFluxWPerM2.assign(floor,0.0f);
+			box.domain.burnerInjectionDensityKGPerM3.assign(floor,0.0f);
+			for(std::size_t y=n/4u;y<3u*n/4u;++y)for(std::size_t x=n/4u;x<3u*n/4u;++x){
+				const std::size_t f=y*n+x;
+				const float jf=0.015f;
+				const float qh=static_cast<float>(static_cast<double>(jf)*fuelH);
+				box.domain.burnerInlet.inletMask[f]=1u;
+				box.domain.burnerInlet.fuelMassFluxKGPerM2S[f]=jf;
+				box.domain.burnerInlet.thermalFluxWPerM2[f]=qh==0.0f?0.0f:qh;
+				box.domain.burnerInjectionDensityKGPerM3[f]=static_cast<float>(inj.gasDensityKGPerM3);
+			}
+		}
 		FireSim::FireCharBedConfig config;
 		config.enabled=true;config.initialTemperatureK=bedTemperatureK;config.initialCharKGPerM2=4.0;
 		config.initialWaterKGPerM2=0.5;config.initialFuelKGPerM2=fuelKGPerM2;
@@ -874,7 +896,7 @@ namespace
 		std::uint64_t maxMetalActual=0u,maxMetalCert=0u,totalInterstageD2H=0u;
 		std::uint64_t peakRSS=before.valid?before.rss:0u;
 		const double area=dx*dx;
-		double injectedWater=0.0,injectedFuel=0.0;
+		double injectedWater=0.0,injectedFuel=0.0,burnerFuel=0.0;
 		// The energy ledger (S4): E = sum (H_s - L_v(T_ref) rho_l) V + sum H''_bed A changes only by
 		// the radiation through the six sides plus what the bed absorbs, the open top's advective
 		// and diffusive energy flux, the bed's pyrolysis reaction sink and the gas heat release.
@@ -928,7 +950,14 @@ namespace
 				const double fl=scalar.lowFlux[9u*allFaces+packed]+alpha*scalar.fluxDelta[9u*allFaces+packed];
 				top+=(fe-lv*fl)*area*dt;
 			}
-			expectedEnergy+=radiation+bedTerms+release-top;
+			double burnerTherm=0.0;
+			if(withBurner){
+				for(std::size_t face=0u;face<box.domain.burnerInlet.inletMask.size();++face){
+					burnerFuel+=static_cast<double>(box.domain.burnerInlet.fuelMassFluxKGPerM2S[face])*area*dt;
+					burnerTherm+=static_cast<double>(box.domain.burnerInlet.thermalFluxWPerM2[face])*area*dt;
+				}
+			}
+			expectedEnergy+=radiation+bedTerms+burnerTherm+release-top;
 			double magnitude=0.0;
 			for(std::size_t cell=0u;cell<cells;++cell)magnitude+=std::fabs(before.conservativeV2[10u*cells+cell]);
 			energyScale+=magnitude*box.Volume();
@@ -989,6 +1018,10 @@ namespace
 			ok=ok&&Check(injectedFuel>0.0&&std::fabs(gasFuel-injectedFuel)<=1.0e-5*injectedFuel&&
 				std::fabs(bedFuel-injectedFuel)<=1.0e-6*injectedFuel,
 				"pyrolysis: the bed's fuel loss, the inlet's j_f and the gas Z_f stream agree");
+		if(withBurner)
+			ok=ok&&Check(burnerFuel>0.0&&std::fabs(injectedFuel-(burnerFuel+bedFuel))<=1.0e-5*injectedFuel&&
+				std::fabs(gasFuel-injectedFuel)<=1.0e-5*injectedFuel,
+				"merged burner+bed: gas Z_f equals burner j_f + bed pyrolysis and matches merged inlet");
 		Report(gate,ok,text);
 	}
 }
@@ -1020,6 +1053,7 @@ int main()
 			std::filesystem::remove_all(TestSupport::ScratchTestRoot("FireV2IntegrationGateTest_"),ec);
 		}
 		WetBed("16^3 fuel-free wet bed (1x steam ledger, working-set certificate)",16u,6,0.0,373.15);
+		WetBed("16^3 merged active burner + wet char bed (1x steam, fuel & energy ledgers)",16u,6,0.0,373.15,true);
 		{
 			// The bed's fuel proxy (Phase 2 heptane) boils first: start the wet char at its boiling point.
 			Simulation::Parcels::SubstanceRecord heptane;std::string error;

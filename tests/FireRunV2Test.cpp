@@ -641,7 +641,8 @@ namespace
 			FireRunPersistenceOptions p=V2Options();
 			if(ambientK)p.config.Set(FireRunSetting::AmbientTemperatureK,ambientK);
 			p.ambientRelativeHumidity=rh;
-			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialTemperatureK=373.15;
+			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.bedOnly=true;
+			bed.charBedConfig.initialTemperatureK=373.15;
 			bed.charBedConfig.initialWaterKGPerM2=0.5;
 			p.coupling=&bed;
 			std::vector<double> inletRate,outRate,gasBefore,gasAfter,bedBefore,bedAfter;
@@ -793,22 +794,58 @@ namespace
 		FireRunPersistenceOptions diagnostic=p;diagnostic.projectedHeunCostDiagnostic=true;
 		Check(RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,diagnostic).structuredError=="manifold_v2_scope_conflict",
 			"historical diagnostics are refused with V2");
-		// char_bed with v2 takes the V2 bed path (Lane B's bed co-iterated in the 6-flux).  The V2
-		// bed replaces the burner and its pilot (a bed-only case; a bed beside an active burner
-		// needs merged inlets): no pilot step cap, so the bed's first step is not held to the
-		// burner run's pilot-capped step.  The V1 isothermal start is refused with v2 (the run
-		// ambient would be the bed's temperature while the manifest declares the case ambient).
+		// char_bed with v2: bedOnly=true takes the bed-only V2 path (no pilot step cap);
+		// bedOnly=false (default) runs the 2D char bed beside the active burner & pilot via
+		// merged bottom inlets (pilot step cap active, burning + bed water inventory tracked).
 		{
 			const SolverFrameValues burner=RunFireMethaneDriver(2u,1u,0.0,1.0,1.0,tier,pool,hrr,p);
-			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.initialWaterKGPerM2=0.2;
+			FireCouplingBridge bed;bed.charBedConfig.enabled=true;bed.charBedConfig.bedOnly=true;
+			bed.charBedConfig.initialWaterKGPerM2=0.2;
 			FireRunPersistenceOptions charBed=p;charBed.coupling=&bed;
 			const SolverFrameValues bedOnly=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
 			std::printf("V2 bed-only first step %.9g s, burner (pilot-capped) first step %.9g s\n",
 				bedOnly.acceptedTimeStepHistoryS.empty()?0.0:bedOnly.acceptedTimeStepHistoryS[0],burner.acceptedTimeStepS);
 			Check(bedOnly.succeeded&&burner.succeeded&&bedOnly.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1]&&
 				bedOnly.acceptedTimeStepHistoryS.size()==2u&&bedOnly.acceptedTimeStepHistoryS[0]>burner.acceptedTimeStepS,
-				"char_bed with v2 runs the bed-only V2 path without the pilot step cap: "+bedOnly.structuredError+
+				"char_bed with bedOnly runs the bed-only V2 path without the pilot step cap: "+bedOnly.structuredError+
 				burner.structuredError);
+
+			// Merged V2 char bed beside active burner (both CPU and Metal when available):
+			FireCouplingBridge mergedBed;mergedBed.charBedConfig.enabled=true;mergedBed.charBedConfig.bedOnly=false;
+			mergedBed.charBedConfig.initialTemperatureK=373.15;mergedBed.charBedConfig.initialWaterKGPerM2=0.2;
+			FireRunPersistenceOptions mergedOpts=p;mergedOpts.coupling=&mergedBed;
+			const SolverFrameValues mergedCPU=RunFireMethaneDriver(2u,3u,0.0,1.0,1.0,tier,pool,hrr,mergedOpts);
+			Check(mergedCPU.succeeded&&mergedCPU.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1]&&
+				mergedCPU.acceptedTimeStepHistoryS.size()==3u&&
+				mergedCPU.acceptedTimeStepHistoryS[0]<=burner.acceptedTimeStepS*(1.0+1.0e-6)&&
+				mergedCPU.maximumTemperatureK>310.0,
+				"char_bed beside active V2 burner runs with pilot step cap and heats gas (CPU): "+mergedCPU.structuredError);
+			FireProductionComputeCapability cap;
+			QueryFireProductionComputeCapability(cap);
+			if(cap.available){
+				FireRunPersistenceOptions mergedMetOpts=mergedOpts;mergedMetOpts.cpuBackend=false;
+				const SolverFrameValues mergedMet=RunFireMethaneDriver(2u,3u,0.0,1.0,1.0,tier,pool,hrr,mergedMetOpts);
+				Check(mergedMet.succeeded&&mergedMet.bedWaterMassKGPerM2.size()==probe.dimensions[0]*probe.dimensions[1]&&
+					std::fabs(mergedMet.maximumTemperatureK-mergedCPU.maximumTemperatureK)<=1.0e-2*mergedCPU.maximumTemperatureK,
+					"char_bed beside active V2 burner runs and matches CPU on Metal: "+mergedMet.structuredError);
+			}
+
+			// Event-aligned binary32 stepping: multi-frame 16 fps run must never take a microscopic
+			// < 1e-6 s sliver step or restart its step limiter from a tiny sliver after a frame cut.
+			{
+				FireRunPersistenceOptions framed=p;
+				framed.temporalSnapshotCadenceS=0.0625;
+				framed.windowEndTimeS=0.125;
+				const SolverFrameValues fRun=RunFireMethaneDriver(4u,0u,0.125,1.0,16.0,tier,pool,hrr,framed);
+				double minDt=1.0e30;
+				for(const double dt:fRun.acceptedTimeStepHistoryS)minDt=std::min(minDt,dt);
+				Check(fRun.succeeded&&fRun.simulatedTimeS>=0.125&&!fRun.acceptedTimeStepHistoryS.empty()&&
+					minDt>=1.0e-4&&fRun.acceptedTimeStepHistoryS.size()<=40u,
+					"V2 16 fps framed run has zero <1e-4 s sliver steps and no post-frame limiter restart (steps="+
+					std::to_string(fRun.acceptedTimeStepHistoryS.size())+", minDt="+std::to_string(minDt)+"): "+
+					fRun.structuredError);
+			}
+
 			bed.charBedConfig.isothermalInit=true;bed.charBedConfig.initialTemperatureK=330.0;
 			const SolverFrameValues refused=RunFireMethaneDriver(2u,2u,0.0,1.0,1.0,tier,pool,hrr,charBed);
 			Check(refused.structuredError.rfind("manifold_v2_isothermal_start_refused:",0)==0,

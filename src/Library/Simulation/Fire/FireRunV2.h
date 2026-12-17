@@ -81,7 +81,7 @@ namespace RISE
 			std::string fuelRecordIdV2;
 			double ambientTemperatureK=0.0;
 			double ambientRelativeHumidity=0.0;
-			bool bedEnabled=false,bedIsothermalInit=false;
+			bool bedEnabled=false,bedIsothermalInit=false,bedOnly=false;
 			double bedInitialTemperatureK=0.0,bedInitialCharKGPerM2=0.0,bedInitialWaterKGPerM2=0.0;
 			double bedInitialFuelKGPerM2=0.0,bedEmissivity=0.0,bedConvectionWPerM2K=0.0;
 

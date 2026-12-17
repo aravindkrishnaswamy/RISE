@@ -118,7 +118,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	{
 		double ambientRelativeHumidity = 0.0;
 		double ambientTemperatureK = FireSolverAmbientTemperatureDefaultK;
-		for (const char* name : {"manifold", "ambient_rh", "ambient_temperature_k"}) {
+		bool charBedBedOnly = false;
+		for (const char* name : {"manifold", "ambient_rh", "ambient_temperature_k", "char_bed_bed_only"}) {
 			const V* v = authored.Find(name);
 			if (!v) continue;
 			V canonical;
@@ -127,7 +128,8 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			if (!keep) continue;
 			if (std::string(name) == "manifold") manifoldV2 = true;
 			else if (std::string(name) == "ambient_rh") ambientRelativeHumidity = canonical.GetFloat();
-			else ambientTemperatureK = canonical.GetFloat();
+			else if (std::string(name) == "ambient_temperature_k") ambientTemperatureK = canonical.GetFloat();
+			else charBedBedOnly = true;
 		}
 		bool isothermalInit = false;
 		if (const V* v = authored.Find("char_bed_isothermal_init")) {
@@ -151,9 +153,10 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			V canonical;
 			if (!FireSolverCanonicalPhase2Parameter("char_bed", *v, canonical, charBed, error)) return false;
 		}
+		if (!FireSolverAdmitCharBedBedOnly(manifoldV2, charBed, charBedBedOnly, error)) return false;
 		const V* pilot = authored.Find("pilot_duration");
 		const bool pilotSet = pilot && !(pilot->GetType() == V::Text && pilot->GetText().empty());
-		if (!FireSolverAdmitBedOnlyPilot(manifoldV2, charBed, pilotSet, error)) return false;
+		if (!FireSolverAdmitBedOnlyPilot(manifoldV2, charBedBedOnly, pilotSet, error)) return false;
 	}
 	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
 		const std::string& txt = v->GetText();
@@ -358,6 +361,9 @@ ParameterSchema Build()
 		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
 		"(requires char_bed TRUE and inert_plume TRUE, so manifold v1 only; keyed only when TRUE).  With manifold v2 "
 		"a char bed replaces the burner and its pilot; ambient_temperature_k sets the gas");
+	P("char_bed_bed_only", SchemaType::Bool, "FALSE", "",
+		"With manifold v2 and char_bed TRUE, turn off the burner and pilot so the char bed is the sole floor source "
+		"(keyed only when TRUE; default FALSE runs the 2D char bed beside the active burner)");
 	// Phase 3: the conservative manifold and the humid ambient (keyed only when non-default).
 	{ auto& p = P("manifold", SchemaType::Enum, "v1", "",
 		"Conservative manifold: v1 (default; the 9-component dry methane manifold, byte-frozen) or v2 (Phase 3 "

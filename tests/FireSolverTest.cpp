@@ -836,7 +836,8 @@ void V2BedAndAmbient()
 		if (!o.ran && o.error.empty()) o.error = "frames missing (" + std::to_string(sink.frames.size()) + " payloads)";
 		return o;
 	};
-	const Outcome bed = run({{"char_bed", V::Bool(true)}, {"char_bed_temperature_k", V::String("373.15")},
+	const Outcome bed = run({{"char_bed", V::Bool(true)}, {"char_bed_bed_only", V::Bool(true)},
+		{"char_bed_temperature_k", V::String("373.15")},
 		{"char_bed_water_kg_m2", V::String("0.5")}, {"ambient_temperature_k", V::Float(500.0)}}, 2, true);
 	std::cout << "V2 bed-only via FireSolver (500 K): " << (bed.ran ? "ran" : "failed: " + bed.error) << ", T background "
 		<< bed.temperatureBackground << ", bed water mean " << bed.bedWater0 << " -> " << bed.bedWater1 << "\n";
@@ -1093,8 +1094,14 @@ void Configuration(const fs::path& root, bool metal)
 		const auto v2Isothermal = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
 			{"char_bed", V::Bool(true)}, {"char_bed_isothermal_init", V::Bool(true)}}));
 		const auto v2Bed = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
-			{"char_bed", V::Bool(true)}, {"char_bed_water_kg_m2", V::String("1")}, {"ambient_temperature_k", V::Float(270.0)},
+			{"char_bed", V::Bool(true)}, {"char_bed_bed_only", V::Bool(true)},
+			{"char_bed_water_kg_m2", V::String("1")}, {"ambient_temperature_k", V::Float(270.0)},
 			{"ambient_rh", V::Float(0.9)}}));
+		const auto v2BedBurner = Configure(root, Window({{"manifold", V::String("v2")},
+			{"char_bed", V::Bool(true)}, {"char_bed_water_kg_m2", V::String("1")},
+			{"pilot_duration", V::String("3")}}));
+		const auto v1BedOnly = Configure(root, Window({{"char_bed", V::Bool(true)}, {"char_bed_bed_only", V::Bool(true)}}));
+		const auto v2BedOnlyNoBed = Configure(root, Window({{"manifold", V::String("v2")}, {"char_bed_bed_only", V::Bool(true)}}));
 		Check(v2Default.code == 0 && v2Default.key == manifoldV2Cpu.key && v2Default.effective == manifoldV2Cpu.effective &&
 			v1Default.code == 0 && v1Default.key == base.key && v1Default.effective == base.effective &&
 			base.effective.find(ambientName) == std::string::npos,
@@ -1105,27 +1112,30 @@ void Configuration(const fs::path& root, bool metal)
 			v2Hot.code != 0 && v2Hot.output.find("[250, 500] K") != std::string::npos,
 			"ambient_temperature_k 270 is keyed with manifold v2; v1 and 600 K are refused",
 			v2Cold.output + v1Cold.output + v2Hot.output);
-		// S4: the bed-only V2 case has no pilot, so pilot_duration is refused (as on the inert plume),
-		// and no false 900 K pilot note is printed.
+		// S4: the bed-only V2 case (char_bed_bed_only TRUE) has no pilot, so pilot_duration is
+		// refused, while char_bed beside an active V2 burner admits pilot_duration.
 		const auto v2BedPilot = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
-			{"char_bed", V::Bool(true)}, {"pilot_duration", V::String("3")}}));
+			{"char_bed", V::Bool(true)}, {"char_bed_bed_only", V::Bool(true)}, {"pilot_duration", V::String("3")}}));
 		const auto v2Pilot = Configure(root, Window({{"manifold", V::String("v2")}, {"backend", V::String("cpu")},
 			{"pilot_duration", V::String("3")}}));
 		{
 			const ParameterSchema& pilotSchema = FireParameterSchema();
 			V pilotCompleted; std::string pilotError;
 			const bool completionRefuses = !pilotSchema.completeParameters(V::MapValue(Window({{"manifold", V::String("v2")},
-				{"backend", V::String("cpu")}, {"char_bed", V::Bool(true)}, {"pilot_duration", V::String("3")}})),
+				{"backend", V::String("cpu")}, {"char_bed", V::Bool(true)}, {"char_bed_bed_only", V::Bool(true)},
+				{"pilot_duration", V::String("3")}})),
 				pilotCompleted, pilotError) && pilotError.find("bed-only V2 case") != std::string::npos;
 			Check(v2BedPilot.code != 0 && v2BedPilot.output.find("pilot_duration has no effect on the bed-only V2 case") !=
 				std::string::npos && v2BedPilot.output.find("900 K") == std::string::npos && v2Pilot.code == 0 &&
+				v2BedBurner.code == 0 && v2BedBurner.output.find("2D char bed beside active burner") != std::string::npos &&
+				v1BedOnly.code != 0 && v2BedOnlyNoBed.code != 0 &&
 				completionRefuses,
-				"pilot_duration is refused on the bed-only V2 case (Configure and the completion), kept with the V2 burner",
-				v2BedPilot.output + v2Pilot.output + pilotError);
+				"pilot_duration is refused on bed-only V2, admitted with V2 char_bed beside active burner; char_bed_bed_only requires v2 + char_bed",
+				v2BedPilot.output + v2Pilot.output + v2BedBurner.output + v1BedOnly.output + v2BedOnlyNoBed.output + pilotError);
 		}
 		Check(v2Isothermal.code != 0 && v2Isothermal.output.find("char_bed_isothermal_init is V1 only") != std::string::npos &&
 			v2Bed.code == 0 && v2Bed.output.find("char bed replaces the burner") != std::string::npos,
-			"with manifold v2 a char bed configures as a bed-only case (no inert plume) and the isothermal start is refused",
+			"with manifold v2 char_bed_bed_only configures as a bed-only case and the isothermal start is refused",
 			v2Isothermal.output + v2Bed.output);
 		// A (temperature, rh) pair the run's humid ambient would refuse (x_H2O = rh p_sat / p0 >= 1:
 		// 400 K at rh 0.5 is x = 1.2 on the record curve) is refused at admission; 400 K at rh 0.1

@@ -123,9 +123,12 @@ constexpr double FireSolverAmbientTemperatureMinimumK=250.0;
 constexpr double FireSolverAmbientTemperatureMaximumK=500.0;
 //! With v2 it also builds the humid ambient the run will (record-curve saturation: rh p_sat(T)
 //! < p0), so a (temperature, rh) pair the run would refuse at start is refused at admission.
-//! Refuses pilot_duration on a bed-only V2 case (manifold v2 + char_bed: the bed replaces the
-//! burner and its pilot), as the inert plume refuses it.  Shared by Configure and the completion.
-bool FireSolverAdmitBedOnlyPilot(bool manifoldV2,bool charBed,bool pilotDuration,std::string& error);
+//! Refuses char_bed_bed_only unless manifold v2 and char_bed TRUE are both active.
+bool FireSolverAdmitCharBedBedOnly(bool manifoldV2,bool charBed,bool charBedBedOnly,std::string& error);
+//! Refuses pilot_duration on a bed-only V2 case (manifold v2 + char_bed_bed_only: the bed
+//! replaces the burner and its pilot), as the inert plume refuses it.  Shared by Configure and
+//! the completion.  When char_bed runs beside an active V2 burner, pilot_duration is admitted.
+bool FireSolverAdmitBedOnlyPilot(bool manifoldV2,bool charBedBedOnly,bool pilotDuration,std::string& error);
 bool FireSolverAdmitAmbientTemperature(bool manifoldV2,double ambientTemperatureK,double ambientRelativeHumidity,
 	bool charBedIsothermalInit,const std::string& fuelId,std::string& error);
 //! False until Lane E wires the V2 CPU path (Phase 3a integration).

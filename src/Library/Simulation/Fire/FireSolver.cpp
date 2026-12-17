@@ -925,7 +925,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
 		"char_bed","char_bed_temperature_k","char_bed_char_kg_m2","char_bed_water_kg_m2",
 		"char_bed_emissivity","char_bed_convection_w_m2k","char_bed_isothermal_init",
-		"manifold","ambient_rh","ambient_temperature_k"};
+		"manifold","ambient_rh","ambient_temperature_k","char_bed_bed_only"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -1018,7 +1018,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	bool manifoldV2=false;
 	double ambientRelativeHumidity=0.0;
 	double ambientTemperatureK=FireSolverAmbientTemperatureDefaultK;
-	for (const char* name : {"manifold","ambient_rh","ambient_temperature_k"}) {
+	for (const char* name : {"manifold","ambient_rh","ambient_temperature_k","char_bed_bed_only"}) {
 		const V* v=given(name);
 		if (!v) continue;
 		V canonical;
@@ -1027,15 +1027,19 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (!keep) continue;
 		if (std::strcmp(name,"manifold")==0) manifoldV2=true;
 		else if (std::strcmp(name,"ambient_rh")==0) ambientRelativeHumidity=canonical.GetFloat();
-		else ambientTemperatureK=canonical.GetFloat();
+		else if (std::strcmp(name,"ambient_temperature_k")==0) ambientTemperatureK=canonical.GetFloat();
+		else charBedConfig_.bedOnly=true;
 		phase3Keyed.emplace_back(name,canonical);
 	}
 	// The V2 manifold carries water vapour and H2O(l) in its own state, so the Phase 2 wet
-	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed.
+	// companion (a V1-only preview) cannot run beside it; char_bed with v2 runs the V2 bed
+	// beside the active burner (or bed-only when char_bed_bed_only is TRUE).
 	if (!FireSolverAdmitManifoldCompanion(manifoldV2,wetCompanion_,error)) return false;
 	if (!FireSolverAdmitManifold(manifoldV2,cpu_,ambientRelativeHumidity,error)) return false;
 	if (!FireSolverAdmitAmbientTemperature(manifoldV2,ambientTemperatureK,ambientRelativeHumidity,
 		charBedConfig_.isothermalInit,fuelId,error))
+		return false;
+	if (!FireSolverAdmitCharBedBedOnly(manifoldV2,charBedConfig_.enabled,charBedConfig_.bedOnly,error))
 		return false;
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
@@ -1158,7 +1162,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	sustainedPilot_=!pilotDuration.empty();
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
-	if (!FireSolverAdmitBedOnlyPilot(manifoldV2_,charBedConfig_.enabled,!pilotDuration.empty(),error)) return false;
+	if (!FireSolverAdmitBedOnlyPilot(manifoldV2_,charBedConfig_.bedOnly,!pilotDuration.empty(),error)) return false;
 	const std::string condYield=option("condensable_yield").GetText();
 	if (!condYield.empty()) {
 		if (fuelId!="wood")
@@ -1343,7 +1347,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (manifoldV2_) notes.push_back(std::string("manifold v2: the 11-component (Z_f, Z_w) manifold with Eulerian H2O(l) on "
 		"[250, 5000] K (")+(cpu_ ? "CPU backend" : "Metal backend")+")"+std::string(ambientRelativeHumidity_>0.0 ?
 		"; humid ambient along Z_w" : "")+std::string(charBedConfig_.enabled ?
-		"; the char bed replaces the burner and its pilot (bed-only case)" : ""));
+		(charBedConfig_.bedOnly ? "; the char bed replaces the burner and its pilot (bed-only case)" :
+		"; 2D char bed beside active burner (merged bottom inlets)") : ""));
 	// The sealed fire sequences are preview_only; no computed, digest-bound
 	// validation case exists for a fire configuration yet.
 	out.evidence.fidelity="preview";
@@ -2049,7 +2054,7 @@ bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
 	return parameter=="pilot_duration" || parameter=="condensable_yield" ||
 		parameter=="manifold" || parameter=="ambient_rh" || parameter=="ambient_temperature_k" ||
-		parameter=="enclosure_skirt_m" || parameter=="wet_companion" ||
+		parameter=="char_bed_bed_only" || parameter=="enclosure_skirt_m" || parameter=="wet_companion" ||
 		parameter=="char_bed" || parameter=="char_bed_temperature_k" ||
 		parameter=="char_bed_char_kg_m2" || parameter=="char_bed_water_kg_m2" ||
 		parameter=="char_bed_emissivity" || parameter=="char_bed_convection_w_m2k" ||
@@ -2066,13 +2071,29 @@ bool FireSolverIsPhase2Parameter(const std::string& parameter)
 
 bool FireSolverIsPhase3Parameter(const std::string& parameter)
 {
-	return parameter=="manifold" || parameter=="ambient_rh" || parameter=="ambient_temperature_k";
+	return parameter=="manifold" || parameter=="ambient_rh" || parameter=="ambient_temperature_k" ||
+		parameter=="char_bed_bed_only";
 }
 
 bool FireSolverCanonicalPhase3Parameter(const std::string& parameter,const V& authored,V& canonical,bool& keep,
 	std::string& error)
 {
 	keep=false;
+	if (parameter=="char_bed_bed_only") {
+		bool flag=false;
+		if (authored.GetType()==V::Boolean) flag=authored.GetBoolean();
+		else if (authored.GetType()==V::UnsignedInteger && authored.GetIntegerArgument()<=1u)
+			flag=authored.GetIntegerArgument()!=0u;
+		else if (authored.GetType()==V::Text) {
+			const std::string& s=authored.GetText();
+			if (s.empty() || s=="false" || s=="FALSE" || s=="0") flag=false;
+			else if (s=="true" || s=="TRUE" || s=="1") flag=true;
+			else return Fail(error,"parameter char_bed_bed_only must be boolean");
+		} else return Fail(error,"parameter char_bed_bed_only must be boolean");
+		keep=flag;
+		if (keep) canonical=V::Bool(true);
+		return true;
+	}
 	if (parameter=="manifold") {
 		if (authored.GetType()!=V::Text || (authored.GetText()!="v1" && authored.GetText()!="v2"))
 			return Fail(error,"parameter manifold must be \"v1\" or \"v2\"");
@@ -2209,9 +2230,19 @@ bool FireSolverMediumStateBackground(const bool manifoldV2,const std::string& fu
 	return true;
 }
 
-bool FireSolverAdmitBedOnlyPilot(const bool manifoldV2,const bool charBed,const bool pilotDuration,std::string& error)
+bool FireSolverAdmitCharBedBedOnly(const bool manifoldV2,const bool charBed,const bool charBedBedOnly,std::string& error)
 {
-	if (manifoldV2 && charBed && pilotDuration)
+	if (!charBedBedOnly) return true;
+	if (!manifoldV2)
+		return Fail(error,"parameter char_bed_bed_only requires manifold v2");
+	if (!charBed)
+		return Fail(error,"parameter char_bed_bed_only requires char_bed TRUE");
+	return true;
+}
+
+bool FireSolverAdmitBedOnlyPilot(const bool manifoldV2,const bool charBedBedOnly,const bool pilotDuration,std::string& error)
+{
+	if (manifoldV2 && charBedBedOnly && pilotDuration)
 		return Fail(error,"pilot_duration has no effect on the bed-only V2 case (the char bed replaces the burner; "
 			"it has no pilot)");
 	return true;
