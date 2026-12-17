@@ -474,6 +474,10 @@ public:
 	//! M7h: the largest angle (rad) between the last step's element rotations and
 	//! the rotations at the current x (0 outside the corotational model).
 	double RotationLag() const;
+	//! Phase 4 (§6.5): conservatively apply end-of-macro-step wet mass (kg) and
+	//! momentum impulse (kg*m/s) per vertex, with exact BDF2 history shift and
+	//! per-triangle compression-allowance refresh.
+	bool ApplySurfaceDeposition(const std::vector<double>& dm, const std::vector<double>& dP, std::string& error);
 	//! M6 (coupling): called after every accepted step (each part of a halved one)
 	//! with the contact frame of its final Newton solve, the new positions and the
 	//! step length (the cloth solver's collider_reaction port); never changes results.
@@ -532,7 +536,8 @@ private:
 	double Evaluate(const Potential& p, const std::vector<double>& pos, std::vector<double>* gradient,
 		BlockMatrix* hessian, bool project) const;
 	double ElementEnergies(const std::vector<double>& pos, std::vector<double>* gradient, BlockMatrix* hessian,
-		bool contact, double allowance) const;
+		bool contact, double allowance, bool perTriInertia = false, double inertia = 0.0) const;
+	void UpdateTriangleMinDensity();
 	bool Newton(const Potential& p, std::vector<double>& pos, const NewtonOptions& options, bool preferDirect,
 		StepStats& stats, std::string& error) const;
 	bool StepOnce(double h, Scheme scheme, const NewtonOptions& options, StepStats& stats, std::string& error);
@@ -554,6 +559,8 @@ private:
 	Sheet sheet_;
 	ModelConfig config_;
 	double c11_ = 0, c12_ = 0, c22_ = 0, c66_ = 0;
+	bool hasWetMass_ = false;
+	std::vector<double> triMinDensity_;
 	std::vector<char> fixed_;
 	std::vector<int> pinGroup_;               // per vertex: group index or -1
 	BlockMatrix pattern_, damping_;

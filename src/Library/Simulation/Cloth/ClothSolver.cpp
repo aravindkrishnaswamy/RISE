@@ -10,6 +10,7 @@
 #include "ClothSolver.h"
 #include "ClothValidation.h"
 #include "ClothContact.h"
+#include "../Parcels/ParcelPorts.h"
 #include "../SimulationField.h"
 #include "../SimulationMesh.h"
 
@@ -94,7 +95,8 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // were not frames, so a group at a fixed macro step gave different frames at 30 and 60 frames per second).
 // Only implicitly coupled sheets change; every other run gives m3a.12's frames.
 constexpr const char* SolverVersion = "m3a.13";
-constexpr const char* StateFormat = "cloth.shell.state.v2";
+constexpr const char* StateFormat = "cloth.shell.state.v3";
+constexpr const char* StateFormatV2 = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
 // M7e (coupling): the linearised response a partner needs to solve the cloth's
@@ -998,10 +1000,12 @@ struct PortCollider {
 
 // Everything that determines later payloads (checkpoint and rollback).
 struct ClothState {
-	double t = 0, segStart = 0, segTarget = 0, heldFor = 0, hPrev = 0, time = 0;
+	double t = 0, segStart = 0, segTarget = 0, heldFor = 0, heldStart = 0, hPrev = 0, time = 0;
 	std::uint64_t next = 0, segN = 0, segJ = 0;
 	bool finished = false, held = false, havePrev = false;
 	std::vector<double> x, v, xPrev, vPrev, pressure, traction;
+	std::vector<double> mass;        // Phase 4: wet vertex masses (kg; empty in legacy v2 states)
+	std::vector<double> depMassRate, depMomentumRate, depEnthalpyRate; // Phase 4: held surface_deposition rates
 	std::vector<double> colliders;   // M6: PortCollider::Size per port-driven collider
 	std::vector<double> force;       // M7e: the held per-vertex force (empty: none)
 	std::vector<double> stepImpulse; // M7e: the held partner steps (3 per vertex per step) and their segments
@@ -1081,6 +1085,7 @@ private:
 	std::uint64_t stepCursor_ = 0, segmentOrdinal_ = 0;
 	bool AcceptLoads(double time, IPortExchange* ports, std::string& error);
 	bool AcceptAir(double time, IPortExchange* ports, std::string& error);   // m3a.11
+	bool AcceptDeposition(double time, IPortExchange* ports, std::string& error); // Phase 4 (§6.5)
 	ClothState Capture() const;
 	bool Apply(ClothState&& state, std::string& error);
 	bool TrackFailure(std::string& error) const;
@@ -1108,10 +1113,12 @@ private:
 	std::string stiffnessDomain_;             // M7e: the surface_stiffness index space (the Hessian's upper blocks)
 	std::string elementsDomain_;              // M7h: the surface_elements index space (the elements' upper blocks)
 	std::vector<std::shared_ptr<const SceneTrack>> tracks_;
-	double t_ = 0, segStart_ = 0, segTarget_ = 0, heldFor_ = 0;
+	double t_ = 0, segStart_ = 0, segTarget_ = 0, heldFor_ = 0, heldStart_ = 0;
 	std::int64_t next_ = 0;
 	std::uint64_t segN_ = 0, segJ_ = 0;
 	bool held_ = false;                       // port values read for the macro step ending at heldFor_
+	bool depHasData_ = false;                 // Phase 4: held surface_deposition rates for the open macro step
+	std::vector<double> depMassRate_, depMomentumRate_, depEnthalpyRate_;
 	bool staticSent_ = false;                 // topology published to the sink in this run
 	bool staticReady_ = false;                // staticRecord_ matches indices_ and materialUV_
 	MeshStaticRecord staticRecord_;           // mesh.topology.v1 bytes and digests, encoded once per configuration
@@ -1345,6 +1352,11 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1},
 			 {"turbulence", "turbulent kinetic energy", "m^2/s^2", 1}, {"velocity", "velocity", "m/s", 3}},   // turbulence: optional
 			topology_}};
+	{
+		PortDeclaration dep = Parcels::SurfaceDepositionPort(false);
+		dep.domain = topology_;
+		candidate.ports.push_back(std::move(dep));
+	}
 	// M6: each port-driven collider accepts its surface; the reactions on all of them are offered.
 	for (const auto& pc : colliders_)
 		candidate.ports.push_back({pc.port, "collider surface", "m", "mesh.v2", false, "", {{"position", "position", "m", 3}}, pc.topology});
@@ -1556,7 +1568,8 @@ bool ClothSolver::Start(std::string& error)
 	system_.portAirDensity.clear(); system_.portAirTemperature.clear(); system_.portAirVelocity.clear();
 	system_.portAirTurbulence.clear();
 	t_ = 0; next_ = 0; finished_ = count_ == 0; segN_ = segJ_ = 0; segStart_ = segTarget_ = 0;
-	held_ = false; heldFor_ = 0;
+	held_ = false; heldFor_ = 0; heldStart_ = 0;
+	depHasData_ = false; depMassRate_.clear(); depMomentumRate_.clear(); depEnthalpyRate_.clear();
 	staticSent_ = false;
 	stats_ = StepStats{};
 	airUnavailable_ = 0; airUnavailableFrom_ = 0;
@@ -1808,6 +1821,59 @@ bool ClothSolver::AcceptAir(double time, IPortExchange* ports, std::string& erro
 	return true;
 }
 
+// Phase 4 (§6.5): surface_deposition (field.v1 over the sheet's vertices: enthalpy_rate W,
+// mass_rate kg/s, momentum_rate N). Accepted once at macro-step start, held across substeps so
+// LiquidSheets::Replay keeps M^-, and committed once at macro-step end BEFORE RoundState/OfferMechanics.
+bool ClothSolver::AcceptDeposition(double time, IPortExchange* ports, std::string& error)
+{
+	depHasData_ = false;
+	depMassRate_.clear();
+	depMomentumRate_.clear();
+	depEnthalpyRate_.clear();
+	if (!ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	const auto status = ports->Accept("surface_deposition", time, bytes, error);
+	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) { error.clear(); return true; }
+	if (status != PortStatus::Ready || !bytes) return false;
+	FieldFrame f;
+	if (!DecodeField(*bytes, CodecBudget, f, error)) return false;
+	const std::uint32_t n = system_.Vertices();
+	if (f.domain != topology_ || f.count != n)
+		return Fail(error, "surface_deposition does not match this cloth's surface topology");
+	const FieldChannel *massCh = nullptr, *momCh = nullptr, *enthCh = nullptr;
+	for (const auto& c : f.channels) {
+		if (c.name == "mass_rate" && c.components == 1 && c.units == "kg/s") massCh = &c;
+		else if (c.name == "momentum_rate" && c.components == 3 && c.units == "N") momCh = &c;
+		else if (c.name == "enthalpy_rate" && c.components == 1 && c.units == "W") enthCh = &c;
+	}
+	if (!massCh || !momCh || !enthCh)
+		return Fail(error, "surface_deposition needs mass_rate (kg/s), momentum_rate (N), and enthalpy_rate (W)");
+	std::vector<double> mr(n, 0.0), pr(3*static_cast<std::size_t>(n), 0.0), hr(n, 0.0);
+	bool any = false;
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const double m = FromF32(massCh->values[q]);
+		const double h = FromF32(enthCh->values[q]);
+		if (!std::isfinite(m) || m < 0.0 || !std::isfinite(h))
+			return Fail(error, "surface_deposition carries invalid mass_rate or enthalpy_rate");
+		mr[q] = m;
+		hr[q] = h;
+		if (m > 0.0) any = true;
+		for (int a = 0; a < 3; ++a) {
+			const double p = FromF32(momCh->values[3*static_cast<std::size_t>(q) + static_cast<std::size_t>(a)]);
+			if (!std::isfinite(p)) return Fail(error, "surface_deposition carries non-finite momentum_rate");
+			pr[3*static_cast<std::size_t>(q) + static_cast<std::size_t>(a)] = p;
+			if (p != 0.0) any = true;
+		}
+	}
+	if (any) {
+		depMassRate_.swap(mr);
+		depMomentumRate_.swap(pr);
+		depEnthalpyRate_.swap(hr);
+		depHasData_ = true;
+	}
+	return true;
+}
+
 // M7e: StepsPort (unbound or unavailable: none, the held load alone).
 bool ClothSolver::AcceptSteps(IPortExchange* ports, double time, std::string& error)
 {
@@ -1853,6 +1919,29 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 	if (!macro) held_ = false;
 	bool offered = false;
 	for (;;) {
+		// Phase 4 (§6.5): commit wet surface_deposition once at macro-step end BEFORE RoundState(),
+		// Publish(), OfferState(), and OfferMechanics(t_n) so LiquidSheets::Replay keeps M^- during
+		// the macro step and sees exact wet binary32 masses and velocities on the next macro step.
+		if (macro && held_ && segN_ == 0 && (t_ == request.macroEnd || t_ == end)) {
+			const double dtMacro = t_ - heldStart_;
+			if (depHasData_ && dtMacro > 0.0) {
+				const std::size_t n = system_.Vertices();
+				std::vector<double> dm(n, 0.0), dP(3*n, 0.0);
+				for (std::size_t q = 0; q < n; ++q) {
+					dm[q] = depMassRate_[q]*dtMacro;
+					for (int a = 0; a < 3; ++a)
+						dP[3*q + static_cast<std::size_t>(a)] = depMomentumRate_[3*q + static_cast<std::size_t>(a)]*dtMacro;
+				}
+				if (!system_.ApplySurfaceDeposition(dm, dP, error)) return false;
+			}
+			depHasData_ = false;
+			depMassRate_.clear();
+			depMomentumRate_.clear();
+			depEnthalpyRate_.clear();
+			heldStart_ = t_;
+			held_ = false;
+			heldFor_ = 0.0;
+		}
 		// m3a.13: at the end of a macro step with a partner's linear copy the cloth continues from the binary32
 		// state it offers (OfferState), also when the time is an output frame, whose Publish offers it instead:
 		// m3a.12 rounded only at macro ends that were not frames, so the run depended on the frame rate.
@@ -1880,10 +1969,12 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 			// Free-running, each segment is a step; under an imposed macro step the
 			// port values are read once, at its start, and held over all of it.
 			if (!macro || !held_ || heldFor_ != request.macroEnd) {
+				heldStart_ = segStart_;
 				if (!AcceptLoads(segStart_, ports, error)) return false;
 				if (!AcceptAir(segStart_, ports, error)) return false;   // m3a.11
 				if (!AcceptColliders(segStart_, macro ? request.macroEnd : segTarget_, ports, error)) return false;
 				if (!AcceptSteps(macro ? ports : nullptr, segStart_, error)) return false;   // M7e
+				if (!AcceptDeposition(segStart_, macro ? ports : nullptr, error)) return false;   // Phase 4
 				// M7f: a `force` channel on surface_load is an implicitly coupled sheet's load (the
 				// liquid's step impulses over the macro step).  Without its steps the cloth would
 				// apply their mean over its own substeps, the exchange that diverges for light cloth
@@ -2062,11 +2153,13 @@ bool ClothSolver::LoadColliders(const std::vector<double>& s, std::string& error
 ClothState ClothSolver::Capture() const
 {
 	ClothState c;
-	c.t = t_; c.segStart = segStart_; c.segTarget = segTarget_; c.heldFor = heldFor_;
+	c.t = t_; c.segStart = segStart_; c.segTarget = segTarget_; c.heldFor = heldFor_; c.heldStart = heldStart_;
 	c.hPrev = system_.hPrev; c.time = system_.time;
 	c.next = static_cast<std::uint64_t>(next_); c.segN = segN_; c.segJ = segJ_;
 	c.finished = finished_; c.held = held_; c.havePrev = system_.havePrev;
 	c.x = system_.x; c.v = system_.v; c.xPrev = system_.xPrev; c.vPrev = system_.vPrev;
+	c.mass = system_.GetSheet().mass;
+	c.depMassRate = depMassRate_; c.depMomentumRate = depMomentumRate_; c.depEnthalpyRate = depEnthalpyRate_;
 	c.pressure = system_.portPressure; c.traction = system_.portTraction;
 	c.force = system_.portForce;
 	c.stepImpulse = stepImpulse_; c.stepSegment = stepSegment_; c.stepCursor = stepCursor_; c.segmentOrdinal = segmentOrdinal_;
@@ -2084,12 +2177,23 @@ bool ClothSolver::Apply(ClothState&& c, std::string& error)
 	if (c.next > count_ || c.segJ > c.segN) return Fail(error, "invalid cloth solver state fields");
 	Sheet sheet;
 	ClothSystem system;
-	if (!BuildSheet(sheet_, model_.material, sheet, error) || !system.Initialize(sheet, model_, error)) return false;
+	if (!BuildSheet(sheet_, model_.material, sheet, error)) return false;
+	if (!c.mass.empty()) {
+		if (c.mass.size() != sheet.Vertices())
+			return Fail(error, "cloth solver state does not match the configured sheet (mass)");
+		for (double m : c.mass)
+			if (!(m > 0.0) || !std::isfinite(m))
+				return Fail(error, "cloth solver state holds invalid vertex mass");
+		sheet.mass = c.mass;
+	}
+	if (!system.Initialize(sheet, model_, error)) return false;
 	system.SetThreads(threads_);
 	const std::size_t dofs = 3*static_cast<std::size_t>(sheet.Vertices());
 	if (c.x.size() != dofs || c.v.size() != dofs || (!c.xPrev.empty() && c.xPrev.size() != dofs) ||
 		(!c.vPrev.empty() && c.vPrev.size() != dofs) || (!c.pressure.empty() && c.pressure.size() != dofs/3) ||
 		(!c.traction.empty() && c.traction.size() != dofs) || (!c.force.empty() && c.force.size() != dofs) ||
+		(!c.depMassRate.empty() && (c.depMassRate.size() != dofs/3 || c.depMomentumRate.size() != dofs || c.depEnthalpyRate.size() != dofs/3)) ||
+		(c.depMassRate.empty() && (!c.depMomentumRate.empty() || !c.depEnthalpyRate.empty())) ||
 		(!c.airDensity.empty() && (c.airDensity.size() != dofs/3 || c.airTemperature.size() != dofs/3 || c.airVelocity.size() != dofs)) ||
 		(c.airDensity.empty() && (!c.airTemperature.empty() || !c.airVelocity.empty() || !c.airTurbulence.empty())) ||
 		(!c.airTurbulence.empty() && c.airTurbulence.size() != dofs/3) ||
@@ -2117,7 +2221,11 @@ bool ClothSolver::Apply(ClothState&& c, std::string& error)
 	ObserveSteps();
 	t_ = c.t; next_ = static_cast<std::int64_t>(c.next); finished_ = c.finished;
 	segStart_ = c.segStart; segTarget_ = c.segTarget; segN_ = c.segN; segJ_ = c.segJ;
-	held_ = c.held; heldFor_ = c.heldFor;
+	held_ = c.held; heldFor_ = c.heldFor; heldStart_ = c.heldStart;
+	depMassRate_ = std::move(c.depMassRate);
+	depMomentumRate_ = std::move(c.depMomentumRate);
+	depEnthalpyRate_ = std::move(c.depEnthalpyRate);
+	depHasData_ = !depMassRate_.empty();
 	stepImpulse_ = std::move(c.stepImpulse); stepSegment_ = std::move(c.stepSegment);
 	stepCursor_ = c.stepCursor; segmentOrdinal_ = c.segmentOrdinal;
 	if (stepImpulse_.size() != dofs*stepSegment_.size() || stepCursor_ > stepSegment_.size())
@@ -2133,11 +2241,18 @@ bool ClothSolver::Checkpoint(Bytes& state, std::string& error)
 	V::Members m{{"format", V::String(StateFormat)}, {"t", V::Float(t_)}, {"next", V::Unsigned(static_cast<std::uint64_t>(next_))},
 		{"finished", V::Bool(finished_)}, {"segStart", V::Float(segStart_)}, {"segTarget", V::Float(segTarget_)},
 		{"segN", V::Unsigned(segN_)}, {"segJ", V::Unsigned(segJ_)}, {"held", V::Bool(held_)}, {"heldFor", V::Float(heldFor_)},
+		{"heldStart", V::Float(heldStart_)},
 		{"x", V::BytesValue(PackDoubles(system_.x))}, {"v", V::BytesValue(PackDoubles(system_.v))},
+		{"mass", V::BytesValue(PackDoubles(system_.GetSheet().mass))},
 		{"xPrev", V::BytesValue(PackDoubles(system_.xPrev))}, {"vPrev", V::BytesValue(PackDoubles(system_.vPrev))},
 		{"hPrev", V::Float(system_.hPrev)}, {"havePrev", V::Bool(system_.havePrev)}, {"time", V::Float(system_.time)},
 		{"pressure", V::BytesValue(PackDoubles(system_.portPressure))},
 		{"traction", V::BytesValue(PackDoubles(system_.portTraction))}};
+	if (depHasData_) {
+		m.emplace_back("dep_mass_rate", V::BytesValue(PackDoubles(depMassRate_)));
+		m.emplace_back("dep_momentum_rate", V::BytesValue(PackDoubles(depMomentumRate_)));
+		m.emplace_back("dep_enthalpy_rate", V::BytesValue(PackDoubles(depEnthalpyRate_)));
+	}
 	if (!colliders_.empty()) m.emplace_back("port_colliders", V::BytesValue(PackDoubles(SaveColliders())));   // M6
 	// M7e: the held per-vertex force, only when one is held (earlier states are unchanged).
 	if (!system_.portForce.empty()) m.emplace_back("force", V::BytesValue(PackDoubles(system_.portForce)));
@@ -2171,16 +2286,30 @@ bool ClothSolver::Restore(const Bytes& state, std::string& error)
 	auto flag = [&](const char* k, bool& x) { const V* f = v.Find(k); if (!f || f->GetType() != V::Boolean) return false; x = f->GetBoolean(); return true; };
 	const V* format = v.Find("format");
 	ClothState c;
-	if (!format || format->GetType() != V::Text || format->GetText() != StateFormat || !real("t", c.t) || !count("next", c.next) ||
+	const bool isV3 = format && format->GetType() == V::Text && format->GetText() == StateFormat;
+	const bool isV2 = format && format->GetType() == V::Text && format->GetText() == StateFormatV2;
+	if ((!isV3 && !isV2) || !real("t", c.t) || !count("next", c.next) ||
 		!flag("finished", c.finished) || !real("segStart", c.segStart) || !real("segTarget", c.segTarget) ||
 		!count("segN", c.segN) || !count("segJ", c.segJ) || !flag("held", c.held) || !real("heldFor", c.heldFor) ||
 		!real("hPrev", c.hPrev) || !flag("havePrev", c.havePrev) || !real("time", c.time))
 		return Fail(error, "invalid cloth solver state fields");
+	if (isV3) {
+		if (!real("heldStart", c.heldStart)) return Fail(error, "invalid cloth solver state fields (heldStart)");
+	} else {
+		c.heldStart = c.segStart;
+	}
 	const std::size_t dofs = 3*static_cast<std::size_t>(sheet_.verticesU)*sheet_.verticesV;
 	if (!UnpackDoubles(v.Find("x"), dofs, c.x, false) || !UnpackDoubles(v.Find("v"), dofs, c.v, false) ||
 		!UnpackDoubles(v.Find("xPrev"), dofs, c.xPrev, true) || !UnpackDoubles(v.Find("vPrev"), dofs, c.vPrev, true) ||
 		!UnpackDoubles(v.Find("pressure"), dofs/3, c.pressure, true) || !UnpackDoubles(v.Find("traction"), dofs, c.traction, true))
 		return Fail(error, "cloth solver state does not match the configured sheet");
+	if (isV3 && !UnpackDoubles(v.Find("mass"), dofs/3, c.mass, false))
+		return Fail(error, "cloth solver state does not match the configured sheet (mass)");
+	if ((v.Find("dep_mass_rate") || v.Find("dep_momentum_rate") || v.Find("dep_enthalpy_rate")) &&
+		(!UnpackDoubles(v.Find("dep_mass_rate"), dofs/3, c.depMassRate, false) ||
+		 !UnpackDoubles(v.Find("dep_momentum_rate"), dofs, c.depMomentumRate, false) ||
+		 !UnpackDoubles(v.Find("dep_enthalpy_rate"), dofs/3, c.depEnthalpyRate, false)))
+		return Fail(error, "cloth solver state does not match the configured sheet (surface_deposition)");
 	if (!colliders_.empty() && !UnpackDoubles(v.Find("port_colliders"), PortCollider::Size*colliders_.size(), c.colliders, false))
 		return Fail(error, "cloth solver state does not match the configured port colliders");
 	if (v.Find("force") && !UnpackDoubles(v.Find("force"), dofs, c.force, false))

@@ -555,8 +555,9 @@ void Description()
 	std::vector<std::uint32_t> indices;
 	// M7e: surface_load gained a per-vertex force channel, and the cloth offers its
 	// mechanics and stiffness and accepts a partner's steps (five ports); M7h: and its
-	// corotational model's elements (six); m3a.11: and accepts the gas on surface_air (seven).
-	Check(d.ports.size() == 7 && offer && accept && offer->offers && offer->output == "surface" &&
+	// corotational model's elements (six); m3a.11: and accepts the gas on surface_air (seven);
+	// Phase 4: and accepts wet mass/momentum/enthalpy on surface_deposition (eight).
+	Check(d.ports.size() == 8 && offer && accept && offer->offers && offer->output == "surface" &&
 		offer->codec == "mesh.v2" && !accept->offers && accept->codec == "field.v1" && accept->units == "Pa" &&
 		accept->channels.size() == 3 && accept->channels[0].name == "force" && accept->channels[0].units == "N" &&
 		accept->channels[1].name == "pressure" && accept->channels[2].components == 3 &&

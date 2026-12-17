@@ -790,7 +790,79 @@ bool ClothSystem::Initialize(const Sheet& sheet, const ModelConfig& config, std:
 		massPatchArea_.assign(n, 0.0);
 		for (std::uint32_t q = 0; q < n; ++q) massPatchArea_[q] = sum[3*static_cast<std::size_t>(q)];
 	}
+	hasWetMass_ = false;
+	for (std::uint32_t q = 0; q < n; ++q) {
+		if (sheet_.mass[q] != config_.material.density*sheet_.area[q]) { hasWetMass_ = true; break; }
+	}
+	UpdateTriangleMinDensity();
 	Reset(0);
+	return true;
+}
+
+void ClothSystem::UpdateTriangleMinDensity()
+{
+	const std::size_t nt = sheet_.triangles.size();
+	triMinDensity_.resize(nt);
+	for (std::size_t t = 0; t < nt; ++t) {
+		const Triangle& tri = sheet_.triangles[t];
+		double mn = std::numeric_limits<double>::infinity();
+		for (int k = 0; k < 3; ++k) {
+			const std::uint32_t q = tri.v[k];
+			if (sheet_.area[q] > 0.0) mn = std::min(mn, sheet_.mass[q]/sheet_.area[q]);
+		}
+		triMinDensity_[t] = std::isfinite(mn) ? mn : config_.material.density;
+	}
+}
+
+bool ClothSystem::ApplySurfaceDeposition(const std::vector<double>& dm, const std::vector<double>& dP,
+	std::string& error)
+{
+	const std::uint32_t n = sheet_.Vertices();
+	if (dm.size() != n || dP.size() != 3*static_cast<std::size_t>(n)) {
+		error = "surface_deposition size does not match cloth vertices";
+		return false;
+	}
+	bool mutated = false;
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const double dmq = dm[q];
+		const double dpx = dP[3*static_cast<std::size_t>(q)];
+		const double dpy = dP[3*static_cast<std::size_t>(q) + 1];
+		const double dpz = dP[3*static_cast<std::size_t>(q) + 2];
+		if (!std::isfinite(dmq) || dmq < 0.0 || !std::isfinite(dpx) || !std::isfinite(dpy) || !std::isfinite(dpz)) {
+			error = "surface_deposition carries invalid mass or momentum";
+			return false;
+		}
+		if (dmq == 0.0 && dpx == 0.0 && dpy == 0.0 && dpz == 0.0) continue;
+		mutated = true;
+		const double mOld = sheet_.mass[q];
+		double mNew = mOld + dmq;
+		if (linear_) mNew = static_cast<double>(static_cast<float>(mNew));
+		if (!(mNew > 0.0) || !std::isfinite(mNew)) {
+			error = "surface_deposition produced invalid cloth vertex mass";
+			return false;
+		}
+		sheet_.mass[q] = mNew;
+		if (!fixed_[q]) {
+			const double dp[3] = {dpx, dpy, dpz};
+			for (int a = 0; a < 3; ++a) {
+				const std::size_t k = 3*static_cast<std::size_t>(q) + static_cast<std::size_t>(a);
+				const double vOld = v[k];
+				const double vNew = (mOld*vOld + dp[a])/mNew;
+				const double dv = vNew - vOld;
+				v[k] = vNew;
+				if (havePrev) {
+					// Exact BDF2 impulse shift: delta(xHat) = h * dv for any step ratio h / hPrev.
+					vPrev[k] += dv;
+					xPrev[k] -= hPrev*dv;
+				}
+			}
+		}
+	}
+	if (mutated) {
+		hasWetMass_ = true;
+		UpdateTriangleMinDensity();
+		factorValid_ = false;
+	}
 	return true;
 }
 
@@ -1086,7 +1158,7 @@ void ClothSystem::MaskFixed(BlockMatrix& h) const
 }
 
 double ClothSystem::ElementEnergies(const std::vector<double>& pos, std::vector<double>* gradient,
-	BlockMatrix* hessian, bool contact, double allowance) const
+	BlockMatrix* hessian, bool contact, double allowance, bool perTriInertia, double inertia) const
 {
 	// Each family runs colour by colour; the elements of a colour share no vertex,
 	// so they scatter into the gradient and Hessian without conflicts (in chunks
@@ -1104,7 +1176,8 @@ double ClothSystem::ElementEnergies(const std::vector<double>& pos, std::vector<
 				const std::uint32_t t = list[k];
 				const Triangle& tri = sheet_.triangles[t];
 				const V3 xs[3] = {At(pos, tri.v[0]), At(pos, tri.v[1]), At(pos, tri.v[2])};
-				energies[t] = MembraneElement(tri, xs, c11_, c12_, c22_, c66_, gradient ? ge : nullptr, hessian ? he : nullptr, allowance);
+				const double triAllowance = perTriInertia ? 0.25*triMinDensity_[t]*inertia : allowance;
+				energies[t] = MembraneElement(tri, xs, c11_, c12_, c22_, c66_, gradient ? ge : nullptr, hessian ? he : nullptr, triAllowance);
 				if (gradient) for (int a = 0; a < 3; ++a) Accumulate(*gradient, tri.v[a], {{ge[3*a], ge[3*a+1], ge[3*a+2]}});
 				if (hessian) for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) {
 					double* blk = hessian->Block(triSlots_[t][3*a + b]);
@@ -1177,7 +1250,7 @@ double ClothSystem::Evaluate(const Potential& p, const std::vector<double>& pos,
 		}
 		if (hessian) hessian->AddScaled(linearK0_, 1.0);
 		PenaltyContact(pos, gradient, hessian, energy);
-	} else energy = ElementEnergies(pos, gradient, hessian, true, allowance);
+	} else energy = ElementEnergies(pos, gradient, hessian, true, allowance, project && hasWetMass_, p.inertia);
 	if (p.contact && barrier_) {
 		const double e = barrier_->Evaluate(*p.contact, pos, gradient, hessian, project, fixed_);
 		if (!std::isfinite(e)) return std::numeric_limits<double>::infinity();
