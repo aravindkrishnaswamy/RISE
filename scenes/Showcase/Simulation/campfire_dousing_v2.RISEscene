@@ -3,14 +3,15 @@ RISE ASCII SCENE 7
 #                                                                                                           #
 #   File:           campfire_dousing_v2.RISEscene                                                           #
 #   Description:    Phase 4 full 4-solver molecular interaction showcase:                                   #
-#                     - fire.methane (manifold v2, Metal fast, Tier 6, 0.30 m 40 kW wood campfire +         #
-#                       merged 1150 K glowing char bed in cool 275 K / RH 0.80 evening air)                 #
-#                     - cloth.shell (tilted weathered canvas awning pinned on 3 edges, sagging under        #
+#                     - fire.methane (manifold v2, Metal fast, Tier 6, 0.30 m 33 kW wood campfire +         #
+#                       merged 560 K hot char bed in cool 275 K / RH 0.86 twilight air)                     #
+#                     - cloth.shell (tilted woven cotton awning pinned on 3 edges, sagging under            #
 #                       coupled liquid runoff weight + rain surface_deposition)                             #
-#                     - liquid.mac (water pouring onto sagging awning from t = 0.65 s, spilling over the    #
-#                       lip toward the campfire & glowing coals, shedding breakup_parcels)                  #
-#                     - dispersed.parcels (32 fps dyadic water droplets + breakup spray wetting awning,     #
-#                       re-absorbing into puddle, quenching glowing char bed & boiling into Mie steam)      #
+#                     - liquid.mac (water pouring onto sagging awning from t = 1.05 s, spilling over the    #
+#                       lip into the campfire & hot char bed, shedding breakup_parcels)                     #
+#                     - dispersed.parcels (32 fps dyadic water droplets + waterfall breakup spray wetting   #
+#                       the awning, re-absorbing into puddle, quenching the 560 K char bed & boiling into   #
+#                       thick white condensing Mie steam)                                                   #
 #                                                                                                           #
 #   Bake:           RISE_SIMULATION_CACHE_DIR=/Volumes/SSD/RISE-sim-cache \                                 #
 #                   RISE_SIMULATION_TRUSTED_ROOTS=/Volumes/SSD/RISE-sim-cache \                             #
@@ -34,10 +35,10 @@ standard_shader
 
 pathtracing_spectral_rasterizer
 {
-	samples				32
+	samples				24
 	nmbegin				380
 	nmend				780
-	num_wavelengths		32
+	num_wavelengths		16
 	spectral_samples	1
 	hwss				true
 	max_volume_bounce	8
@@ -67,7 +68,7 @@ file_rasterizeroutput
 	type				PNG
 	bpp					8
 	color_space			sRGB
-	exposure			5.2
+	exposure			9.1
 	display_transform	aces
 }
 
@@ -77,141 +78,357 @@ film
 	height				720
 }
 
+# Playback opens at t = 0.75 s (after pre-roll ignition) on a tall blazing wood campfire + smoke,
+# then shows water pouring onto & sagging the canvas awning (t = 1.05..1.45 s), cascading into the
+# fire & hot char bed, and erupting into thick white condensing Mie steam (t = 1.45..2.75 s).
 animation_options
 {
-	time_start			0.0
-	time_end			2.25
+	time_start			0.95
+	time_end			2.75
 	num_frames			37
 	sample_seed			fixed
 	temporal_filter		smooth
 }
 
-# Unobstructed elevated 3/4 hero view: canvas awning & pooling water on the left,
-# spilling water cascade & breakup droplets in the center, blazing wood fire + glowing
-# char bed + charred crib logs in center-right, and backlit Mie steam rising above.
+# Elevated 3/4 hero framing: weathered canvas awning & pooling water on the left, spilling cascade
+# & breakup droplets across the center, roaring wood campfire + stone ring + charred crib logs on
+# center-right, and tall rising wood smoke + backlit white Mie steam filling the upper frame.
 pinhole_camera
 {
 	name			camera
-	location		1.72 -0.82 0.80
-	lookat			0.88 1.04 0.44
+	location		1.78 -1.22 0.78
+	lookat			0.92 1.04 0.60
 	up				0 0 1
-	fov				42.0
+	fov				46.0
 }
 
 ################################################################################
-# TWILIGHT STUDIO LIGHTING (scaled to match physical fire_medium radiance)
+# SOFT STUDIO / TWILIGHT AREA LIGHTING (no harsh point-light awning shadows!)
 ################################################################################
 
-omni_light
+# Cool twilight back-right softbox: positioned well forward of backwall so it backlights
+# forward-scattered Mie steam & water cascade with zero grazing stripe on the brick wall
+uniformcolor_painter
 {
-	name		front_key
-	power		0.25
-	position	0.4 -2.2 2.6
-	color		1.0 0.96 0.92
+	name		pnt_rim_softbox
+	color		0.84 0.92 1.0
 }
 
-omni_light
+lambertian_luminaire_material
 {
-	name		steam_backlight
-	power		4.0
-	position	1.8 2.6 2.2
-	color		0.80 0.90 1.0
+	name		mat_rim_softbox
+	exitance	pnt_rim_softbox
+	material	none
+	scale		0.082
 }
 
-omni_light
+clippedplane_geometry
 {
-	name		awning_rim
-	power		0.7
-	position	-1.4 2.2 2.4
-	color		0.90 0.94 1.0
+	name		geo_rim_softbox
+	pta			0.40 2.55 2.45
+	ptb			2.80 2.55 2.45
+	ptc			2.80 1.75 3.65
+	ptd			0.40 1.75 3.65
+}
+
+standard_object
+{
+	name			rim_softbox
+	geometry		geo_rim_softbox
+	material		mat_rim_softbox
+	casts_shadows	FALSE
+}
+
+# Soft warm front-left overhead softbox (normal faces +y, -z directly onto awning, logs, and slate)
+uniformcolor_painter
+{
+	name		pnt_fill_softbox
+	color		1.0 0.96 0.91
+}
+
+lambertian_luminaire_material
+{
+	name		mat_fill_softbox
+	exitance	pnt_fill_softbox
+	material	none
+	scale		0.016
+}
+
+clippedplane_geometry
+{
+	name		geo_fill_softbox
+	pta			 1.00 -2.60 2.30
+	ptb			-1.80 -2.60 2.30
+	ptc			-1.80 -1.20 3.40
+	ptd			 1.00 -1.20 3.40
+}
+
+standard_object
+{
+	name			fill_softbox
+	geometry		geo_fill_softbox
+	material		mat_fill_softbox
+	casts_shadows	FALSE
 }
 
 ################################################################################
-# MATERIALS & PAINTERS
+# DARK CLEFT SLATE FLAGSTONE FLOOR & WEATHERED LIMEWASHED BRICK BACKDROP
 ################################################################################
 
 uniformcolor_painter
 {
-	name		pnt_slate
-	color		0.055 0.060 0.068
+	name		pnt_mortar_bed
+	color		0.015 0.014 0.013
 }
 
-uniformcolor_painter
+lambertian_material
 {
-	name		pnt_backdrop
-	color		0.018 0.024 0.036
+	name		mat_mortar_bed
+	reflectance	pnt_mortar_bed
 }
 
-uniformcolor_painter
+clippedplane_geometry
 {
-	name		pnt_hearth_stone
-	color		0.115 0.108 0.100
+	name		geo_subfloor
+	pta			-7.96 -4.96 -0.008
+	ptb			10.04 -4.96 -0.008
+	ptc			10.04 11.04 -0.008
+	ptd			-7.96 11.04 -0.008
+	doublesided	true
 }
 
-uniformcolor_painter
+standard_object
+{
+	name		subfloor
+	geometry	geo_subfloor
+	material	mat_mortar_bed
+}
+
+expression_painter
+{
+	name		pnt_slate_flag
+	def			r osl_object_random()
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			l fbm(vec3(q.x*5.5, q.y*5.5, 0.0) + vec3(r*23.0, r*11.0, 0.0), 4, 0.5, 2.0)
+	def			b smoothstep(0.58, 0.82, fbm(q*2.2 + vec3(r*7.0, 3.0, 0.0), 3, 0.5, 2.0))
+	expr		mix(vec3(0.052, 0.055, 0.062), vec3(0.068, 0.060, 0.052), b)*(0.84 + 0.30*r + 0.20*l)
+}
+
+scalar_painter
+{
+	name		sp_slate_h
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			l ridged(q*6.5, 4, 0.5, 2.0)
+	def			f fbm(q*55.0, 2, 0.5, 2.0)
+	expression	0.0014*l + 0.00025*f
+}
+
+relief_modifier
+{
+	name		rel_slate
+	height		sp_slate_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.25
+}
+
+orennayar_material
+{
+	name		mat_slate_base
+	reflectance	pnt_slate_flag
+	roughness	0.65
+}
+
+coated_material
+{
+	name			mat_slate
+	base			mat_slate_base
+	coat_ior		1.48
+	coat_roughness	0.36
+}
+
+box_geometry
+{
+	name		geo_flag_even
+	width		1.0
+	height		0.455
+	depth		0.020
+}
+
+standard_object
+{
+	name		flag_even_src
+	geometry	geo_flag_even
+	material	mat_slate
+	modifier	rel_slate
+	position	1.04 1.04 -1.0
+}
+
+standard_object
+{
+	name			flags_even
+	source			flag_even_src
+	count_u			14
+	count_v			10
+	position		expr(1.04 - 4.54 + (i + 0.5)*0.68 - 0.18*frac(sin(j*12.9898 + 3.0)*43758.5453)) expr(1.04 - 4.42 + j*0.92) expr(-0.0102 + 0.0014*frac(sin(i*3.1 + j*5.7 + 9.0)*43758.5453))
+	scale			0.674 1.0 1.0
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 12.0)*43758.5453))
+}
+
+box_geometry
+{
+	name		geo_flag_odd
+	width		1.0
+	height		0.455
+	depth		0.020
+}
+
+standard_object
+{
+	name		flag_odd_src
+	geometry	geo_flag_odd
+	material	mat_slate
+	modifier	rel_slate
+	position	1.04 1.04 -1.0
+}
+
+standard_object
+{
+	name			flags_odd
+	source			flag_odd_src
+	count_u			14
+	count_v			10
+	position		expr(1.04 - 4.88 + (i + 0.5)*0.68 + 0.14*frac(sin(j*78.233 + 5.0)*43758.5453)) expr(1.04 - 3.96 + j*0.92) expr(-0.0102 + 0.0014*frac(sin(i*4.3 + j*6.1 + 11.0)*43758.5453))
+	scale			0.674 1.0 1.0
+	object_random	expr(frac(sin(i*5.91 + j*2.83 + 19.0)*43758.5453))
+}
+
+# Weathered twilight limewashed brick wall behind the hearth: mid-tone warmth gives crisp contrast
+# for BOTH dark billowing wood smoke (Act 1) AND bright backlit white Mie steam (Act 3).
+expression_painter
+{
+	name		pnt_brick_wall
+	def			row floor(P.z/0.075)
+	def			off 0.1125*mod(row, 2.0)
+	def			col floor((P.x + 1.6 - off)/0.225 + 0.5)
+	def			id cellhash(row*17.31 + col*3.17)
+	def			w fbm(P*3.5, 4, 0.5, 2.0)
+	def			w2 fbm(P*28.0, 3, 0.5, 2.0)
+	def			lime clamp(smoothstep(-0.5, 0.15, w + 0.25*(id - 0.5) + 0.2*w2)*0.80 + 0.10, 0, 1)
+	def			brick vec3(0.145, 0.068, 0.044)*(0.75 + 0.45*id)
+	def			wash vec3(0.20, 0.18, 0.165)*(0.90 + 0.14*w2)
+	expr		mix(brick, wash, lime)
+}
+
+scalar_painter
+{
+	name		sp_brick_wall_h
+	def			p worley_f1(P*42.0, 1.0)
+	expression	0.0009*fbm(P*20.0, 4, 0.5, 2.0) + 0.0006*smoothstep(0.0, 0.12, p)
+}
+
+relief_modifier
+{
+	name		rel_brick_wall
+	height		sp_brick_wall_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.35
+}
+
+orennayar_material
+{
+	name		mat_brick_wall
+	reflectance	pnt_brick_wall
+	roughness	0.92
+}
+
+clippedplane_geometry
+{
+	name		geo_backwall
+	pta			-8.0 3.55 -0.01
+	ptb			 8.0 3.55 -0.01
+	ptc			 8.0 3.55  6.50
+	ptd			-8.0 3.55  6.50
+	doublesided	true
+}
+
+standard_object
+{
+	name		backwall
+	geometry	geo_backwall
+	material	mat_brick_wall
+	modifier	rel_brick_wall
+}
+
+################################################################################
+# PROCEDURAL TIMBER FRAME, WOVEN COTTON CANVAS AWNING & WATER MATERIALS
+################################################################################
+
+expression_painter
 {
 	name		pnt_timber
-	color		0.19 0.125 0.075
-}
-
-uniformcolor_painter
-{
-	name		pnt_canvas
-	color		0.68 0.54 0.36
-}
-
-uniformcolor_painter
-{
-	name		pnt_charred_wood
-	color		0.028 0.024 0.022
-}
-
-orennayar_material
-{
-	name		mat_slate
-	reflectance	pnt_slate
-	roughness	0.86
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 6.0, rnd*3.7, rnd*5.3)
+	def			py -0.04 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.x*10.0, q.y*45.0, q.z*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.x*2.4, q.y*9.0, q.z*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.z - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.0035
+	def			t frac(ph)
+	def			lw 0.24 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.x*5.0, q.y*120.0, q.z*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	expr		mix(vec3(0.32, 0.21, 0.115), vec3(0.17, 0.10, 0.052), k)
 }
 
 orennayar_material
 {
-	name		mat_backdrop
-	reflectance	pnt_backdrop
-	roughness	0.95
-}
-
-orennayar_material
-{
-	name		mat_hearth_stone
-	reflectance	pnt_hearth_stone
-	roughness	0.88
-}
-
-orennayar_material
-{
-	name		mat_timber
+	name		mat_timber_base
 	reflectance	pnt_timber
-	roughness	0.75
+	roughness	0.68
 }
 
-orennayar_material
+coated_material
 {
-	name		mat_canvas
-	reflectance	pnt_canvas
-	roughness	0.80
+	name			mat_timber
+	base			mat_timber_base
+	coat_ior		1.48
+	coat_roughness	0.32
 }
 
-orennayar_material
+# Weathered natural-canvas awning with subtle heritage stripe weave + thin transmission so the
+# campfire illuminates the underside and glows warmly through the sagging cloth.
+expression_painter
 {
-	name		mat_charred_wood
-	reflectance	pnt_charred_wood
-	roughness	0.92
+	name		pnt_canvas_weave
+	def			band step(0.84, frac(u/0.11))
+	def			weath fbm(vec3(u*14.0, v*14.0, 0.0), 3, 0.5, 2.0)
+	def			base vec3(0.68, 0.60, 0.47)*(0.90 + 0.16*weath)
+	def			stripe vec3(0.42, 0.14, 0.09)*(0.90 + 0.16*weath)
+	expr		mix(base, stripe, band)
+}
+
+weave_material
+{
+	name			mat_canvas
+	fabric			cotton
+	warp_color		pnt_canvas_weave
+	weft_color		pnt_canvas_weave
+	transmission	thin
+	sheer			0.04
+	warp_transmit	0.22
+	weft_transmit	0.22
 }
 
 dielectric_material
 {
 	name				mat_water
-	tau					0.94 0.98 0.995
+	tau					0.88 0.96 0.99
 	ior					1.333
 	scattering			10000
 	henyey-greenstein	FALSE
@@ -223,64 +440,15 @@ null_boundary_material
 }
 
 ################################################################################
-# ENVIRONMENT: SLATE GROUND, HEARTH PAD, TIMBER AWNING FRAME & CRIB LOGS
+# TIMBER AWNING SUPPORT FRAME (3-sided frame open toward the campfire)
 ################################################################################
 
-clippedplane_geometry
-{
-	name		geo_ground
-	pta			-12.0 -6.0 -0.004
-	ptb			 12.0 -6.0 -0.004
-	ptc			 12.0  8.0 -0.004
-	ptd			-12.0  8.0 -0.004
-}
-
-standard_object
-{
-	name		ground
-	geometry	geo_ground
-	material	mat_slate
-}
-
-clippedplane_geometry
-{
-	name		geo_backwall
-	pta			-12.0 3.6 -0.004
-	ptb			 12.0 3.6 -0.004
-	ptc			 12.0 3.6  6.0
-	ptd			-12.0 3.6  6.0
-}
-
-standard_object
-{
-	name		backwall
-	geometry	geo_backwall
-	material	mat_backdrop
-}
-
-cylinder_geometry
-{
-	name		geo_hearth_pad
-	axis		z
-	radius		0.76
-	height		0.006
-}
-
-standard_object
-{
-	name		hearth_pad
-	geometry	geo_hearth_pad
-	position	1.04 1.04 0.0
-	material	mat_hearth_stone
-}
-
-# Timber awning support poles (3-sided frame open toward the campfire)
 cylinder_geometry
 {
 	name		geo_pole_tall
 	axis		z
 	radius		0.018
-	height		0.76
+	height		0.80
 }
 
 cylinder_geometry
@@ -288,7 +456,7 @@ cylinder_geometry
 	name		geo_pole_front
 	axis		z
 	radius		0.018
-	height		0.61
+	height		0.64
 }
 
 cylinder_geometry
@@ -309,124 +477,592 @@ cylinder_geometry
 
 standard_object
 {
-	name		pole_back_south
-	geometry	geo_pole_tall
-	position	0.37 0.75 0.38
-	material	mat_timber
+	name			pole_back_south
+	geometry		geo_pole_tall
+	position		0.35 0.75 0.40
+	material		mat_timber
+	object_random	0.13
 }
 
 standard_object
 {
-	name		pole_back_north
-	geometry	geo_pole_tall
-	position	0.37 1.33 0.38
-	material	mat_timber
+	name			pole_back_north
+	geometry		geo_pole_tall
+	position		0.35 1.33 0.40
+	material		mat_timber
+	object_random	0.41
 }
 
 standard_object
 {
-	name		pole_front_south
-	geometry	geo_pole_front
-	position	0.92 0.75 0.305
-	material	mat_timber
+	name			pole_front_south
+	geometry		geo_pole_front
+	position		0.90 0.75 0.32
+	material		mat_timber
+	object_random	0.67
 }
 
 standard_object
 {
-	name		pole_front_north
-	geometry	geo_pole_front
-	position	0.92 1.33 0.305
-	material	mat_timber
+	name			pole_front_north
+	geometry		geo_pole_front
+	position		0.90 1.33 0.32
+	material		mat_timber
+	object_random	0.89
 }
 
 standard_object
 {
-	name		rail_back
-	geometry	geo_rail_back
-	position	0.37 1.04 0.74
-	material	mat_timber
+	name			rail_back
+	geometry		geo_rail_back
+	position		0.35 1.04 0.78
+	material		mat_timber
+	object_random	0.27
 }
 
 standard_object
 {
-	name		rail_south
-	geometry	geo_rail_side
-	position	0.65 0.75 0.668
-	orientation	0 15 0
-	material	mat_timber
+	name			rail_south
+	geometry		geo_rail_side
+	position		0.63 0.75 0.703
+	orientation		0 16 0
+	material		mat_timber
+	object_random	0.53
 }
 
 standard_object
 {
-	name		rail_north
-	geometry	geo_rail_side
-	position	0.65 1.33 0.668
-	orientation	0 15 0
-	material	mat_timber
+	name			rail_north
+	geometry		geo_rail_side
+	position		0.63 1.33 0.703
+	orientation		0 16 0
+	material		mat_timber
+	object_random	0.79
 }
 
-# Charred wood crib logs around the 0.30 m campfire at (1.04, 1.04)
+################################################################################
+# WOOD CAMPFIRE BASE (Ash Apron + Natural Cleft Stone Ring + Cracked Charred Logs)
+################################################################################
+
+expression_painter
+{
+	name		pnt_wood_ash
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			n fbm(q*24.0, 4, 0.5, 2.0)
+	def			r length(vec3(q.x, q.y, 0.0))
+	def			edge smoothstep(0.28, 0.16, r)
+	expr		mix(vec3(0.045, 0.044, 0.043), vec3(0.095, 0.091, 0.086), edge*(0.45 + 0.55*n))
+}
+
+orennayar_material
+{
+	name		mat_wood_ash
+	reflectance	pnt_wood_ash
+	roughness	0.96
+}
+
+lathe_geometry
+{
+	name			geo_ash_apron
+	axis			z
+	n_radial		64
+	profile_point	0.000 0.000
+	profile_point	0.295 0.000
+	profile_point	0.270 0.003
+	profile_point	0.215 0.005
+	profile_point	0.000 0.005
+}
+
+standard_object
+{
+	name		wood_ash_apron
+	geometry	geo_ash_apron
+	material	mat_wood_ash
+	position	1.04 1.04 0.0
+}
+
+# Alligator-cracked charred wood bark with worley fissures & micro-relief
+expression_painter
+{
+	name		pnt_charred_wood
+	def			r osl_object_random()
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			cr worley_f1(q*85.0 + vec3(r*5.0, r*7.0, 0.0), 1.0)
+	def			gr fbm(vec3(q.x*18.0, q.y*65.0, q.z*65.0) + vec3(r*11.0, 0.0, 0.0), 3, 0.5, 2.0)
+	def			dist smoothstep(0.11, 0.23, length(vec3(q.x, q.y, 0.0)))
+	def			char_col vec3(0.022, 0.020, 0.019)*(0.70 + 0.55*smoothstep(0.08, 0.55, cr))
+	def			bark_col vec3(0.075, 0.052, 0.036)*(0.75 + 0.45*gr)
+	expr		mix(char_col, bark_col, dist*0.58)
+}
+
+scalar_painter
+{
+	name		sp_char_h
+	def			q P - vec3(1.04, 1.04, 0.0)
+	expression	0.0020*fbm(q*55.0, 3, 0.5, 2.0) - 0.0022*smoothstep(0.28, 0.0, worley_f1(q*90.0, 1.0))
+}
+
+relief_modifier
+{
+	name		rel_char
+	height		sp_char_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.50
+}
+
+orennayar_material
+{
+	name		mat_charred_wood
+	reflectance	pnt_charred_wood
+	roughness	0.92
+}
+
+# Subtle glowing ember coal bed under the charred logs
+blackbody_painter
+{
+	name		ember_glow_bb
+	temperature	1050
+	normalize	FALSE
+	units		per_nm
+	scale		0.14
+}
+
+lambertian_luminaire_material
+{
+	name		mat_glowing_coals
+	exitance	ember_glow_bb
+	material	mat_charred_wood
+	scale		1.0
+}
+
 cylinder_geometry
 {
-	name		geo_log_x
+	name		geo_ember_bed
+	axis		z
+	radius		0.155
+	height		0.012
+}
+
+standard_object
+{
+	name		glowing_char_bed
+	geometry	geo_ember_bed
+	material	mat_glowing_coals
+	modifier	rel_char
+	position	1.04 1.04 0.006
+}
+
+ellipsoid_geometry
+{
+	name		geo_coal_chunk
+	radii		0.024 0.016 0.010
+}
+
+standard_object
+{
+	name		coal_chunk_src
+	geometry	geo_coal_chunk
+	material	mat_glowing_coals
+	modifier	rel_char
+	position	1.04 1.04 -1.0
+}
+
+standard_object
+{
+	name			coal_chunk_00
+	source			coal_chunk_src
+	position		1.075 1.040 0.014
+	orientation		0 0 0.0
+	scale			0.650 0.650 0.600
+	object_random	0.8541
+}
+
+standard_object
+{
+	name			coal_chunk_01
+	source			coal_chunk_src
+	position		1.115 1.048 0.015
+	orientation		0 0 53.0
+	scale			0.900 0.836 0.726
+	object_random	0.4721
+}
+
+standard_object
+{
+	name			coal_chunk_02
+	source			coal_chunk_src
+	position		1.091 1.143 0.013
+	orientation		0 0 106.0
+	scale			0.799 0.672 0.851
+	object_random	0.0902
+}
+
+standard_object
+{
+	name			coal_chunk_03
+	source			coal_chunk_src
+	position		1.064 1.085 0.016
+	orientation		0 0 159.0
+	scale			0.699 0.858 0.677
+	object_random	0.7082
+}
+
+standard_object
+{
+	name			coal_chunk_04
+	source			coal_chunk_src
+	position		0.952 1.136 0.017
+	orientation		0 0 265.0
+	scale			0.848 0.879 0.628
+	object_random	0.9443
+}
+
+standard_object
+{
+	name			coal_chunk_05
+	source			coal_chunk_src
+	position		1.003 1.094 0.011
+	orientation		0 0 318.0
+	scale			0.747 0.715 0.754
+	object_random	0.5623
+}
+
+standard_object
+{
+	name			coal_chunk_06
+	source			coal_chunk_src
+	position		0.949 1.094 0.017
+	orientation		0 0 11.0
+	scale			0.997 0.901 0.880
+	object_random	0.1803
+}
+
+standard_object
+{
+	name			coal_chunk_07
+	source			coal_chunk_src
+	position		1.002 1.026 0.011
+	orientation		0 0 64.0
+	scale			0.896 0.737 0.706
+	object_random	0.7984
+}
+
+standard_object
+{
+	name			coal_chunk_08
+	source			coal_chunk_src
+	position		0.960 1.029 0.016
+	orientation		0 0 117.0
+	scale			0.796 0.923 0.831
+	object_random	0.4164
+}
+
+standard_object
+{
+	name			coal_chunk_09
+	source			coal_chunk_src
+	position		0.950 0.959 0.012
+	orientation		0 0 170.0
+	scale			0.696 0.759 0.657
+	object_random	0.0344
+}
+
+standard_object
+{
+	name			coal_chunk_10
+	source			coal_chunk_src
+	position		1.036 0.984 0.015
+	orientation		0 0 223.0
+	scale			0.945 0.944 0.783
+	object_random	0.6525
+}
+
+standard_object
+{
+	name			coal_chunk_11
+	source			coal_chunk_src
+	position		1.102 1.004 0.015
+	orientation		0 0 22.0
+	scale			0.994 0.802 0.860
+	object_random	0.5066
+}
+
+# Natural cleft fire-ring stones around the 0.30 m campfire
+expression_painter
+{
+	name		pnt_stone
+	def			r osl_object_random()
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			n fbm(q*14.0 + vec3(r*13.0, r*7.0, 0.0), 4, 0.5, 2.0)
+	def			soot smoothstep(0.29, 0.20, length(vec3(q.x, q.y, 0.0)))
+	def			rock mix(vec3(0.085, 0.082, 0.078), vec3(0.118, 0.105, 0.092), r)*(0.80 + 0.35*n)
+	expr		mix(rock, vec3(0.032, 0.030, 0.029), soot*0.65)
+}
+
+scalar_painter
+{
+	name		sp_stone_h
+	def			q P - vec3(1.04, 1.04, 0.0)
+	expression	0.0032*ridged(q*18.0, 4, 0.5, 2.0)
+}
+
+relief_modifier
+{
+	name		rel_stone
+	height		sp_stone_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.40
+}
+
+orennayar_material
+{
+	name		mat_stone
+	reflectance	pnt_stone
+	roughness	0.88
+}
+
+ellipsoid_geometry
+{
+	name		geo_stone
+	radii		0.065 0.050 0.040
+}
+
+standard_object
+{
+	name		stone_src
+	geometry	geo_stone
+	material	mat_stone
+	modifier	rel_stone
+	position	1.04 1.04 -1.0
+}
+
+standard_object
+{
+	name			stone_00
+	source			stone_src
+	position		1.300 1.058 0.030
+	orientation		0.00 5.00 93.85
+	scale			1.26 1.00 1.20
+	object_random	0.0000
+}
+
+standard_object
+{
+	name			stone_01
+	source			stone_src
+	position		1.243 1.144 0.023
+	orientation		-3.18 -4.85 106.11
+	scale			0.90 1.01 0.87
+	object_random	0.6180
+}
+
+standard_object
+{
+	name			stone_02
+	source			stone_src
+	position		1.195 1.241 0.036
+	orientation		5.39 4.43 133.99
+	scale			1.02 0.98 0.75
+	object_random	0.2361
+}
+
+standard_object
+{
+	name			stone_03
+	source			stone_src
+	position		1.045 1.289 0.033
+	orientation		-5.97 -3.74 183.73
+	scale			1.22 1.02 1.16
+	object_random	0.8541
+}
+
+standard_object
+{
+	name			stone_04
+	source			stone_src
+	position		0.988 1.264 0.022
+	orientation		4.73 2.84 205.11
+	scale			0.84 0.97 1.01
+	object_random	0.4721
+}
+
+standard_object
+{
+	name			stone_05
+	source			stone_src
+	position		0.821 1.186 0.034
+	orientation		-2.05 -1.77 240.72
+	scale			1.15 1.04 0.70
+	object_random	0.0902
+}
+
+standard_object
+{
+	name			stone_06
+	source			stone_src
+	position		0.821 1.122 0.035
+	orientation		-1.24 0.60 240.70
+	scale			1.12 0.95 1.05
+	object_random	0.7082
+}
+
+standard_object
+{
+	name			stone_07
+	source			stone_src
+	position		0.809 0.965 0.022
+	orientation		4.16 0.60 277.13
+	scale			0.85 1.06 1.14
+	object_random	0.3262
+}
+
+standard_object
+{
+	name			stone_08
+	source			stone_src
+	position		0.844 0.871 0.031
+	orientation		-5.82 -1.77 311.16
+	scale			1.24 0.93 0.73
+	object_random	0.9443
+}
+
+standard_object
+{
+	name			stone_09
+	source			stone_src
+	position		0.950 0.832 0.037
+	orientation		5.71 2.84 347.90
+	scale			0.99 1.07 0.91
+	object_random	0.5623
+}
+
+standard_object
+{
+	name			stone_10
+	source			stone_src
+	position		1.096 0.789 0.023
+	orientation		-3.86 -3.74 380.57
+	scale			0.93 0.92 1.20
+	object_random	0.1803
+}
+
+standard_object
+{
+	name			stone_11
+	source			stone_src
+	position		1.152 0.822 0.029
+	orientation		0.84 4.43 381.89
+	scale			1.26 1.09 0.83
+	object_random	0.7984
+}
+
+standard_object
+{
+	name			stone_12
+	source			stone_src
+	position		1.259 0.962 0.038
+	orientation		2.43 -4.85 418.32
+	scale			0.88 0.90 0.78
+	object_random	0.4164
+}
+
+# Charred crib logs scaled to the 0.30 m campfire
+cylinder_geometry
+{
+	name		geo_log_base
 	axis		x
-	radius		0.026
+	radius		0.028
 	height		0.34
 }
 
 cylinder_geometry
 {
-	name		geo_log_y
-	axis		y
-	radius		0.026
-	height		0.34
+	name		geo_log_med
+	axis		x
+	radius		0.025
+	height		0.31
+}
+
+cylinder_geometry
+{
+	name		geo_log_short
+	axis		x
+	radius		0.022
+	height		0.24
 }
 
 standard_object
 {
-	name		log_south
-	geometry	geo_log_x
-	position	1.04 0.92 0.028
-	orientation	0 2 8
-	material	mat_charred_wood
+	name			wood_log_01
+	geometry		geo_log_base
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.020 0.925 0.028
+	orientation		0 2 12
+	object_random	0.17
 }
 
 standard_object
 {
-	name		log_north
-	geometry	geo_log_x
-	position	1.04 1.16 0.028
-	orientation	0 -2 -10
-	material	mat_charred_wood
+	name			wood_log_02
+	geometry		geo_log_base
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.055 1.152 0.029
+	orientation		0 -2 -14
+	object_random	0.43
 }
 
 standard_object
 {
-	name		log_west
-	geometry	geo_log_y
-	position	0.92 1.04 0.056
-	orientation	-3 0 6
-	material	mat_charred_wood
+	name			wood_log_03
+	geometry		geo_log_med
+	material		mat_charred_wood
+	modifier		rel_char
+	position		0.935 1.055 0.052
+	orientation		0 -5 78
+	object_random	0.68
 }
 
 standard_object
 {
-	name		log_east
-	geometry	geo_log_y
-	position	1.16 1.04 0.056
-	orientation	3 0 -8
-	material	mat_charred_wood
+	name			wood_log_04
+	geometry		geo_log_med
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.148 1.028 0.054
+	orientation		0 6 -104
+	object_random	0.82
 }
 
-# Invisible overhead rain emitter mesh (above camera frustum) positioned over awning & western coal apron
-# so rain wets the awning and western coals without interfering with central burner ignition.
+standard_object
+{
+	name			wood_log_05
+	geometry		geo_log_short
+	material		mat_charred_wood
+	modifier		rel_char
+	position		0.975 1.128 0.060
+	orientation		0 8 -28
+	object_random	0.29
+}
+
+# Invisible overhead rain emitter directly above the canvas awning (x in [0.42, 0.888]):
+# While the dry awning is taut (Act 1, t < 1.25 s), 100% of rain is caught by the cloth via
+# surface_deposition so Act 1 shows pure roaring wood fire + rising wood smoke with zero early steam.
+# Once liquid.mac pours onto the awning and sags its front lip inward (Act 2-3, t >= 1.35 s), both
+# the uncovered lip rain and the waterfall's breakup_parcels cascade onto the 560 K hot char bed
+# and flash-boil into thick white condensing Mie steam.
 clippedplane_geometry
 {
 	name		geo_rain_emitter
-	pta			0.46 0.84 1.15
-	ptb			1.12 0.84 1.15
-	ptc			1.12 1.24 1.15
-	ptd			0.46 1.24 1.15
+	pta			0.42 0.82 1.10
+	ptb			0.888 0.82 1.10
+	ptc			0.888 1.26 1.10
+	ptd			0.42 1.26 1.10
 }
 
 standard_object
@@ -445,36 +1081,37 @@ fire_simulation
 {
 	name					wood_fire
 	manifold				v2
-	fuel					methane
+	fuel					wood
 	pool_diameter_m			0.30
 	heat_release_rate_kw	33
-	methane_soot_yield		0.012
+	methane_soot_yield		0.028
+	pilot_duration			16
 	tier					6
 	mode					fast
 	backend					metal
 	workers					8
 	char_bed				TRUE
-	char_bed_temperature_k	1380
+	char_bed_temperature_k	560
 	char_bed_char_kg_m2		3.0
 	char_bed_water_kg_m2	0
 	ambient_temperature_k	275
-	ambient_rh				0.82
+	ambient_rh				0.86
 	frame_origin_s			0.0
-	end_time_s				2.25
+	end_time_s				2.75
 }
 
 cloth_simulation
 {
 	name				awning
-	frames				37
+	frames				45
 	frame_rate			16
 	substeps			4
 	size_u				0.56
 	size_v				0.56
 	vertices_u			17
 	vertices_v			17
-	origin				0.38 0.76 0.74
-	axis_u				0.9659258 0.0 -0.2588190
+	origin				0.36 0.76 0.78
+	axis_u				0.9612617 0.0 -0.2756374
 	axis_v				0.0 1.0 0.0
 	gravity				0 0 -9.80665
 	material			denim-twill
@@ -490,16 +1127,16 @@ cloth_simulation
 liquid_simulation
 {
 	name			runoff
-	frames			37
+	frames			45
 	frame_rate		16
-	domain_min		0.30 0.68 0.0
-	domain_size		0.94 0.72 0.96
+	domain_min		0.28 0.68 0.0
+	domain_size		0.96 0.72 0.98
 	resolution		48
 	gravity			0 0 -9.80665
 	top				wall
 	parcel_bridge	TRUE
 	sheet			awning port coupling implicit
-	source			pour sphere 0.58 1.04 0.82 0.055 speed 0.95 direction 0.35 0 -0.94 start 0.35 end 2.15
+	source			pour sphere 0.56 1.04 0.86 0.055 speed 1.10 direction 0.35 0 -0.94 start 1.05 end 2.65
 	threads			8
 }
 
@@ -511,16 +1148,16 @@ dispersed_parcels_simulation
 	liquid_coupled		TRUE
 	surface_coupled		TRUE
 	bed_plane_z			0.02
-	frames				73
+	frames				89
 	frame_rate			32
 	substeps			4
 	workers				8
-	parcel_count		16
-	emission_rate		320
-	radius				0.00065
-	multiplicity		160
+	parcel_count		0
+	emission_rate		420
+	radius				0.00045
+	multiplicity		380
 	temperature			282
-	velocity			0.45 0 -2.2
+	velocity			0.0 0.0 -2.4
 	gravity				0 0 -9.80665
 	emitter				rain_emitter
 }
@@ -554,85 +1191,9 @@ simulation_group
 }
 
 ################################################################################
-# SIMULATED VISUAL ASSETS: LIVE GLOWING CHAR BED, FIRE+STEAM, AWNING, WATER, SPRAY
+# SIMULATED VISUAL ASSETS: AWNING, WATERFALL, DROPLETS & FIRE+SMOKE+STEAM MEDIUM
 ################################################################################
 
-# Live glowing char bed driven by wood_fire.bed temperature (physical Planck radiance,
-# visibly darkens from glowing orange-red to black where water quenches it below 500 K)
-simulated_grid_scalar_painter
-{
-	name		bed_temp_painter
-	source		wood_fire.bed
-	channel		temperature
-}
-
-blackbody_painter
-{
-	name				bed_bb
-	temperature_painter	bed_temp_painter
-	normalize			FALSE
-	units				per_nm
-	cutoff_kelvin		500.0
-	scale				0.4
-}
-
-lambertian_luminaire_material
-{
-	name		mat_glowing_bed
-	exitance	bed_bb
-	material	mat_charred_wood
-	scale		1.0
-}
-
-circulardisk_geometry
-{
-	name		geo_glowing_bed
-	axis		z
-	radius		0.30
-}
-
-standard_object
-{
-	name		glowing_char_bed
-	geometry	geo_glowing_bed
-	position	1.04 1.04 0.006
-	material	mat_glowing_bed
-}
-
-# Inner crib ember bed directly under the burning wood logs
-blackbody_painter
-{
-	name		inner_ember_bb
-	temperature	1450
-	normalize	FALSE
-	units		per_nm
-	scale		0.35
-}
-
-lambertian_luminaire_material
-{
-	name		mat_inner_embers
-	exitance	inner_ember_bb
-	material	mat_charred_wood
-	scale		1.0
-}
-
-circulardisk_geometry
-{
-	name		geo_inner_embers
-	axis		z
-	radius		0.145
-}
-
-standard_object
-{
-	name		inner_ember_bed
-	geometry	geo_inner_embers
-	position	1.04 1.04 0.008
-	material	mat_inner_embers
-}
-
-# Cloth awning mesh
 simulated_mesh_geometry
 {
 	name			geo_awning
@@ -647,7 +1208,6 @@ standard_object
 	material	mat_canvas
 }
 
-# Liquid runoff mesh
 simulated_mesh_geometry
 {
 	name		geo_runoff
@@ -661,12 +1221,11 @@ standard_object
 	material	mat_water
 }
 
-# Falling rain + breakup water droplets (with motion blur!)
 simulated_points_geometry
 {
 	name			geo_spray
 	source			spray.parcels
-	radius_scale	1.4
+	radius_scale	1.35
 	motion_blur		TRUE
 }
 
@@ -677,7 +1236,6 @@ standard_object
 	material	mat_water
 }
 
-# V2 wood flame + condensing Mie water-mist steam volume
 fire_medium
 {
 	name				flame_and_steam
