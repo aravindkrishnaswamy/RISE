@@ -300,6 +300,11 @@ public:
 		std::string& error) = 0;
 	virtual PortStatus Accept(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded,
 		std::string& error) = 0;
+	// Phase 4 (additive): like Accept, also returning the producer's offer timestamp so
+	// receivers can distinguish lagged (offerTime <= stepStart) from same-step (offerTime > stepStart)
+	// exchanges at exact macro-step commit boundaries (t_n^+ vs t_n^-).
+	virtual PortStatus AcceptWithOfferTime(const std::string& port, double time,
+		std::shared_ptr<const Bytes>& encoded, double& offerTime, std::string& error);
 	virtual bool OfferStatic(const std::string& type, std::shared_ptr<const Bytes> payload, std::string& error);
 	virtual PortStatus ResolveStatic(const std::string& digest, std::size_t budget,
 		std::shared_ptr<const Bytes>& payload, std::string& error);
@@ -492,6 +497,8 @@ public:
 		std::string& error) override;
 	PortStatus Accept(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded,
 		std::string& error) override;
+	PortStatus AcceptWithOfferTime(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded,
+		double& offerTime, std::string& error) override;
 	bool OfferStatic(const std::string& type, std::shared_ptr<const Bytes> payload, std::string& error) override;
 	PortStatus ResolveStatic(const std::string& digest, std::size_t budget, std::shared_ptr<const Bytes>& payload,
 		std::string& error) override;
@@ -513,6 +520,8 @@ public:
 		std::string& error) override;
 	PortStatus Accept(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded,
 		std::string& error) override;
+	PortStatus AcceptWithOfferTime(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded,
+		double& offerTime, std::string& error) override;
 	PortStatus ResolveStatic(const std::string& digest, std::size_t budget, std::shared_ptr<const Bytes>& payload,
 		std::string& error) override;
 	// cloth.shell m3a.11 (gas_sample time reconstruction; additive): Accept's entry (the latest at or

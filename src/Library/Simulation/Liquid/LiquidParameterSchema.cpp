@@ -390,6 +390,7 @@ ParameterSchema Build()
 	{ auto& p = P("linear_extrapolation_layers", SchemaType::Count, "1", "", "Of the interface layers, those extrapolated linearly (second-order surface velocity)"); range(p, 0, 8); }
 	P("publish_fields", SchemaType::Bool, "FALSE", "", "Publish the `fields` output (grid.v1) and offer it as a port");
 	P("publish_particles", SchemaType::Bool, "FALSE", "", "Publish the `particles` output (needs particles; about 40 bytes per particle per frame)");
+	P("parcel_bridge", SchemaType::Bool, "", "", "Phase 4: enable liquid_state, breakup_parcels, and liquid_deposition ports for coupling with dispersed.parcels (default FALSE; keyed only when TRUE)");
 	{ auto& p = P("threads", SchemaType::Count, "", "", "Solver threads (default min(16, cores)); results do not depend on it, never keyed");
 	  range(p, 1, 256); p.keyed = false; }
 	auto F = [&s](const char* name, SchemaChunkField::Kind kind, const char* doc) {

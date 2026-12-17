@@ -340,6 +340,33 @@ public:
 	bool Fields(GridFrame& frame, std::string& error) const;
 	bool Points(PointsFrame& frame, std::string& error) const;
 
+	// Phase 4 (§6.5): liquid.mac <-> dispersed.parcels molecular bridge.
+	struct BreakupParcel {
+		V3 position{{0, 0, 0}};
+		V3 velocity{{0, 0, 0}};
+		double mass = 0.0;
+		double radius = 0.0;
+		double temperatureK = 300.0;
+	};
+	//! Per-cell puddle re-absorption eligibility flag (1.0 in wet connected
+	//! components with effective diameter >= 2.5 dx, 0.0 elsewhere; hysteresis
+	//! deadband against < 1.5 dx breakup).
+	void ComputePuddleFlags(std::vector<float>& flags) const;
+	//! Encodes the Phase 4 liquid_state port (phi, puddle_flag, velocity).
+	bool LiquidStateFrame(GridFrame& frame, std::string& error) const;
+	//! Extracts detached wet connected components with effective diameter < 1.5 dx
+	//! (excluding cells overlapping active sources), updating phi, marker particles,
+	//! and targetVolume_ so extracted parcel mass == density * dV_phi and
+	//! sum(m_p v_p) == dP_MAC from FluidMomentum() to machine precision.
+	void ExtractBreakupParcels(std::vector<BreakupParcel>& out, double& extractedVolume,
+		V3& extractedMomentum, double temperatureK = 300.0);
+	//! Conservatively absorbs per-cell deposited water mass (kg) and momentum
+	//! (kg*m/s) into phi, targetVolume_, and MAC face velocities so Volume() gains
+	//! exact mass/density and FluidMomentum() gains exact deposited momentum.
+	bool AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
+		const std::array<std::vector<double>, 3>& cellMomentumKGMPerS,
+		double& absorbedVolume, V3& absorbedMomentum, std::string& error);
+
 	Pool* ThreadPool() const { return pool_.get(); }
 	//! Tests only: the scratch pool (to poison its free arrays between steps).
 	Scratch& ScratchForTests() const { return scratch_; }

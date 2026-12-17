@@ -71,6 +71,45 @@ PortDeclaration SurfaceDepositionPort(bool offers)
 	              {"momentum_rate", "momentum_rate", "N", 3, true}};
 	return p;
 }
+PortDeclaration LiquidStatePort(bool offers)
+{
+	PortDeclaration p;
+	p.name = "liquid_state";
+	p.quantity = "liquid_state";
+	p.units = "SI";
+	p.codec = "grid.v1";
+	p.offers = offers;
+	p.channels = {{"phi", "signed_distance", "m", 1, false},
+	              {"puddle_flag", "puddle_flag", "1", 1, false},
+	              {"velocity", "velocity", "m/s", 3, false}};
+	return p;
+}
+PortDeclaration BreakupParcelsPort(bool offers)
+{
+	PortDeclaration p;
+	p.name = "breakup_parcels";
+	p.quantity = "breakup_parcels";
+	p.units = "SI";
+	p.codec = "points.v1";
+	p.offers = offers;
+	p.channels = {{"mass", "mass", "kg", 1, false},
+	              {"multiplicity", "multiplicity", "1", 1, false},
+	              {"temperature", "temperature", "K", 1, false}};
+	return p;
+}
+PortDeclaration LiquidDepositionPort(bool offers)
+{
+	PortDeclaration p;
+	p.name = "liquid_deposition";
+	p.quantity = "liquid_deposition";
+	p.units = "SI";
+	p.codec = "grid.v1";
+	p.offers = offers;
+	p.channels = {{"enthalpy_rate", "enthalpy_rate", "W/m3", 1, true},
+	              {"mass_rate", "mass_rate", "kg/(m3*s)", 1, true},
+	              {"momentum_rate", "momentum_rate", "kg/(m2*s2)", 3, true}};
+	return p;
+}
 bool SpeciesRouteIsPredictive(const std::string& a, const std::string& b)
 {
 	return !a.empty() && a == b;

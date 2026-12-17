@@ -3,6 +3,8 @@
 #include "ParcelParameterSchema.h"
 #include "ParcelDeposition.h"
 #include "ParcelPorts.h"
+#include "../SimulationField.h"
+#include "../SimulationMesh.h"
 #include "../SimulationPoints.h"
 #include "../SimulationGrid.h"
 #include "../SimulationPortAdapters.h"
@@ -173,16 +175,21 @@ struct Config {
 			return std::nextafter(boundary, std::numeric_limits<double>::infinity());
 		return nominal;
 	}
-	bool ValidPopulation(std::uint64_t size, double time) const
+	bool ValidPopulation(std::uint64_t size, std::uint64_t breakupBirthCount, double time) const
 	{
-		if (size < count || size > maximumCount) return false;
-		if (emissionRate == 0) return size == count;
-		return (size == count || BirthTime(size - 1) <= time) && BirthTime(size) > time;
+		if (!liquidCoupled && breakupBirthCount != 0) return false;
+		if (breakupBirthCount > size || size > maximumCount) return false;
+		const std::uint64_t scheduled = size - breakupBirthCount;
+		if (scheduled < count) return false;
+		if (emissionRate == 0) return scheduled == count;
+		return (scheduled == count || BirthTime(scheduled - 1) <= time) && BirthTime(scheduled) > time;
 	}
 	unsigned workers = 1;
 	std::uint8_t producerTag = 0;
 	bool fireCoupled = false;
 	bool hasBedPlane = false;
+	bool liquidCoupled = false;
+	bool surfaceCoupled = false;
 	double bedPlaneZ = 0;
 	double interval = 1.0 / 30, radius = 1e-4, multiplicity = 1, temperature = 300, liquidFraction = 1,
 	       headFloor = 200, carrierCp = 1006;
@@ -375,6 +382,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		if (p.keyed && !(p.name == "emission_rate" && canonical.GetFloat() == 0) &&
 		    !(p.name == "target_species" && canonical.GetText() == "native") &&
 		    !(p.name == "fire_coupled" && !canonical.GetBoolean()) &&
+		    !(p.name == "liquid_coupled" && !canonical.GetBoolean()) &&
+		    !(p.name == "surface_coupled" && !canonical.GetBoolean()) &&
 		    !(p.name == "bed_plane_z" && canonical.GetText().empty()))
 			effective.emplace_back(p.name, canonical);
 	}
@@ -436,6 +445,15 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 	c.ambient.radiationG = real("radiation_G");
 	c.ambient.pressure = real("pressure");
 	c.fireCoupled = values.Find("fire_coupled")->GetBoolean();
+	c.liquidCoupled = values.Find("liquid_coupled")->GetBoolean();
+	c.surfaceCoupled = values.Find("surface_coupled")->GetBoolean();
+	if (c.liquidCoupled) {
+		constexpr std::uint64_t kBreakupHeadroom = 65536ULL;
+		if (c.maximumCount > std::numeric_limits<std::uint32_t>::max() - kBreakupHeadroom)
+			return Fail(error, "parcel liquid_coupled headroom exceeds 32-bit index space");
+		c.maximumCount += kBreakupHeadroom;
+		if (!AdmitGrid(c, c.grid.dimensions, error)) return false;
+	}
 	if (const auto* bedZ = values.Find("bed_plane_z"); bedZ && bedZ->GetType() == V::Text && !bedZ->GetText().empty()) {
 		char* end = nullptr;
 		const double zVal = std::strtod(bedZ->GetText().c_str(), &end);
@@ -490,6 +508,32 @@ struct State {
 	std::uint64_t next = 0, segmentCount = 0, segmentIndex = 0;
 	bool macroActive = false, finished = false;
 	Bytes lastSources, lastBedDeposition;
+	// Phase 4: liquid.mac bridge state (liquid_coupled).
+	bool liquidBound = false;
+	GridDomain liquidDomain;
+	std::vector<float> liquidPhi;
+	std::vector<float> liquidPuddleFlag;
+	std::vector<double> liquidDepMass;
+	std::vector<double> liquidDepEnthalpy;
+	std::array<std::vector<double>, 3> liquidDepMomentum;
+	Bytes lastLiquidDeposition;
+	double lastConsumedBreakupTime = -1.0;
+	bool hasHeldBreakup = false;
+	double heldBreakupOfferTime = -1.0;
+	std::vector<Parcel> heldBreakupParcels;
+	// Phase 4: surface_state / surface_deposition state (surface_coupled).
+	bool surfaceBound = false;
+	std::string surfaceTopology;
+	std::uint32_t surfaceVertexCount = 0;
+	std::vector<double> surfacePositions;
+	std::vector<double> surfaceVelocities;
+	std::vector<std::uint32_t> surfaceIndices;
+	Vec3 surfaceAabbMin{};
+	Vec3 surfaceAabbMax{};
+	std::vector<double> surfaceDepMass;
+	std::vector<double> surfaceDepEnthalpy;
+	std::array<std::vector<double>, 3> surfaceDepMomentum;
+	Bytes lastSurfaceDeposition;
 };
 class ParcelSolver final : public ISimulationSolver {
   public:
@@ -517,10 +561,19 @@ class ParcelSolver final : public ISimulationSolver {
 		State state;
 	};
 	bool Emit(ParcelState&, double, std::string&) const;
+	bool SpawnBreakupParcels(const std::vector<Parcel>&, std::string&);
 	bool BindMedium(IPortExchange*, GridFrame&, std::string&);
+	bool BindLiquid(IPortExchange*, std::string&);
+	bool BindSurface(IPortExchange*, std::string&);
+	bool AcceptBreakupParcels(IPortExchange*, std::string&);
 	bool BeginMacro(double, IPortExchange*, std::string&);
 	bool BuildSources(Bytes&, double, const std::vector<CellLedger>&, const GridDomain&, std::string&) const;
 	bool BuildBedDeposition(Bytes&, double, const std::vector<BedLedgerCell>&, const GridDomain&, std::string&) const;
+	bool BuildLiquidDeposition(Bytes&, double, const std::vector<double>&, const std::vector<double>&,
+	                           const std::array<std::vector<double>, 3>&, const GridDomain&, std::string&) const;
+	bool BuildSurfaceDeposition(Bytes&, double, const std::string&, std::uint32_t, const std::vector<double>&,
+	                            const std::vector<double>&, const std::array<std::vector<double>, 3>&,
+	                            std::string&) const;
 	bool Publish(IFrameSink&, AdvanceResult&, std::string&);
 	bool Offer(IPortExchange*, std::string&);
 	bool Done(AdvanceResult& r, AdvanceResult::Status status)
@@ -610,6 +663,21 @@ bool ParcelSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 				                             candidate.ambient.gravity[a]});
 		d.ports.push_back(std::move(bed));
 	}
+	if (candidate.liquidCoupled) {
+		d.ports.push_back(LiquidStatePort(false));
+		d.ports.push_back(BreakupParcelsPort(false));
+		d.ports.push_back(LiquidDepositionPort(true));
+	}
+	if (candidate.surfaceCoupled) {
+		PortDeclaration surf{"surface_state", "surface", "m", "mesh.v2", false, "",
+		                     {{"normal", "normal", "1", 3},
+		                      {"position", "position", "m", 3},
+		                      {"velocity", "velocity", "m/s", 3}},
+		                     ""};
+		surf.startOfStep = true;
+		d.ports.push_back(std::move(surf));
+		d.ports.push_back(SurfaceDepositionPort(true));
+	}
 	if (!candidate.emitterName.empty()) d.inputs = {candidate.emitterName};
 	auto& cap = d.capabilities;
 	cap.backends = {{"cpu", BackendStatus::Experimental, true, "Deterministic Phase 1 parcel solver"}};
@@ -647,7 +715,7 @@ bool ParcelSolver::Emit(ParcelState& parcels, double offset, std::string& error)
 	p.multiplicity = c_.multiplicity;
 	p.mass = (4.0 / 3) * Pi * c_.substance.density * c_.radius * c_.radius * c_.radius;
 	p.specificEnthalpy = c_.substance.CondensedEnthalpy(c_.temperature, c_.liquidFraction);
-	const auto i = parcels.nextSequence;
+	const auto i = parcels.Size() - parcels.breakupBirthCount;
 	Parcel initial = p;
 	if (!c_.emitterArea.empty()) {
 		// Counter-based draws make placement independent of thread scheduling and replay.
@@ -683,6 +751,18 @@ bool ParcelSolver::Emit(ParcelState& parcels, double offset, std::string& error)
 	return true;
 }
 
+bool ParcelSolver::SpawnBreakupParcels(const std::vector<Parcel>& incoming, std::string& error)
+{
+	if (incoming.empty()) return true;
+	if (s_.parcels.Size() + incoming.size() > c_.maximumCount)
+		return Fail(error, "breakup_parcels exceed parcel population budget");
+	for (const Parcel& bp : incoming) {
+		if (!s_.parcels.Append(bp, error)) return false;
+		++s_.parcels.breakupBirthCount;
+	}
+	return true;
+}
+
 bool ParcelSolver::Start(std::string& error)
 {
 	started_ = false;
@@ -696,8 +776,202 @@ bool ParcelSolver::Start(std::string& error)
 	s_ = std::move(candidate);
 	if (!BuildSources(s_.lastSources, 0, s_.ledger, s_.domain, error)) return false;
 	if (c_.hasBedPlane && !BuildBedDeposition(s_.lastBedDeposition, 0, s_.bedLedger, s_.domain, error)) return false;
+	if (c_.liquidCoupled) {
+		s_.liquidDomain = c_.grid;
+		if (!BuildLiquidDeposition(s_.lastLiquidDeposition, 0, {}, {}, {}, s_.liquidDomain, error)) return false;
+	}
 	started_ = true;
 	return true;
+}
+
+namespace {
+void SegmentTriangleClosestOrHit(const Vec3& p0, const Vec3& p1, double radius,
+                                 const double* a, const double* b, const double* c,
+                                 bool& hit, double& tOut, std::array<double, 3>& wOut)
+{
+	hit = false;
+	const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+	const double e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+	const double d[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+	const double h[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+	const double det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+	auto normalizeWeights = [](double u, double v) -> std::array<double, 3> {
+		double w0 = std::max(0.0, 1.0 - u - v);
+		double w1 = std::max(0.0, u);
+		double w2 = std::max(0.0, v);
+		const double s = w0 + w1 + w2;
+		if (s > 0.0) { w0 /= s; w1 /= s; w2 /= s; }
+		else { w0 = 1.0; w1 = w2 = 0.0; }
+		return {{w0, w1, w2}};
+	};
+	if (std::fabs(det) > 1e-18) {
+		const double invDet = 1.0 / det;
+		const double s[3] = {p0[0] - a[0], p0[1] - a[1], p0[2] - a[2]};
+		const double u = invDet * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+		if (u >= -1e-7 && u <= 1.0 + 1e-7) {
+			const double q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+			const double v = invDet * (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]);
+			if (v >= -1e-7 && u + v <= 1.0 + 1e-7) {
+				const double t = invDet * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+				if (t >= -1e-9 && t <= 1.0 + 1e-9) {
+					hit = true;
+					tOut = std::clamp(t, 0.0, 1.0);
+					wOut = normalizeWeights(u, v);
+					return;
+				}
+			}
+		}
+	}
+	// Fallback: point-to-triangle proximity check at p1 within max(radius, 1e-4).
+	const double tol = std::max(radius, 1e-4);
+	const double ap[3] = {p1[0] - a[0], p1[1] - a[1], p1[2] - a[2]};
+	const double d1 = e1[0] * ap[0] + e1[1] * ap[1] + e1[2] * ap[2];
+	const double d2 = e2[0] * ap[0] + e2[1] * ap[1] + e2[2] * ap[2];
+	double w0 = 0.0, w1 = 0.0, w2 = 0.0;
+	if (d1 <= 0.0 && d2 <= 0.0) {
+		w0 = 1.0;
+	} else {
+		const double bp[3] = {p1[0] - b[0], p1[1] - b[1], p1[2] - b[2]};
+		const double d3 = e1[0] * bp[0] + e1[1] * bp[1] + e1[2] * bp[2];
+		const double d4 = e2[0] * bp[0] + e2[1] * bp[1] + e2[2] * bp[2];
+		if (d3 >= 0.0 && d4 <= d3) {
+			w1 = 1.0;
+		} else {
+			const double vc = d1 * d4 - d3 * d2;
+			if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+				const double v = d1 / (d1 - d3);
+				w0 = 1.0 - v;
+				w1 = v;
+			} else {
+				const double cp[3] = {p1[0] - c[0], p1[1] - c[1], p1[2] - c[2]};
+				const double d5 = e1[0] * cp[0] + e1[1] * cp[1] + e1[2] * cp[2];
+				const double d6 = e2[0] * cp[0] + e2[1] * cp[1] + e2[2] * cp[2];
+				if (d6 >= 0.0 && d5 <= d6) {
+					w2 = 1.0;
+				} else {
+					const double vb = d5 * d2 - d1 * d6;
+					if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+						const double w = d2 / (d2 - d6);
+						w0 = 1.0 - w;
+						w2 = w;
+					} else {
+						const double va = d3 * d6 - d5 * d4;
+						if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+							const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+							w1 = 1.0 - w;
+							w2 = w;
+						} else {
+							const double denom = 1.0 / (va + vb + vc);
+							w1 = vb * denom;
+							w2 = vc * denom;
+							w0 = 1.0 - w1 - w2;
+						}
+					}
+				}
+			}
+		}
+	}
+	double dist2 = 0.0;
+	for (int k = 0; k < 3; ++k) {
+		const double qk = w0 * a[k] + w1 * b[k] + w2 * c[k];
+		const double dk = p1[static_cast<unsigned>(k)] - qk;
+		dist2 += dk * dk;
+	}
+	if (dist2 <= tol * tol) {
+		hit = true;
+		tOut = 1.0;
+		const double s = w0 + w1 + w2;
+		wOut = s > 0.0 ? std::array<double, 3>{{w0 / s, w1 / s, w2 / s}} : std::array<double, 3>{{1.0, 0.0, 0.0}};
+	}
+}
+} // namespace
+
+bool ParcelSolver::BuildLiquidDeposition(Bytes& bytes, double duration, const std::vector<double>& mass,
+                                         const std::vector<double>& enthalpy,
+                                         const std::array<std::vector<double>, 3>& momentum,
+                                         const GridDomain& domain, std::string& error) const
+{
+	GridFrame frame;
+	const auto declaration = LiquidDepositionPort(true);
+	const std::size_t cells = domain.Cells();
+	for (const auto& pc : declaration.channels) {
+		GridChannel ch;
+		ch.name = pc.name;
+		ch.units = pc.units;
+		ch.components = pc.components;
+		ch.dimensions = domain.dimensions;
+		ch.indexToWorld = domain.Transform();
+		ch.origin = domain.indexOrigin;
+		if (duration > 0.0 && mass.size() == cells) {
+			GridBlock block;
+			block.origin = ch.origin;
+			block.dimensions = ch.dimensions;
+			block.active.assign((cells + 7) / 8, 255);
+			if (cells % 8) block.active.back() = static_cast<std::uint8_t>((1u << (cells % 8)) - 1);
+			block.values.reserve(cells * pc.components);
+			bool nonzero = false;
+			for (std::size_t i = 0; i < cells; ++i) {
+				if (pc.components == 3) {
+					for (unsigned a = 0; a < 3; ++a) {
+						const double v = momentum[a][i] / duration;
+						if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+							return Fail(error, "parcel liquid_deposition momentum overflows binary32");
+						const auto w = F32(v);
+						block.values.push_back(w);
+						nonzero = nonzero || w != 0;
+					}
+				} else {
+					const double v = (pc.name == "mass_rate" ? mass[i] : enthalpy[i]) / duration;
+					if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+						return Fail(error, "parcel liquid_deposition overflows binary32");
+					const auto w = F32(v);
+					block.values.push_back(w);
+					nonzero = nonzero || w != 0;
+				}
+			}
+			if (nonzero) ch.blocks.push_back(std::move(block));
+		}
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeGrid(frame, SimulationGridCodecBudget(), bytes, error);
+}
+
+bool ParcelSolver::BuildSurfaceDeposition(Bytes& bytes, double duration, const std::string& topology,
+                                          std::uint32_t vertexCount, const std::vector<double>& mass,
+                                          const std::vector<double>& enthalpy,
+                                          const std::array<std::vector<double>, 3>& momentum,
+                                          std::string& error) const
+{
+	FieldFrame frame;
+	frame.domain = topology;
+	frame.count = vertexCount;
+	const auto declaration = SurfaceDepositionPort(true);
+	for (const auto& pc : declaration.channels) {
+		FieldChannel ch;
+		ch.name = pc.name;
+		ch.units = pc.units;
+		ch.components = pc.components;
+		ch.values.assign(std::size_t(vertexCount) * pc.components, 0u);
+		if (duration > 0.0 && mass.size() == vertexCount) {
+			for (std::uint32_t i = 0; i < vertexCount; ++i) {
+				if (pc.components == 3) {
+					for (unsigned a = 0; a < 3; ++a) {
+						const double v = momentum[a][i] / duration;
+						if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+							return Fail(error, "parcel surface_deposition momentum overflows binary32");
+						ch.values[3u * i + a] = F32(v);
+					}
+				} else {
+					const double v = (pc.name == "mass_rate" ? mass[i] : enthalpy[i]) / duration;
+					if (!std::isfinite(v) || std::fabs(v) > std::numeric_limits<float>::max())
+						return Fail(error, "parcel surface_deposition overflows binary32");
+					ch.values[i] = F32(v);
+				}
+			}
+		}
+		frame.channels.push_back(std::move(ch));
+	}
+	return EncodeField(frame, SimulationGridCodecBudget(), bytes, error);
 }
 
 bool ParcelSolver::BuildBedDeposition(Bytes& bytes, double duration, const std::vector<BedLedgerCell>& ledger,
@@ -831,6 +1105,168 @@ bool ParcelSolver::BindMedium(IPortExchange* ports, GridFrame& frame, std::strin
 	return true;
 }
 
+bool ParcelSolver::BindLiquid(IPortExchange* ports, std::string& error)
+{
+	if (!c_.liquidCoupled || !ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	std::string why;
+	const auto status = ports->Accept("liquid_state", s_.time, bytes, why);
+	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) return true;
+	if (status == PortStatus::Failed || !bytes)
+		return Fail(error, "liquid_state accept failed" + (why.empty() ? std::string() : ": " + why));
+	GridFrame frame;
+	GridDomain domain;
+	if (!DecodeGrid(*bytes, SimulationGridCodecBudget(), frame, error) ||
+	    !ExchangeDomain(frame, LiquidStatePort(false), c_, domain, error))
+		return false;
+	const std::size_t cells = domain.Cells();
+	s_.liquidPhi.assign(cells, 1.0f);
+	s_.liquidPuddleFlag.assign(cells, 0.0f);
+	for (const auto& ch : frame.channels) {
+		if (ch.name != "phi" && ch.name != "puddle_flag") continue;
+		const bool isPhi = (ch.name == "phi");
+		std::vector<float>& dst = isPhi ? s_.liquidPhi : s_.liquidPuddleFlag;
+		if (!ch.background.empty()) {
+			const float bg = static_cast<float>(FromF32(ch.background[0]));
+			if (!std::isfinite(bg)) return Fail(error, "nonfinite liquid_state background");
+			std::fill(dst.begin(), dst.end(), bg);
+		}
+		for (const auto& b : ch.blocks) {
+			for (std::uint32_t z = 0; z < b.dimensions[2]; ++z)
+				for (std::uint32_t y = 0; y < b.dimensions[1]; ++y)
+					for (std::uint32_t x = 0; x < b.dimensions[0]; ++x) {
+						const std::size_t local =
+						    x + std::size_t(b.dimensions[0]) * (y + std::size_t(b.dimensions[1]) * z);
+						const bool active =
+						    b.constant ? b.active[0] != 0 : (b.active[local / 8] & (1u << (local % 8))) != 0;
+						const auto* tuple = active ? b.values.data() + (b.constant ? 0 : local * ch.components)
+						                           : ch.background.data();
+						const float v = static_cast<float>(FromF32(tuple[0]));
+						if (!std::isfinite(v)) return Fail(error, "nonfinite liquid_state sample");
+						const auto ox = static_cast<std::size_t>(std::int64_t(b.origin[0]) - ch.origin[0]);
+						const auto oy = static_cast<std::size_t>(std::int64_t(b.origin[1]) - ch.origin[1]);
+						const auto oz = static_cast<std::size_t>(std::int64_t(b.origin[2]) - ch.origin[2]);
+						const std::size_t cell =
+						    ox + x + domain.dimensions[0] * (oy + y + std::size_t(domain.dimensions[1]) * (oz + z));
+						dst[cell] = v;
+					}
+		}
+	}
+	if (!s_.liquidBound || domain.dimensions != s_.liquidDomain.dimensions ||
+	    domain.indexOrigin != s_.liquidDomain.indexOrigin || domain.Transform() != s_.liquidDomain.Transform()) {
+		s_.liquidDomain = domain;
+		s_.liquidBound = true;
+		if (!BuildLiquidDeposition(s_.lastLiquidDeposition, 0, {}, {}, {}, s_.liquidDomain, error)) return false;
+	}
+	return true;
+}
+
+bool ParcelSolver::BindSurface(IPortExchange* ports, std::string& error)
+{
+	if (!c_.surfaceCoupled || !ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	std::string why;
+	const auto status = ports->Accept("surface_state", s_.time, bytes, why);
+	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) return true;
+	if (status == PortStatus::Failed || !bytes)
+		return Fail(error, "surface_state accept failed" + (why.empty() ? std::string() : ": " + why));
+	MeshTopology top;
+	MeshFrame mf;
+	if (!PeekMeshTopology(*bytes, top, error) ||
+	    !DecodeMesh(*bytes, SimulationGridCodecBudget(), ports->Resolver(), mf, error))
+		return Fail(error, "surface_state decode failed: " + error);
+	if (mf.positions.size() % 3 != 0) return Fail(error, "surface_state positions malformed");
+	const std::uint32_t nVerts = static_cast<std::uint32_t>(mf.positions.size() / 3);
+	s_.surfacePositions.resize(mf.positions.size());
+	for (std::size_t k = 0; k < mf.positions.size(); ++k) s_.surfacePositions[k] = FromF32(mf.positions[k]);
+	s_.surfaceVelocities.assign(mf.positions.size(), 0.0);
+	if (mf.velocities.size() == mf.positions.size()) {
+		for (std::size_t k = 0; k < mf.velocities.size(); ++k) s_.surfaceVelocities[k] = FromF32(mf.velocities[k]);
+	}
+	s_.surfaceIndices = mf.indices;
+	if (nVerts > 0) {
+		for (unsigned a = 0; a < 3; ++a) {
+			s_.surfaceAabbMin[a] = s_.surfacePositions[a];
+			s_.surfaceAabbMax[a] = s_.surfacePositions[a];
+		}
+		for (std::uint32_t i = 1; i < nVerts; ++i) {
+			for (unsigned a = 0; a < 3; ++a) {
+				const double x = s_.surfacePositions[3u * i + a];
+				s_.surfaceAabbMin[a] = std::min(s_.surfaceAabbMin[a], x);
+				s_.surfaceAabbMax[a] = std::max(s_.surfaceAabbMax[a], x);
+			}
+		}
+	}
+	if (!s_.surfaceBound || s_.surfaceTopology != top.digest || s_.surfaceVertexCount != nVerts) {
+		s_.surfaceTopology = top.digest;
+		s_.surfaceVertexCount = nVerts;
+		s_.surfaceBound = true;
+		if (!BuildSurfaceDeposition(s_.lastSurfaceDeposition, 0, s_.surfaceTopology, s_.surfaceVertexCount, {}, {}, {},
+		                            error))
+			return false;
+	}
+	return true;
+}
+
+bool ParcelSolver::AcceptBreakupParcels(IPortExchange* ports, std::string& error)
+{
+	s_.hasHeldBreakup = false;
+	s_.heldBreakupOfferTime = -1.0;
+	s_.heldBreakupParcels.clear();
+	if (!c_.liquidCoupled || !ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	double offerTime = s_.time;
+	std::string why;
+	const auto status = ports->AcceptWithOfferTime("breakup_parcels", s_.time, bytes, offerTime, why);
+	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) return true;
+	if (status == PortStatus::Failed || !bytes)
+		return Fail(error, "breakup_parcels accept failed" + (why.empty() ? std::string() : ": " + why));
+	if (offerTime <= s_.lastConsumedBreakupTime) return true;
+	PointsFrame pf;
+	if (!DecodePoints(*bytes, SimulationGridCodecBudget(), pf, error))
+		return Fail(error, "breakup_parcels decode failed: " + error);
+	const std::size_t n = pf.Count();
+	std::vector<Parcel> incoming;
+	if (n > 0) {
+		const PointAttribute *massAttr = nullptr, *multAttr = nullptr, *tempAttr = nullptr;
+		for (const auto& a : pf.attributes) {
+			if (a.name == "mass" && a.components == 1) massAttr = &a;
+			else if (a.name == "multiplicity" && a.components == 1) multAttr = &a;
+			else if (a.name == "temperature" && a.components == 1) tempAttr = &a;
+		}
+		if (!massAttr || !multAttr || !tempAttr)
+			return Fail(error, "breakup_parcels missing mass, multiplicity, or temperature attribute");
+		incoming.reserve(n);
+		for (std::size_t k = 0; k < n; ++k) {
+			Parcel bp;
+			for (unsigned a = 0; a < 3; ++a) {
+				bp.position[a] = FromF32(pf.positions[3 * k + a]);
+				bp.velocity[a] = pf.velocities.size() == 3 * n ? FromF32(pf.velocities[3 * k + a]) : 0.0;
+			}
+			bp.mass = FromF32(massAttr->values[k]);
+			bp.multiplicity = FromF32(multAttr->values[k]);
+			const double temp = FromF32(tempAttr->values[k]);
+			if (!(bp.mass > 0.0) || !(bp.multiplicity >= 1.0 && bp.multiplicity <= 1e12) || !std::isfinite(temp))
+				return Fail(error, "breakup_parcels carries nonphysical parcel entry");
+			const double maxT = c_.substance.hasVaporPhase ? c_.substance.boilingTemperature : c_.substance.maximumTemperature;
+			const double clampedT = std::clamp(temp, c_.substance.minimumTemperature, maxT);
+			bp.specificEnthalpy = c_.substance.CondensedEnthalpy(clampedT, 1.0);
+			incoming.push_back(bp);
+		}
+	}
+	if (offerTime <= s_.macroStart) {
+		// Lagged offer (e.g. parcels -> liquid or initial t=0): spawn at macroStart^+ before substeps.
+		if (!SpawnBreakupParcels(incoming, error)) return false;
+		s_.lastConsumedBreakupTime = offerTime;
+	} else {
+		// Same-step offer (e.g. liquid -> parcels): hold and spawn at macroEnd^- after substeps.
+		s_.heldBreakupParcels = std::move(incoming);
+		s_.heldBreakupOfferTime = offerTime;
+		s_.hasHeldBreakup = true;
+	}
+	return true;
+}
+
 bool ParcelSolver::BeginMacro(double end, IPortExchange* ports, std::string& error)
 {
 	GridFrame frame;
@@ -911,6 +1347,23 @@ bool ParcelSolver::BeginMacro(double end, IPortExchange* ports, std::string& err
 	s_.macroActive = true;
 	s_.segmentCount = s_.segmentIndex = 0;
 	s_.parcels.macroElapsed = 0;
+	s_.parcels.macroDepositedMass.clear();
+	for (auto& g : s_.parcels.macroDepositedRemainingGravity) g.clear();
+	if (c_.liquidCoupled) {
+		if (!BindLiquid(ports, error)) return false;
+		const std::size_t lCells = s_.liquidBound ? s_.liquidDomain.Cells() : s_.domain.Cells();
+		s_.liquidDepMass.assign(lCells, 0.0);
+		s_.liquidDepEnthalpy.assign(lCells, 0.0);
+		for (unsigned a = 0; a < 3; ++a) s_.liquidDepMomentum[a].assign(lCells, 0.0);
+		if (!AcceptBreakupParcels(ports, error)) return false;
+	}
+	if (c_.surfaceCoupled) {
+		if (!BindSurface(ports, error)) return false;
+		const std::size_t nVerts = s_.surfaceBound ? std::size_t(s_.surfaceVertexCount) : 0u;
+		s_.surfaceDepMass.assign(nVerts, 0.0);
+		s_.surfaceDepEnthalpy.assign(nVerts, 0.0);
+		for (unsigned a = 0; a < 3; ++a) s_.surfaceDepMomentum[a].assign(nVerts, 0.0);
+	}
 	return true;
 }
 
@@ -973,6 +1426,26 @@ bool ParcelSolver::Offer(IPortExchange* ports, std::string& error)
 			bed = s_.lastBedDeposition;
 		if (!ports->Offer("bed_deposition", s_.time, std::make_shared<Bytes>(std::move(bed)), error)) return false;
 	}
+	if (c_.liquidCoupled) {
+		Bytes liq;
+		if (s_.macroActive) {
+			if (!BuildLiquidDeposition(liq, s_.time - s_.macroStart, s_.liquidDepMass, s_.liquidDepEnthalpy,
+			                           s_.liquidDepMomentum, s_.liquidDomain, error))
+				return false;
+		} else
+			liq = s_.lastLiquidDeposition;
+		if (!ports->Offer("liquid_deposition", s_.time, std::make_shared<Bytes>(std::move(liq)), error)) return false;
+	}
+	if (c_.surfaceCoupled && s_.surfaceBound) {
+		Bytes surf;
+		if (s_.macroActive) {
+			if (!BuildSurfaceDeposition(surf, s_.time - s_.macroStart, s_.surfaceTopology, s_.surfaceVertexCount,
+			                            s_.surfaceDepMass, s_.surfaceDepEnthalpy, s_.surfaceDepMomentum, error))
+				return false;
+		} else
+			surf = s_.lastSurfaceDeposition;
+		if (!ports->Offer("surface_deposition", s_.time, std::make_shared<Bytes>(std::move(surf)), error)) return false;
+	}
 	return true;
 }
 bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPortExchange* ports,
@@ -993,6 +1466,8 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 	if (macro && target == 0 && !s_.next && ports) {
 		GridFrame initial;
 		if (!BindMedium(ports, initial, error)) return false;
+		if (c_.liquidCoupled && !BindLiquid(ports, error)) return false;
+		if (c_.surfaceCoupled && !BindSurface(ports, error)) return false;
 	}
 	for (;;) {
 		if (s_.macroActive && s_.time == s_.macroEnd) {
@@ -1001,8 +1476,23 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 			if (c_.hasBedPlane &&
 			    !BuildBedDeposition(s_.lastBedDeposition, s_.macroEnd - s_.macroStart, s_.bedLedger, s_.domain, error))
 				return false;
+			if (c_.liquidCoupled &&
+			    !BuildLiquidDeposition(s_.lastLiquidDeposition, s_.macroEnd - s_.macroStart, s_.liquidDepMass,
+			                           s_.liquidDepEnthalpy, s_.liquidDepMomentum, s_.liquidDomain, error))
+				return false;
+			if (c_.surfaceCoupled && s_.surfaceBound &&
+			    !BuildSurfaceDeposition(s_.lastSurfaceDeposition, s_.macroEnd - s_.macroStart, s_.surfaceTopology,
+			                            s_.surfaceVertexCount, s_.surfaceDepMass, s_.surfaceDepEnthalpy,
+			                            s_.surfaceDepMomentum, error))
+				return false;
 			s_.macroActive = false;
 			s_.segmentCount = s_.segmentIndex = 0;
+			if (c_.liquidCoupled && s_.hasHeldBreakup) {
+				if (!SpawnBreakupParcels(s_.heldBreakupParcels, error)) return false;
+				s_.lastConsumedBreakupTime = s_.heldBreakupOfferTime;
+				s_.hasHeldBreakup = false;
+				s_.heldBreakupParcels.clear();
+			}
 			if (!Offer(ports, error)) return false;
 		}
 		if (s_.time == c_.OutputTime(s_.next)) {
@@ -1042,7 +1532,8 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		// whatever the birth rate (splitting it at every birth re-stepped the
 		// whole population per birth: quadratic in the parcel count).
 		const auto birth = [&]() {
-			return c_.emissionRate > 0 ? c_.BirthTime(s_.parcels.nextSequence) : std::numeric_limits<double>::max();
+			return c_.emissionRate > 0 ? c_.BirthTime(s_.parcels.Size() - s_.parcels.breakupBirthCount)
+			                           : std::numeric_limits<double>::max();
 		};
 		const double next = boundary;
 		if (!(next > s_.time)) return Fail(error, "parcel substep cannot advance representable time");
@@ -1058,9 +1549,127 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 			lag.resize(s_.parcels.Size(), 0);
 			lag.back() = b - s_.time;
 		}
+		std::vector<Vec3> prevPositions;
+		if (c_.surfaceCoupled && s_.surfaceBound && !s_.surfaceIndices.empty()) {
+			prevPositions.resize(s_.parcels.Size());
+			for (std::size_t i = 0; i < s_.parcels.Size(); ++i) {
+				prevPositions[i] = {{s_.parcels.position[0][i], s_.parcels.position[1][i], s_.parcels.position[2][i]}};
+			}
+		}
 		if (!AdvanceDepositedParcels(c_.substance, s_.domain, s_.parcels, s_.cells, dt, macroDt, increment,
 		                             c_.workers, error, lag, c_.fireCoupled))
 			return false;
+		const double remDt = std::max(0.0, s_.macroEnd - next);
+		auto recordDeposition = [&](std::size_t idx) {
+			if (s_.parcels.macroDepositedMass.size() < s_.parcels.Size())
+				s_.parcels.macroDepositedMass.resize(s_.parcels.Size(), 0.0);
+			s_.parcels.macroDepositedMass[idx] += s_.parcels.mass[idx];
+			for (unsigned a = 0; a < 3; ++a) {
+				if (s_.parcels.macroDepositedRemainingGravity[a].size() < s_.parcels.Size())
+					s_.parcels.macroDepositedRemainingGravity[a].resize(s_.parcels.Size(), 0.0);
+				s_.parcels.macroDepositedRemainingGravity[a][idx] +=
+				    s_.parcels.mass[idx] * c_.ambient.gravity[a] * remDt;
+			}
+		};
+		if (c_.surfaceCoupled && s_.surfaceBound && !s_.surfaceIndices.empty() && !s_.surfaceDepMass.empty()) {
+			const std::size_t nTris = s_.surfaceIndices.size() / 3;
+			for (std::size_t i = 0; i < s_.parcels.Size(); ++i) {
+				if (!(s_.parcels.mass[i] > 0.0)) continue;
+				const Vec3 p0 = i < prevPositions.size()
+				                    ? prevPositions[i]
+				                    : Vec3{{s_.parcels.position[0][i], s_.parcels.position[1][i],
+				                            s_.parcels.position[2][i]}};
+				const Vec3 p1{{s_.parcels.position[0][i], s_.parcels.position[1][i], s_.parcels.position[2][i]}};
+				const double rad = ParcelRadius(c_.substance, s_.parcels.mass[i]);
+				const double pad = std::max(rad, 1e-4);
+				bool inBox = true;
+				for (unsigned a = 0; a < 3; ++a) {
+					const double lo = std::min(p0[a], p1[a]) - pad;
+					const double hi = std::max(p0[a], p1[a]) + pad;
+					if (hi < s_.surfaceAabbMin[a] || lo > s_.surfaceAabbMax[a]) {
+						inBox = false;
+						break;
+					}
+				}
+				if (!inBox) continue;
+				bool bestHit = false;
+				double bestT = 2.0;
+				std::size_t bestTri = 0;
+				std::array<double, 3> bestW{{1.0, 0.0, 0.0}};
+				for (std::size_t t = 0; t < nTris; ++t) {
+					const std::uint32_t i0 = s_.surfaceIndices[3 * t];
+					const std::uint32_t i1 = s_.surfaceIndices[3 * t + 1];
+					const std::uint32_t i2 = s_.surfaceIndices[3 * t + 2];
+					bool hit = false;
+					double tHit = 0.0;
+					std::array<double, 3> w{{1.0, 0.0, 0.0}};
+					SegmentTriangleClosestOrHit(p0, p1, rad, &s_.surfacePositions[3u * i0],
+					                            &s_.surfacePositions[3u * i1], &s_.surfacePositions[3u * i2],
+					                            hit, tHit, w);
+					if (hit && (!bestHit || tHit < bestT)) {
+						bestHit = true;
+						bestT = tHit;
+						bestTri = t;
+						bestW = w;
+					}
+				}
+				if (!bestHit) continue;
+				const double totalM = s_.parcels.multiplicity[i] * s_.parcels.mass[i];
+				for (unsigned k = 0; k < 3; ++k) {
+					const std::uint32_t vk = s_.surfaceIndices[3 * bestTri + k];
+					const double wk = bestW[k];
+					s_.surfaceDepMass[vk] += wk * totalM;
+					s_.surfaceDepEnthalpy[vk] += wk * totalM * s_.parcels.specificEnthalpy[i];
+					for (unsigned a = 0; a < 3; ++a)
+						s_.surfaceDepMomentum[a][vk] +=
+						    wk * totalM * (s_.parcels.velocity[a][i] + c_.ambient.gravity[a] * remDt);
+				}
+				recordDeposition(i);
+				s_.parcels.mass[i] = 0.0;
+				s_.parcels.specificEnthalpy[i] = 0.0;
+			}
+		}
+		if (c_.liquidCoupled && s_.liquidBound && !s_.liquidPhi.empty() &&
+		    s_.liquidDepMass.size() == s_.liquidDomain.Cells()) {
+			const auto& ld = s_.liquidDomain;
+			const std::int64_t nx = ld.dimensions[0], ny = ld.dimensions[1], nz = ld.dimensions[2];
+			const double invVol = 1.0 / ld.Volume();
+			for (std::size_t i = 0; i < s_.parcels.Size(); ++i) {
+				if (!(s_.parcels.mass[i] > 0.0)) continue;
+				double fx = 0.0, fy = 0.0, fz = 0.0;
+				if (ld.affineVolume > 0.0) {
+					const double dx = s_.parcels.position[0][i] - ld.origin[0];
+					const double dy = s_.parcels.position[1][i] - ld.origin[1];
+					const double dz = s_.parcels.position[2][i] - ld.origin[2];
+					fx = ld.inverse[0] * dx + ld.inverse[1] * dy + ld.inverse[2] * dz;
+					fy = ld.inverse[3] * dx + ld.inverse[4] * dy + ld.inverse[5] * dz;
+					fz = ld.inverse[6] * dx + ld.inverse[7] * dy + ld.inverse[8] * dz;
+				} else {
+					const double invH = 1.0 / ld.cellWidth;
+					fx = (s_.parcels.position[0][i] - ld.origin[0]) * invH;
+					fy = (s_.parcels.position[1][i] - ld.origin[1]) * invH;
+					fz = (s_.parcels.position[2][i] - ld.origin[2]) * invH;
+				}
+				const std::int64_t ix = static_cast<std::int64_t>(std::floor(fx + 0.5));
+				const std::int64_t iy = static_cast<std::int64_t>(std::floor(fy + 0.5));
+				const std::int64_t iz = static_cast<std::int64_t>(std::floor(fz + 0.5));
+				if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) continue;
+				const std::size_t cell =
+				    static_cast<std::size_t>(ix) +
+				    static_cast<std::size_t>(nx) *
+				        (static_cast<std::size_t>(iy) + static_cast<std::size_t>(ny) * static_cast<std::size_t>(iz));
+				if (!(s_.liquidPhi[cell] <= 0.0f && s_.liquidPuddleFlag[cell] >= 0.5f)) continue;
+				const double totalM = s_.parcels.multiplicity[i] * s_.parcels.mass[i];
+				s_.liquidDepMass[cell] += totalM * invVol;
+				s_.liquidDepEnthalpy[cell] += totalM * s_.parcels.specificEnthalpy[i] * invVol;
+				for (unsigned a = 0; a < 3; ++a)
+					s_.liquidDepMomentum[a][cell] +=
+					    totalM * (s_.parcels.velocity[a][i] + c_.ambient.gravity[a] * remDt) * invVol;
+				recordDeposition(i);
+				s_.parcels.mass[i] = 0.0;
+				s_.parcels.specificEnthalpy[i] = 0.0;
+			}
+		}
 		if (c_.hasBedPlane && !s_.bedLedger.empty()) {
 			const std::size_t nx = s_.domain.dimensions[0], ny = s_.domain.dimensions[1];
 			const double cellH = s_.domain.affineVolume > 0 ? std::cbrt(s_.domain.affineVolume) : s_.domain.cellWidth;
@@ -1079,7 +1688,9 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 				s_.bedLedger[face].mass += totalM * invArea;
 				s_.bedLedger[face].enthalpy += totalM * s_.parcels.specificEnthalpy[i] * invArea;
 				for (unsigned a = 0; a < 3; ++a)
-					s_.bedLedger[face].momentum[a] += totalM * s_.parcels.velocity[a][i] * invArea;
+					s_.bedLedger[face].momentum[a] +=
+					    totalM * (s_.parcels.velocity[a][i] + c_.ambient.gravity[a] * remDt) * invArea;
+				recordDeposition(i);
 				s_.parcels.mass[i] = 0.0;
 				s_.parcels.specificEnthalpy[i] = 0.0;
 			}
@@ -1149,11 +1760,13 @@ Bytes PackParcels(const ParcelState& p)
 	}
 	return out;
 }
-bool ReadParcels(const Bytes& bytes, const Config& c, ParcelState& p, double time, double macroStart)
+bool ReadParcels(const Bytes& bytes, const Config& c, ParcelState& p, double time, double macroStart,
+                 std::uint64_t breakupBirthCount = 0)
 {
 	Reader r{bytes};
 	const auto count = r.Word();
-	if (!c.ValidPopulation(count, time) || count > bytes.size() / 80) return false;
+	if (!c.ValidPopulation(count, breakupBirthCount, time) || count > bytes.size() / 80) return false;
+	p.breakupBirthCount = breakupBirthCount;
 	p.nextSequence = r.Word();
 	const auto tag = r.Word();
 	p.producerTag = static_cast<std::uint8_t>(tag);
@@ -1186,7 +1799,7 @@ bool ReadParcels(const Bytes& bytes, const Config& c, ParcelState& p, double tim
 			if (!std::isfinite(t) || t < c.substance.minimumTemperature || t > c.substance.maximumTemperature)
 				return false;
 		}
-		if (i >= c.count && c.BirthTime(i) > macroStart) {
+		if (!c.liquidCoupled && i >= c.count && c.BirthTime(i) > macroStart) {
 			if (p.macroBirthOffset.empty()) p.macroBirthOffset.resize(p.Size());
 			p.macroBirthOffset[i] = c.BirthTime(i) - macroStart;
 		}
@@ -1309,6 +1922,71 @@ bool ParcelSolver::Checkpoint(Bytes& state, std::string& error)
 		fields.emplace_back("bed_ledger", V::BytesValue(std::move(bedBytes)));
 		fields.emplace_back("last_bed", V::BytesValue(s_.lastBedDeposition));
 	}
+	if (c_.hasBedPlane || c_.liquidCoupled || c_.surfaceCoupled) {
+		Bytes depBytes;
+		auto packVec = [&](const std::vector<double>& v) {
+			PackWord(depBytes, v.size());
+			for (double x : v) PackDouble(depBytes, x);
+		};
+		packVec(s_.parcels.macroBirthOffset);
+		packVec(s_.parcels.macroDepositedMass);
+		for (const auto& g : s_.parcels.macroDepositedRemainingGravity) packVec(g);
+		fields.emplace_back("macro_dep", V::BytesValue(std::move(depBytes)));
+	}
+	if (c_.liquidCoupled) {
+		Bytes lb;
+		PackWord(lb, s_.liquidBound ? 1u : 0u);
+		PackWord(lb, s_.parcels.breakupBirthCount);
+		PackDouble(lb, s_.lastConsumedBreakupTime);
+		PackWord(lb, s_.hasHeldBreakup ? 1u : 0u);
+		PackDouble(lb, s_.heldBreakupOfferTime);
+		PackWord(lb, s_.heldBreakupParcels.size());
+		for (const Parcel& bp : s_.heldBreakupParcels) {
+			for (double x : bp.position) PackDouble(lb, x);
+			for (double x : bp.velocity) PackDouble(lb, x);
+			PackDouble(lb, bp.mass);
+			PackDouble(lb, bp.specificEnthalpy);
+			PackDouble(lb, bp.multiplicity);
+		}
+		PackWord(lb, s_.liquidPhi.size());
+		for (float v : s_.liquidPhi) PackDouble(lb, static_cast<double>(v));
+		PackWord(lb, s_.liquidPuddleFlag.size());
+		for (float v : s_.liquidPuddleFlag) PackDouble(lb, static_cast<double>(v));
+		PackWord(lb, s_.liquidDepMass.size());
+		for (double v : s_.liquidDepMass) PackDouble(lb, v);
+		PackWord(lb, s_.liquidDepEnthalpy.size());
+		for (double v : s_.liquidDepEnthalpy) PackDouble(lb, v);
+		for (unsigned a = 0; a < 3; ++a) {
+			PackWord(lb, s_.liquidDepMomentum[a].size());
+			for (double v : s_.liquidDepMomentum[a]) PackDouble(lb, v);
+		}
+		fields.emplace_back("liquid_bridge", V::BytesValue(std::move(lb)));
+		fields.emplace_back("last_liquid_dep", V::BytesValue(s_.lastLiquidDeposition));
+	}
+	if (c_.surfaceCoupled) {
+		Bytes sb;
+		PackWord(sb, s_.surfaceBound ? 1u : 0u);
+		PackWord(sb, s_.surfaceVertexCount);
+		PackWord(sb, s_.surfacePositions.size());
+		for (double v : s_.surfacePositions) PackDouble(sb, v);
+		PackWord(sb, s_.surfaceVelocities.size());
+		for (double v : s_.surfaceVelocities) PackDouble(sb, v);
+		PackWord(sb, s_.surfaceIndices.size());
+		for (std::uint32_t idx : s_.surfaceIndices) PackWord(sb, idx);
+		for (double v : s_.surfaceAabbMin) PackDouble(sb, v);
+		for (double v : s_.surfaceAabbMax) PackDouble(sb, v);
+		PackWord(sb, s_.surfaceDepMass.size());
+		for (double v : s_.surfaceDepMass) PackDouble(sb, v);
+		PackWord(sb, s_.surfaceDepEnthalpy.size());
+		for (double v : s_.surfaceDepEnthalpy) PackDouble(sb, v);
+		for (unsigned a = 0; a < 3; ++a) {
+			PackWord(sb, s_.surfaceDepMomentum[a].size());
+			for (double v : s_.surfaceDepMomentum[a]) PackDouble(sb, v);
+		}
+		fields.emplace_back("surface_bridge", V::BytesValue(std::move(sb)));
+		fields.emplace_back("surface_topology", V::String(s_.surfaceTopology));
+		fields.emplace_back("last_surface_dep", V::BytesValue(s_.lastSurfaceDeposition));
+	}
 	return RISECBOR64::Encode(V::MapValue(std::move(fields)), state, &error);
 }
 bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
@@ -1316,7 +1994,10 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 	started_ = false;
 	if (!configured_) return Fail(error, "configure parcels before Restore");
 	V value;
-	const std::size_t expectedFields = 17u + (c_.fireCoupled ? 1u : 0u) + (c_.hasBedPlane ? 2u : 0u);
+	const bool hasDepMeta = c_.hasBedPlane || c_.liquidCoupled || c_.surfaceCoupled;
+	const std::size_t expectedFields = 17u + (c_.fireCoupled ? 1u : 0u) + (c_.hasBedPlane ? 2u : 0u) +
+	                                   (hasDepMeta ? 1u : 0u) + (c_.liquidCoupled ? 2u : 0u) +
+	                                   (c_.surfaceCoupled ? 3u : 0u);
 	if (!CanDecodeCanonicalRecord(bytes, SimulationGridCodecBudget()) ||
 	    !RISECBOR64::DecodeCanonical(bytes, value, &error) || value.GetType() != V::Map ||
 	    value.GetMap().size() != expectedFields)
@@ -1375,13 +2056,125 @@ bool ParcelSolver::Restore(const Bytes& bytes, std::string& error)
 	if (!DecodeGrid(sources->GetBytes(), SimulationGridCodecBudget(), grid, error) ||
 	    !ExchangeDomain(grid, ContinuumSourcesPort(), c_, candidate.domain, error))
 		return Fail(error, "invalid parcel checkpoint source frame");
-	if (!ReadParcels(parcels->GetBytes(), c_, candidate.parcels, candidate.time, candidate.macroStart) ||
+	std::uint64_t breakupBirthCount = 0;
+	if (c_.liquidCoupled) {
+		const auto* lbField = field("liquid_bridge", V::ByteString);
+		const auto* lastLiqField = field("last_liquid_dep", V::ByteString);
+		if (!lbField || !lastLiqField) return Fail(error, "missing liquid_coupled checkpoint fields");
+		GridFrame liqGrid;
+		if (!DecodeGrid(lastLiqField->GetBytes(), SimulationGridCodecBudget(), liqGrid, error) ||
+		    !ExchangeDomain(liqGrid, LiquidDepositionPort(true), c_, candidate.liquidDomain, error))
+			return Fail(error, "invalid liquid_coupled checkpoint deposition frame");
+		Reader r{lbField->GetBytes()};
+		const auto bound = r.Word();
+		if (bound > 1) return Fail(error, "invalid liquid_bridge bound flag");
+		candidate.liquidBound = bound == 1;
+		breakupBirthCount = r.Word();
+		candidate.lastConsumedBreakupTime = r.Real();
+		const auto held = r.Word();
+		if (held > 1) return Fail(error, "invalid liquid_bridge held flag");
+		candidate.hasHeldBreakup = held == 1;
+		candidate.heldBreakupOfferTime = r.Real();
+		const auto nHeld = r.Word();
+		if (nHeld > c_.maximumCount) return Fail(error, "invalid liquid_bridge held breakup count");
+		candidate.heldBreakupParcels.resize(static_cast<std::size_t>(nHeld));
+		for (Parcel& bp : candidate.heldBreakupParcels) {
+			for (double& x : bp.position) x = r.Real();
+			for (double& x : bp.velocity) x = r.Real();
+			bp.mass = r.Real();
+			bp.specificEnthalpy = r.Real();
+			bp.multiplicity = r.Real();
+		}
+		auto readFloats = [&](std::vector<float>& dst) {
+			const auto n = r.Word();
+			if (n != 0 && n != candidate.liquidDomain.Cells()) return false;
+			dst.resize(static_cast<std::size_t>(n));
+			for (float& x : dst) x = static_cast<float>(r.Real());
+			return r.valid;
+		};
+		auto readDoubles = [&](std::vector<double>& dst) {
+			const auto n = r.Word();
+			if (n != 0 && n != candidate.liquidDomain.Cells() && n != candidate.domain.Cells()) return false;
+			dst.resize(static_cast<std::size_t>(n));
+			for (double& x : dst) x = r.Real();
+			return r.valid;
+		};
+		if (!readFloats(candidate.liquidPhi) || !readFloats(candidate.liquidPuddleFlag) ||
+		    !readDoubles(candidate.liquidDepMass) || !readDoubles(candidate.liquidDepEnthalpy))
+			return Fail(error, "malformed liquid_bridge payload");
+		for (unsigned a = 0; a < 3; ++a)
+			if (!readDoubles(candidate.liquidDepMomentum[a])) return Fail(error, "malformed liquid_bridge momentum");
+		if (!r.Done()) return Fail(error, "trailing bytes in liquid_bridge payload");
+		candidate.lastLiquidDeposition = lastLiqField->GetBytes();
+	}
+	if (!ReadParcels(parcels->GetBytes(), c_, candidate.parcels, candidate.time, candidate.macroStart,
+	                 breakupBirthCount) ||
 	    !ReadCells(cells->GetBytes(), c_, candidate.domain, candidate.cells) ||
 	    !ReadLedger(ledger->GetBytes(), candidate.domain, candidate.ledger) ||
 	    !ReadLedger(outputLedger->GetBytes(), c_.grid, candidate.outputLedger) ||
 	    candidate.outputLedger.size() != c_.Cells() || candidate.cells.size() != candidate.ledger.size() ||
 	    (candidate.macroActive && candidate.cells.size() != candidate.domain.Cells()))
 		return Fail(error, "invalid parcel checkpoint physics state");
+	if (hasDepMeta) {
+		const auto* depField = field("macro_dep", V::ByteString);
+		if (!depField) return Fail(error, "missing macro_dep checkpoint field");
+		Reader r{depField->GetBytes()};
+		auto readOptVec = [&](std::vector<double>& dst) {
+			const auto n = r.Word();
+			if (n > candidate.parcels.Size()) return false;
+			dst.resize(static_cast<std::size_t>(n));
+			for (double& x : dst) x = r.Real();
+			return r.valid;
+		};
+		if (!readOptVec(candidate.parcels.macroBirthOffset) || !readOptVec(candidate.parcels.macroDepositedMass))
+			return Fail(error, "malformed macro_dep payload");
+		for (unsigned a = 0; a < 3; ++a)
+			if (!readOptVec(candidate.parcels.macroDepositedRemainingGravity[a]))
+				return Fail(error, "malformed macro_dep gravity payload");
+		if (!r.Done()) return Fail(error, "trailing bytes in macro_dep payload");
+	}
+	if (c_.surfaceCoupled) {
+		const auto* sbField = field("surface_bridge", V::ByteString);
+		const auto* topField = field("surface_topology", V::Text);
+		const auto* lastSurfField = field("last_surface_dep", V::ByteString);
+		if (!sbField || !topField || !lastSurfField) return Fail(error, "missing surface_coupled checkpoint fields");
+		candidate.surfaceTopology = topField->GetText();
+		candidate.lastSurfaceDeposition = lastSurfField->GetBytes();
+		Reader r{sbField->GetBytes()};
+		const auto bound = r.Word();
+		if (bound > 1) return Fail(error, "invalid surface_bridge bound flag");
+		candidate.surfaceBound = bound == 1;
+		const auto nVerts = r.Word();
+		if (nVerts > (std::uint64_t(1) << 28)) return Fail(error, "invalid surface_bridge vertex count");
+		candidate.surfaceVertexCount = static_cast<std::uint32_t>(nVerts);
+		auto readD = [&](std::vector<double>& dst, std::size_t maxN) {
+			const auto n = r.Word();
+			if (n > maxN) return false;
+			dst.resize(static_cast<std::size_t>(n));
+			for (double& x : dst) x = r.Real();
+			return r.valid;
+		};
+		const std::size_t maxV3 = 3u * static_cast<std::size_t>(nVerts);
+		if (!readD(candidate.surfacePositions, maxV3) || !readD(candidate.surfaceVelocities, maxV3))
+			return Fail(error, "malformed surface_bridge vertex arrays");
+		const auto nIdx = r.Word();
+		if (nIdx > (std::uint64_t(1) << 28)) return Fail(error, "invalid surface_bridge index count");
+		candidate.surfaceIndices.resize(static_cast<std::size_t>(nIdx));
+		for (std::uint32_t& idx : candidate.surfaceIndices) {
+			const auto v = r.Word();
+			if (v >= nVerts && nVerts > 0) return Fail(error, "surface_bridge index out of range");
+			idx = static_cast<std::uint32_t>(v);
+		}
+		for (double& x : candidate.surfaceAabbMin) x = r.Real();
+		for (double& x : candidate.surfaceAabbMax) x = r.Real();
+		if (!readD(candidate.surfaceDepMass, static_cast<std::size_t>(nVerts)) ||
+		    !readD(candidate.surfaceDepEnthalpy, static_cast<std::size_t>(nVerts)))
+			return Fail(error, "malformed surface_bridge deposition arrays");
+		for (unsigned a = 0; a < 3; ++a)
+			if (!readD(candidate.surfaceDepMomentum[a], static_cast<std::size_t>(nVerts)))
+				return Fail(error, "malformed surface_bridge momentum arrays");
+		if (!r.Done()) return Fail(error, "trailing bytes in surface_bridge payload");
+	}
 	if (c_.fireCoupled) {
 		const auto* divField = field("macro_div", V::ByteString);
 		if (!divField) return Fail(error, "missing fire_coupled macro_div checkpoint field");

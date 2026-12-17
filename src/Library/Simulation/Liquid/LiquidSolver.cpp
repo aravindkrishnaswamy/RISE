@@ -10,6 +10,7 @@
 #include "LiquidSolver.h"
 #include "LiquidModel.h"
 #include "LiquidValidation.h"
+#include "../Parcels/ParcelPorts.h"
 #include "../SimulationField.h"
 #include "../SimulationGrid.h"
 #include "../SimulationMesh.h"
@@ -1142,6 +1143,11 @@ struct LiquidToken final : SolverStateToken {
 	std::vector<std::uint32_t> sheetSegments;   // M7e
 	std::uint32_t sheetSegment = 0;
 	std::vector<double> sourceState;   // M9
+	// Phase 4 (§6.5): liquid <-> dispersed.parcels bridge state.
+	bool bridgeOfferedAtZero = false, depOpen = false, heldDepHasData = false;
+	std::uint64_t nextBreakupId = 1u;
+	std::vector<double> heldDepMass;
+	std::array<std::vector<double>, 3> heldDepMomentum;
 };
 
 // The pack of a body's state in checkpoints: x (3), q (4), v (3), pi (3), mass,
@@ -1287,6 +1293,16 @@ private:
 	std::string SourceDetail() const;   // M9: the sources' and drains' volumes and the volume audit
 	std::vector<double> sheetRelaxation_;
 	std::vector<std::vector<double>> sheetLastPressure_;
+	// Phase 4 (§6.5): liquid <-> dispersed.parcels molecular bridge.
+	bool parcelBridge_ = false;
+	bool bridgeOfferedAtZero_ = false;
+	bool depOpen_ = false;
+	bool heldDepHasData_ = false;
+	std::uint64_t nextBreakupId_ = 1u;
+	std::vector<double> heldDepMass_;
+	std::array<std::vector<double>, 3> heldDepMomentum_;
+	bool AcceptLiquidDeposition(IPortExchange* ports, double tStart, double macroEnd, std::string& error);
+	bool OfferLiquidBridge(IPortExchange* ports, const std::vector<LiquidModel::BreakupParcel>& breakups, std::string& error);
 };
 
 bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, SolverDescription& d, std::string& error)
@@ -1442,6 +1458,14 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 	const bool fields = p.Bool("publish_fields", false);
 	const bool particlesOut = p.Bool("publish_particles", false);
 	if (particlesOut && !o.particles) return p.Bad("publish_particles needs particles");
+	// Phase 4 (§6.5): opt-in liquid <-> dispersed.parcels molecular bridge (written back only when true so
+	// existing cache keys are byte-identical).
+	bool parcelBridge = false;
+	if (const V* v = p.Raw("parcel_bridge")) {
+		if (v->GetType() != V::Boolean) return p.Bad("parcel_bridge must be a boolean");
+		parcelBridge = v->GetBoolean();
+	}
+	if (parcelBridge) p.out.emplace_back("parcel_bridge", V::Bool(true));
 	// Results are bitwise the same for any thread count (LiquidGrid.h): unkeyed.
 	const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
 	const unsigned threads = static_cast<unsigned>(p.Count("threads", std::min(16u, hardware), 1, 256, false));
@@ -1461,6 +1485,11 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 	{
 		// m7d: sheet names and port names unique.
 		std::vector<std::string> portNames{FieldsPort, StatePort, MassPort, LoadPort, ContactPort};
+		if (parcelBridge) {
+			portNames.push_back("liquid_state");
+			portNames.push_back("breakup_parcels");
+			portNames.push_back("liquid_deposition");
+		}
 		for (std::size_t i = 0; i < setup.sheets.size(); ++i) {
 			for (std::size_t j = 0; j < i; ++j)
 				if (setup.sheets[i].name == setup.sheets[j].name) return Fail(error, "sheet names must be unique: " + setup.sheets[i].name);
@@ -1490,6 +1519,7 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 	interval_ = 1/rate;
 	publishFields_ = fields;
 	publishParticles_ = particlesOut;
+	parcelBridge_ = parcelBridge;
 	portBodies_ = implicitPorts_ = false;
 	for (const LiquidBody& b : setup.bodies) if (b.motion == BodyMotion::Port) portBodies_ = true;
 	implicitPorts_ = portBodies_;
@@ -1580,6 +1610,11 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 		candidate.ports.push_back(elems);
 		candidate.ports.push_back({sh.stepsPort, "surface load steps", "N s", "field.v1", true, "",
 			{{"impulse", "impulse", "N s", 3}, {"segment", "index", "1", 1}}, ""});
+	}
+	if (parcelBridge_) {
+		candidate.ports.push_back(Parcels::LiquidStatePort(true));
+		candidate.ports.push_back(Parcels::BreakupParcelsPort(true));
+		candidate.ports.push_back(Parcels::LiquidDepositionPort(false));
 	}
 	auto& caps = candidate.capabilities;
 	caps.backends = {{"cpu", BackendStatus::Supported, true, "portable C++17; `threads` does not change results; built and tested on macOS (with and without "
@@ -1857,6 +1892,12 @@ bool LiquidSolver::Start(std::string& error)
 	sheetLastPressure_.assign(setup_.sheets.size(), {});
 	sheetSegments_.clear();
 	sheetSegment_ = 0;
+	bridgeOfferedAtZero_ = false;
+	depOpen_ = false;
+	heldDepHasData_ = false;
+	nextBreakupId_ = 1u;
+	heldDepMass_.clear();
+	for (int a = 0; a < 3; ++a) heldDepMomentum_[std::size_t(a)].clear();
 	started_ = true;
 	return true;
 }
@@ -2486,6 +2527,136 @@ bool LiquidSolver::OfferFields(IPortExchange* ports, std::string& error)
 	return ports->Offer(FieldsPort, s_.t, bytes, error);
 }
 
+bool LiquidSolver::AcceptLiquidDeposition(IPortExchange* ports, double tStart, double macroEnd, std::string& error)
+{
+	heldDepHasData_ = false;
+	heldDepMass_.clear();
+	for (int a = 0; a < 3; ++a) heldDepMomentum_[std::size_t(a)].clear();
+	if (!ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	double offerTime = tStart;
+	std::string why;
+	const PortStatus st = ports->AcceptWithOfferTime("liquid_deposition", tStart, bytes, offerTime, why);
+	if (st == PortStatus::Unbound || st == PortStatus::Unavailable) return true;
+	if (st != PortStatus::Ready || !bytes)
+		return Fail(error, "liquid_deposition accept failed" + (why.empty() ? std::string() : ": " + why));
+	GridFrame frame;
+	if (!DecodeGrid(*bytes, InputBudget, frame, error)) return Fail(error, "liquid_deposition decode failed: " + error);
+	const Grid& g = model_.GridSpec();
+	const std::size_t cells = g.Cells();
+	const double dtMacro = macroEnd - tStart;
+	if (!(dtMacro > 0.0)) return true;
+	const double scale = dtMacro * g.h * g.h * g.h;
+	std::vector<double> mass(cells, 0.0);
+	std::array<std::vector<double>, 3> mom;
+	for (int a = 0; a < 3; ++a) mom[std::size_t(a)].assign(cells, 0.0);
+	bool hasData = false;
+	for (const GridChannel& ch : frame.channels) {
+		if (ch.name != "mass_rate" && ch.name != "momentum_rate") continue;
+		if (ch.dimensions[0] != std::uint32_t(g.n[0]) || ch.dimensions[1] != std::uint32_t(g.n[1]) ||
+			ch.dimensions[2] != std::uint32_t(g.n[2]))
+			return Fail(error, "liquid_deposition grid dimensions do not match liquid.mac");
+		const bool isMass = (ch.name == "mass_rate");
+		if ((isMass && ch.components != 1u) || (!isMass && ch.components != 3u))
+			return Fail(error, "liquid_deposition channel component mismatch");
+		auto applyVoxel = [&](std::size_t idx, const std::uint32_t* tuple) -> bool {
+			if (isMass) {
+				const double m = FromF32(tuple[0]) * scale;
+				if (!std::isfinite(m) || m < 0.0) return false;
+				mass[idx] = m;
+				if (m > 0.0) hasData = true;
+			} else {
+				for (int a = 0; a < 3; ++a) {
+					const double p = FromF32(tuple[a]) * scale;
+					if (!std::isfinite(p)) return false;
+					mom[std::size_t(a)][idx] = p;
+					if (p != 0.0) hasData = true;
+				}
+			}
+			return true;
+		};
+		if (!ch.background.empty()) {
+			for (std::size_t idx = 0; idx < cells; ++idx)
+				if (!applyVoxel(idx, ch.background.data())) return Fail(error, "liquid_deposition nonfinite/negative background");
+		}
+		for (const GridBlock& b : ch.blocks) {
+			for (std::uint32_t bz = 0; bz < b.dimensions[2]; ++bz)
+				for (std::uint32_t by = 0; by < b.dimensions[1]; ++by)
+					for (std::uint32_t bx = 0; bx < b.dimensions[0]; ++bx) {
+						const std::size_t local = bx + std::size_t(b.dimensions[0]) * (by + std::size_t(b.dimensions[1]) * bz);
+						const bool active = b.constant ? b.active[0] != 0
+							: (b.active[local / 8u] & (1u << (local % 8u))) != 0;
+						if (!active) continue;
+						const std::uint32_t* tuple = b.values.data() + (b.constant ? 0u : local * ch.components);
+						const std::int64_t gx = std::int64_t(b.origin[0]) - std::int64_t(ch.origin[0]) + std::int64_t(bx);
+						const std::int64_t gy = std::int64_t(b.origin[1]) - std::int64_t(ch.origin[1]) + std::int64_t(by);
+						const std::int64_t gz = std::int64_t(b.origin[2]) - std::int64_t(ch.origin[2]) + std::int64_t(bz);
+						if (gx < 0 || gy < 0 || gz < 0 || gx >= g.n[0] || gy >= g.n[1] || gz >= g.n[2])
+							return Fail(error, "liquid_deposition voxel out of bounds");
+						if (!applyVoxel(g.C(int(gx), int(gy), int(gz)), tuple))
+							return Fail(error, "liquid_deposition nonfinite/negative voxel");
+					}
+		}
+	}
+	if (!hasData) return true;
+	// §6.5 boundary timing:
+	// - Lagged (offerTime <= tStart, e.g. liquid -> parcels): deposited momentum is already at tStart,
+	//   so absorb immediately at tStart^+ before liquid substeps & gravity.
+	// - Same-step (offerTime > tStart, e.g. parcels -> liquid): deposited momentum already includes
+	//   remaining-step gravity to macroEnd, so hold and absorb at macroEnd^- after liquid substeps.
+	if (offerTime <= tStart) {
+		double absVol = 0.0;
+		V3 absMom{{0, 0, 0}};
+		return model_.AbsorbLiquidDeposition(mass, mom, absVol, absMom, error);
+	}
+	heldDepMass_ = std::move(mass);
+	heldDepMomentum_ = std::move(mom);
+	heldDepHasData_ = true;
+	return true;
+}
+
+bool LiquidSolver::OfferLiquidBridge(IPortExchange* ports, const std::vector<LiquidModel::BreakupParcel>& breakups,
+	std::string& error)
+{
+	if (!ports) return true;
+	{
+		GridFrame ls;
+		auto bytes = std::make_shared<Bytes>();
+		if (!model_.LiquidStateFrame(ls, error) || !EncodeGrid(ls, CodecBudget, *bytes, error) ||
+			!ports->Offer("liquid_state", s_.t, bytes, error))
+			return false;
+	}
+	{
+		PointsFrame pf;
+		PointAttribute mass{"mass", "kg", 1, {}}, mult{"multiplicity", "1", 1, {}}, temp{"temperature", "K", 1, {}};
+		const auto bits = [](double x) {
+			float v = static_cast<float>(x);
+			if (v == 0.0f) v = 0.0f;
+			std::uint32_t b = 0;
+			std::memcpy(&b, &v, 4);
+			return b;
+		};
+		for (const LiquidModel::BreakupParcel& bp : breakups) {
+			pf.ids.push_back(nextBreakupId_++);
+			for (int a = 0; a < 3; ++a) {
+				pf.positions.push_back(bits(bp.position[std::size_t(a)]));
+				pf.velocities.push_back(bits(bp.velocity[std::size_t(a)]));
+			}
+			pf.radii.push_back(bits(bp.radius));
+			mass.values.push_back(bits(bp.mass));
+			mult.values.push_back(bits(1.0));
+			temp.values.push_back(bits(bp.temperatureK));
+		}
+		if (!pf.velocities.empty()) pf.velocityUnits = "m/s";
+		pf.attributes = {std::move(mass), std::move(mult), std::move(temp)};
+		auto bytes = std::make_shared<Bytes>();
+		if (!EncodePoints(pf, CodecBudget, *bytes, error) ||
+			!ports->Offer("breakup_parcels", s_.t, bytes, error))
+			return false;
+	}
+	return true;
+}
+
 bool LiquidSolver::Publish(IFrameSink& sink, IPortExchange* ports, AdvanceResult& result, std::string& error)
 {
 	const std::int64_t index = static_cast<std::int64_t>(s_.next);
@@ -2554,6 +2725,29 @@ bool LiquidSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		sheetStart_ = s_.t;
 		if (implicitSheets_) SheetRotationDiagnostic(request.macroEnd - s_.t);   // M7f
 	}
+	if (parcelBridge_ && macro && !depOpen_ && s_.t < request.macroEnd && !s_.finished) {
+		if (!AcceptLiquidDeposition(ports, s_.t, request.macroEnd, error)) return false;
+		depOpen_ = true;
+	}
+	auto closeBridge = [&]() {
+		if (!parcelBridge_ || !macro || !depOpen_ || s_.segN != 0 || (s_.t != request.macroEnd && s_.t != end))
+			return true;
+		if (heldDepHasData_) {
+			double absVol = 0.0;
+			V3 absMom{{0, 0, 0}};
+			if (!model_.AbsorbLiquidDeposition(heldDepMass_, heldDepMomentum_, absVol, absMom, error))
+				return false;
+			heldDepHasData_ = false;
+			heldDepMass_.clear();
+			for (int a = 0; a < 3; ++a) heldDepMomentum_[std::size_t(a)].clear();
+		}
+		std::vector<LiquidModel::BreakupParcel> breakups;
+		double extVol = 0.0;
+		V3 extMom{{0, 0, 0}};
+		model_.ExtractBreakupParcels(breakups, extVol, extMom);
+		depOpen_ = false;
+		return OfferLiquidBridge(ports, breakups, error);
+	};
 	auto closeSheets = [&]() {
 		if (!portSheets_ || !sheetOpen_ || (macro && s_.t != request.macroEnd)) return true;
 		sheetOpen_ = false;
@@ -2561,6 +2755,10 @@ bool LiquidSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 	};
 	auto closeMacro = [&]() {
 		if (!closeSheets()) return false;
+		if (parcelBridge_ && !bridgeOfferedAtZero_ && s_.t == 0.0) {
+			bridgeOfferedAtZero_ = true;
+			if (!OfferLiquidBridge(ports, {}, error)) return false;
+		}
 		if (!portBodies_ || s_.t != request.macroEnd) return true;
 		const double span = macroOpen_ ? s_.t - macroStart_ : 0.0;
 		macroOpen_ = false;
@@ -2568,6 +2766,7 @@ bool LiquidSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		return OfferLoads(ports, s_.t, span, error);
 	};
 	for (;;) {
+		if (!closeBridge()) return false;
 		while (!s_.finished && s_.t == OutputTime(s_.next)) {
 			if (!Publish(sink, ports, result, error)) return false;
 			offered = true;
@@ -2702,6 +2901,13 @@ bool LiquidSolver::CheckpointTo(ICheckpointSink& sink, std::string& error)
 	}
 	// M9: the sources' and drains' volumes (only when there are any: other streams are unchanged).
 	if (!setup_.sources.empty()) m.emplace_back("sources", V::BytesValue(DoublesBytes(model_.SourceState())));
+	// Phase 4 (§6.5): parcel bridge state (only when parcel_bridge is enabled).
+	if (parcelBridge_) {
+		V::Members pb{{"bridgeOfferedAtZero", V::Bool(bridgeOfferedAtZero_)},
+			{"depOpen", V::Bool(depOpen_)}, {"heldDepHasData", V::Bool(heldDepHasData_)},
+			{"nextBreakupId", V::Unsigned(nextBreakupId_)}};
+		m.emplace_back("parcelBridge", V::MapValue(std::move(pb)));
+	}
 	Bytes header;
 	if (!RISECBOR64::Encode(V::MapValue(m), header, &error)) return false;
 	StreamWriter w(sink);
@@ -2747,6 +2953,10 @@ bool LiquidSolver::CheckpointTo(ICheckpointSink& sink, std::string& error)
 			for (std::uint64_t k : {std::uint64_t(x.kind), std::uint64_t(x.count), std::uint64_t(x.v[0]), std::uint64_t(x.v[1]), std::uint64_t(x.v[2]),
 				std::uint64_t(x.v[3])}) if (!w.U64(k, error)) return false;
 		if (!w.Doubles(d.elements.stiffness, error) || !w.Doubles(d.elements.gradient, error)) return false;
+	}
+	if (parcelBridge_ && heldDepHasData_) {
+		if (!w.Doubles(heldDepMass_, error)) return false;
+		for (int a = 0; a < 3; ++a) if (!w.Doubles(heldDepMomentum_[std::size_t(a)], error)) return false;
 	}
 	return true;
 }
@@ -2857,6 +3067,26 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 		if (!BytesDoubles(v.Find("sources"), 3*setup_.sources.size(), sourceVolume))
 			return Fail(error, "the liquid checkpoint does not hold the configured sources and drains");
 	} else if (v.Find("sources")) return Fail(error, "the liquid checkpoint holds sources the configuration does not have");
+	// Phase 4 (§6.5): parcel bridge state.
+	bool bridgeOfferedAtZero = false, depOpen = false, heldDepHasData = false;
+	std::uint64_t nextBreakupId = 1u;
+	std::vector<double> heldDepMass;
+	std::array<std::vector<double>, 3> heldDepMomentum;
+	if (parcelBridge_) {
+		const V* pb = v.Find("parcelBridge");
+		if (!pb || pb->GetType() != V::Map) return Fail(error, "the liquid checkpoint does not hold parcelBridge state");
+		const V* bo = pb->Find("bridgeOfferedAtZero");
+		const V* dop = pb->Find("depOpen");
+		const V* hd = pb->Find("heldDepHasData");
+		const V* nid = pb->Find("nextBreakupId");
+		if (!bo || bo->GetType() != V::Boolean || !dop || dop->GetType() != V::Boolean ||
+			!hd || hd->GetType() != V::Boolean || !nid || nid->GetType() != V::UnsignedInteger)
+			return Fail(error, "invalid liquid checkpoint fields (parcelBridge)");
+		bridgeOfferedAtZero = bo->GetBoolean();
+		depOpen = dop->GetBoolean();
+		heldDepHasData = hd->GetBoolean();
+		nextBreakupId = nid->GetIntegerArgument();
+	} else if (v.Find("parcelBridge")) return Fail(error, "the liquid checkpoint holds parcelBridge state the configuration does not have");
 	// The static data (solid fractions) come from the configuration.
 	if (!model_.Initialize(setup_, options_, threads_, error)) return false;
 	const Grid& g = model_.GridSpec();
@@ -2961,6 +3191,10 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 
 		}
 	}
+	if (parcelBridge_ && heldDepHasData) {
+		if (!r.Doubles(heldDepMass, g.Cells(), error)) return false;
+		for (int a = 0; a < 3; ++a) if (!r.Doubles(heldDepMomentum[std::size_t(a)], g.Cells(), error)) return false;
+	}
 	if (r.Remaining() != 0) return Fail(error, "trailing bytes after the liquid checkpoint");
 	model_.phi = std::move(phi);
 	model_.q_ = std::move(q);
@@ -3002,6 +3236,12 @@ bool LiquidSolver::RestoreFrom(ICheckpointSource& source, std::string& error)
 	portNames_ = std::move(portNames);
 	contacts_ = contacts;
 	if (!setup_.bodies.empty() && !UnpackContact(v, error)) return false;
+	bridgeOfferedAtZero_ = bridgeOfferedAtZero;
+	depOpen_ = depOpen;
+	heldDepHasData_ = heldDepHasData;
+	nextBreakupId_ = nextBreakupId;
+	heldDepMass_ = std::move(heldDepMass);
+	heldDepMomentum_ = std::move(heldDepMomentum);
 	s_ = seg;
 	started_ = true;
 	return true;
@@ -3053,6 +3293,12 @@ bool LiquidSolver::SaveState(std::shared_ptr<const SolverStateToken>& token, std
 	t->sheetSegments = sheetSegments_;
 	t->sheetSegment = sheetSegment_;
 	t->sourceState = model_.SourceState();   // M9
+	t->bridgeOfferedAtZero = bridgeOfferedAtZero_;
+	t->depOpen = depOpen_;
+	t->heldDepHasData = heldDepHasData_;
+	t->nextBreakupId = nextBreakupId_;
+	t->heldDepMass = heldDepMass_;
+	t->heldDepMomentum = heldDepMomentum_;
 	token = std::move(t);
 	return true;
 }
@@ -3095,6 +3341,12 @@ bool LiquidSolver::RestoreState(const SolverStateToken& token, std::string& erro
 	macroStart_ = t->macroStart;
 	portNames_ = t->portNames;
 	contacts_ = t->contacts;
+	bridgeOfferedAtZero_ = t->bridgeOfferedAtZero;
+	depOpen_ = t->depOpen;
+	heldDepHasData_ = t->heldDepHasData;
+	nextBreakupId_ = t->nextBreakupId;
+	heldDepMass_ = t->heldDepMass;
+	heldDepMomentum_ = t->heldDepMomentum;
 	return true;
 }
 } // namespace

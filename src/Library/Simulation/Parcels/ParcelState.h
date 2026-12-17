@@ -23,8 +23,14 @@ struct ParcelState {
 	// Reconstructed from each stable sequence number and the injection rate.
 	std::vector<double> macroBirthOffset;
 	std::array<std::vector<double>, 3> macroGravityImpulse;
+	// Phase 4 (§6.5): per-parcel deposited mass and remaining-step gravity impulse
+	// M_hit * g * (t_n - t_hit) for parcels deposited onto bed/liquid/surface before
+	// macroEnd (empty when no parcel has deposited earlier in this macro step).
+	std::vector<double> macroDepositedMass;
+	std::array<std::vector<double>, 3> macroDepositedRemainingGravity;
 	double macroElapsed = 0;
 	std::uint64_t nextSequence = 0;
+	std::uint64_t breakupBirthCount = 0;
 	std::uint8_t producerTag = 0;
 	std::size_t Size() const
 	{

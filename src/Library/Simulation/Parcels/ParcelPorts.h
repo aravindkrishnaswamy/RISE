@@ -12,6 +12,10 @@ PortDeclaration ContinuumSourcesPort(bool offers = true);
 PortDeclaration BedDepositionPort(bool offers = true, const std::string& substance = std::string());
 std::string BedDepositionSubstanceDomain(const std::string& substance);
 PortDeclaration SurfaceDepositionPort(bool offers = true);
+// Phase 4: liquid.mac <-> dispersed.parcels molecular bridge ports (§6.5).
+PortDeclaration LiquidStatePort(bool offers = false);
+PortDeclaration BreakupParcelsPort(bool offers = true);
+PortDeclaration LiquidDepositionPort(bool offers = true);
 // Qualification only; a surrogate route remains preview-only.
 bool SpeciesRouteIsPredictive(const std::string& vaporSpeciesId, const std::string& targetSpeciesId);
 }

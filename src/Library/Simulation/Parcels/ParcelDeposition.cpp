@@ -381,6 +381,9 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 			}
 		for (auto& axis : nextState.macroGravityImpulse)
 			axis.assign(n, 0);
+		nextState.macroDepositedMass.clear();
+		for (auto& axis : nextState.macroDepositedRemainingGravity)
+			axis.clear();
 	} else {
 		if ((!state.macroBirthOffset.empty() && state.macroBirthOffset.size() != n) ||
 		    state.macroStartMass.size() != n) {
@@ -392,6 +395,10 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 				error = "parcel macro gravity history is missing";
 				return false;
 			}
+		if (!nextState.macroDepositedMass.empty() && nextState.macroDepositedMass.size() < n)
+			nextState.macroDepositedMass.resize(n, 0.0);
+		for (auto& axis : nextState.macroDepositedRemainingGravity)
+			if (!axis.empty() && axis.size() < n) axis.resize(n, 0.0);
 	}
 	const double volume = domain.Volume();
 	if (!(volume > 0) || !std::isfinite(volume)) {
@@ -639,9 +646,15 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 				if (finalSubstep) {
 					const double lifetime =
 					    macroStep - (nextState.macroBirthOffset.empty() ? 0 : nextState.macroBirthOffset[p]);
+					const double depMass =
+					    p < nextState.macroDepositedMass.size() ? nextState.macroDepositedMass[p] : 0.0;
+					const double depGrav =
+					    p < nextState.macroDepositedRemainingGravity[a].size()
+					        ? nextState.macroDepositedRemainingGravity[a][p]
+					        : 0.0;
 					impulse +=
-					    0.5 * (nextState.macroStartMass[p] + nextState.mass[p]) * medium[p].gravity[a] * lifetime -
-					    nextState.macroGravityImpulse[a][p];
+					    0.5 * (nextState.macroStartMass[p] + nextState.mass[p] + depMass) * medium[p].gravity[a] * lifetime -
+					    (nextState.macroGravityImpulse[a][p] + depGrav);
 				}
 				increment.momentum[a] += nw * impulse;
 			}

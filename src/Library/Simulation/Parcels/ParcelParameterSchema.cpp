@@ -76,6 +76,12 @@ ParameterSchema BuildSchema()
 	    0, 0);
 	add("bed_plane_z", SchemaType::Text, "", "m",
 	    "Optional horizontal floor z-coordinate for 2D bed_deposition capture (empty = disabled)", 0, 0);
+	add("liquid_coupled", SchemaType::Bool, "FALSE", "",
+	    "Phase 4: enable liquid_state puddle re-absorption, breakup_parcels ingestion, and liquid_deposition offer (keyed only when TRUE)",
+	    0, 0);
+	add("surface_coupled", SchemaType::Bool, "FALSE", "",
+	    "Phase 4: enable surface_state mesh collision capture and surface_deposition offer (keyed only when TRUE)",
+	    0, 0);
 	s.chunkFields.push_back(
 	    {"emitter",
 		 SchemaChunkField::Kind::ObjectReference,

@@ -368,6 +368,13 @@ bool IFrameSink::PublishStatic(const std::string&,std::shared_ptr<const Bytes>,s
 	return Fail(error,"this frame sink does not take static payloads");
 }
 
+PortStatus IPortExchange::AcceptWithOfferTime(const std::string& port,double time,
+	std::shared_ptr<const Bytes>& encoded,double& offerTime,std::string& error)
+{
+	offerTime=time;
+	return Accept(port,time,encoded,error);
+}
+
 bool IPortExchange::OfferStatic(const std::string&,std::shared_ptr<const Bytes>,std::string&)
 {
 	return true;
@@ -479,6 +486,13 @@ PortStatus PortRelay::ResolveStatic(const std::string& digest,std::size_t budget
 // Resolves route (or direct port name when unrouted) and returns latest sample at or before `time`.
 PortStatus PortRelay::Accept(const std::string& port,double time,std::shared_ptr<const Bytes>& encoded,std::string& error)
 {
+	double ignored=0.0;
+	return AcceptWithOfferTime(port,time,encoded,ignored,error);
+}
+
+PortStatus PortRelay::AcceptWithOfferTime(const std::string& port,double time,std::shared_ptr<const Bytes>& encoded,
+	double& offerTime,std::string& error)
+{
 	std::string source=port;
 	bool routed=routes_.empty();
 	for (const auto& r : routes_) if (r.first==port) { source=r.second; routed=true; }
@@ -488,7 +502,9 @@ PortStatus PortRelay::Accept(const std::string& port,double time,std::shared_ptr
 	const auto& s=it->second;
 	auto after=std::upper_bound(s.begin(),s.end(),time,[](double t,const Sample& x){return t<x.time;});
 	if (after==s.begin()) { error="no offer at or before requested time"; return PortStatus::Unavailable; }
-	encoded=std::prev(after)->bytes;
+	const auto& sample=*std::prev(after);
+	encoded=sample.bytes;
+	offerTime=sample.time;
 	return PortStatus::Ready;
 }
 
@@ -520,6 +536,13 @@ PortStatus CachedPortFeed::ResolveStatic(const std::string& digest,std::size_t b
 PortStatus CachedPortFeed::Accept(const std::string& port,double time,std::shared_ptr<const Bytes>& encoded,
 	std::string& error)
 {
+	double ignored=0.0;
+	return AcceptWithOfferTime(port,time,encoded,ignored,error);
+}
+
+PortStatus CachedPortFeed::AcceptWithOfferTime(const std::string& port,double time,std::shared_ptr<const Bytes>& encoded,
+	double& offerTime,std::string& error)
+{
 	const auto binding=std::find_if(bindings_.begin(),bindings_.end(),[&](const auto& b){return b.first==port;});
 	if (binding==bindings_.end() || !snapshot_) { error="port not bound: "+port; return PortStatus::Unbound; }
 	const CacheEntry* best=nullptr;
@@ -531,6 +554,7 @@ PortStatus CachedPortFeed::Accept(const std::string& port,double time,std::share
 	if (status==FrameStatus::Unavailable) return PortStatus::Unavailable;
 	if (status!=FrameStatus::Ready) return PortStatus::Failed;
 	encoded=std::move(bytes);
+	offerTime=best->time;
 	return PortStatus::Ready;
 }
 

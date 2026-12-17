@@ -713,13 +713,19 @@ public:
 		statics[RISECBOR64::SHA256Hex(*payload)] = std::move(payload);
 		return true;
 	}
-	PortStatus Accept(const std::string& port, double, std::shared_ptr<const Bytes>& encoded, std::string& error) override {
+	PortStatus Accept(const std::string& port, double time, std::shared_ptr<const Bytes>& encoded, std::string& error) override {
+		double ignored = 0;
+		return AcceptWithOfferTime(port, time, encoded, ignored, error);
+	}
+	PortStatus AcceptWithOfferTime(const std::string& port, double, std::shared_ptr<const Bytes>& encoded,
+		double& offerTime, std::string& error) override {
 		for (auto& l : g_.links_) {
 			if (l->to != m_ || l->c.toPort != port) continue;
 			std::shared_ptr<const Bytes> value;
 			if (!g_.Serve(*l, value, error)) return PortStatus::Failed;
 			if (!value) { error = "nothing offered yet on " + l->c.fromMember + "." + l->c.fromPort; return PortStatus::Unavailable; }
 			l->served = value;
+			offerTime = l->rawOfferTime;
 			encoded = std::move(value);
 			return PortStatus::Ready;
 		}
@@ -1054,6 +1060,16 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 					if (l->owned && l->owner != o) return Fail(error, "a connection is owned by two members");
 					l->owned = true;
 					l->owner = o;
+				}
+				// Phase 4 (§6.5): when an owned exchange partner (cloth) also accepts
+				// surface_deposition from a live producer (parcels), require parcels -> cloth
+				// ordering so cloth's end-of-step wet deposition commit always receives
+				// same-step deposition while LiquidSheets::Replay keeps untouched M^-.
+				for (const auto& l : links_) {
+					if (l->to != q || l->accept.quantity != "surface_deposition") continue;
+					if (!members_[l->from]->cached && position(l->from) >= position(q))
+						return Fail(error, "owned exchange partner " + name + " receiving surface_deposition from " +
+							members_[l->from]->name + " requires " + members_[l->from]->name + " to step before " + name);
 				}
 			}
 		}

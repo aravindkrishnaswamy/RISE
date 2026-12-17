@@ -3018,6 +3018,420 @@ bool LiquidModel::Fields(GridFrame& frame, std::string& error) const
 	return true;
 }
 
+namespace {
+constexpr double kLiquidPi = 3.14159265358979323846;
+
+// Connected components of wet cells (phi < 0 and open if solids exist), 6-connected.
+struct WetComponent {
+	std::vector<std::size_t> cells;
+	double volume = 0.0;
+	double effectiveDiameter = 0.0;
+	bool touchesSource = false;
+};
+
+void FindWetComponents(const Grid& g, const std::vector<double>& phi, const std::vector<double>* openCells,
+	const std::vector<LiquidSource>& sources, std::vector<WetComponent>& components,
+	std::vector<int>& cellComponent)
+{
+	const std::size_t nCells = g.Cells();
+	const double h = g.h, cellVol = h*h*h;
+	const double eps = 1.5*h;
+	auto smoothFill = [&](double p) -> double {
+		if (p < -eps) return 1.0;
+		if (p > eps) return 0.0;
+		return 1.0 - 0.5*(1.0 + p/eps + std::sin(kLiquidPi*p/eps)/kLiquidPi);
+	};
+	components.clear();
+	cellComponent.assign(nCells, -1);
+	std::vector<std::size_t> queue;
+	queue.reserve(256);
+	for (int k = 0; k < g.n[2]; ++k)
+		for (int j = 0; j < g.n[1]; ++j)
+			for (int i = 0; i < g.n[0]; ++i) {
+				const std::size_t start = g.C(i, j, k);
+				if (cellComponent[start] >= 0 || !(phi[start] < 0.0)) continue;
+				if (openCells && !openCells->empty() && !((*openCells)[start] > 0.0)) continue;
+				const int cid = static_cast<int>(components.size());
+				components.emplace_back();
+				WetComponent& comp = components.back();
+				cellComponent[start] = cid;
+				queue.clear();
+				queue.push_back(start);
+				std::size_t head = 0;
+				while (head < queue.size()) {
+					const std::size_t c = queue[head++];
+					comp.cells.push_back(c);
+					const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+					const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+					const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+					const double frac = (openCells && !openCells->empty()) ? (*openCells)[c] : 1.0;
+					comp.volume += smoothFill(phi[c]) * frac * cellVol;
+					if (!sources.empty() && !comp.touchesSource) {
+						const V3 pos = g.CellCentre(cx, cy, cz);
+						for (const LiquidSource& src : sources) {
+							if (src.kind == LiquidSource::Kind::Drain) continue;
+							if (src.Distance(pos) <= h) {
+								comp.touchesSource = true;
+								break;
+							}
+						}
+					}
+					const int nbrs[6][3] = {{cx - 1, cy, cz}, {cx + 1, cy, cz},
+						{cx, cy - 1, cz}, {cx, cy + 1, cz}, {cx, cy, cz - 1}, {cx, cy, cz + 1}};
+					for (int dir = 0; dir < 6; ++dir) {
+						const int nx = nbrs[dir][0], ny = nbrs[dir][1], nz = nbrs[dir][2];
+						if (nx < 0 || nx >= g.n[0] || ny < 0 || ny >= g.n[1] || nz < 0 || nz >= g.n[2]) continue;
+						const std::size_t nb = g.C(nx, ny, nz);
+						if (cellComponent[nb] >= 0 || !(phi[nb] < 0.0)) continue;
+						if (openCells && !openCells->empty() && !((*openCells)[nb] > 0.0)) continue;
+						cellComponent[nb] = cid;
+						queue.push_back(nb);
+					}
+				}
+				comp.effectiveDiameter = comp.volume > 0.0 ? std::cbrt(6.0 * comp.volume / kLiquidPi) : 0.0;
+			}
+}
+} // namespace
+
+void LiquidModel::ComputePuddleFlags(std::vector<float>& flags) const
+{
+	const Grid& g = setup_.grid;
+	flags.assign(g.Cells(), 0.0f);
+	std::vector<WetComponent> components;
+	std::vector<int> cellComponent;
+	FindWetComponents(g, phi, HasSolids() ? &openCells : nullptr, setup_.sources, components, cellComponent);
+	const double puddleMinDiameter = 2.5 * g.h;
+	for (std::size_t c = 0; c < g.Cells(); ++c) {
+		const int cid = cellComponent[c];
+		if (cid >= 0 && components[std::size_t(cid)].effectiveDiameter >= puddleMinDiameter)
+			flags[c] = 1.0f;
+	}
+}
+
+bool LiquidModel::LiquidStateFrame(GridFrame& frame, std::string& error) const
+{
+	const Grid& g = setup_.grid;
+	const std::size_t n = g.Cells();
+	std::vector<float> puddleFlags;
+	ComputePuddleFlags(puddleFlags);
+	frame = GridFrame();
+	auto channel = [&](const char* name, const char* units, std::uint8_t components, const std::function<double(std::size_t, int)>& value) {
+		GridChannel c;
+		c.name = name;
+		c.units = units;
+		c.components = components;
+		c.origin = {{0, 0, 0}};
+		c.dimensions = {{std::uint32_t(g.n[0]), std::uint32_t(g.n[1]), std::uint32_t(g.n[2])}};
+		c.indexToWorld = {{g.h, 0, 0, g.origin[0] + 0.5*g.h, 0, g.h, 0, g.origin[1] + 0.5*g.h, 0, 0, g.h, g.origin[2] + 0.5*g.h, 0, 0, 0, 1}};
+		c.background = {{0, 0, 0}};
+		GridBlock b;
+		b.origin = {{0, 0, 0}};
+		b.dimensions = c.dimensions;
+		b.constant = false;
+		b.active.assign((n + 7)/8, 0xff);
+		if (n % 8) b.active.back() = std::uint8_t((1u << (n % 8)) - 1);
+		b.values.resize(n*components);
+		for (std::size_t i = 0; i < n; ++i) for (int m = 0; m < components; ++m) b.values[components*i + std::size_t(m)] = Bits(value(i, m));
+		c.blocks.push_back(std::move(b));
+		frame.channels.push_back(std::move(c));
+	};
+	channel("phi", "m", 1, [&](std::size_t i, int) { return phi[i]; });
+	channel("puddle_flag", "1", 1, [&](std::size_t i, int) { return static_cast<double>(puddleFlags[i]); });
+	ScratchFaces<double> cArrays(&scratch_, ScratchRoom(), std::array<std::size_t,3>{{n, n, n}});
+	std::array<std::vector<double>,3>& c = cArrays.f;
+	{
+		ScratchField vf(&scratch_, u);
+		OutputVelocity(vf.field);
+		CellVelocity(g, vf.field, c, pool_.get());
+	}
+	channel("velocity", "m/s", 3, [&](std::size_t i, int m) { return c[std::size_t(m)][i]; });
+	(void)error;
+	return true;
+}
+
+void LiquidModel::ExtractBreakupParcels(std::vector<BreakupParcel>& out, double& extractedVolume,
+	V3& extractedMomentum, double temperatureK)
+{
+	out.clear();
+	extractedVolume = 0.0;
+	extractedMomentum = {{0.0, 0.0, 0.0}};
+	const Grid& g = setup_.grid;
+	const double h = g.h;
+	const double breakupMaxDiameter = 1.5 * h;
+	std::vector<WetComponent> components;
+	std::vector<int> cellComponent;
+	FindWetComponents(g, phi, HasSolids() ? &openCells : nullptr, setup_.sources, components, cellComponent);
+
+	std::vector<std::size_t> selected;
+	for (std::size_t cid = 0; cid < components.size(); ++cid) {
+		const WetComponent& comp = components[cid];
+		if (!comp.touchesSource && comp.volume > 0.0 && comp.effectiveDiameter < breakupMaxDiameter)
+			selected.push_back(cid);
+	}
+	if (selected.empty()) return;
+
+	const double vBefore = Volume();
+	const V3 pBefore = FluidMomentum();
+
+	// Compute per-component centroid and local velocity before clearing.
+	std::vector<std::uint8_t> removedCell(g.Cells(), 0u);
+	std::vector<V3> centroids(selected.size(), V3{{0.0, 0.0, 0.0}});
+	std::vector<V3> velocities(selected.size(), V3{{0.0, 0.0, 0.0}});
+	std::vector<double> rawVolumes(selected.size(), 0.0);
+	double rawVolumeSum = 0.0;
+	for (std::size_t s = 0; s < selected.size(); ++s) {
+		const WetComponent& comp = components[selected[s]];
+		rawVolumes[s] = comp.volume;
+		rawVolumeSum += comp.volume;
+		V3 posSum{{0.0, 0.0, 0.0}}, velSum{{0.0, 0.0, 0.0}};
+		double wSum = 0.0;
+		for (std::size_t c : comp.cells) {
+			removedCell[c] = 1u;
+			const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+			const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+			const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+			const V3 pos = g.CellCentre(cx, cy, cz);
+			const double w = std::max(1.0e-12, -phi[c]);
+			wSum += w;
+			for (int a = 0; a < 3; ++a) posSum[std::size_t(a)] += w * pos[std::size_t(a)];
+			const double vx = 0.5 * (u.u[0][g.F(0, cx, cy, cz)] + u.u[0][g.F(0, cx + 1, cy, cz)]);
+			const double vy = 0.5 * (u.u[1][g.F(1, cx, cy, cz)] + u.u[1][g.F(1, cx, cy + 1, cz)]);
+			const double vz = 0.5 * (u.u[2][g.F(2, cx, cy, cz)] + u.u[2][g.F(2, cx, cy, cz + 1)]);
+			velSum[0] += w * vx; velSum[1] += w * vy; velSum[2] += w * vz;
+		}
+		for (int a = 0; a < 3; ++a) {
+			centroids[s][std::size_t(a)] = posSum[std::size_t(a)] / wSum;
+			velocities[s][std::size_t(a)] = velSum[std::size_t(a)] / wSum;
+		}
+		// Clear component cells well past the 1.5*h smooth Heaviside band.
+		for (std::size_t c : comp.cells)
+			phi[c] = std::max(std::fabs(phi[c]), 1.6 * h);
+	}
+
+	// Remove negative (liquid) marker particles inside cleared cells so particle
+	// level-set correction cannot resurrect an extracted breakup droplet.
+	if (options_.particles) {
+		const auto& oldPs = particles.Particles();
+		std::vector<MarkerParticles::Particle> kept;
+		kept.reserve(oldPs.size());
+		for (const auto& pt : oldPs) {
+			if (pt.sign < 0.0) {
+				const int ix = static_cast<int>(std::floor((pt.x[0] - g.origin[0]) / h));
+				const int iy = static_cast<int>(std::floor((pt.x[1] - g.origin[1]) / h));
+				const int iz = static_cast<int>(std::floor((pt.x[2] - g.origin[2]) / h));
+				if (ix >= 0 && ix < g.n[0] && iy >= 0 && iy < g.n[1] && iz >= 0 && iz < g.n[2] &&
+					removedCell[g.C(ix, iy, iz)])
+					continue;
+			}
+			kept.push_back(pt);
+		}
+		particles.SetState(std::move(kept), particles.NextId(), options_.particle);
+	}
+
+	const double vAfter = Volume();
+	const V3 pAfter = FluidMomentum();
+	extractedVolume = std::max(0.0, vBefore - vAfter);
+	for (int a = 0; a < 3; ++a)
+		extractedMomentum[std::size_t(a)] = pBefore[std::size_t(a)] - pAfter[std::size_t(a)];
+	targetVolume_ = std::max(0.0, targetVolume_ - extractedVolume);
+
+	if (!(extractedVolume > 0.0) || !(rawVolumeSum > 0.0)) return;
+	const double totalMass = setup_.density * extractedVolume;
+	out.resize(selected.size());
+	V3 rawMomentum{{0.0, 0.0, 0.0}};
+	for (std::size_t s = 0; s < selected.size(); ++s) {
+		const double m = totalMass * (rawVolumes[s] / rawVolumeSum);
+		out[s].position = centroids[s];
+		out[s].velocity = velocities[s];
+		out[s].mass = m;
+		out[s].radius = std::cbrt(3.0 * m / (4.0 * kLiquidPi * setup_.density));
+		out[s].temperatureK = temperatureK;
+		for (int a = 0; a < 3; ++a) rawMomentum[std::size_t(a)] += m * velocities[s][std::size_t(a)];
+	}
+	// Exact momentum closure: adjust parcel velocities uniformly by the small
+	// subcell/ghost-fluid residual so sum(m_s v_s) == dP_MAC to machine precision.
+	for (int a = 0; a < 3; ++a) {
+		const double dv = (extractedMomentum[std::size_t(a)] - rawMomentum[std::size_t(a)]) / totalMass;
+		for (auto& bp : out) bp.velocity[std::size_t(a)] += dv;
+	}
+}
+
+bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
+	const std::array<std::vector<double>, 3>& cellMomentumKGMPerS,
+	double& absorbedVolume, V3& absorbedMomentum, std::string& error)
+{
+	absorbedVolume = 0.0;
+	absorbedMomentum = {{0.0, 0.0, 0.0}};
+	const Grid& g = setup_.grid;
+	const std::size_t nCells = g.Cells();
+	if (cellMassKG.size() != nCells || cellMomentumKGMPerS[0].size() != nCells ||
+		cellMomentumKGMPerS[1].size() != nCells || cellMomentumKGMPerS[2].size() != nCells) {
+		error = "liquid_deposition arrays do not match liquid grid";
+		return false;
+	}
+	double totalMass = 0.0;
+	V3 totalMom{{0.0, 0.0, 0.0}};
+	std::vector<std::uint8_t> depCell(nCells, 0u);
+	for (std::size_t c = 0; c < nCells; ++c) {
+		if (!std::isfinite(cellMassKG[c]) || cellMassKG[c] < 0.0) {
+			error = "liquid_deposition mass is negative or non-finite";
+			return false;
+		}
+		for (int a = 0; a < 3; ++a) {
+			if (!std::isfinite(cellMomentumKGMPerS[std::size_t(a)][c])) {
+				error = "liquid_deposition momentum is non-finite";
+				return false;
+			}
+			totalMom[std::size_t(a)] += cellMomentumKGMPerS[std::size_t(a)][c];
+		}
+		if (cellMassKG[c] > 0.0) {
+			totalMass += cellMassKG[c];
+			depCell[c] = 1u;
+		}
+	}
+	if (!(totalMass > 0.0)) return true;
+
+	const double dV = totalMass / setup_.density;
+	const double vBefore = Volume();
+	const V3 pBefore = FluidMomentum();
+	const double targetV = vBefore + dV;
+	const double h = g.h;
+	const double eps = 1.5 * h;
+
+	// Build interface support near deposited cells (falling back to all free-surface
+	// interface cells, or deposited cells if domain is dry) so phi shifts smoothly
+	// to match exact V_before + dV.
+	std::vector<std::size_t> support;
+	auto openCell = [&](std::size_t c) { return !HasSolids() || openCells[c] > 0.0; };
+	for (int k = 0; k < g.n[2]; ++k)
+		for (int j = 0; j < g.n[1]; ++j)
+			for (int i = 0; i < g.n[0]; ++i) {
+				const std::size_t c = g.C(i, j, k);
+				if (!openCell(c) || std::fabs(phi[c]) >= eps) continue;
+				bool nearDep = false;
+				for (int dk = -2; dk <= 2 && !nearDep; ++dk)
+					for (int dj = -2; dj <= 2 && !nearDep; ++dj)
+						for (int di = -2; di <= 2 && !nearDep; ++di) {
+							const int x = i + di, y = j + dj, z = k + dk;
+							if (x >= 0 && x < g.n[0] && y >= 0 && y < g.n[1] && z >= 0 && z < g.n[2] &&
+								depCell[g.C(x, y, z)])
+								nearDep = true;
+						}
+				if (nearDep) support.push_back(c);
+			}
+	if (support.empty()) {
+		for (std::size_t c = 0; c < nCells; ++c)
+			if (openCell(c) && std::fabs(phi[c]) < eps) support.push_back(c);
+	}
+	if (support.empty()) {
+		for (std::size_t c = 0; c < nCells; ++c)
+			if (openCell(c) && depCell[c]) support.push_back(c);
+	}
+	if (support.empty()) {
+		error = "liquid_deposition has no open cells to absorb water";
+		return false;
+	}
+
+	const std::vector<double> phiOrig = phi;
+	auto evalShift = [&](double delta) -> double {
+		for (std::size_t c : support) phi[c] = phiOrig[c] - delta;
+		return Volume();
+	};
+	double lo = 0.0, hi = 0.25 * h;
+	while (hi < 8.0 * h && evalShift(hi) < targetV) hi *= 2.0;
+	if (evalShift(hi) < targetV) {
+		// Expand support to all open cells in the domain if local interface saturated.
+		support.clear();
+		for (std::size_t c = 0; c < nCells; ++c)
+			if (openCell(c)) support.push_back(c);
+		phi = phiOrig;
+		hi = 0.25 * h;
+		while (hi < 32.0 * h && evalShift(hi) < targetV) hi *= 2.0;
+	}
+	for (int iter = 0; iter < 56; ++iter) {
+		const double mid = 0.5 * (lo + hi);
+		if (evalShift(mid) < targetV) lo = mid;
+		else hi = mid;
+	}
+	const double vAfter = evalShift(0.5 * (lo + hi));
+	absorbedVolume = vAfter - vBefore;
+	targetVolume_ += absorbedVolume;
+
+	// Clear any positive (air) marker particles that became submerged so particle
+	// correction does not erode the newly absorbed water on the next step.
+	if (options_.particles) {
+		const auto& oldPs = particles.Particles();
+		std::vector<MarkerParticles::Particle> kept;
+		kept.reserve(oldPs.size());
+		for (const auto& pt : oldPs) {
+			if (pt.sign > 0.0) {
+				const int ix = static_cast<int>(std::floor((pt.x[0] - g.origin[0]) / h));
+				const int iy = static_cast<int>(std::floor((pt.x[1] - g.origin[1]) / h));
+				const int iz = static_cast<int>(std::floor((pt.x[2] - g.origin[2]) / h));
+				if (ix >= 0 && ix < g.n[0] && iy >= 0 && iy < g.n[1] && iz >= 0 && iz < g.n[2] &&
+					phi[g.C(ix, iy, iz)] < 0.0)
+					continue;
+			}
+			kept.push_back(pt);
+		}
+		particles.SetState(std::move(kept), particles.NextId(), options_.particle);
+	}
+
+	// Mark newly wetted interior faces valid and apply exact momentum impulse so
+	// FluidMomentum() == pBefore + totalMom to machine precision.
+	std::vector<FaceTheta> surface;
+	SheetFreeSurface(surface);
+	PressureOptions po;
+	po.thetaMin = options_.pressure.thetaMin;
+	po.faceTheta = &surface;
+	const V3 pMid = FluidMomentum();
+	const double cellMassScale = setup_.density * h * h * h;
+	for (int a = 0; a < 3; ++a) {
+		if (g.n[a] == 1) continue;
+		const double residual = (pBefore[std::size_t(a)] + totalMom[std::size_t(a)]) - pMid[std::size_t(a)];
+		const auto d = g.FaceDims(a);
+		std::vector<std::size_t> localFaces, allFaces;
+		double localMass = 0.0, allMass = 0.0;
+		for (int k = 0; k < d[2]; ++k)
+			for (int j = 0; j < d[1]; ++j)
+				for (int i = 0; i < d[0]; ++i) {
+					const int idx[3] = {i, j, k};
+					if (idx[a] == 0 || idx[a] == g.n[a]) continue;
+					const std::size_t f = g.F(a, i, j, k);
+					const double A = fraction[a][f];
+					if (!(A > 0.0)) continue;
+					int loIdx[3] = {i, j, k};
+					--loIdx[a];
+					const std::size_t cL = g.C(loIdx[0], loIdx[1], loIdx[2]), cR = g.C(i, j, k);
+					const double pl = phi[cL], pr = phi[cR];
+					double w = 0.0;
+					if (pl < 0.0 && pr < 0.0) w = A;
+					else if (pl < 0.0) w = A * GhostTheta(po, a, f, pl, pr);
+					else if (pr < 0.0) w = A * GhostTheta(po, a, f, pr, pl);
+					if (!(w > 0.0)) continue;
+					valid[a][f] = 1u;
+					const double fm = w * cellMassScale;
+					allMass += fm;
+					allFaces.push_back(f);
+					if (depCell[cL] || depCell[cR]) {
+						localMass += fm;
+						localFaces.push_back(f);
+					}
+				}
+		if (localMass > 1.0e-12 * totalMass) {
+			const double du = residual / localMass;
+			for (std::size_t f : localFaces) u.u[a][f] += du;
+		} else if (allMass > 0.0) {
+			const double du = residual / allMass;
+			for (std::size_t f : allFaces) u.u[a][f] += du;
+		}
+	}
+	const V3 pAfter = FluidMomentum();
+	for (int a = 0; a < 3; ++a)
+		absorbedMomentum[std::size_t(a)] = pAfter[std::size_t(a)] - pBefore[std::size_t(a)];
+	return true;
+}
+
 bool LiquidModel::Points(PointsFrame& frame, std::string& error) const
 {
 	const Grid& g = setup_.grid;
