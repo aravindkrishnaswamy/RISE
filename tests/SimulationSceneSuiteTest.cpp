@@ -933,12 +933,13 @@ void TestFire(const fs::path& root)
 	const ParameterSchema& schema = FireParameterSchema();
 	V completed;
 	std::string error;
-	// Left out (17): backend, fuel, workers; pilot_duration, condensable_yield, enclosure_skirt_m;
-	// wet_companion, char_bed and its six char_bed_* parameters; manifold, ambient_rh, ambient_temperature_k.
+	// Left out (18): backend, fuel, workers; pilot_duration, condensable_yield, enclosure_skirt_m;
+	// wet_companion, char_bed and its seven char_bed_* parameters; manifold, ambient_rh, ambient_temperature_k.
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 17 && !completed.Find("backend") &&
+		completed.GetMap().size() == schema.parameters.size() - 18 && !completed.Find("backend") &&
 		!completed.Find("fuel") && !completed.Find("pilot_duration") && !completed.Find("condensable_yield") &&
 		!completed.Find("enclosure_skirt_m") && !completed.Find("wet_companion") && !completed.Find("char_bed") &&
+		!completed.Find("char_bed_bed_only") &&
 		!completed.Find("manifold") && !completed.Find("ambient_rh") && !completed.Find("ambient_temperature_k") &&
 		!completed.Find("workers"),
 		"completion states every schema parameter but backend/fuel (keyed only when non-default), keyed-only-when-set "
