@@ -11,8 +11,10 @@ so this file is enough to resume the work. If the two ever disagree, change
 this file, not the outside copy.
 
 - Branch: `multi-simulation-molecular-interaction`
-- Status below is as of 2026-12-16: Phases 0, 1, 2, 3a (CPU V2) and 3b (Metal
-  V2) are done on macOS.
+- Status below is as of 2026-12-16: Phases 0, 1, 2, 3a (CPU V2), 3b (Metal
+  V2), V2 burner+bed & event-aligned timestepping, and Phase 4 (4-solver
+  `fire.methane` V2 + `liquid.mac` + `dispersed.parcels` + `cloth.shell`
+  molecular bridges) are done on macOS.
 - Phases run in order: 0 → 1 → 2 → 3 → 4. Do **not** start Phase 1
   (`dispersed.parcels`) until every Phase 0 gate passes cleanly.
 
@@ -61,10 +63,27 @@ All 15 V1 raw MSL strings (`ProjectionSource`, `ForceSource`,
 `RemapSource`), `R216KernelAccepted`, `R220KernelSHA`, and frozen contract
 versions remain byte-identical.
 
-**Next:** Smaller open items (V2 char bed beside an active burner, hybrid
-periodic/walled boxes, V2 driver ~1e-10 s final step and frame-cut step-limiter
-restart), owner decisions on predictive V2 evidence and V2 feasibility
-envelopes, or Phase 4 (when authorized).
+**Phase 4 is done on macOS** (2026-12-16; see [Phase 4 audit](#phase-4-audit-2026-12-16)):
+V2 char bed now merges alongside the active burner/pilot by default (opt-in
+`char_bed_bed_only` preserves bed-only mode), V2 driver event-aligned
+timestepping splits steps cleanly to avoid `~1e-10 s` slivers while maintaining
+checkpoint timeline invariants, `liquid.mac <-> dispersed.parcels` implements
+conservative two-way breakup (`< 1.5 dx`) and puddle re-absorption (`>= 2.5 dx`
+hysteresis deadband) with exact `density * dV_phi` / `dP_MAC` transfer in both
+Gauss-Seidel orderings, `dispersed.parcels -> cloth.shell` implements
+`surface_deposition` with exact remaining-step gravity closure, `ClothModel`
+wet-mass deposition + exact BDF2 impulse shift (`vPrev += dv; xPrev -= hPrev * dv`)
++ `SolveStatic` minimum areal density floor + `cloth.shell.state.v3` (backward-
+compatible with `v2`), and `SimulationGroup` enforces `position(parcels) <
+position(cloth)` for owned `liquid <-> cloth` partners. Verified through
+`Phase4FourSolverBridgeGateTest` (116/116 checks, including 4-solver V2 Metal
+fast stop/resume bit-identity), red-proofs, independent adversarial review (all
+5 must-fix and 6 should-fix items resolved), and full gate suite.
+
+**Next:** Showcase 4-solver awning-runoff campfire-dousing scene bake (Tier 6
+Metal fast) and 720p spectral PT + OIDN movie render; remaining deferred items
+outside Phase 4 (hybrid periodic/walled V2 boxes, bed ice model, owner
+decisions on predictive V2 evidence and V2 feasibility envelopes).
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
@@ -780,7 +799,19 @@ Phase 3b moves the V2 projected-Heun transport step (`AttemptFireProductionProje
 | Metal-baked V2 cache through PT (Pel & spectral HWSS) against physics | `FireV2CachePTRenderGateTest` | **passes** (69/69 checks); Metal mist box matches CPU within `1.16e-5 g/m³` (`1.74e-6` rel); tier-4 V2 methane fire bakes on Metal to `0.250 s` in `18.3 s` (`max T 1421 K`, `max soot 0.181 g/m³`, `max mist 9.07e-6 g/m³`), passes transmittance, emission, outer-half-voxel, and preview provenance gates |
 | Dry V1 immutability, mirrors, build parity, zero warnings (`make` + Xcode `Deployment`/`Opto`) | `/Volumes/SSD/RISE/rise-full-gates.sh` (`/Volumes/SSD/gemini-tmp/gates-phase3b`) | **passes**; all 15 V1 raw MSL strings byte-identical, `R216`/`R220` untouched, `mirrors ok`, `make` 0 warnings, Xcode `Deployment`/`Opto` baseline 4 warnings, 407/408 fast tier (only pre-existing `CstDeriveAndResolverSuiteTest`), 26/26 heavy tests + extended 64³ V2 & campfire showcase PASS |
 
-Remaining open items (outside Phase 3b): V2 char bed beside an active burner (merged inlets); hybrid periodic/walled boxes; V2 driver ~1e-10 s final step and frame-cut step-limiter restart; owner decisions on predictive V2 evidence and V2 feasibility envelopes; Phase 4 and bed ice model.
+Remaining open items (outside Phase 3b): hybrid periodic/walled boxes; owner decisions on predictive V2 evidence and V2 feasibility envelopes; bed ice model. (V2 char bed beside an active burner, event-aligned V2 timestepping, and Phase 4 landed below.)
+
+### Phase 4 audit (2026-12-16)
+
+| Gate (Phase 4 / §6.5 & §7 Phase 4) | Proving test | Status |
+|---|---|---|
+| V2 merged char bed + active burner inlets (`char_bed_bed_only` opt-in FALSE) & event-aligned V2 timestepping | `FireRunV2Test` (219/219), `FireCharBedCouplingTest` | **passes**; additive mass/thermal flux + harmonic-mean injection density; no `~1e-10 s` slivers; V2 checkpoint timeline & empty-diagnostics restore verified |
+| `LiquidModel` breakup (`< 1.5 dx`) & puddle re-absorption (`>= 2.5 dx` hysteresis deadband) exact mass & MAC momentum conservation | `Phase4FourSolverBridgeGateTest` Gate 1A | **passes**; breakup mass & momentum exact `< 1e-12`, idempotent; `AbsorbLiquidDeposition` `rel_dM = 5.59e-12`, `rel_tot = 2.31e-15`, `momErr = 3.12e-16`; dynamic bisection ceiling & air-face `valid` cleanup |
+| Isolated `liquid.mac <-> dispersed.parcels` in BOTH Gauss-Seidel orderings (`liquid -> parcels` & `parcels -> liquid`) + breakup checkpoint/restore | `Phase4FourSolverBridgeGateTest` Gate 1B, `ParcelSolverTest`, `LiquidCoreSuiteTest` | **passes**; single breakup spawn with zero duplication/oscillation; both orderings agree to `6e-6` (`0.04%` closed mass on 16³); bit-identical checkpoint/restore right after breakup spawn on both members |
+| Owned `liquid <-> cloth` + `surface_deposition` ordering refusal (`cloth -> parcels` refused when `cloth` is owned partner) & lagged unowned `cloth -> parcels` gravity closure | `Phase4FourSolverBridgeGateTest` Gates 2A, 2C | **passes**; owned `cloth -> parcels` refused at `Configure`; unowned `cloth -> parcels` applies lagged deposition at `tStart^+` (`Pz2` relErr `0.43%`) |
+| `ClothSystem` wet `ApplySurfaceDeposition`, exact BDF2 impulse shift (`vPrev += dv; xPrev -= hPrev * dv`), `SolveStatic` `triMinDensity_` floor, and `cloth.shell.state.v3` | `Phase4FourSolverBridgeGateTest` Gates 2B, 2C; `ClothSuiteTest`; `LiquidClothCouplingTest` | **passes**; mass & momentum exact `< 1e-14`; BDF2 non-uniform ratio `zErr = 0`, `xyErr = 0`; `surface_deposition` remaining-step gravity closure `relErr = 7.1e-5`; `xClosed` pre-sweep barrier restore fixes `LiquidSolver` stop/resume parity; red-proven (zeroed `remDt`, skipped `sheet.mass` restore, omitted `xClosed`) |
+| Full 4-solver staggered `fire.methane` (V2 Metal fast) → `liquid.mac` → `dispersed.parcels` (32 fps) → `cloth.shell` (`owned liquid cloth`) | `Phase4FourSolverBridgeGateTest` Gate 3 | **passes**; live breakup spawns on step 1, rain locally quenches hot 520 K V2 char bed by `168.9 K` (`350.9 K` min) producing `9.05 g/m³` steam, and stop/resume at step 1 is **bit-identical across all 4 solvers** (`fire`, `liquid`, `parcels`, `cloth`) |
+| Independent adversarial review (`d4ec19bde..HEAD`) & V1/ABI/build immutability | Reviewer audit + `/Volumes/SSD/RISE/rise-full-gates.sh` (`/Volumes/SSD/gemini-tmp/gates-phase4`) | **all 5 must-fix & 6 should-fix items resolved** (commit `548fc7c1b`); V1 MSL strings, `R216`/`R220`, `kSolverContractVersion`, `FireMethaneSolverVersion`, `RISE_BLENDER_API_VERSION`, and unauthored cache keys untouched |
 
 ## Windows test baseline
 
