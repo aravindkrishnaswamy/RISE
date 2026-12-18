@@ -2964,6 +2964,7 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 			PrepareSceneForFrame( pScene, curtime_lower, bHasKeyframedObjects, width, height );
 			if( preparedNominalTime ) SetPreparedNominalSceneTime(pScene,curtime_lower);
 			else pScene.SetSceneTime(curtime_lower);
+			if( pScene.GetObjects() ) pScene.GetObjects()->PrepareForRendering();
 			if( !AppendEvaluatedCameraState(mFrameStore,*pCam,currentFrameIndex,
 				curtime_lower,invert_fields ? "upper" : "lower") ) {
 				cancelled = true;
@@ -3000,6 +3001,7 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 			PrepareSceneForFrame( pScene, curtime, bHasKeyframedObjects, width, height );
 			if( preparedNominalTime ) SetPreparedNominalSceneTime(pScene,curtime);
 			else pScene.SetSceneTime(curtime);
+			if( pScene.GetObjects() ) pScene.GetObjects()->PrepareForRendering();
 			if( !AppendEvaluatedCameraState(mFrameStore,*pCam,currentFrameIndex,
 				curtime,"both") ) {
 				cancelled = true;

@@ -368,8 +368,14 @@ void PathTracingSpectralRasterizer::IntegratePixel(
 				}
 				weights += weight;
 
-				if( temporal_samples && !pScene.FireTemporalHold() ) {
-					AnimateSceneToSampleTime( pScene, temporal_start + (rc.random.CanonicalRandom()*temporal_exposure) );
+				if( temporal_samples ) {
+					const Scalar sampleT = temporal_start + (rc.random.CanonicalRandom()*temporal_exposure);
+					if( !pScene.FireTemporalHold() ) {
+						AnimateSceneToSampleTime( pScene, sampleT );
+					} else {
+						TimeIndexed::tlsSampleTime.time = sampleT;
+						TimeIndexed::tlsSampleTime.valid = true;
+					}
 				}
 
 				const uint32_t effectiveIndex = useZSobol

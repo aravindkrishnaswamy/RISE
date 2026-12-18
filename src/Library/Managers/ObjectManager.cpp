@@ -910,7 +910,7 @@ bool ObjectManager::GetPerSampleRecomposePlan( std::vector< std::pair<IObjectPri
 {
 	// Mirrors RecomposeAnimatedHierarchy's non-sweep branches exactly.
 	out.clear();
-	if( !recomposePerSample ) {
+	if( !recomposePerSample || ( parentByName.empty() && !anyComposedAgainstParent ) ) {
 		return true;
 	}
 	if( recomposeList.empty() ) {
