@@ -35,7 +35,7 @@ standard_shader
 
 pathtracing_spectral_rasterizer
 {
-	samples				24
+	samples				28
 	nmbegin				380
 	nmend				780
 	num_wavelengths		16
@@ -43,8 +43,8 @@ pathtracing_spectral_rasterizer
 	hwss				true
 	max_volume_bounce	8
 	pixel_filter		gaussian
-	direct_clamp		12
-	indirect_clamp		6
+	direct_clamp		10
+	indirect_clamp		4
 	oidn_denoise		true
 	oidn_quality		high
 	oidn_prefilter		accurate
@@ -78,40 +78,40 @@ film
 	height				720
 }
 
-# Playback opens at t = 0.75 s (after pre-roll ignition) on a tall blazing wood campfire + smoke,
-# then shows water pouring onto & sagging the canvas awning (t = 1.05..1.45 s), cascading into the
-# fire & hot char bed, and erupting into thick white condensing Mie steam (t = 1.45..2.75 s).
+# Playback opens at t = 1.25 s (after pre-roll ignition) on a dry roaring wood campfire + rising
+# wood smoke (0.00 L early steam), shows water pouring onto & sagging the canvas awning and spilling
+# over the lip (t = 1.50..2.25 s), then extinguishes the fire completely (hotVol -> 0.00 L) while
+# quenching the glowing ember bed dark and unleashing a massive volcanic cloud of white Mie steam
+# (t = 2.35..3.50 s).
 animation_options
 {
-	time_start			0.95
-	time_end			2.75
+	time_start			1.25
+	time_end			3.50
 	num_frames			37
 	sample_seed			fixed
 	temporal_filter		smooth
 }
 
-# Elevated 3/4 hero framing: weathered canvas awning & pooling water on the left, spilling cascade
-# & breakup droplets across the center, roaring wood campfire + stone ring + charred crib logs on
-# center-right, and tall rising wood smoke + backlit white Mie steam filling the upper frame.
+# Elevated 3/4 hero framing with generous headroom for the massive volcanic white steam eruption
 pinhole_camera
 {
 	name			camera
-	location		1.78 -1.22 0.78
-	lookat			0.92 1.04 0.60
+	location		1.82 -1.28 0.80
+	lookat			0.94 1.04 0.68
 	up				0 0 1
-	fov				46.0
+	fov				44.0
 }
 
 ################################################################################
 # SOFT STUDIO / TWILIGHT AREA LIGHTING (no harsh point-light awning shadows!)
 ################################################################################
 
-# Cool twilight back-right softbox: positioned well forward of backwall so it backlights
-# forward-scattered Mie steam & water cascade with zero grazing stripe on the brick wall
+# Cool moonlight back-right softbox: sculpts the massive white Mie steam eruption even after the
+# firelight extinguishes completely, with zero grazing stripe on the brick wall
 uniformcolor_painter
 {
 	name		pnt_rim_softbox
-	color		0.84 0.92 1.0
+	color		0.86 0.93 1.0
 }
 
 lambertian_luminaire_material
@@ -119,16 +119,16 @@ lambertian_luminaire_material
 	name		mat_rim_softbox
 	exitance	pnt_rim_softbox
 	material	none
-	scale		0.082
+	scale		0.078
 }
 
 clippedplane_geometry
 {
 	name		geo_rim_softbox
-	pta			0.40 2.55 2.45
-	ptb			2.80 2.55 2.45
-	ptc			2.80 1.75 3.65
-	ptd			0.40 1.75 3.65
+	pta			0.40 2.55 2.55
+	ptb			2.80 2.55 2.55
+	ptc			2.80 1.75 3.75
+	ptd			0.40 1.75 3.75
 }
 
 standard_object
@@ -151,7 +151,7 @@ lambertian_luminaire_material
 	name		mat_fill_softbox
 	exitance	pnt_fill_softbox
 	material	none
-	scale		0.016
+	scale		0.022
 }
 
 clippedplane_geometry
@@ -619,176 +619,6 @@ orennayar_material
 	roughness	0.92
 }
 
-# Subtle glowing ember coal bed under the charred logs
-blackbody_painter
-{
-	name		ember_glow_bb
-	temperature	1050
-	normalize	FALSE
-	units		per_nm
-	scale		0.14
-}
-
-lambertian_luminaire_material
-{
-	name		mat_glowing_coals
-	exitance	ember_glow_bb
-	material	mat_charred_wood
-	scale		1.0
-}
-
-cylinder_geometry
-{
-	name		geo_ember_bed
-	axis		z
-	radius		0.155
-	height		0.012
-}
-
-standard_object
-{
-	name		glowing_char_bed
-	geometry	geo_ember_bed
-	material	mat_glowing_coals
-	modifier	rel_char
-	position	1.04 1.04 0.006
-}
-
-ellipsoid_geometry
-{
-	name		geo_coal_chunk
-	radii		0.024 0.016 0.010
-}
-
-standard_object
-{
-	name		coal_chunk_src
-	geometry	geo_coal_chunk
-	material	mat_glowing_coals
-	modifier	rel_char
-	position	1.04 1.04 -1.0
-}
-
-standard_object
-{
-	name			coal_chunk_00
-	source			coal_chunk_src
-	position		1.075 1.040 0.014
-	orientation		0 0 0.0
-	scale			0.650 0.650 0.600
-	object_random	0.8541
-}
-
-standard_object
-{
-	name			coal_chunk_01
-	source			coal_chunk_src
-	position		1.115 1.048 0.015
-	orientation		0 0 53.0
-	scale			0.900 0.836 0.726
-	object_random	0.4721
-}
-
-standard_object
-{
-	name			coal_chunk_02
-	source			coal_chunk_src
-	position		1.091 1.143 0.013
-	orientation		0 0 106.0
-	scale			0.799 0.672 0.851
-	object_random	0.0902
-}
-
-standard_object
-{
-	name			coal_chunk_03
-	source			coal_chunk_src
-	position		1.064 1.085 0.016
-	orientation		0 0 159.0
-	scale			0.699 0.858 0.677
-	object_random	0.7082
-}
-
-standard_object
-{
-	name			coal_chunk_04
-	source			coal_chunk_src
-	position		0.952 1.136 0.017
-	orientation		0 0 265.0
-	scale			0.848 0.879 0.628
-	object_random	0.9443
-}
-
-standard_object
-{
-	name			coal_chunk_05
-	source			coal_chunk_src
-	position		1.003 1.094 0.011
-	orientation		0 0 318.0
-	scale			0.747 0.715 0.754
-	object_random	0.5623
-}
-
-standard_object
-{
-	name			coal_chunk_06
-	source			coal_chunk_src
-	position		0.949 1.094 0.017
-	orientation		0 0 11.0
-	scale			0.997 0.901 0.880
-	object_random	0.1803
-}
-
-standard_object
-{
-	name			coal_chunk_07
-	source			coal_chunk_src
-	position		1.002 1.026 0.011
-	orientation		0 0 64.0
-	scale			0.896 0.737 0.706
-	object_random	0.7984
-}
-
-standard_object
-{
-	name			coal_chunk_08
-	source			coal_chunk_src
-	position		0.960 1.029 0.016
-	orientation		0 0 117.0
-	scale			0.796 0.923 0.831
-	object_random	0.4164
-}
-
-standard_object
-{
-	name			coal_chunk_09
-	source			coal_chunk_src
-	position		0.950 0.959 0.012
-	orientation		0 0 170.0
-	scale			0.696 0.759 0.657
-	object_random	0.0344
-}
-
-standard_object
-{
-	name			coal_chunk_10
-	source			coal_chunk_src
-	position		1.036 0.984 0.015
-	orientation		0 0 223.0
-	scale			0.945 0.944 0.783
-	object_random	0.6525
-}
-
-standard_object
-{
-	name			coal_chunk_11
-	source			coal_chunk_src
-	position		1.102 1.004 0.015
-	orientation		0 0 22.0
-	scale			0.994 0.802 0.860
-	object_random	0.5066
-}
-
 # Natural cleft fire-ring stones around the 0.30 m campfire
 expression_painter
 {
@@ -1050,19 +880,18 @@ standard_object
 	object_random	0.29
 }
 
-# Invisible overhead rain emitter directly above the canvas awning (x in [0.42, 0.888]):
-# While the dry awning is taut (Act 1, t < 1.25 s), 100% of rain is caught by the cloth via
-# surface_deposition so Act 1 shows pure roaring wood fire + rising wood smoke with zero early steam.
-# Once liquid.mac pours onto the awning and sags its front lip inward (Act 2-3, t >= 1.35 s), both
-# the uncovered lip rain and the waterfall's breakup_parcels cascade onto the 560 K hot char bed
-# and flash-boil into thick white condensing Mie steam.
+# Invisible atomized splash-deluge emitter right inside the waterfall impact zone above the
+# campfire & hot char bed: stays completely OFF during Act 1 (emission_start 2.125 s) so the wood
+# fire roars dry with zero early steam, then triggers right as the sagging awning waterfall slams
+# into the fire (just after the ignition pilot ends at 2.106 s) to quench the flame via CFT and
+# flash-boil the 620 K char bed into a massive volcanic cloud of white Mie steam.
 clippedplane_geometry
 {
 	name		geo_rain_emitter
-	pta			0.42 0.82 1.10
-	ptb			0.888 0.82 1.10
-	ptc			0.888 1.26 1.10
-	ptd			0.42 1.26 1.10
+	pta			0.70 0.70 0.46
+	ptb			1.42 0.70 0.46
+	ptc			1.42 1.38 0.46
+	ptd			0.70 1.38 0.46
 }
 
 standard_object
@@ -1085,25 +914,24 @@ fire_simulation
 	pool_diameter_m			0.30
 	heat_release_rate_kw	33
 	methane_soot_yield		0.028
-	pilot_duration			16
 	tier					6
 	mode					fast
 	backend					metal
 	workers					8
 	char_bed				TRUE
-	char_bed_temperature_k	560
-	char_bed_char_kg_m2		3.0
+	char_bed_temperature_k	620
+	char_bed_char_kg_m2		6.0
 	char_bed_water_kg_m2	0
 	ambient_temperature_k	275
-	ambient_rh				0.86
+	ambient_rh				0.92
 	frame_origin_s			0.0
-	end_time_s				2.75
+	end_time_s				3.50
 }
 
 cloth_simulation
 {
 	name				awning
-	frames				45
+	frames				57
 	frame_rate			16
 	substeps			4
 	size_u				0.56
@@ -1127,7 +955,7 @@ cloth_simulation
 liquid_simulation
 {
 	name			runoff
-	frames			45
+	frames			57
 	frame_rate		16
 	domain_min		0.28 0.68 0.0
 	domain_size		0.96 0.72 0.98
@@ -1136,7 +964,7 @@ liquid_simulation
 	top				wall
 	parcel_bridge	TRUE
 	sheet			awning port coupling implicit
-	source			pour sphere 0.56 1.04 0.86 0.055 speed 1.10 direction 0.35 0 -0.94 start 1.05 end 2.65
+	source			pour sphere 0.56 1.04 0.86 0.055 speed 1.15 direction 0.35 0 -0.94 start 1.50 end 3.35
 	threads			8
 }
 
@@ -1148,16 +976,18 @@ dispersed_parcels_simulation
 	liquid_coupled		TRUE
 	surface_coupled		TRUE
 	bed_plane_z			0.02
-	frames				89
+	frames				113
 	frame_rate			32
 	substeps			4
 	workers				8
 	parcel_count		0
-	emission_rate		420
-	radius				0.00045
-	multiplicity		380
+	emission_rate		2000
+	emission_start		2.125
+	emission_end		3.35
+	radius				0.00024
+	multiplicity		5500
 	temperature			282
-	velocity			0.0 0.0 -2.4
+	velocity			0.10 0.0 -2.6
 	gravity				0 0 -9.80665
 	emitter				rain_emitter
 }
@@ -1194,6 +1024,186 @@ simulation_group
 # SIMULATED VISUAL ASSETS: AWNING, WATERFALL, DROPLETS & FIRE+SMOKE+STEAM MEDIUM
 ################################################################################
 
+# Live glowing ember coal bed driven directly by wood_fire.bed temperature:
+# glows hot red-orange in alligator cracks when dry (620 K) and visibly quenches to wet black
+# charcoal cell-by-cell wherever falling water cools the char bed below 440 K.
+simulated_grid_scalar_painter
+{
+	name		sp_bed_temp
+	source		wood_fire.bed
+	channel		temperature
+}
+
+expression_painter
+{
+	name		pnt_live_ember_exitance
+	def			t sample_scalar(sp_bed_temp)
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			cr smoothstep(0.34, 0.05, worley_f1(q*78.0, 1.0))
+	def			hot smoothstep(430.0, 600.0, t)
+	expr		vec3(0.014, 0.0020, 0.00015) * hot * hot * (0.20 + 0.80*cr)
+}
+
+lambertian_luminaire_material
+{
+	name		mat_glowing_coals
+	exitance	pnt_live_ember_exitance
+	material	mat_charred_wood
+	scale		1.0
+}
+
+cylinder_geometry
+{
+	name		geo_ember_bed
+	axis		z
+	radius		0.155
+	height		0.012
+}
+
+standard_object
+{
+	name		glowing_char_bed
+	geometry	geo_ember_bed
+	material	mat_glowing_coals
+	modifier	rel_char
+	position	1.04 1.04 0.006
+}
+
+ellipsoid_geometry
+{
+	name		geo_coal_chunk
+	radii		0.024 0.016 0.010
+}
+
+standard_object
+{
+	name		coal_chunk_src
+	geometry	geo_coal_chunk
+	material	mat_glowing_coals
+	modifier	rel_char
+	position	1.04 1.04 -1.0
+}
+
+standard_object
+{
+	name			coal_chunk_00
+	source			coal_chunk_src
+	position		1.075 1.040 0.014
+	orientation		0 0 0.0
+	scale			0.650 0.650 0.600
+	object_random	0.8541
+}
+
+standard_object
+{
+	name			coal_chunk_01
+	source			coal_chunk_src
+	position		1.115 1.048 0.015
+	orientation		0 0 53.0
+	scale			0.900 0.836 0.726
+	object_random	0.4721
+}
+
+standard_object
+{
+	name			coal_chunk_02
+	source			coal_chunk_src
+	position		1.091 1.143 0.013
+	orientation		0 0 106.0
+	scale			0.799 0.672 0.851
+	object_random	0.0902
+}
+
+standard_object
+{
+	name			coal_chunk_03
+	source			coal_chunk_src
+	position		1.064 1.085 0.016
+	orientation		0 0 159.0
+	scale			0.699 0.858 0.677
+	object_random	0.7082
+}
+
+standard_object
+{
+	name			coal_chunk_04
+	source			coal_chunk_src
+	position		0.952 1.136 0.017
+	orientation		0 0 265.0
+	scale			0.848 0.879 0.628
+	object_random	0.9443
+}
+
+standard_object
+{
+	name			coal_chunk_05
+	source			coal_chunk_src
+	position		1.003 1.094 0.011
+	orientation		0 0 318.0
+	scale			0.747 0.715 0.754
+	object_random	0.5623
+}
+
+standard_object
+{
+	name			coal_chunk_06
+	source			coal_chunk_src
+	position		0.949 1.094 0.017
+	orientation		0 0 11.0
+	scale			0.997 0.901 0.880
+	object_random	0.1803
+}
+
+standard_object
+{
+	name			coal_chunk_07
+	source			coal_chunk_src
+	position		1.002 1.026 0.011
+	orientation		0 0 64.0
+	scale			0.896 0.737 0.706
+	object_random	0.7984
+}
+
+standard_object
+{
+	name			coal_chunk_08
+	source			coal_chunk_src
+	position		0.960 1.029 0.016
+	orientation		0 0 117.0
+	scale			0.796 0.923 0.831
+	object_random	0.4164
+}
+
+standard_object
+{
+	name			coal_chunk_09
+	source			coal_chunk_src
+	position		0.950 0.959 0.012
+	orientation		0 0 170.0
+	scale			0.696 0.759 0.657
+	object_random	0.0344
+}
+
+standard_object
+{
+	name			coal_chunk_10
+	source			coal_chunk_src
+	position		1.036 0.984 0.015
+	orientation		0 0 223.0
+	scale			0.945 0.944 0.783
+	object_random	0.6525
+}
+
+standard_object
+{
+	name			coal_chunk_11
+	source			coal_chunk_src
+	position		1.102 1.004 0.015
+	orientation		0 0 22.0
+	scale			0.994 0.802 0.860
+	object_random	0.5066
+}
+
 simulated_mesh_geometry
 {
 	name			geo_awning
@@ -1225,7 +1235,7 @@ simulated_points_geometry
 {
 	name			geo_spray
 	source			spray.parcels
-	radius_scale	1.35
+	radius_scale	0.75
 	motion_blur		TRUE
 }
 
