@@ -1714,9 +1714,10 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 				}
 				if (!capture && c_.hasLiquidFloor && s_.parcels.position[2][i] <= c_.liquidFloorZ) {
 					// Dry-floor puddle nucleation: if bed_deposition is also active in a hot
-					// hearth cell (local gas T > 340 K), deterministically split half the drops
-					// to bed_deposition (boiling into steam) and half to liquid_deposition
-					// (pooling around the stones); on cool floor cells (T <= 340 K), 100% pool.
+					// hearth cell (local gas T > 340 K), deterministically route 1/8 of the
+					// heavy downpour to bed_deposition (wetting & flash-boiling steam without
+					// over-driving the char-bed clamp) and 7/8 to liquid_deposition (runoff &
+					// pooling around the stones); on cool floor cells (T <= 340 K), 100% pool.
 					bool routeToBed = false;
 					if (c_.hasBedPlane && !s_.cells.empty()) {
 						const double gCellH = s_.domain.affineVolume > 0 ? std::cbrt(s_.domain.affineVolume) : s_.domain.cellWidth;
@@ -1728,7 +1729,7 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 						    std::floor((s_.parcels.position[1][i] - s_.domain.origin[1]) / gCellH + 0.5),
 						    0.0, static_cast<double>(gny - 1u)));
 						const double localGasT = s_.cells[giy * gnx + gix].medium.temperature;
-						if (localGasT > 340.0 && ((s_.parcels.ids[i] >> 8) & 1ULL) == 0ULL) routeToBed = true;
+						if (localGasT > 340.0 && ((s_.parcels.ids[i] >> 8) & 7ULL) == 0ULL) routeToBed = true;
 					}
 					if (!routeToBed) {
 						iz = std::clamp<std::int64_t>(iz, 0, nz - 1);
