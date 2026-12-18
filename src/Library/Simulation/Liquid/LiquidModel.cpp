@@ -3089,7 +3089,9 @@ void FindWetComponents(const Grid& g, const std::vector<double>& phi, const std:
 					const int cx = static_cast<int>(c % std::size_t(g.n[0]));
 					const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
 					const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
-					if (cz == 0) comp.touchesFloor = true;
+					if (cz == 0 || (openCells && !openCells->empty() && cz > 0 &&
+					                !((*openCells)[g.C(cx, cy, cz - 1)] > 0.0)))
+						comp.touchesFloor = true;
 					const double frac = (openCells && !openCells->empty()) ? (*openCells)[c] : 1.0;
 					comp.volume += smoothFill(phi[c]) * frac * cellVol;
 					if (!sources.empty() && !comp.touchesSource) {
@@ -3313,6 +3315,13 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 		error = "liquid_deposition arrays do not match liquid grid";
 		return false;
 	}
+	auto openCell = [&](std::size_t c) { return !HasSolids() || openCells[c] > 0.0; };
+	auto isTerrainFloor = [&](std::size_t c) {
+		const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+		const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+		const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+		return cz == 0 || (HasSolids() && cz > 0 && !openCell(g.C(cx, cy, cz - 1)));
+	};
 	double totalMass = 0.0;
 	V3 totalMom{{0.0, 0.0, 0.0}};
 	std::vector<std::uint8_t> depCell(nCells, 0u);
@@ -3330,7 +3339,20 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 		}
 		if (cellMassKG[c] > 0.0) {
 			totalMass += cellMassKG[c];
-			depCell[c] = 1u;
+			std::size_t targetC = c;
+			if (!openCell(targetC)) {
+				const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+				const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+				const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+				for (int kz = cz + 1; kz < g.n[2]; ++kz) {
+					const std::size_t up = g.C(cx, cy, kz);
+					if (openCell(up)) {
+						targetC = up;
+						break;
+					}
+				}
+			}
+			depCell[targetC] = 1u;
 		}
 	}
 	if (!(totalMass > 0.0)) return true;
@@ -3347,7 +3369,6 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	// the entire domain).
 	std::vector<std::size_t> support;
 	std::vector<std::uint8_t> inSupport(nCells, 0u);
-	auto openCell = [&](std::size_t c) { return !HasSolids() || openCells[c] > 0.0; };
 	for (int k = 0; k < g.n[2]; ++k)
 		for (int j = 0; j < g.n[1]; ++j)
 			for (int i = 0; i < g.n[0]; ++i) {
@@ -3372,7 +3393,7 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	bool anyFloorDep = false;
 	for (std::size_t c = 0; c < nCells; ++c) {
 		if (!depCell[c]) continue;
-		if (c < std::size_t(g.n[0]) * std::size_t(g.n[1])) anyFloorDep = true;
+		if (isTerrainFloor(c)) anyFloorDep = true;
 		if (inSupport[c] || !openCell(c)) continue;
 		support.push_back(c);
 		inSupport[c] = 1u;
@@ -3380,6 +3401,27 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	if (support.empty()) {
 		for (std::size_t c = 0; c < nCells; ++c)
 			if (openCell(c) && std::fabs(phi[c]) < eps) support.push_back(c);
+	}
+	if (support.empty() && HasSolids()) {
+		for (int k = 0; k < g.n[2]; ++k)
+			for (int j = 0; j < g.n[1]; ++j)
+				for (int i = 0; i < g.n[0]; ++i) {
+					const std::size_t c = g.C(i, j, k);
+					if (!openCell(c) || inSupport[c]) continue;
+					bool adj = false;
+					const int nbrs[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+					for (int d = 0; d < 4 && !adj; ++d) {
+						const int nx = i + nbrs[d][0], ny = j + nbrs[d][1];
+						if (nx >= 0 && nx < g.n[0] && ny >= 0 && ny < g.n[1] &&
+							depCell[g.C(nx, ny, k)])
+							adj = true;
+					}
+					if (adj) {
+						support.push_back(c);
+						inSupport[c] = 1u;
+						if (isTerrainFloor(c)) anyFloorDep = true;
+					}
+				}
 	}
 	if (support.empty()) {
 		error = "liquid_deposition has no open cells to absorb water";

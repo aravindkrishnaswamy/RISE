@@ -298,12 +298,15 @@ namespace RISE
 			bool enabled = false;
 			bool isothermalInit = false;
 			bool bedOnly = false;
+			bool quenchBurner = false;
 			double initialTemperatureK = 300.0;
 			double initialCharKGPerM2 = 5.0;
 			double initialWaterKGPerM2 = 0.0;
 			double initialFuelKGPerM2 = 0.0;
 			double emissivity = 0.92;
 			double convectionWPerM2K = 15.0;
+			double radiusM = 0.0;              // 0 = full floor (legacy default)
+			double ambientTemperatureK = 300.0; // temperature of floor cells outside radiusM
 		};
 
 		//! Decoded bed_deposition port payload held across one macro step.

@@ -1115,9 +1115,14 @@ namespace RISE
 				result.injectionDensityKGPerM3.assign(floorFaces,0.0f);
 				for(std::size_t face=0u;face<floorFaces;++face){
 					const bool bActive=hasBurner&&domain.burnerInlet.inletMask[face]!=0u;
-					const double bFuel=bActive?static_cast<double>(domain.burnerInlet.fuelMassFluxKGPerM2S[face]):0.0;
-					const double bWater=bActive?static_cast<double>(domain.burnerInlet.waterMassFluxKGPerM2S[face]):0.0;
-					const double bTherm=hasBurner?static_cast<double>(domain.burnerInlet.thermalFluxWPerM2[face]):0.0;
+					double quenchScale=1.0;
+					if(bActive&&domain.quenchBurnerWithBed&&face<state.bedState.cells.size()){
+						const double tBed=state.bedState.cells[face].temperatureK;
+						quenchScale=std::clamp((tBed-380.0)/(490.0-380.0),0.0,1.0);
+					}
+					const double bFuel=bActive?static_cast<double>(domain.burnerInlet.fuelMassFluxKGPerM2S[face])*quenchScale:0.0;
+					const double bWater=bActive?static_cast<double>(domain.burnerInlet.waterMassFluxKGPerM2S[face])*quenchScale:0.0;
+					const double bTherm=hasBurner?static_cast<double>(domain.burnerInlet.thermalFluxWPerM2[face])*quenchScale:0.0;
 					const double bRho=bActive?static_cast<double>(domain.burnerInjectionDensityKGPerM3[face]):0.0;
 					const double bedFuel=static_cast<double>(faces[face].fuelMassFluxKGPerM2S);
 					const double bedWater=static_cast<double>(faces[face].waterMassFluxKGPerM2S);
@@ -1519,6 +1524,7 @@ namespace RISE
 					shape.nx,shape.ny,canonicalPilotMask,sourcePattern)?1u:0u;
 			}
 			domain.suppressInertPlumeHeat=false;
+			domain.quenchBurnerWithBed=charBedEnabled&&persistence.coupling->charBedConfig.quenchBurner;
 			domain.burnerInlet=burnerInlet;domain.burnerInjectionDensityKGPerM3=burnerInjectionDensity;
 			domain.projectionTolerancePerS=projectionTolerancePerS;
 			domain.staggeredPolicy=!persistence.coupling||persistence.coupling->staggeredPolicy;

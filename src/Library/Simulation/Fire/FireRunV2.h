@@ -319,6 +319,7 @@ namespace RISE
 			RISECBOR64::Bytes caseEnvelope;                     // fire-case-v1 on the V1 record
 			std::vector<unsigned char> pilotCommandMask,sourceBoundaryContactMask;
 			bool suppressInertPlumeHeat=false;
+			bool quenchBurnerWithBed=false;
 			FireProductionBottomBedV2 burnerInlet;              // empty: no burner
 			std::vector<float> burnerInjectionDensityKGPerM3;
 			double projectionTolerancePerS=0.0;

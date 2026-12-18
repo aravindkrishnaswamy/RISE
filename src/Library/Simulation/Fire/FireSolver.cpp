@@ -930,7 +930,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
 		"heat_release_rate_kw","mode","backend","fuel","workers","wet_companion",
 		"char_bed","char_bed_temperature_k","char_bed_char_kg_m2","char_bed_water_kg_m2",
-		"char_bed_emissivity","char_bed_convection_w_m2k","char_bed_isothermal_init",
+		"char_bed_emissivity","char_bed_convection_w_m2k","char_bed_radius_m","char_bed_quench_burner",
+		"char_bed_isothermal_init",
 		"manifold","ambient_rh","ambient_temperature_k","char_bed_bed_only"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
@@ -1006,15 +1007,17 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		return true;
 	};
 	if (!phase2Flag("wet_companion",wetCompanion_) || !phase2Flag("char_bed",charBedConfig_.enabled)) return false;
-	bool bedTempSet=false, bedCharSet=false, bedWaterSet=false, bedEpsSet=false, bedConvSet=false;
+	bool bedTempSet=false, bedCharSet=false, bedWaterSet=false, bedEpsSet=false, bedConvSet=false, bedRadiusSet=false;
 	if (!parseBedDouble("char_bed_temperature_k",charBedConfig_.initialTemperatureK,300.0,2300.0,bedTempSet) ||
 		!parseBedDouble("char_bed_char_kg_m2",charBedConfig_.initialCharKGPerM2,0.01,500.0,bedCharSet) ||
 		!parseBedDouble("char_bed_water_kg_m2",charBedConfig_.initialWaterKGPerM2,0.0,500.0,bedWaterSet) ||
 		!parseBedDouble("char_bed_emissivity",charBedConfig_.emissivity,0.0,1.0,bedEpsSet) ||
 		!parseBedDouble("char_bed_convection_w_m2k",charBedConfig_.convectionWPerM2K,0.0,500.0,bedConvSet) ||
+		!parseBedDouble("char_bed_radius_m",charBedConfig_.radiusM,0.01,50.0,bedRadiusSet) ||
+		!phase2Flag("char_bed_quench_burner",charBedConfig_.quenchBurner) ||
 		!phase2Flag("char_bed_isothermal_init",charBedConfig_.isothermalInit))
 		return false;
-	if (!charBedConfig_.enabled && (bedTempSet || bedCharSet || bedWaterSet || bedEpsSet || bedConvSet || charBedConfig_.isothermalInit))
+	if (!charBedConfig_.enabled && (bedTempSet || bedCharSet || bedWaterSet || bedEpsSet || bedConvSet || bedRadiusSet || charBedConfig_.quenchBurner || charBedConfig_.isothermalInit))
 		return Fail(error,"char_bed_* parameters require char_bed TRUE");
 	if (charBedConfig_.enabled && charBedConfig_.initialWaterKGPerM2>0.0 && charBedConfig_.initialTemperatureK>373.15)
 		return Fail(error,"char_bed_water_kg_m2 > 0 requires char_bed_temperature_k <= 373.15 K");
@@ -1047,9 +1050,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		return false;
 	if (!FireSolverAdmitCharBedBedOnly(manifoldV2,charBedConfig_.enabled,charBedConfig_.bedOnly,error))
 		return false;
+	if (charBedConfig_.quenchBurner && (!manifoldV2 || charBedConfig_.bedOnly))
+		return Fail(error,"parameter char_bed_quench_burner requires manifold v2, char_bed TRUE, and char_bed_bed_only FALSE");
 	manifoldV2_=manifoldV2;
 	ambientRelativeHumidity_=ambientRelativeHumidity;
 	ambientTemperatureK_=ambientTemperatureK;
+	charBedConfig_.ambientTemperatureK=ambientTemperatureK;
 	if (!FireSolverMediumStateBackground(manifoldV2,fuelId,ambientTemperatureK,ambientRelativeHumidity,
 		mediumBackground_,error)) return false;
 	// V1 keeps the staggered (banking) policy in every group; V2 follows the group's.
@@ -2064,6 +2070,7 @@ bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 		parameter=="char_bed" || parameter=="char_bed_temperature_k" ||
 		parameter=="char_bed_char_kg_m2" || parameter=="char_bed_water_kg_m2" ||
 		parameter=="char_bed_emissivity" || parameter=="char_bed_convection_w_m2k" ||
+		parameter=="char_bed_radius_m" || parameter=="char_bed_quench_burner" ||
 		parameter=="char_bed_isothermal_init";
 }
 
@@ -2072,7 +2079,8 @@ bool FireSolverIsPhase2Parameter(const std::string& parameter)
 	return parameter=="wet_companion" || parameter=="char_bed" || parameter=="char_bed_isothermal_init" ||
 		parameter=="char_bed_temperature_k" || parameter=="char_bed_char_kg_m2" ||
 		parameter=="char_bed_water_kg_m2" || parameter=="char_bed_emissivity" ||
-		parameter=="char_bed_convection_w_m2k";
+		parameter=="char_bed_convection_w_m2k" || parameter=="char_bed_radius_m" ||
+		parameter=="char_bed_quench_burner";
 }
 
 bool FireSolverIsPhase3Parameter(const std::string& parameter)
@@ -2259,7 +2267,8 @@ bool FireSolverCanonicalPhase2Parameter(const std::string& parameter,const V& au
 {
 	keep=false;
 	if (!FireSolverIsPhase2Parameter(parameter)) return Fail(error,"parameter "+parameter+" is not a Phase 2 fire parameter");
-	if (parameter=="wet_companion" || parameter=="char_bed" || parameter=="char_bed_isothermal_init") {
+	if (parameter=="wet_companion" || parameter=="char_bed" || parameter=="char_bed_isothermal_init" ||
+		parameter=="char_bed_quench_burner") {
 		bool on=false;
 		if (authored.GetType()==V::Boolean) on=authored.GetBoolean();
 		else if (authored.GetType()==V::UnsignedInteger && authored.GetIntegerArgument()<=1) on=authored.GetIntegerArgument()==1;

@@ -154,6 +154,26 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			if (!FireSolverCanonicalPhase2Parameter("char_bed", *v, canonical, charBed, error)) return false;
 		}
 		if (!FireSolverAdmitCharBedBedOnly(manifoldV2, charBed, charBedBedOnly, error)) return false;
+		bool quenchBurner = false;
+		if (const V* v = authored.Find("char_bed_quench_burner")) {
+			V canonical;
+			if (!FireSolverCanonicalPhase2Parameter("char_bed_quench_burner", *v, canonical, quenchBurner, error))
+				return false;
+		}
+		if (quenchBurner && (!charBed || !manifoldV2 || charBedBedOnly))
+			return Fail(error, "parameter char_bed_quench_burner requires manifold v2, char_bed TRUE, and char_bed_bed_only FALSE");
+		if (const V* v = authored.Find("char_bed_radius_m")) {
+			V canonical;
+			bool hasRadius = false;
+			if (!FireSolverCanonicalPhase2Parameter("char_bed_radius_m", *v, canonical, hasRadius, error))
+				return false;
+			if (hasRadius) {
+				if (!charBed) return Fail(error, "char_bed_* parameters require char_bed TRUE");
+				const double rv = std::strtod(canonical.GetText().c_str(), nullptr);
+				if (!std::isfinite(rv) || rv < 0.01 || rv > 50.0)
+					return Fail(error, "parameter char_bed_radius_m must be in [0.01, 50]");
+			}
+		}
 		const V* pilot = authored.Find("pilot_duration");
 		const bool pilotSet = pilot && !(pilot->GetType() == V::Text && pilot->GetText().empty());
 		if (!FireSolverAdmitBedOnlyPilot(manifoldV2, charBedBedOnly, pilotSet, error)) return false;
@@ -357,6 +377,10 @@ ParameterSchema Build()
 		"2D char-bed radiative emissivity in [0, 1] (default 0.92; keyed only when char_bed is TRUE)");
 	P("char_bed_convection_w_m2k", SchemaType::Text, "", "W/(m2*K)",
 		"2D char-bed convective heat transfer coefficient in [0, 500] W/(m2*K) (default 15.0; keyed only when char_bed is TRUE)");
+	P("char_bed_radius_m", SchemaType::Text, "", "m",
+		"Optional circular hot char-bed radius centered on the fire floor (empty = full floor; cells outside initialize cold at ambient_temperature_k; keyed only when set)");
+	P("char_bed_quench_burner", SchemaType::Bool, "FALSE", "",
+		"With manifold v2 and char_bed TRUE, ramp local burner pyrolysis inflow down to 0 as char-bed cells quench below 490..380 K (keyed only when TRUE)");
 	P("char_bed_isothermal_init", SchemaType::Bool, "FALSE", "",
 		"Initialize uniform isothermal gas and top boundary at char_bed_temperature_k with zero burner/pilot inflow "
 		"(requires char_bed TRUE and inert_plume TRUE, so manifold v1 only; keyed only when TRUE).  With manifold v2, "

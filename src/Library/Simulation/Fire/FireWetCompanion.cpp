@@ -1475,7 +1475,26 @@ namespace RISE
 			initCell.fuelMassKGPerM2 = cfg.initialFuelKGPerM2;
 			initCell.temperatureK = cfg.initialTemperatureK;
 			initCell.pendingCoolingJPerM2 = 0.0;
-			cells.assign(inNx * inNy, initCell);
+			if( !(cfg.radiusM > 0.0) ) {
+				cells.assign(inNx * inNy, initCell);
+				return;
+			}
+			Simulation::CharBed::CellState coldCell;
+			coldCell.charMassKGPerM2 = 0.01; // minimum inert ground mass required by V2 bed validator
+			coldCell.waterMassKGPerM2 = 0.0;
+			coldCell.fuelMassKGPerM2 = 0.0;
+			coldCell.temperatureK = std::max(250.0, cfg.ambientTemperatureK);
+			coldCell.pendingCoolingJPerM2 = 0.0;
+			cells.resize(inNx * inNy);
+			const double cx0 = 0.5 * static_cast<double>(inNx) * dxM;
+			const double cy0 = 0.5 * static_cast<double>(inNy) * dxM;
+			for( std::size_t y = 0u; y < inNy; ++y ) {
+				const double dy = (static_cast<double>(y) + 0.5) * dxM - cy0;
+				for( std::size_t x = 0u; x < inNx; ++x ) {
+					const double dx = (static_cast<double>(x) + 0.5) * dxM - cx0;
+					cells[y * inNx + x] = (std::hypot(dx, dy) <= cfg.radiusM) ? initCell : coldCell;
+				}
+			}
 		}
 
 		void FireCharBedState::Clear()

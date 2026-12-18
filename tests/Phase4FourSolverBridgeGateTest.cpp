@@ -1436,6 +1436,144 @@ void Gate1C_DryFloorPuddleNucleation()
 	      "1C: rain onto dry floor nucleates and monotonically deepens puddle mesh across steps 4..8");
 }
 
+void Gate1D_HearthRadiusBurnerQuenchAndTerrainPuddles()
+{
+	std::cout << "\n--- Gate 1D: char_bed_radius_m, char_bed_quench_burner & uneven-terrain puddles ---\n";
+	std::string err;
+
+	// 1. Keyed-only-when-set + admission validation for char_bed_radius_m and char_bed_quench_burner.
+	auto makeFireCfg = [](bool charBed, const std::string& radiusM, bool quenchBurner) {
+		V::Members m{
+		    {"tier", V::Unsigned(6)},
+		    {"manifold", V::String("v2")},
+		    {"fuel", V::String("wood")},
+		    {"pool_diameter_m", V::Float(0.30)},
+		    {"heat_release_rate_kw", V::Float(33.0)},
+		    {"backend", V::String("cpu")},
+		    {"ambient_temperature_k", V::Float(275.0)},
+		    {"ambient_rh", V::Float(0.9)},
+		    {"frame_origin_s", V::Float(0.0)},
+		    {"end_time_s", V::Float(0.125)},
+		    {"frame_cadence_s", V::Float(0.0625)},
+		    {"char_bed", V::Bool(charBed)},
+		    {"char_bed_temperature_k", V::String("620")},
+		    {"char_bed_char_kg_m2", V::String("6.0")}
+		};
+		if (!radiusM.empty()) m.emplace_back("char_bed_radius_m", V::String(radiusM));
+		if (quenchBurner) m.emplace_back("char_bed_quench_burner", V::Bool(true));
+		return V::MapValue(std::move(m));
+	};
+	auto fBase = CreateSolver("fire.methane", err);
+	auto fSet = CreateSolver("fire.methane", err);
+	SolverDescription dBase, dSet;
+	Check(fBase->Configure(makeFireCfg(true, "", false), EmptySceneInputs(), dBase, err),
+	      "1D: configure base V2 char_bed fire", err);
+	Check(fSet->Configure(makeFireCfg(true, "0.18", true), EmptySceneInputs(), dSet, err),
+	      "1D: configure V2 char_bed fire with char_bed_radius_m and char_bed_quench_burner", err);
+	std::vector<std::uint8_t> bBase, bSet;
+	std::string encErr;
+	Check(RISE::RISECBOR64::Encode(dBase.effectiveParameters, bBase, &encErr) &&
+	      RISE::RISECBOR64::Encode(dSet.effectiveParameters, bSet, &encErr) &&
+	      bBase != bSet,
+	      "1D: setting char_bed_radius_m / char_bed_quench_burner alters effectiveParameters", encErr);
+	Check(!dBase.effectiveParameters.Find("char_bed_radius_m") &&
+	      !dBase.effectiveParameters.Find("char_bed_quench_burner"),
+	      "1D: unset char_bed_radius_m and FALSE char_bed_quench_burner are omitted from effectiveParameters");
+	Check(dSet.effectiveParameters.Find("char_bed_radius_m") &&
+	      dSet.effectiveParameters.Find("char_bed_quench_burner"),
+	      "1D: authored char_bed_radius_m and TRUE char_bed_quench_burner are keyed in effectiveParameters");
+	// Admission refusal when char_bed is FALSE.
+	{
+		auto fBad = CreateSolver("fire.methane", err);
+		SolverDescription dBad;
+		std::string badErr;
+		V badCfg = V::MapValue({
+		    {"tier", V::Unsigned(6)},
+		    {"manifold", V::String("v2")},
+		    {"backend", V::String("cpu")},
+		    {"char_bed", V::Bool(false)},
+		    {"char_bed_quench_burner", V::Bool(true)}
+		});
+		Check(!fBad->Configure(badCfg, EmptySceneInputs(), dBad, badErr),
+		      "1D: char_bed_quench_burner rejected when char_bed is FALSE");
+	}
+
+	// 2. Verify char_bed_radius_m initializes hot center (620 K) and cold outer floor (275 K) on bed frame 0.
+	{
+		auto fg = std::make_unique<SimulationGroup>();
+		Check(fg->AddMember("fire", std::move(fSet), makeFireCfg(true, "0.18", true), err),
+		      "1D: add fire member with char_bed_radius_m 0.18", err);
+		GroupPolicy fpol;
+		fpol.macroStep = 1.0 / 16.0;
+		fpol.memberOrder = {"fire"};
+		Check(fg->Configure(fpol, EmptySceneInputs(), err) && fg->Start(err),
+		      "1D: start fire group with char_bed_radius_m 0.18", err);
+		auto fSnap = fg->Snapshot("fire");
+		std::shared_ptr<const Bytes> bedBytes;
+		Check(fSnap && fSnap->Read(0, "bed", kBudget, bedBytes, err) == FrameStatus::Ready && bedBytes,
+		      "1D: read frame 0 bed output", err);
+		if (bedBytes) {
+			double tMin = 1e300, tMax = -1e300;
+			Check(GridChannelMax(*bedBytes, "temperature", tMin, tMax), "1D: decode bed temperature", err);
+			std::cout << "  1D: bed frame 0 temperature range = [" << tMin << ", " << tMax << "] K\n";
+			Check(tMin >= 274.5 && tMin <= 275.5 && tMax >= 619.5 && tMax <= 620.5,
+			      "1D: char_bed_radius_m initializes outer floor cold (~275 K) and center hearth hot (~620 K)");
+		}
+	}
+
+	// 3. Uneven-terrain LiquidModel: solid mound occupying cz == 0..2 under the domain.
+	// Rain deposited at cz == 0 (closed inside the mound) must lift to cz == 3 (lowest open
+	// surface cell above the mound), conserve volume exactly, and be protected from breakup.
+	using namespace RISE::Simulation::Liquid;
+	LiquidSetup setup;
+	setup.grid.n = {{12, 12, 8}};
+	setup.grid.h = 0.02;
+	setup.grid.origin = {{0.0, 0.0, 0.0}};
+	setup.gravity = {{0.0, 0.0, -9.81}};
+	setup.density = 1000.0;
+	setup.openTop = true;
+	Shape mound;
+	mound.type = Shape::Type::Box;
+	mound.lo = {{-0.02, -0.02, -0.02}};
+	mound.hi = {{0.26, 0.26, 0.062}}; // strictly closes cz == 0, 1, 2
+	setup.solids.push_back(mound);
+	SolverOptions opts;
+	opts.particles = false;
+	LiquidModel lm;
+	Check(lm.Initialize(setup, opts, 1, err), "1D: initialize uneven-terrain LiquidModel", err);
+	const std::size_t nCells = setup.grid.Cells();
+	std::vector<double> cellMass(nCells, 0.0);
+	std::array<std::vector<double>, 3> cellMom;
+	for (int a = 0; a < 3; ++a) cellMom[std::size_t(a)].assign(nCells, 0.0);
+	const double depM = 0.090; // 90 g of rain landing on a 4x4 patch at cz == 0 (inside terrain solid)
+	for (int j = 4; j < 8; ++j)
+		for (int i = 4; i < 8; ++i) {
+			const std::size_t c = setup.grid.C(i, j, 0);
+			cellMass[c] = depM / 16.0;
+			cellMom[2][c] = -(depM / 16.0) * 4.0; // downward rain momentum
+		}
+	double absVol = 0.0;
+	V3 absMom{{0.0, 0.0, 0.0}};
+	Check(lm.AbsorbLiquidDeposition(cellMass, cellMom, absVol, absMom, err),
+	      "1D: AbsorbLiquidDeposition lifts rain above closed terrain solid", err);
+	const double expectedVol = depM / 1000.0;
+	Check(std::fabs(absVol - expectedVol) < 1e-10 && std::fabs(lm.Volume() - expectedVol) < 1e-10,
+	      "1D: uneven-terrain rain deposition conserves liquid volume to < 1e-10 m^3");
+	// Verify the wet cells reside at cz == 3 (resting on top of the terrain mound), NOT inside closed cz <= 2.
+	bool wetOnSurface = false;
+	for (int j = 4; j < 8; ++j)
+		for (int i = 4; i < 8; ++i)
+			if (lm.phi[setup.grid.C(i, j, 3)] < 0.0) wetOnSurface = true;
+	Check(wetOnSurface, "1D: absorbed rain nucleates directly on elevated terrain surface cz == 3");
+	// Verify elevated terrain-resting puddle is protected from ExtractBreakupParcels.
+	std::vector<LiquidModel::BreakupParcel> spawned;
+	double extVol = 0.0;
+	V3 extMom{{0.0, 0.0, 0.0}};
+	lm.ExtractBreakupParcels(spawned, extVol, extMom, 300.0);
+	Check(spawned.empty() && extVol == 0.0,
+	      "1D: terrain-resting puddle at cz == 3 is protected from breakup extraction");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1449,6 +1587,7 @@ int main(int argc, char** argv)
 	if (only.empty() || only == "1a") Gate1A_LiquidModelBridgeExactness();
 	if (only.empty() || only == "1b") Gate1B_LiquidParcelBothOrderings();
 	if (only.empty() || only == "1c") Gate1C_DryFloorPuddleNucleation();
+	if (only.empty() || only == "1d") Gate1D_HearthRadiusBurnerQuenchAndTerrainPuddles();
 	if (only.empty() || only == "2a") Gate2A_OwnedClothDepositionOrderRefusal();
 	if (only.empty() || only == "2b") Gate2B_ClothSystemWetDepositionAndBDF2();
 	if (only.empty() || only == "2c") Gate2C_OwnedClothDepositionAndStateV3Resume();
