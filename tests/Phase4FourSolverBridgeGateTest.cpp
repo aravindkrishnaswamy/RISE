@@ -1269,6 +1269,170 @@ void Gate3_FourSolverStaggeredGroup()
 	}
 }
 
+void Gate1C_DryFloorPuddleNucleation()
+{
+	std::cout << "\n=== Gate 1C: Dry-floor puddle nucleation (AbsorbLiquidDeposition + liquid_floor_z) ===\n";
+	// 1. Unit test on completely dry LiquidModel: depositing 2e-5 m^3 onto floor cells (cz == 0)
+	// nucleates a localized puddle with exact mass conservation, and ExtractBreakupParcels leaves
+	// floor-resting cells untouched.
+	Liquid::LiquidSetup setup;
+	setup.grid.n = {{16, 16, 8}};
+	setup.grid.h = 0.02;
+	setup.grid.origin = {{0.0, 0.0, 0.0}};
+	setup.density = 1000.0;
+	setup.gravity = {{0.0, 0.0, -9.81}};
+	setup.openTop = true;
+
+	Liquid::SolverOptions opts;
+	opts.particles = true;
+	opts.volumeCorrection = true;
+
+	Liquid::LiquidModel model;
+	std::string err;
+	Check(model.Initialize(setup, opts, 2, err), "1C: dry LiquidModel initializes", err);
+	Check(model.Volume() == 0.0, "1C: dry LiquidModel starts with zero volume");
+
+	const std::size_t nCells = setup.grid.Cells();
+	std::vector<double> depMass(nCells, 0.0);
+	std::array<std::vector<double>, 3> depMom;
+	for (int a = 0; a < 3; ++a) depMom[std::size_t(a)].assign(nCells, 0.0);
+	const double cellMass = 0.006; // 6 g per cell (75% fill) across a 2x2 floor patch -> 24 g = 2.4e-5 m^3
+	for (int j = 7; j <= 8; ++j)
+		for (int i = 7; i <= 8; ++i)
+			depMass[setup.grid.C(i, j, 0)] = cellMass;
+
+	double absVol = 0.0;
+	Liquid::V3 absMom{{0, 0, 0}};
+	Check(model.AbsorbLiquidDeposition(depMass, depMom, absVol, absMom, err),
+	      "1C: dry AbsorbLiquidDeposition succeeds", err);
+	const double expectedVol = (4.0 * cellMass) / setup.density;
+	Check(std::fabs(model.Volume() - expectedVol) < 1e-11 && std::fabs(absVol - expectedVol) < 1e-11,
+	      "1C: dry puddle nucleation matches target volume to < 1e-11");
+	std::cout << "  1C: phi(7,7,0)=" << model.phi[setup.grid.C(7, 7, 0)]
+	          << " phi(0,0,0)=" << model.phi[setup.grid.C(0, 0, 0)] << "\n";
+	Check(model.phi[setup.grid.C(7, 7, 0)] < 0.0 && model.phi[setup.grid.C(0, 0, 0)] > 0.0,
+	      "1C: puddle nucleates locally at deposited floor cells without flooding corners");
+
+	std::vector<Liquid::LiquidModel::BreakupParcel> breakups;
+	double extVol = 0.0;
+	Liquid::V3 extMom{{0, 0, 0}};
+	model.ExtractBreakupParcels(breakups, extVol, extMom, 300.0);
+	Check(breakups.empty() && extVol == 0.0,
+	      "1C: ExtractBreakupParcels preserves floor-resting nucleated puddle");
+
+	// 2. Keyed-only-when-set check for liquid_floor_z on dispersed.parcels.
+	auto makeParcelsCfg = [&](const std::string& floorZ, bool includeEmpty) {
+		V::Members m{
+		    {"substance", V::String("water")},
+		    {"frames", V::Unsigned(5)},
+		    {"frame_rate", V::Float(16.0)},
+		    {"parcel_count", V::Unsigned(1)},
+		    {"position", Vec3Val(0.16, 0.16, 0.10)},
+		    {"velocity", Vec3Val(0.0, 0.0, -2.0)},
+		    {"gravity", Vec3Val(0.0, 0.0, -9.80665)},
+		    {"radius", V::Float(0.0005)},
+		    {"multiplicity", V::Float(250000.0)},
+		    {"emission_rate", V::Float(64.0)},
+		    {"ambient_temperature", V::Float(285.0)},
+		    {"liquid_coupled", V::Bool(true)}
+		};
+		if (!floorZ.empty() || includeEmpty) m.emplace_back("liquid_floor_z", V::String(floorZ));
+		return V::MapValue(std::move(m));
+	};
+	auto pBase = CreateSolver(ParcelSolverId, err);
+	auto pEmpty = CreateSolver(ParcelSolverId, err);
+	auto pSet = CreateSolver(ParcelSolverId, err);
+	SolverDescription dBase, dEmpty, dSet;
+	Check(pBase->Configure(makeParcelsCfg("", false), EmptySceneInputs(), dBase, err), "1C: configure base parcels", err);
+	Check(pEmpty->Configure(makeParcelsCfg("", true), EmptySceneInputs(), dEmpty, err), "1C: configure empty liquid_floor_z", err);
+	Check(pSet->Configure(makeParcelsCfg("0.02", false), EmptySceneInputs(), dSet, err), "1C: configure liquid_floor_z=0.02", err);
+	std::vector<std::uint8_t> bBase, bEmpty, bSet;
+	std::string encErr;
+	Check(RISE::RISECBOR64::Encode(dBase.effectiveParameters, bBase, &encErr) &&
+	      RISE::RISECBOR64::Encode(dEmpty.effectiveParameters, bEmpty, &encErr) &&
+	      RISE::RISECBOR64::Encode(dSet.effectiveParameters, bSet, &encErr),
+	      "1C: encode effectiveParameters", encErr);
+	Check(bBase == bEmpty,
+	      "1C: omitted and empty liquid_floor_z produce byte-identical effectiveParameters");
+	Check(bBase != bSet,
+	      "1C: non-empty liquid_floor_z alters effectiveParameters");
+
+	// 3. Coupled dry liquid.mac + rain parcels over 4 macro steps: rain nucleates visible puddle mesh!
+	auto group = std::make_unique<SimulationGroup>();
+	auto liq = CreateSolver(LiquidSolverId, err);
+	auto par = CreateSolver(ParcelSolverId, err);
+	const V liqParams = V::MapValue({
+	    {"domain_min", Vec3Val(0.0, 0.0, 0.0)},
+	    {"domain_size", Vec3Val(0.32, 0.32, 0.16)},
+	    {"resolution", V::Unsigned(16)},
+	    {"frames", V::Unsigned(5)},
+	    {"frame_rate", V::Float(16.0)},
+	    {"gravity", Vec3Val(0.0, 0.0, -9.80665)},
+	    {"top", V::String("open")},
+	    {"publish_fields", V::Bool(true)},
+	    {"parcel_bridge", V::Bool(true)},
+	    {"threads", V::Unsigned(2)}
+	});
+	Check(group->AddMember("liquid", std::move(liq), liqParams, err), "1C: add dry liquid member", err);
+	Check(group->AddMember("parcels", std::move(par), makeParcelsCfg("0.02", false), err),
+	      "1C: add rain parcels member", err);
+	Check(group->Connect({"liquid", "liquid_state", "parcels", "liquid_state", "", V::MapValue({}), {}}, err),
+	      "1C: connect liquid_state", err);
+	Check(group->Connect({"liquid", "breakup_parcels", "parcels", "breakup_parcels", "", V::MapValue({}), {}}, err),
+	      "1C: connect breakup_parcels", err);
+	Check(group->Connect({"parcels", "liquid_deposition", "liquid", "liquid_deposition", "", V::MapValue({}), {}}, err),
+	      "1C: connect liquid_deposition", err);
+	GroupPolicy policy;
+	policy.order = ExchangeOrder::GaussSeidel;
+	policy.subIterations = 1;
+	policy.macroStep = 1.0 / 16.0;
+	policy.memberOrder = {"liquid", "parcels"};
+	Check(group->Configure(policy, EmptySceneInputs(), err) && group->Start(err), "1C: start dry-puddle group", err);
+	for (int s = 0; s < 4; ++s)
+		Check(group->StepMacro(err), "1C: step dry-puddle group " + std::to_string(s + 1), err);
+
+	// Check final liquid surface mesh has triangles (nucleated puddle!)
+	auto liqSnap = group->Snapshot("liquid");
+	std::size_t nTris = 0;
+	for (int f = 0; f <= 4; ++f) {
+		std::shared_ptr<const Bytes> sf, fld;
+		std::size_t ft = 0;
+		double lm = 0.0;
+		std::array<double, 3> lmom{};
+		if (liqSnap && liqSnap->Read(f, "surface", kBudget, sf, err) == FrameStatus::Ready && sf) {
+			MeshFrame mf;
+			std::string derr;
+			if (DecodeMesh(*sf, kBudget, mf, derr)) ft = mf.indices.size() / 3;
+		}
+		if (liqSnap && liqSnap->Read(f, "fields", kBudget, fld, err) == FrameStatus::Ready && fld) {
+			LiquidFieldsMassMomentum(*fld, 1000.0, lm, lmom);
+			GridFrame gf;
+			std::string derr;
+			double pMin = 1e300, pMax = -1e300;
+			int nNeg = 0, nSubEps = 0;
+			if (DecodeGrid(*fld, kBudget, gf, derr)) {
+				for (const auto& ch : gf.channels) {
+					if (ch.name != "phi") continue;
+					for (const auto& b : ch.blocks)
+						for (std::uint32_t w : b.values) {
+							const double v = F32(w);
+							pMin = std::min(pMin, v);
+							pMax = std::max(pMax, v);
+							if (v < 0.0) ++nNeg;
+							if (v < 0.03) ++nSubEps;
+						}
+				}
+			}
+			std::cout << "  1C: step " << f << " mass=" << lm << " kg, phi=[" << pMin << "," << pMax
+			          << "] nNeg=" << nNeg << " nSubEps=" << nSubEps << ", tris=" << ft << "\n";
+		} else {
+			std::cout << "  1C: step " << f << " mass=" << lm << " kg, tris=" << ft << "\n";
+		}
+		if (f == 4) nTris = ft;
+	}
+	Check(nTris > 0, "1C: rain onto dry floor nucleates non-empty liquid.mac surface mesh");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1281,6 +1445,7 @@ int main(int argc, char** argv)
 	const std::string only = (argc >= 2) ? std::string(argv[1]) : std::string();
 	if (only.empty() || only == "1a") Gate1A_LiquidModelBridgeExactness();
 	if (only.empty() || only == "1b") Gate1B_LiquidParcelBothOrderings();
+	if (only.empty() || only == "1c") Gate1C_DryFloorPuddleNucleation();
 	if (only.empty() || only == "2a") Gate2A_OwnedClothDepositionOrderRefusal();
 	if (only.empty() || only == "2b") Gate2B_ClothSystemWetDepositionAndBDF2();
 	if (only.empty() || only == "2c") Gate2C_OwnedClothDepositionAndStateV3Resume();

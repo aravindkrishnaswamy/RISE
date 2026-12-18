@@ -3051,6 +3051,7 @@ struct WetComponent {
 	double volume = 0.0;
 	double effectiveDiameter = 0.0;
 	bool touchesSource = false;
+	bool touchesFloor = false;
 };
 
 void FindWetComponents(const Grid& g, const std::vector<double>& phi, const std::vector<double>* openCells,
@@ -3088,6 +3089,7 @@ void FindWetComponents(const Grid& g, const std::vector<double>& phi, const std:
 					const int cx = static_cast<int>(c % std::size_t(g.n[0]));
 					const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
 					const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+					if (cz == 0) comp.touchesFloor = true;
 					const double frac = (openCells && !openCells->empty()) ? (*openCells)[c] : 1.0;
 					comp.volume += smoothFill(phi[c]) * frac * cellVol;
 					if (!sources.empty() && !comp.touchesSource) {
@@ -3189,7 +3191,7 @@ void LiquidModel::ExtractBreakupParcels(std::vector<BreakupParcel>& out, double&
 	std::vector<std::size_t> selected;
 	for (std::size_t cid = 0; cid < components.size(); ++cid) {
 		const WetComponent& comp = components[cid];
-		if (!comp.touchesSource && comp.volume > 0.0 && comp.effectiveDiameter < breakupMaxDiameter)
+		if (!comp.touchesSource && !comp.touchesFloor && comp.volume > 0.0 && comp.effectiveDiameter < breakupMaxDiameter)
 			selected.push_back(cid);
 	}
 	if (selected.empty()) return;
@@ -3340,10 +3342,11 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	const double h = g.h;
 	const double eps = 1.5 * h;
 
-	// Build interface support near deposited cells (falling back to all free-surface
-	// interface cells, or deposited cells if domain is dry) so phi shifts smoothly
-	// to match exact V_before + dV.
+	// Build interface support near deposited cells (including dry deposited floor
+	// cells so rain can nucleate puddles locally on a dry floor without flooding
+	// the entire domain).
 	std::vector<std::size_t> support;
+	std::vector<std::uint8_t> inSupport(nCells, 0u);
 	auto openCell = [&](std::size_t c) { return !HasSolids() || openCells[c] > 0.0; };
 	for (int k = 0; k < g.n[2]; ++k)
 		for (int j = 0; j < g.n[1]; ++j)
@@ -3359,15 +3362,23 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 								depCell[g.C(x, y, z)])
 								nearDep = true;
 						}
-				if (nearDep) support.push_back(c);
+				if (nearDep) {
+					support.push_back(c);
+					inSupport[c] = 1u;
+				}
 			}
-	if (support.empty()) {
-		for (std::size_t c = 0; c < nCells; ++c)
-			if (openCell(c) && std::fabs(phi[c]) < eps) support.push_back(c);
+	// Also include dry deposited cells (and their immediate floor-layer neighbors when
+	// nucleating a fresh puddle) so dry-floor rain nucleates smoothly where it lands.
+	bool anyDryFloorNucleation = false;
+	for (std::size_t c = 0; c < nCells; ++c) {
+		if (!depCell[c] || inSupport[c] || !openCell(c)) continue;
+		if (phi[c] > eps && c < std::size_t(g.n[0]) * std::size_t(g.n[1])) anyDryFloorNucleation = true;
+		support.push_back(c);
+		inSupport[c] = 1u;
 	}
 	if (support.empty()) {
 		for (std::size_t c = 0; c < nCells; ++c)
-			if (openCell(c) && depCell[c]) support.push_back(c);
+			if (openCell(c) && std::fabs(phi[c]) < eps) support.push_back(c);
 	}
 	if (support.empty()) {
 		error = "liquid_deposition has no open cells to absorb water";
@@ -3375,30 +3386,71 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	}
 
 	const std::vector<double> phiOrig = phi;
+	std::vector<double> phiBase = phi;
+	// Clamp dry support cells to eps (where H(-eps) == 0 exactly) so evalShift(delta)
+	// nucleates dry cells in sync with existing free-surface cells while remaining
+	// strictly monotone and preserving evalShift(0) == vBefore.
+	for (std::size_t c : support)
+		if (phiBase[c] > eps) phiBase[c] = eps;
 	auto evalShift = [&](double delta) -> double {
-		for (std::size_t c : support) phi[c] = phiOrig[c] - delta;
+		for (std::size_t c : support) phi[c] = phiBase[c] - delta;
 		return Volume();
 	};
 	double lo = 0.0, hi = 0.25 * h;
 	while (hi < 8.0 * h && evalShift(hi) < targetV) hi *= 2.0;
 	if (evalShift(hi) < targetV) {
-		// Expand support to all open cells in the domain if local interface saturated.
-		support.clear();
-		double maxPhi = 0.0;
-		for (std::size_t c = 0; c < nCells; ++c) {
-			if (openCell(c)) {
-				support.push_back(c);
-				if (phiOrig[c] > maxPhi) maxPhi = phiOrig[c];
+		// Progressively expand local support around deposited/interface cells (horizontally
+		// first so floor puddles spread outward, then vertically) before falling back to
+		// all open cells in the domain.
+		std::vector<std::size_t> frontier = support;
+		while (evalShift(8.0 * h) < targetV && !frontier.empty()) {
+			std::vector<std::size_t> next;
+			auto expandDir = [&](int di, int dj, int dk) {
+				for (std::size_t c : frontier) {
+					const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+					const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+					const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+					const int nx = cx + di, ny = cy + dj, nz = cz + dk;
+					if (nx < 0 || nx >= g.n[0] || ny < 0 || ny >= g.n[1] || nz < 0 || nz >= g.n[2]) continue;
+					const std::size_t nb = g.C(nx, ny, nz);
+					if (inSupport[nb] || !openCell(nb)) continue;
+					inSupport[nb] = 1u;
+					if (phiBase[nb] > eps) phiBase[nb] = eps;
+					support.push_back(nb);
+					next.push_back(nb);
+				}
+			};
+			expandDir(-1, 0, 0);
+			expandDir(1, 0, 0);
+			expandDir(0, -1, 0);
+			expandDir(0, 1, 0);
+			if (next.empty()) {
+				expandDir(0, 0, 1);
+				expandDir(0, 0, -1);
 			}
+			frontier.swap(next);
 		}
-		phi = phiOrig;
-		const double hiCap = std::max(32.0 * h, maxPhi + 2.0 * eps);
 		hi = 0.25 * h;
-		while (hi < hiCap && evalShift(hi) < targetV) hi = std::min(hiCap, hi * 2.0);
+		while (hi < 8.0 * h && evalShift(hi) < targetV) hi *= 2.0;
 		if (evalShift(hi) < targetV) {
+			support.clear();
+			double maxPhi = 0.0;
+			for (std::size_t c = 0; c < nCells; ++c) {
+				if (openCell(c)) {
+					support.push_back(c);
+					if (phiOrig[c] > maxPhi) maxPhi = phiOrig[c];
+				}
+			}
 			phi = phiOrig;
-			error = "liquid_deposition exceeds open domain liquid capacity";
-			return false;
+			phiBase = phiOrig;
+			const double hiCap = std::max(32.0 * h, maxPhi + 2.0 * eps);
+			hi = 0.25 * h;
+			while (hi < hiCap && evalShift(hi) < targetV) hi = std::min(hiCap, hi * 2.0);
+			if (evalShift(hi) < targetV) {
+				phi = phiOrig;
+				error = "liquid_deposition exceeds open domain liquid capacity";
+				return false;
+			}
 		}
 	}
 	for (int iter = 0; iter < 56; ++iter) {
@@ -3410,6 +3462,27 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	absorbedVolume = vAfter - vBefore;
 	const double targetVolBefore = targetVolume_;
 	targetVolume_ += absorbedVolume;
+
+	// If dry floor cells were newly nucleated, pull far-away sentinel phi values (+domainDiag)
+	// on immediate neighbors of newly wet cells down to 2*h (> eps = 1.5*h so Volume() is
+	// unchanged by even 1 ULP, while GhostTheta and Marching Cubes see a clean distance gradient).
+	if (anyDryFloorNucleation) {
+		for (std::size_t c : support) {
+			if (!(phi[c] < 0.0)) continue;
+			const int cx = static_cast<int>(c % std::size_t(g.n[0]));
+			const int cy = static_cast<int>((c / std::size_t(g.n[0])) % std::size_t(g.n[1]));
+			const int cz = static_cast<int>(c / (std::size_t(g.n[0]) * std::size_t(g.n[1])));
+			const int nbrs[6][3] = {{cx - 1, cy, cz}, {cx + 1, cy, cz},
+			                        {cx, cy - 1, cz}, {cx, cy + 1, cz},
+			                        {cx, cy, cz - 1}, {cx, cy, cz + 1}};
+			for (int dir = 0; dir < 6; ++dir) {
+				const int nx = nbrs[dir][0], ny = nbrs[dir][1], nz = nbrs[dir][2];
+				if (nx < 0 || nx >= g.n[0] || ny < 0 || ny >= g.n[1] || nz < 0 || nz >= g.n[2]) continue;
+				const std::size_t nb = g.C(nx, ny, nz);
+				if (phi[nb] > 2.0 * h) phi[nb] = 2.0 * h;
+			}
+		}
+	}
 
 	// Clear any positive (air) marker particles that became submerged so particle
 	// correction does not erode the newly absorbed water on the next step.
@@ -3472,18 +3545,36 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 						localFaces.push_back(f);
 					}
 				}
-		if (localMass > 1.0e-12 * totalMass) {
+		if (anyDryFloorNucleation && (a == 2 || localMass < 0.5 * totalMass)) {
+			// Rain impacting a dry solid floor loses its downward normal impulse to the
+			// floor wall; distribute only tangential impulse capped by physical mass so
+			// thin ghost-theta faces never suffer 1/thetaMin velocity spikes.
+			if (a != 2 && localMass > 0.0) {
+				const double du = residual / std::max(localMass, totalMass);
+				for (std::size_t f : localFaces) u.u[a][f] += du;
+			}
+		} else if (localMass > 1.0e-12 * totalMass) {
 			const double du = residual / localMass;
 			for (std::size_t f : localFaces) u.u[a][f] += du;
 		} else if (allMass > 0.0) {
 			const double du = residual / allMass;
 			for (std::size_t f : allFaces) u.u[a][f] += du;
 		} else if (std::fabs(residual) > 1.0e-12) {
-			phi = phiOrig;
-			targetVolume_ = targetVolBefore;
-			absorbedVolume = 0.0;
-			error = "liquid_deposition has no wet face support to carry deposited momentum";
-			return false;
+			// Incipient dry-floor wetting: deposited water is still a thin sub-half-cell
+			// film (phi >= 0 everywhere, so no interior wet MAC face exists yet). Momentum
+			// of impacting drops is absorbed by the solid floor boundary until the puddle
+			// thickens past phi < 0.
+			bool anyFloorDep = false;
+			for (int j = 0; j < g.n[1] && !anyFloorDep; ++j)
+				for (int i = 0; i < g.n[0] && !anyFloorDep; ++i)
+					if (depCell[g.C(i, j, 0)]) anyFloorDep = true;
+			if (!anyFloorDep) {
+				phi = phiOrig;
+				targetVolume_ = targetVolBefore;
+				absorbedVolume = 0.0;
+				error = "liquid_deposition has no wet face support to carry deposited momentum";
+				return false;
+			}
 		}
 	}
 	const V3 pAfter = FluidMomentum();

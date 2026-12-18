@@ -194,9 +194,11 @@ struct Config {
 	std::uint8_t producerTag = 0;
 	bool fireCoupled = false;
 	bool hasBedPlane = false;
+	bool hasLiquidFloor = false;
 	bool liquidCoupled = false;
 	bool surfaceCoupled = false;
 	double bedPlaneZ = 0;
+	double liquidFloorZ = 0;
 	double interval = 1.0 / 30, radius = 1e-4, multiplicity = 1, temperature = 300, liquidFraction = 1,
 	       headFloor = 200, carrierCp = 1006;
 	std::size_t Cells() const
@@ -344,7 +346,7 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 			v = V::Float(std::min(300.0, c.substance.hasVaporPhase ? c.substance.boilingTemperature : 300.0));
 		else if (p.name == "ambient_diffusivity")
 			v = V::Float(c.substance.vaporDiffusivity);
-		else if (p.name == "bed_plane_z")
+		else if (p.name == "bed_plane_z" || p.name == "liquid_floor_z")
 			v = V::String("");
 		else if (!SchemaDefaultValue(p, v))
 			return Fail(error, "missing parcel parameter: " + p.name);
@@ -392,7 +394,8 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 		    !(p.name == "fire_coupled" && !canonical.GetBoolean()) &&
 		    !(p.name == "liquid_coupled" && !canonical.GetBoolean()) &&
 		    !(p.name == "surface_coupled" && !canonical.GetBoolean()) &&
-		    !(p.name == "bed_plane_z" && canonical.GetText().empty()))
+		    !(p.name == "bed_plane_z" && canonical.GetText().empty()) &&
+		    !(p.name == "liquid_floor_z" && canonical.GetText().empty()))
 			effective.emplace_back(p.name, canonical);
 	}
 	if (const auto* emitter = authored.Find("emitter_input")) {
@@ -477,6 +480,15 @@ bool ConfigureValues(const V& authored, Config& c, std::string& error)
 			return Fail(error, "invalid bed_plane_z value");
 		c.hasBedPlane = true;
 		c.bedPlaneZ = zVal;
+	}
+	if (const auto* liqZ = values.Find("liquid_floor_z"); liqZ && liqZ->GetType() == V::Text && !liqZ->GetText().empty()) {
+		char* end = nullptr;
+		const double zVal = std::strtod(liqZ->GetText().c_str(), &end);
+		if (!end || *end != '\0' || !std::isfinite(zVal) || std::fabs(zVal) > 1e12)
+			return Fail(error, "invalid liquid_floor_z value");
+		if (!c.liquidCoupled) return Fail(error, "liquid_floor_z requires liquid_coupled TRUE");
+		c.hasLiquidFloor = true;
+		c.liquidFloorZ = zVal;
 	}
 	c.headFloor = real("head_floor");
 	if (c.fireCoupled && !authored.Find("head_floor")) {
@@ -1690,13 +1702,44 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 				}
 				const std::int64_t ix = static_cast<std::int64_t>(std::floor(fx + 0.5));
 				const std::int64_t iy = static_cast<std::int64_t>(std::floor(fy + 0.5));
-				const std::int64_t iz = static_cast<std::int64_t>(std::floor(fz + 0.5));
-				if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) continue;
+				std::int64_t iz = static_cast<std::int64_t>(std::floor(fz + 0.5));
+				if (ix < 0 || ix >= nx || iy < 0 || iy >= ny) continue;
+				bool capture = false;
+				if (iz >= 0 && iz < nz) {
+					const std::size_t cell =
+					    static_cast<std::size_t>(ix) +
+					    static_cast<std::size_t>(nx) *
+					        (static_cast<std::size_t>(iy) + static_cast<std::size_t>(ny) * static_cast<std::size_t>(iz));
+					if (s_.liquidPhi[cell] <= 0.0f && s_.liquidPuddleFlag[cell] >= 0.5f) capture = true;
+				}
+				if (!capture && c_.hasLiquidFloor && s_.parcels.position[2][i] <= c_.liquidFloorZ) {
+					// Dry-floor puddle nucleation: if bed_deposition is also active in a hot
+					// hearth cell (local gas T > 340 K), deterministically split half the drops
+					// to bed_deposition (boiling into steam) and half to liquid_deposition
+					// (pooling around the stones); on cool floor cells (T <= 340 K), 100% pool.
+					bool routeToBed = false;
+					if (c_.hasBedPlane && !s_.cells.empty()) {
+						const double gCellH = s_.domain.affineVolume > 0 ? std::cbrt(s_.domain.affineVolume) : s_.domain.cellWidth;
+						const std::size_t gnx = s_.domain.dimensions[0], gny = s_.domain.dimensions[1];
+						const std::size_t gix = static_cast<std::size_t>(std::clamp(
+						    std::floor((s_.parcels.position[0][i] - s_.domain.origin[0]) / gCellH + 0.5),
+						    0.0, static_cast<double>(gnx - 1u)));
+						const std::size_t giy = static_cast<std::size_t>(std::clamp(
+						    std::floor((s_.parcels.position[1][i] - s_.domain.origin[1]) / gCellH + 0.5),
+						    0.0, static_cast<double>(gny - 1u)));
+						const double localGasT = s_.cells[giy * gnx + gix].medium.temperature;
+						if (localGasT > 340.0 && ((s_.parcels.ids[i] >> 8) & 1ULL) == 0ULL) routeToBed = true;
+					}
+					if (!routeToBed) {
+						iz = std::clamp<std::int64_t>(iz, 0, nz - 1);
+						capture = true;
+					}
+				}
+				if (!capture) continue;
 				const std::size_t cell =
 				    static_cast<std::size_t>(ix) +
 				    static_cast<std::size_t>(nx) *
 				        (static_cast<std::size_t>(iy) + static_cast<std::size_t>(ny) * static_cast<std::size_t>(iz));
-				if (!(s_.liquidPhi[cell] <= 0.0f && s_.liquidPuddleFlag[cell] >= 0.5f)) continue;
 				const double totalM = s_.parcels.multiplicity[i] * s_.parcels.mass[i];
 				s_.liquidDepMass[cell] += totalM * invVol;
 				s_.liquidDepEnthalpy[cell] += totalM * s_.parcels.specificEnthalpy[i] * invVol;

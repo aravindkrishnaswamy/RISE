@@ -80,6 +80,9 @@ ParameterSchema BuildSchema()
 	    0, 0);
 	add("bed_plane_z", SchemaType::Text, "", "m",
 	    "Optional horizontal floor z-coordinate for 2D bed_deposition capture (empty = disabled)", 0, 0);
+	add("liquid_floor_z", SchemaType::Text, "", "m",
+	    "Optional floor z-coordinate for dry-floor puddle nucleation into liquid_deposition (empty = existing puddles only; keyed only when set)",
+	    0, 0);
 	add("liquid_coupled", SchemaType::Bool, "FALSE", "",
 	    "Phase 4: enable liquid_state puddle re-absorption, breakup_parcels ingestion, and liquid_deposition offer (keyed only when TRUE)",
 	    0, 0);
