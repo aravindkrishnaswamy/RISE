@@ -1324,7 +1324,7 @@ void Gate1C_DryFloorPuddleNucleation()
 	auto makeParcelsCfg = [&](const std::string& floorZ, bool includeEmpty) {
 		V::Members m{
 		    {"substance", V::String("water")},
-		    {"frames", V::Unsigned(5)},
+		    {"frames", V::Unsigned(9)},
 		    {"frame_rate", V::Float(16.0)},
 		    {"parcel_count", V::Unsigned(1)},
 		    {"position", Vec3Val(0.16, 0.16, 0.10)},
@@ -1365,7 +1365,7 @@ void Gate1C_DryFloorPuddleNucleation()
 	    {"domain_min", Vec3Val(0.0, 0.0, 0.0)},
 	    {"domain_size", Vec3Val(0.32, 0.32, 0.16)},
 	    {"resolution", V::Unsigned(16)},
-	    {"frames", V::Unsigned(5)},
+	    {"frames", V::Unsigned(9)},
 	    {"frame_rate", V::Float(16.0)},
 	    {"gravity", Vec3Val(0.0, 0.0, -9.80665)},
 	    {"top", V::String("open")},
@@ -1388,13 +1388,14 @@ void Gate1C_DryFloorPuddleNucleation()
 	policy.macroStep = 1.0 / 16.0;
 	policy.memberOrder = {"liquid", "parcels"};
 	Check(group->Configure(policy, EmptySceneInputs(), err) && group->Start(err), "1C: start dry-puddle group", err);
-	for (int s = 0; s < 4; ++s)
+	for (int s = 0; s < 8; ++s)
 		Check(group->StepMacro(err), "1C: step dry-puddle group " + std::to_string(s + 1), err);
 
-	// Check final liquid surface mesh has triangles (nucleated puddle!)
+	// Check puddle grows monotonically across dry nucleation AND continued rain onto wet floor!
 	auto liqSnap = group->Snapshot("liquid");
-	std::size_t nTris = 0;
-	for (int f = 0; f <= 4; ++f) {
+	std::size_t nTris4 = 0, nTris8 = 0;
+	double m4 = 0.0, m8 = 0.0;
+	for (int f = 0; f <= 8; ++f) {
 		std::shared_ptr<const Bytes> sf, fld;
 		std::size_t ft = 0;
 		double lm = 0.0;
@@ -1428,9 +1429,11 @@ void Gate1C_DryFloorPuddleNucleation()
 		} else {
 			std::cout << "  1C: step " << f << " mass=" << lm << " kg, tris=" << ft << "\n";
 		}
-		if (f == 4) nTris = ft;
+		if (f == 4) { nTris4 = ft; m4 = lm; }
+		if (f == 8) { nTris8 = ft; m8 = lm; }
 	}
-	Check(nTris > 0, "1C: rain onto dry floor nucleates non-empty liquid.mac surface mesh");
+	Check(nTris4 > 0 && nTris8 >= nTris4 && m8 > m4,
+	      "1C: rain onto dry floor nucleates and monotonically deepens puddle mesh across steps 4..8");
 }
 
 } // namespace

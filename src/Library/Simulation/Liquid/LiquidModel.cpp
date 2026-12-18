@@ -3369,10 +3369,11 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 			}
 	// Also include dry deposited cells (and their immediate floor-layer neighbors when
 	// nucleating a fresh puddle) so dry-floor rain nucleates smoothly where it lands.
-	bool anyDryFloorNucleation = false;
+	bool anyFloorDep = false;
 	for (std::size_t c = 0; c < nCells; ++c) {
-		if (!depCell[c] || inSupport[c] || !openCell(c)) continue;
-		if (phi[c] > eps && c < std::size_t(g.n[0]) * std::size_t(g.n[1])) anyDryFloorNucleation = true;
+		if (!depCell[c]) continue;
+		if (c < std::size_t(g.n[0]) * std::size_t(g.n[1])) anyFloorDep = true;
+		if (inSupport[c] || !openCell(c)) continue;
 		support.push_back(c);
 		inSupport[c] = 1u;
 	}
@@ -3466,7 +3467,7 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 	// If dry floor cells were newly nucleated, pull far-away sentinel phi values (+domainDiag)
 	// on immediate neighbors of newly wet cells down to 2*h (> eps = 1.5*h so Volume() is
 	// unchanged by even 1 ULP, while GhostTheta and Marching Cubes see a clean distance gradient).
-	if (anyDryFloorNucleation) {
+	if (anyFloorDep) {
 		for (std::size_t c : support) {
 			if (!(phi[c] < 0.0)) continue;
 			const int cx = static_cast<int>(c % std::size_t(g.n[0]));
@@ -3545,10 +3546,11 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 						localFaces.push_back(f);
 					}
 				}
-		if (anyDryFloorNucleation && (a == 2 || localMass < 0.5 * totalMass)) {
-			// Rain impacting a dry solid floor loses its downward normal impulse to the
-			// floor wall; distribute only tangential impulse capped by physical mass so
-			// thin ghost-theta faces never suffer 1/thetaMin velocity spikes.
+		if (anyFloorDep) {
+			// Rain impacting the solid floor (cz == 0) or a shallow floor puddle transfers
+			// its downward normal impulse (a == 2) into the floor wall; tangential impulse
+			// is capped by physical mass so thin ghost-theta faces never suffer 1/thetaMin
+			// velocity spikes that blow the puddle out of the domain or stall CFL substepping.
 			if (a != 2 && localMass > 0.0) {
 				const double du = residual / std::max(localMass, totalMass);
 				for (std::size_t f : localFaces) u.u[a][f] += du;
@@ -3560,21 +3562,11 @@ bool LiquidModel::AbsorbLiquidDeposition(const std::vector<double>& cellMassKG,
 			const double du = residual / allMass;
 			for (std::size_t f : allFaces) u.u[a][f] += du;
 		} else if (std::fabs(residual) > 1.0e-12) {
-			// Incipient dry-floor wetting: deposited water is still a thin sub-half-cell
-			// film (phi >= 0 everywhere, so no interior wet MAC face exists yet). Momentum
-			// of impacting drops is absorbed by the solid floor boundary until the puddle
-			// thickens past phi < 0.
-			bool anyFloorDep = false;
-			for (int j = 0; j < g.n[1] && !anyFloorDep; ++j)
-				for (int i = 0; i < g.n[0] && !anyFloorDep; ++i)
-					if (depCell[g.C(i, j, 0)]) anyFloorDep = true;
-			if (!anyFloorDep) {
-				phi = phiOrig;
-				targetVolume_ = targetVolBefore;
-				absorbedVolume = 0.0;
-				error = "liquid_deposition has no wet face support to carry deposited momentum";
-				return false;
-			}
+			phi = phiOrig;
+			targetVolume_ = targetVolBefore;
+			absorbedVolume = 0.0;
+			error = "liquid_deposition has no wet face support to carry deposited momentum";
+			return false;
 		}
 	}
 	const V3 pAfter = FluidMomentum();
