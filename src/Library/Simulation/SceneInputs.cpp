@@ -384,6 +384,7 @@ std::shared_ptr<const ISceneInputs> SceneObjectInputProvider::Capture(const std:
 			VerticesListType vertices;
 			NormalsListType normals;
 			TexCoordsListType coords;
+			geometry->Realize();
 			if (!geometry->TessellateToMesh(tris, vertices, normals, coords, ClothColliderTessellationDetail) ||
 				vertices.empty() || tris.empty()) {
 				error = "the geometry of scene object `" + name + "` cannot be tessellated";
