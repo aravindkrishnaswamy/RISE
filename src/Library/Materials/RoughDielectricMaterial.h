@@ -8,6 +8,7 @@
 #include "../Interfaces/IBSDF.h"
 #include "../Interfaces/ISPF.h"
 #include "../Interfaces/IScalarPainter.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "../Utilities/Reference.h"
 
 namespace RISE { namespace Implementation {
@@ -55,6 +56,18 @@ public:
     IBSDF* GetBSDF() const override { return surface; }
     ISPF* GetSPF() const override { return surface; }
     IEmitter* GetEmitter() const override { return nullptr; }
+    const IContinuationClosurePel* MakeContinuationClosurePel(
+        const RayIntersectionGeometric& ri, const IORStack& iorStack,
+        const ContinuationPathState& pathState ) const override
+    {
+        return CreateRoughDielectricContinuationClosurePel( *surface, ri, iorStack, pathState );
+    }
+    const IContinuationClosureNM* MakeContinuationClosureNM(
+        const RayIntersectionGeometric& ri, const IORStack& iorStack,
+        const Scalar nm, const ContinuationPathState& pathState ) const override
+    {
+        return CreateRoughDielectricContinuationClosureNM( *surface, ri, iorStack, nm, pathState );
+    }
     bool CouldLightPassThrough() const override { return true; }
     bool TracksInteriorContainment() const override { return true; }
     bool ScattersFullSphere() const override { return true; }

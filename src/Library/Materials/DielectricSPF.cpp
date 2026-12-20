@@ -18,6 +18,8 @@
 #include "../Utilities/Optics.h"
 #include "../Utilities/ThinFilm.h"
 #include "../Utilities/IORStackSeeding.h"
+#include "../Utilities/FiniteMath.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include <memory>
 
 using namespace RISE;
@@ -893,4 +895,452 @@ Scalar DielectricSPF::DeltaTransmissionWarpPdf(
 		return 0;
 	}
 	return law.PolarDensity( r_min( Scalar( 1 ), c ) ) / ( Scalar( 2 ) * half );
+}
+
+//////////////////////////////////////////////////////////////////////
+// Phase-B Continuation Closures for DielectricMaterial (Pel & NM)
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	inline bool DielFiniteNonnegative( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v >= Scalar( 0 );
+	}
+
+	inline bool DielFinitePositive( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v > Scalar( 0 );
+	}
+
+	inline Scalar DielMaxComp( const RISEPel& v )
+	{
+		return r_max( v[0], r_max( v[1], v[2] ) );
+	}
+
+	inline Scalar DielMaxComp( const Scalar v )
+	{
+		return std::fabs( v );
+	}
+
+	inline RISEPel DielMulScalar( const RISEPel& v, const Scalar s )
+	{
+		return v * s;
+	}
+
+	inline Scalar DielMulScalar( const Scalar v, const Scalar s )
+	{
+		return v * s;
+	}
+
+	template<class Value>
+	struct DielectricLobeEntry
+	{
+		unsigned int lobe;
+		ScatteredRay::ScatRayType type;
+		Vector3 direction;
+		Value kray;
+		Scalar selectionWeight;
+		Scalar etaScale;
+		Scalar scat;
+		bool bHG;
+		bool hasTransition;
+		std::shared_ptr<IORStack> nextIORStack;
+	};
+
+	template<class Value, class SampleType>
+	class DielectricClosureBase
+	{
+	protected:
+		Point3 ptIntersection;
+		Vector3 throughSurface;
+		ContinuationPathState pathState;
+		DielectricLobeEntry<Value> entries[6];
+		unsigned int entryCount;
+		Scalar glossyMass;
+		Scalar transmissionMass;
+
+		DielectricClosureBase(
+			const Point3& pt, const Vector3& throughSurf,
+			const ContinuationPathState& ps,
+			const DielectricLobeEntry<Value>* list,
+			const unsigned int count ) :
+			ptIntersection( pt ), throughSurface( throughSurf ),
+			pathState( ps ), entryCount( count ),
+			glossyMass( 0 ), transmissionMass( 0 )
+		{
+			for( unsigned int i = 0; i < count; ++i ) {
+				entries[i] = list[i];
+				if( list[i].lobe == eContinuationLobeGlossy ) glossyMass += list[i].selectionWeight;
+				else if( list[i].lobe == eContinuationLobeTransmission ) transmissionMass += list[i].selectionWeight;
+			}
+		}
+
+		unsigned int LobeMask() const
+		{
+			unsigned int mask = 0;
+			if( glossyMass > Scalar( 0 ) ) mask |= eContinuationLobeGlossy;
+			if( transmissionMass > Scalar( 0 ) ) mask |= eContinuationLobeTransmission;
+			return mask;
+		}
+
+		Scalar LobeMass( const unsigned int lobe ) const
+		{
+			if( lobe == eContinuationLobeGlossy ) return glossyMass;
+			if( lobe == eContinuationLobeTransmission ) return transmissionMass;
+			return Scalar( 0 );
+		}
+
+		bool SampleImpl(
+			const unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			const Scalar xiRoulette, const bool applyRoulette,
+			SampleType& sample ) const
+		{
+			sample = SampleType();
+			Scalar total = Scalar( 0 );
+			for( unsigned int i = 0; i < entryCount; ++i ) {
+				if( ( mask & entries[i].lobe ) != 0u && entries[i].selectionWeight > Scalar( 0 ) ) {
+					total += entries[i].selectionWeight;
+				}
+			}
+			if( !( total > Scalar( 0 ) ) || !RISE::IsFiniteDouble( total ) ) return false;
+
+			if( !( xiLobe >= Scalar( 0 ) ) ) xiLobe = Scalar( 0 );
+			if( xiLobe >= Scalar( 1 ) ) xiLobe = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
+			Scalar u = xiLobe * total;
+			int chosen = -1;
+			int lastPos = -1;
+			for( unsigned int i = 0; i < entryCount; ++i ) {
+				if( ( mask & entries[i].lobe ) == 0u || !( entries[i].selectionWeight > Scalar( 0 ) ) ) continue;
+				lastPos = static_cast<int>( i );
+				if( u < entries[i].selectionWeight ) {
+					chosen = static_cast<int>( i );
+					break;
+				}
+				u -= entries[i].selectionWeight;
+			}
+			if( chosen < 0 ) chosen = lastPos;
+			if( chosen < 0 ) return false;
+
+			const DielectricLobeEntry<Value>& e = entries[chosen];
+			const Scalar selectProb = e.selectionWeight / total;
+
+			Vector3 dir = e.direction;
+			bool valid = true;
+			if( e.lobe == eContinuationLobeTransmission ) {
+				Scalar alpha = Scalar( 0 );
+				if( e.bHG ) {
+					// Guard g == 0 explicitly ([P1 #19]): 1/(2g) is NaN -> pure delta.
+					if( e.scat < Scalar( 1 ) && e.scat != Scalar( 0 ) ) {
+						const Scalar g = e.scat;
+						const Scalar inner = ( Scalar( 1 ) - g * g ) / ( Scalar( 1 ) - g + Scalar( 2 ) * g * xiDirection.x );
+						const Scalar cosA = r_min( Scalar( 1 ), r_max( Scalar( -1 ),
+							( Scalar( 1 ) / ( Scalar( 2 ) * g ) ) * ( Scalar( 1 ) + g * g - inner * inner ) ) );
+						alpha = acos( cosA );
+					}
+				} else {
+					if( e.scat < Scalar( 1000000.0 ) ) {
+						alpha = acos( pow( r_max( Scalar( 0 ), xiDirection.x ), Scalar( 1 ) / ( e.scat + Scalar( 1 ) ) ) );
+					}
+				}
+				if( alpha > Scalar( 0 ) && alpha < PI_OV_TWO ) {
+					dir = GeometricUtilities::PerturbClipped( dir, alpha, throughSurface, xiDirection.y );
+				}
+				if( Vector3Ops::Dot( dir, throughSurface ) <= Scalar( 0 ) ) {
+					valid = false;
+				}
+			}
+
+			sample.lobe = e.lobe;
+			sample.type = e.type;
+			sample.singular = true;
+			sample.pdf = Scalar( 0 );
+			sample.reachPdf = Scalar( 0 );
+			sample.ray = Ray( ptIntersection, dir );
+			sample.horizonPassed = valid;
+			if( !valid ) return true;
+
+			sample.throughput = DielMulScalar( e.kray, e.etaScale / selectProb );
+			const Scalar mag = DielMaxComp( sample.throughput );
+			if( !RISE::IsFiniteDouble( mag ) || !( mag > Scalar( 0 ) ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.rouletteSurvived = false;
+				return true;
+			}
+			if( applyRoulette && pathState.pathDepth >= pathState.rrMinDepth ) {
+				const Scalar denom = r_max( pathState.importance, pathState.rrThreshold );
+				sample.survivalProbability = ( RISE::IsFiniteDouble( denom ) && denom > Scalar( 0 ) )
+					? r_min( Scalar( 1 ), pathState.importance * mag / denom )
+					: Scalar( 0 );
+			} else {
+				sample.survivalProbability = Scalar( 1 );
+			}
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = DielMulScalar( sample.throughput, Scalar( 1 ) / sample.survivalProbability );
+			}
+			sample.hasIORStackTransition = e.hasTransition;
+			sample.nextIORStack = e.nextIORStack;
+			return true;
+		}
+	};
+
+	class DielectricPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference,
+		private DielectricClosureBase<RISEPel, ContinuationSamplePel>
+	{
+	public:
+		DielectricPelClosure(
+			const Point3& pt, const Vector3& throughSurf,
+			const ContinuationPathState& ps,
+			const DielectricLobeEntry<RISEPel>* list,
+			const unsigned int count ) :
+			DielectricClosureBase<RISEPel, ContinuationSamplePel>( pt, throughSurf, ps, list, count ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool PassesHorizon( unsigned int, const Vector3& ) const override { return false; }
+		RISEPel EvaluateSubset( unsigned int, const Vector3& ) const override { return RISEPel( 0, 0, 0 ); }
+		Scalar PdfMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfReachMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarchMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool HasContinuousLobes() const override { return false; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSamplePel& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	class DielectricNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference,
+		private DielectricClosureBase<Scalar, ContinuationSampleNM>
+	{
+	public:
+		DielectricNMClosure(
+			const Point3& pt, const Vector3& throughSurf,
+			const ContinuationPathState& ps,
+			const DielectricLobeEntry<Scalar>* list,
+			const unsigned int count ) :
+			DielectricClosureBase<Scalar, ContinuationSampleNM>( pt, throughSurf, ps, list, count ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool PassesHorizon( unsigned int, const Vector3& ) const override { return false; }
+		Scalar EvaluateSubset( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfReachMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarchMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool HasContinuousLobes() const override { return false; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSampleNM& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	bool ValidateDielectricARAndStack(
+		const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+		const IORStack& iorStack, const bool bFromInside )
+	{
+		if( !DielFinitePositive( iorStack.top() ) ) return false;
+		if( bFromInside && !ri.bProvablyNoInterior ) {
+			IORStack exitStack( iorStack );
+			exitStack.pop();
+			if( !DielFinitePositive( exitStack.top() ) ) return false;
+		}
+		const int nLayers = spf.GetARLayerCount();
+		const Scalar* arN = spf.GetARLayerN();
+		const Scalar* arK = spf.GetARLayerK();
+		const Scalar* arT = spf.GetARLayerT();
+		for( int i = 0; i < nLayers; ++i ) {
+			if( !DielFinitePositive( arN[i] ) || !DielFiniteNonnegative( arK[i] ) ||
+				!DielFiniteNonnegative( arT[i] ) ) return false;
+		}
+		return true;
+	}
+
+	bool ValidateDielectricScat( const bool bHG, const Scalar scat )
+	{
+		if( !RISE::IsFiniteDouble( scat ) ) return false;
+		return bHG ? ( scat > Scalar( -1 ) && scat <= Scalar( 1 ) ) : ( scat >= Scalar( 0 ) );
+	}
+
+	Vector3 ComputeDielectricThroughSurface( const RayIntersectionGeometric& ri )
+	{
+		const Vector3 nShading = ri.onb.w();
+		const Vector3 trueGeomNormal = ri.HasTrueGeomSide() ? ri.UnflippedGeomNormal() : nShading;
+		const Vector3& geomNRaw = ( Vector3Ops::SquaredModulus( trueGeomNormal ) > Scalar( 1e-12 ) )
+			? trueGeomNormal : nShading;
+		const Vector3 geomN = ( Vector3Ops::Dot( geomNRaw, ri.ray.Dir() ) < Scalar( 0 ) ) ? geomNRaw : -geomNRaw;
+		return -geomN;
+	}
+}
+
+const IContinuationClosurePel* RISE::Implementation::CreateDielectricContinuationClosurePel(
+	const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+	const IORStack& iorStack, const ContinuationPathState& pathState )
+{
+	const bool bFromInside = ri.bProvablyNoInterior
+		? IORStackSeeding::OpenSheetBackFace( ri ) : iorStack.containsCurrent();
+	if( !ValidateDielectricARAndStack( spf, ri, iorStack, bFromInside ) ) return 0;
+
+	const ScalarTriple tauVals  = spf.GetTransmittance().GetValuesAt( ri );
+	const ScalarTriple iorVals  = spf.GetIOR().GetValuesAt( ri );
+	const ScalarTriple scatVals = spf.GetScattering().GetValuesAt( ri );
+	const bool bHG = spf.GetHG();
+	for( int c = 0; c < 3; ++c ) {
+		if( !DielFiniteNonnegative( tauVals.v[c] ) ||
+			!DielFinitePositive( iorVals.v[c] ) ||
+			!ValidateDielectricScat( bHG, scatVals.v[c] ) ) return 0;
+	}
+
+	const bool disperse =
+		spf.GetIOR().HasPerChannelVariation() ||
+		spf.GetScattering().HasPerChannelVariation() ||
+		( spf.GetARLayerCount() > 0 );
+	const Scalar distance = bFromInside
+		? Vector3Ops::Magnitude( Vector3Ops::mkVector3( ri.ray.origin, ri.ptIntersection ) )
+		: Scalar( 0 );
+	const Scalar noWarp = bHG ? Scalar( 1 ) : Scalar( 1000000.0 );
+	const Vector3 throughSurface = ComputeDielectricThroughSurface( ri );
+
+	DielectricLobeEntry<RISEPel> list[6];
+	unsigned int count = 0;
+
+	const int loopCount = disperse ? 3 : 1;
+	for( int c = 0; c < loopCount; ++c ) {
+		ScatteredRay dielectric, fresnel;
+		bool bDielectric = false, bFresnel = false;
+		const Scalar lam = disperse ? ScalarPainterRGB::kChannelNM[c] : Scalar( -1 );
+		const Scalar ref = spf.GenerateScatteredRay(
+			dielectric, fresnel, bDielectric, bFresnel, bFromInside,
+			ri, Point2( Scalar( 1 ), Scalar( 0.5 ) ), noWarp, iorVals.v[c], lam, iorStack, true );
+
+		if( bDielectric && ref < Scalar( 1 ) ) {
+			RISEPel k( 0, 0, 0 );
+			if( disperse ) {
+				const Scalar beer = bFromInside ? pow( tauVals.v[c], distance ) : Scalar( 1 );
+				k[c] = beer * ( Scalar( 1 ) - ref );
+			} else {
+				const RISEPel beer = bFromInside
+					? RISEPel( pow( tauVals.v[0], distance ), pow( tauVals.v[1], distance ), pow( tauVals.v[2], distance ) )
+					: RISEPel( 1, 1, 1 );
+				k = beer * ( Scalar( 1 ) - ref );
+			}
+			const Scalar w = DielMaxComp( k );
+			if( w > Scalar( 0 ) && count < 6 ) {
+				DielectricLobeEntry<RISEPel>& e = list[count++];
+				e.lobe = eContinuationLobeTransmission;
+				e.type = ScatteredRay::eRayRefraction;
+				e.direction = Vector3Ops::Normalize( dielectric.ray.Dir() );
+				e.kray = k;
+				e.selectionWeight = w;
+				e.etaScale = RadianceEtaScale( iorStack, dielectric.ior_stack );
+				e.scat = scatVals.v[c];
+				e.bHG = bHG;
+				e.hasTransition = ( dielectric.ior_stack != 0 );
+				if( dielectric.ior_stack ) {
+					e.nextIORStack = std::make_shared<IORStack>( *dielectric.ior_stack );
+				}
+			}
+		}
+		if( bFresnel && ref > Scalar( 0 ) ) {
+			RISEPel k( 0, 0, 0 );
+			if( disperse ) k[c] = ref;
+			else k = RISEPel( ref, ref, ref );
+			const Scalar w = DielMaxComp( k );
+			if( w > Scalar( 0 ) && count < 6 ) {
+				DielectricLobeEntry<RISEPel>& e = list[count++];
+				e.lobe = eContinuationLobeGlossy;
+				e.type = ScatteredRay::eRayReflection;
+				e.direction = Vector3Ops::Normalize( fresnel.ray.Dir() );
+				e.kray = k;
+				e.selectionWeight = w;
+				e.etaScale = Scalar( 1 );
+				e.scat = noWarp;
+				e.bHG = bHG;
+				e.hasTransition = false;
+			}
+		}
+	}
+
+	if( count == 0 ) return CreateNullContinuationClosurePel();
+	return new DielectricPelClosure( ri.ptIntersection, throughSurface, pathState, list, count );
+}
+
+const IContinuationClosureNM* RISE::Implementation::CreateDielectricContinuationClosureNM(
+	const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+	const IORStack& iorStack, const Scalar nm,
+	const ContinuationPathState& pathState )
+{
+	const bool bFromInside = ri.bProvablyNoInterior
+		? IORStackSeeding::OpenSheetBackFace( ri ) : iorStack.containsCurrent();
+	if( !ValidateDielectricARAndStack( spf, ri, iorStack, bFromInside ) ) return 0;
+
+	const Scalar tauVal  = spf.GetTransmittance().GetValueAtNM( ri, nm );
+	const Scalar iorVal  = spf.GetIOR().GetValueAtNM( ri, nm );
+	const Scalar scatVal = spf.GetScattering().GetValueAtNM( ri, nm );
+	const bool bHG = spf.GetHG();
+	if( !DielFiniteNonnegative( tauVal ) ||
+		!DielFinitePositive( iorVal ) ||
+		!ValidateDielectricScat( bHG, scatVal ) ) return 0;
+
+	const Scalar distance = bFromInside
+		? Vector3Ops::Magnitude( Vector3Ops::mkVector3( ri.ray.origin, ri.ptIntersection ) )
+		: Scalar( 0 );
+	const Scalar noWarp = bHG ? Scalar( 1 ) : Scalar( 1000000.0 );
+	const Vector3 throughSurface = ComputeDielectricThroughSurface( ri );
+
+	ScatteredRay dielectric, fresnel;
+	bool bDielectric = false, bFresnel = false;
+	const Scalar ref = spf.GenerateScatteredRay(
+		dielectric, fresnel, bDielectric, bFresnel, bFromInside,
+		ri, Point2( Scalar( 1 ), Scalar( 0.5 ) ), noWarp, iorVal, nm, iorStack, true );
+
+	DielectricLobeEntry<Scalar> list[6];
+	unsigned int count = 0;
+
+	if( bDielectric && ref < Scalar( 1 ) ) {
+		const Scalar beer = bFromInside ? pow( tauVal, distance ) : Scalar( 1 );
+		const Scalar k = beer * ( Scalar( 1 ) - ref );
+		if( k > Scalar( 0 ) ) {
+			DielectricLobeEntry<Scalar>& e = list[count++];
+			e.lobe = eContinuationLobeTransmission;
+			e.type = ScatteredRay::eRayRefraction;
+			e.direction = Vector3Ops::Normalize( dielectric.ray.Dir() );
+			e.kray = k;
+			e.selectionWeight = k;
+			e.etaScale = RadianceEtaScale( iorStack, dielectric.ior_stack );
+			e.scat = scatVal;
+			e.bHG = bHG;
+			e.hasTransition = ( dielectric.ior_stack != 0 );
+			if( dielectric.ior_stack ) {
+				e.nextIORStack = std::make_shared<IORStack>( *dielectric.ior_stack );
+			}
+		}
+	}
+	if( bFresnel && ref > Scalar( 0 ) ) {
+		DielectricLobeEntry<Scalar>& e = list[count++];
+		e.lobe = eContinuationLobeGlossy;
+		e.type = ScatteredRay::eRayReflection;
+		e.direction = Vector3Ops::Normalize( fresnel.ray.Dir() );
+		e.kray = ref;
+		e.selectionWeight = ref;
+		e.etaScale = Scalar( 1 );
+		e.scat = noWarp;
+		e.bHG = bHG;
+		e.hasTransition = false;
+	}
+
+	if( count == 0 ) return CreateNullContinuationClosureNM();
+	return new DielectricNMClosure( ri.ptIntersection, throughSurface, pathState, list, count );
 }

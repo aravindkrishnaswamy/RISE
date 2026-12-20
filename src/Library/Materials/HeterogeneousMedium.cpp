@@ -2457,6 +2457,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_emissionBinSize( 0, 0, 0 ),
 	  m_thermalEmissionImportance( 0.0 ),
   m_minPositiveThermalEmissionPdf( 0.0 ),
+	  m_chemEmissionImportance( 0.0 ),
+	  m_minPositiveChemEmissionPdf( 0.0 ),
 	  m_fireMajorantGeneration( 0 ),
 	  m_fireEmissionGeneration( 0 ),
 	  m_flatCurrent( false ),
@@ -2666,10 +2668,10 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	m_hasChemRecord = hasAllChem;
 	RecomputeFireFidelity();
 	m_valid = true;
-	if( !BuildThermalEmissionImportance() ) {
+	if( !BuildThermalEmissionImportance() || !BuildChemEmissionImportance() ) {
 		m_valid = false;
 		GlobalLog()->PrintEasyError(
-			"MultichannelHeterogeneousMedium:: failed to build finite thermal-emission importance" );
+			"MultichannelHeterogeneousMedium:: failed to build finite volume-emission importance" );
 	} else {
 		++m_fireEmissionGeneration;
 		m_fireDerivedStructuresCurrent = true;
@@ -2811,6 +2813,12 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  clone->m_emissionBinSize=m_emissionBinSize;
  clone->m_thermalEmissionImportance=m_thermalEmissionImportance;
  clone->m_minPositiveThermalEmissionPdf=m_minPositiveThermalEmissionPdf;
+ clone->m_chemEmissionCellAlias=m_chemEmissionCellAlias;
+ clone->m_chemEmissionCells=m_chemEmissionCells;
+ clone->m_chemEmissionBinWeights=m_chemEmissionBinWeights;
+ clone->m_chemEmissionBinProbabilities=m_chemEmissionBinProbabilities;
+ clone->m_chemEmissionImportance=m_chemEmissionImportance;
+ clone->m_minPositiveChemEmissionPdf=m_minPositiveChemEmissionPdf;
  clone->m_fireMajorantGeneration=m_fireMajorantGeneration;
  clone->m_fireEmissionGeneration=m_fireEmissionGeneration;
  clone->m_flat=m_flat;
@@ -2917,6 +2925,12 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_emissionBinSize,other.m_emissionBinSize);
 	swap(m_thermalEmissionImportance,other.m_thermalEmissionImportance);
 	swap(m_minPositiveThermalEmissionPdf,other.m_minPositiveThermalEmissionPdf);
+	swap(m_chemEmissionCellAlias,other.m_chemEmissionCellAlias);
+	swap(m_chemEmissionCells,other.m_chemEmissionCells);
+	swap(m_chemEmissionBinWeights,other.m_chemEmissionBinWeights);
+	swap(m_chemEmissionBinProbabilities,other.m_chemEmissionBinProbabilities);
+	swap(m_chemEmissionImportance,other.m_chemEmissionImportance);
+	swap(m_minPositiveChemEmissionPdf,other.m_minPositiveChemEmissionPdf);
 	swap(m_fireMajorantGeneration,other.m_fireMajorantGeneration);
 	swap(m_fireEmissionGeneration,other.m_fireEmissionGeneration);
 	swap(m_flat,other.m_flat);
@@ -2988,6 +3002,12 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 	decltype(m_emissionBinSize) emissionBinSize{};
 	decltype(m_thermalEmissionImportance) thermalEmissionImportance{};
 	decltype(m_minPositiveThermalEmissionPdf) minPositiveThermalEmissionPdf{};
+	decltype(m_chemEmissionCellAlias) chemEmissionCellAlias{};
+	decltype(m_chemEmissionCells) chemEmissionCells{};
+	decltype(m_chemEmissionBinWeights) chemEmissionBinWeights{};
+	decltype(m_chemEmissionBinProbabilities) chemEmissionBinProbabilities{};
+	decltype(m_chemEmissionImportance) chemEmissionImportance{};
+	decltype(m_minPositiveChemEmissionPdf) minPositiveChemEmissionPdf{};
 	decltype(m_flat) flat{};
 	decltype(m_flatChem) flatChem{};
 	decltype(m_flatCellOccupied) flatCellOccupied{};
@@ -3029,6 +3049,12 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		swap(emissionBinSize,medium.m_emissionBinSize);
 		swap(thermalEmissionImportance,medium.m_thermalEmissionImportance);
 		swap(minPositiveThermalEmissionPdf,medium.m_minPositiveThermalEmissionPdf);
+		swap(chemEmissionCellAlias,medium.m_chemEmissionCellAlias);
+		swap(chemEmissionCells,medium.m_chemEmissionCells);
+		swap(chemEmissionBinWeights,medium.m_chemEmissionBinWeights);
+		swap(chemEmissionBinProbabilities,medium.m_chemEmissionBinProbabilities);
+		swap(chemEmissionImportance,medium.m_chemEmissionImportance);
+		swap(minPositiveChemEmissionPdf,medium.m_minPositiveChemEmissionPdf);
 		swap(flat,medium.m_flat);
 		swap(flatChem,medium.m_flatChem);
 		swap(flatCellOccupied,medium.m_flatCellOccupied);
@@ -3239,7 +3265,7 @@ bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std:
 	++m_fireMajorantGeneration;
 	safe_release(trackingAccessor);
 	safe_release(majorantAccessor);
-	if( !BuildThermalEmissionImportance() ) return false;
+	if( !BuildThermalEmissionImportance() || !BuildChemEmissionImportance() ) return false;
 	++m_fireEmissionGeneration;
 	m_fireDerivedStructuresCurrent = true;
 	return true;
@@ -3753,6 +3779,266 @@ bool MultichannelHeterogeneousMedium::BuildThermalEmissionImportance()
 			}
 		}
 		if( m_minPositiveThermalEmissionPdf <= 0.0 ) return false;
+	}
+	return true;
+}
+
+Scalar MultichannelHeterogeneousMedium::ChemBinUpperBound(
+	const unsigned int x,
+	const unsigned int y,
+	const unsigned int z,
+	const Scalar bandVisibleFraction[3]
+	) const
+{
+	Scalar maxBand[3] = { 0.0, 0.0, 0.0 };
+	const int halfW = static_cast<int>(m_volWidth / 2u);
+	const int halfH = static_cast<int>(m_volHeight / 2u);
+	const int halfD = static_cast<int>(m_volDepth / 2u);
+	// 3x3x3 neighborhood scan matches FetchFlatChem's trilinear stencil so
+	// every bin touching a positive chem voxel gets a strictly positive upper bound.
+	if( m_flatCurrent && !m_flatChem.empty() ) {
+		const std::size_t pw = std::size_t(m_volWidth) + 2u;
+		const std::size_t ph = std::size_t(m_volHeight) + 2u;
+		for( std::size_t dz = 0; dz < 3u; ++dz ) {
+			for( std::size_t dy = 0; dy < 3u; ++dy ) {
+				for( std::size_t dx = 0; dx < 3u; ++dx ) {
+					const FlatChemVoxel& v = m_flatChem[(x + dx) + pw * ((y + dy) + ph * (z + dz))];
+					for( unsigned int b = 0; b < 3u; ++b ) {
+						maxBand[b] = fmax( maxBand[b], v.band[b] );
+					}
+				}
+			}
+		}
+	} else {
+		for( int dz = -1; dz <= 1; ++dz ) {
+			for( int dy = -1; dy <= 1; ++dy ) {
+				for( int dx = -1; dx <= 1; ++dx ) {
+					const int ix = static_cast<int>(x) + dx - halfW;
+					const int iy = static_cast<int>(y) + dy - halfH;
+					const int iz = static_cast<int>(z) + dz - halfD;
+					for( unsigned int b = 0; b < 3u; ++b ) {
+						if( m_pChemAccessor[b] ) {
+							maxBand[b] = fmax( maxBand[b], m_pChemAccessor[b]->GetValue( ix, iy, iz ) );
+						}
+					}
+				}
+			}
+		}
+	}
+
+	const Scalar binVolume = RepresentedBinVolume(
+		m_bboxMin, m_bboxMax, m_emissionBinSize,
+		x, y, z, m_volWidth, m_volHeight, m_volDepth );
+	Scalar total = 0.0;
+	for( unsigned int b = 0; b < 3u; ++b ) {
+		if( maxBand[b] <= 0.0 || bandVisibleFraction[b] <= 0.0 ) continue;
+		const Scalar term = StablePositiveProduct( {
+			binVolume, m_sceneUnitMeters / FOUR_PI, maxBand[b], bandVisibleFraction[b] } );
+		if( term < 0.0 ) return -1.0;
+		total += term;
+		if( !RISE::IsFiniteDouble( total ) ) return -1.0;
+	}
+	return total;
+}
+
+bool MultichannelHeterogeneousMedium::BuildChemEmissionImportance()
+{
+	m_chemEmissionCellAlias = AliasTable();
+	m_chemEmissionCells.clear();
+	m_chemEmissionBinWeights.clear();
+	m_chemEmissionBinProbabilities.clear();
+	m_chemEmissionImportance = 0.0;
+	m_minPositiveChemEmissionPdf = 0.0;
+
+	if( !m_pChemAccessor[0] || !m_pChemAccessor[1] || !m_pChemAccessor[2] ) {
+		return true;
+	}
+	if( !m_pMajorantGrid ) {
+		return false;
+	}
+	if( !RISE::IsFiniteDouble(m_emissionBinSize.x) || m_emissionBinSize.x <= 0.0 ||
+		!RISE::IsFiniteDouble(m_emissionBinSize.y) || m_emissionBinSize.y <= 0.0 ||
+		!RISE::IsFiniteDouble(m_emissionBinSize.z) || m_emissionBinSize.z <= 0.0 ) {
+		return false;
+	}
+	if( !HasRepresentableBinInteriors( m_bboxMin.x, m_bboxMax.x,
+		m_emissionBinSize.x, m_volWidth ) ||
+		!HasRepresentableBinInteriors( m_bboxMin.y, m_bboxMax.y,
+		m_emissionBinSize.y, m_volHeight ) ||
+		!HasRepresentableBinInteriors( m_bboxMin.z, m_bboxMax.z,
+		m_emissionBinSize.z, m_volDepth ) ) {
+		return false;
+	}
+
+	Scalar bandVisibleFraction[3] = { 0.0, 0.0, 0.0 };
+	bool anyBandVisible = false;
+	for( unsigned int b = 0; b < 3u; ++b ) {
+		if( m_pChemSPD[b] && m_chemSPDArea[b] > 0.0 ) {
+			const Scalar visLo = fmax( Scalar(380.0), m_chemIntervalMin[b] );
+			const Scalar visHi = fmin( Scalar(780.0), m_chemIntervalMax[b] );
+			if( visHi > visLo ) {
+				const Scalar visArea = NormalizeChemSPD( *m_pChemSPD[b], visLo, visHi );
+				if( visArea > 0.0 && RISE::IsFiniteDouble( visArea ) ) {
+					bandVisibleFraction[b] = fmin( Scalar(1.0), visArea / m_chemSPDArea[b] );
+					anyBandVisible = true;
+				}
+			}
+		}
+	}
+	if( !anyBandVisible ) {
+		return true;
+	}
+
+	const unsigned int binCount = m_volWidth * m_volHeight * m_volDepth;
+	m_chemEmissionBinWeights.assign( binCount, 0.0 );
+	m_chemEmissionBinProbabilities.assign( binCount, 0.0 );
+	const unsigned int cellCount = m_pMajorantGrid->GetGridX() *
+		m_pMajorantGrid->GetGridY() * m_pMajorantGrid->GetGridZ();
+	m_chemEmissionCells.resize( cellCount );
+	std::vector<std::vector<double> > cellWeights( cellCount );
+
+	static const Scalar spatialNodes[2] = {
+		Scalar(0.5) * (Scalar(1.0) - Scalar(1.0) / sqrt(Scalar(3.0))),
+		Scalar(0.5) * (Scalar(1.0) + Scalar(1.0) / sqrt(Scalar(3.0)))
+	};
+	static const Scalar supportMix = Scalar(1.0) / Scalar(1024.0);
+	const Scalar scaleFactor = m_sceneUnitMeters / FOUR_PI;
+
+	std::atomic<bool> weightsOk( true );
+	Implementation::GlobalThreadPool().ParallelFor( m_volDepth,
+		[&]( const unsigned int z ) {
+		if( !weightsOk.load() ) return;
+		for( unsigned int y = 0; y < m_volHeight; ++y ) {
+			for( unsigned int x = 0; x < m_volWidth; ++x ) {
+				const Point3 binMin(
+					m_bboxMin.x + Scalar(x) * m_emissionBinSize.x,
+					m_bboxMin.y + Scalar(y) * m_emissionBinSize.y,
+					m_bboxMin.z + Scalar(z) * m_emissionBinSize.z );
+				const Point3 binMax(
+					x + 1u == m_volWidth ? m_bboxMax.x :
+						m_bboxMin.x + Scalar(x+1u) * m_emissionBinSize.x,
+					y + 1u == m_volHeight ? m_bboxMax.y :
+						m_bboxMin.y + Scalar(y+1u) * m_emissionBinSize.y,
+					z + 1u == m_volDepth ? m_bboxMax.z :
+						m_bboxMin.z + Scalar(z+1u) * m_emissionBinSize.z );
+				const Vector3 representedSize = Vector3Ops::mkVector3( binMax, binMin );
+				const Scalar binVolume = RepresentedBinVolume(
+					m_bboxMin, m_bboxMax, m_emissionBinSize, x, y, z,
+					m_volWidth, m_volHeight, m_volDepth );
+				if( !RISE::IsFiniteDouble(binVolume) || binVolume <= 0.0 ) {
+					weightsOk = false; return;
+				}
+				const Scalar upper = ChemBinUpperBound( x, y, z, bandVisibleFraction );
+				if( !RISE::IsFiniteDouble(upper) || upper < 0.0 ) {
+					weightsOk = false; return;
+				}
+				Scalar proposalAverage = 0.0;
+				if( upper > 0.0 ) {
+					for( unsigned int gz = 0; gz < 2; ++gz ) {
+						for( unsigned int gy = 0; gy < 2; ++gy ) {
+							for( unsigned int gx = 0; gx < 2; ++gx ) {
+								const Point3 samplePoint(
+									binMin.x + spatialNodes[gx] * representedSize.x,
+									binMin.y + spatialNodes[gy] * representedSize.y,
+									binMin.z + spatialNodes[gz] * representedSize.z );
+								Scalar bands[3];
+								if( !FetchFlatChem( samplePoint, bands ) ) {
+									for( unsigned int b = 0; b < 3u; ++b ) {
+										bands[b] = LookupChemBand( b, samplePoint );
+									}
+								}
+								Scalar sum = 0.0;
+								for( unsigned int b = 0; b < 3u; ++b ) {
+									if( bands[b] > 0.0 && bandVisibleFraction[b] > 0.0 ) {
+										sum += bands[b] * bandVisibleFraction[b];
+									}
+								}
+								proposalAverage += (scaleFactor * sum) / Scalar(8.0);
+							}
+						}
+					}
+				}
+				const Scalar proposal = proposalAverage > 0.0 ?
+					StablePositiveProduct( {binVolume, proposalAverage} ) : 0.0;
+				const Scalar weight = (Scalar(1.0) - supportMix) * proposal +
+					supportMix * upper;
+				if( !RISE::IsFiniteDouble(proposal) || proposal < 0.0 ||
+					!RISE::IsFiniteDouble(upper) || upper < 0.0 ||
+					!RISE::IsFiniteDouble(weight) || weight < 0.0 ||
+					((proposal > 0.0 || upper > 0.0) && RISE::IsZeroDouble(weight)) ) {
+					weightsOk = false; return;
+				}
+				m_chemEmissionBinWeights[EmissionBinIndex( x, y, z )] = static_cast<double>( weight );
+			}
+		}
+	} );
+	if( !weightsOk.load() ) return false;
+
+	for( unsigned int z = 0; z < m_volDepth; ++z ) {
+		for( unsigned int y = 0; y < m_volHeight; ++y ) {
+			for( unsigned int x = 0; x < m_volWidth; ++x ) {
+				const Point3 binMin(
+					m_bboxMin.x + Scalar(x) * m_emissionBinSize.x,
+					m_bboxMin.y + Scalar(y) * m_emissionBinSize.y,
+					m_bboxMin.z + Scalar(z) * m_emissionBinSize.z );
+				const Point3 binMax(
+					x + 1u == m_volWidth ? m_bboxMax.x :
+						m_bboxMin.x + Scalar(x+1u) * m_emissionBinSize.x,
+					y + 1u == m_volHeight ? m_bboxMax.y :
+						m_bboxMin.y + Scalar(y+1u) * m_emissionBinSize.y,
+					z + 1u == m_volDepth ? m_bboxMax.z :
+						m_bboxMin.z + Scalar(z+1u) * m_emissionBinSize.z );
+				const Vector3 representedSize = Vector3Ops::mkVector3( binMax, binMin );
+				const unsigned int binIndex = EmissionBinIndex( x, y, z );
+				const Point3 center(
+					binMin.x + Scalar(0.5) * representedSize.x,
+					binMin.y + Scalar(0.5) * representedSize.y,
+					binMin.z + Scalar(0.5) * representedSize.z );
+				unsigned int cx = 0, cy = 0, cz = 0;
+				if( !m_pMajorantGrid->WorldToCell( center, cx, cy, cz ) ) return false;
+				const unsigned int cellIndex = cz * m_pMajorantGrid->GetGridX() *
+					m_pMajorantGrid->GetGridY() + cy * m_pMajorantGrid->GetGridX() + cx;
+				m_chemEmissionCells[cellIndex].binIndices.push_back( binIndex );
+				cellWeights[cellIndex].push_back( m_chemEmissionBinWeights[binIndex] );
+			}
+		}
+	}
+
+	std::vector<double> topWeights( cellCount, 0.0 );
+	for( unsigned int i = 0; i < cellCount; ++i ) {
+		m_chemEmissionCells[i].binAlias.Build( cellWeights[i] );
+		topWeights[i] = m_chemEmissionCells[i].binAlias.TotalWeight();
+	}
+	m_chemEmissionCellAlias.Build( topWeights );
+	m_chemEmissionImportance = static_cast<Scalar>(
+		m_chemEmissionCellAlias.TotalWeight() );
+	if( !RISE::IsFiniteDouble(m_chemEmissionImportance) ||
+		m_chemEmissionImportance < 0.0 ) return false;
+	if( m_chemEmissionImportance > 0.0 ) {
+		for( unsigned int i = 0; i < binCount; ++i ) {
+			m_chemEmissionBinProbabilities[i] = m_chemEmissionBinWeights[i] /
+				static_cast<double>(m_chemEmissionImportance);
+			if( m_chemEmissionBinWeights[i] > 0.0 &&
+				m_chemEmissionBinProbabilities[i] <= 0.0 ) return false;
+			const unsigned int xy = m_volWidth * m_volHeight;
+			const unsigned int z = i / xy;
+			const unsigned int rem = i - z * xy;
+			const unsigned int y = rem / m_volWidth;
+			const unsigned int x = rem - y * m_volWidth;
+			const Scalar binVolume = RepresentedBinVolume(
+				m_bboxMin, m_bboxMax, m_emissionBinSize, x, y, z,
+				m_volWidth, m_volHeight, m_volDepth );
+			const Scalar density = static_cast<Scalar>(
+				m_chemEmissionBinProbabilities[i] ) / binVolume;
+			if( !RISE::IsFiniteDouble(density) || density < 0.0 ||
+				(m_chemEmissionBinProbabilities[i] > 0.0 && density <= 0.0) ) return false;
+			if( density > 0.0 &&
+				(m_minPositiveChemEmissionPdf <= 0.0 ||
+				density < m_minPositiveChemEmissionPdf) ) {
+				m_minPositiveChemEmissionPdf = density;
+			}
+		}
+		if( m_minPositiveChemEmissionPdf <= 0.0 ) return false;
 	}
 	return true;
 }
@@ -5097,4 +5383,497 @@ Scalar MultichannelHeterogeneousMedium::GetThermalEmissionBinProbability(
 		m_thermalEmissionImportance <= 0.0 ) return 0.0;
 	return static_cast<Scalar>(
 		m_emissionBinProbabilities[EmissionBinIndex( x, y, z )] );
+}
+
+Scalar MultichannelHeterogeneousMedium::GetChemEmissionPowerProxy() const
+{
+	if( !m_bound || !m_valid || m_sceneUnitMeters <= 0.0 ||
+		m_chemEmissionImportance <= 0.0 ) return 0.0;
+	int sceneExponent = 0;
+	int importanceExponent = 0;
+	const Scalar sceneMantissa = std::frexp( m_sceneUnitMeters, &sceneExponent );
+	const Scalar importanceMantissa = std::frexp(
+		m_chemEmissionImportance, &importanceExponent );
+	int productExponent = 0;
+	const Scalar productMantissa = std::frexp(
+		FOUR_PI * sceneMantissa * sceneMantissa * importanceMantissa,
+		&productExponent );
+	return std::ldexp( productMantissa,
+		2 * sceneExponent + importanceExponent + productExponent );
+}
+
+bool MultichannelHeterogeneousMedium::SampleChemEmission(
+	ISampler& sampler,
+	Point3& point,
+	Scalar& pdf
+	) const
+{
+	pdf = 0.0;
+	if( !m_bound || !m_valid || !m_chemEmissionCellAlias.IsValid() ||
+		m_chemEmissionImportance <= 0.0 ) return false;
+	const unsigned int cellIndex = m_chemEmissionCellAlias.Sample( sampler.Get1D() );
+	if( cellIndex >= m_chemEmissionCells.size() ) return false;
+	const EmissionCell& cell = m_chemEmissionCells[cellIndex];
+	if( !cell.binAlias.IsValid() || cell.binIndices.empty() ) return false;
+	const unsigned int localIndex = cell.binAlias.Sample( sampler.Get1D() );
+	if( localIndex >= cell.binIndices.size() ) return false;
+	const unsigned int binIndex = cell.binIndices[localIndex];
+	const unsigned int xy = m_volWidth * m_volHeight;
+	const unsigned int z = binIndex / xy;
+	const unsigned int rem = binIndex - z * xy;
+	const unsigned int y = rem / m_volWidth;
+	const unsigned int x = rem - y * m_volWidth;
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	const Scalar xiW = sampler.Get1D();
+	point = Point3(
+		SampleHalfOpenBinCoordinate( m_bboxMin.x, m_bboxMax.x,
+			m_emissionBinSize.x, x, m_volWidth, xiU ),
+		SampleHalfOpenBinCoordinate( m_bboxMin.y, m_bboxMax.y,
+			m_emissionBinSize.y, y, m_volHeight, xiV ),
+		SampleHalfOpenBinCoordinate( m_bboxMin.z, m_bboxMax.z,
+			m_emissionBinSize.z, z, m_volDepth, xiW ) );
+	pdf = ChemEmissionPdf( point );
+	return pdf > 0.0 && RISE::IsFiniteDouble( pdf );
+}
+
+Scalar MultichannelHeterogeneousMedium::ChemEmissionPdf(
+	const Point3& point
+	) const
+{
+	if( !m_bound || !m_valid || m_chemEmissionImportance <= 0.0 ) return 0.0;
+	unsigned int x = 0, y = 0, z = 0;
+	if( !EmissionBinAtPoint( point, x, y, z ) ) return 0.0;
+	const Scalar binVolume = RepresentedBinVolume(
+		m_bboxMin, m_bboxMax, m_emissionBinSize, x, y, z,
+		m_volWidth, m_volHeight, m_volDepth );
+	return static_cast<Scalar>(
+		m_chemEmissionBinProbabilities[EmissionBinIndex( x, y, z )] ) / binVolume;
+}
+
+Scalar MultichannelHeterogeneousMedium::GetChemEmissionBinProbability(
+	const unsigned int x,
+	const unsigned int y,
+	const unsigned int z
+	) const
+{
+	if( !m_bound || !m_valid || x >= m_volWidth || y >= m_volHeight || z >= m_volDepth ||
+		m_chemEmissionImportance <= 0.0 ) return 0.0;
+	return static_cast<Scalar>(
+		m_chemEmissionBinProbabilities[EmissionBinIndex( x, y, z )] );
+}
+
+Scalar MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentWeightedNM(
+	const Ray& ray,
+	const Scalar segmentStart,
+	const Scalar segmentEnd,
+	const Scalar nm,
+	ISampler& sampler,
+	const ChemSegmentWeightCallback weightFn,
+	void* userData,
+	const Scalar competingSplitDist
+	) const
+{
+	if( !weightFn || !m_bound || !m_valid || m_chemEmissionImportance <= 0.0 ) {
+		return EstimateChemEmissionSegmentNM(
+			ray, segmentStart, segmentEnd, nm, sampler );
+	}
+	if( !m_pChemAccessor[0] ||
+		!RISE::IsFiniteDouble(segmentStart) ||
+		!RISE::IsFiniteDouble(segmentEnd) || segmentEnd <= segmentStart ) {
+		return 0.0;
+	}
+
+	if( m_exactChemQuadrature ) {
+		Scalar tBoxEntry = 0.0, tBoxExit = 0.0;
+		if( !IntersectBBox( ray, tBoxEntry, tBoxExit ) ) return 0.0;
+		const Scalar clippedStart = fmax( segmentStart, tBoxEntry );
+		const Scalar clippedEnd   = fmin( segmentEnd,   tBoxExit );
+		if( clippedEnd <= clippedStart ) return 0.0;
+
+		std::vector<Scalar> clippedBounds;
+		clippedBounds.reserve( 18 );
+		clippedBounds.push_back( clippedStart );
+		AppendChemPanelBreakpoints( ray, clippedStart, clippedEnd, clippedBounds );
+		if( RISE::IsFiniteDouble(competingSplitDist) &&
+			competingSplitDist > clippedStart && competingSplitDist < clippedEnd ) {
+			clippedBounds.push_back( competingSplitDist );
+		}
+		clippedBounds.push_back( clippedEnd );
+		std::sort( clippedBounds.begin(), clippedBounds.end() );
+		clippedBounds.erase( std::unique( clippedBounds.begin(), clippedBounds.end() ), clippedBounds.end() );
+
+		const bool zeroExtinction = ( m_flatCurrent && !m_hasAnyExtinction ) || ( m_sigma_t_majorant <= 0.0 );
+		static constexpr Scalar kInvSqrt3 = 0.57735026918962576451;
+		Scalar totalEmission = 0.0;
+		for( size_t panel = 0; panel + 1u < clippedBounds.size(); ++panel ) {
+			const Scalar a = clippedBounds[panel];
+			const Scalar b = clippedBounds[panel + 1u];
+			const Scalar len = b - a;
+			if( len <= 0.0 ) continue;
+			if( ChemPanelSupport( ray, a, b ) <= 0.0 ) continue;
+			// Panels strictly beyond competingSplitDist take weight 1 identically,
+			// so zero-extinction cells retain exact 2-point Gauss-Legendre.
+			if( zeroExtinction && RISE::IsFiniteDouble(competingSplitDist) &&
+				a >= competingSplitDist ) {
+				const Scalar mid = 0.5 * ( a + b );
+				const Scalar half = 0.5 * len;
+				const Scalar off = half * kInvSqrt3;
+				const Scalar e1 = GetChemEmissionNM( ray.PointAtLength( mid - off ), nm );
+				const Scalar e2 = GetChemEmissionNM( ray.PointAtLength( mid + off ), nm );
+				totalEmission += half * ( e1 + e2 );
+				continue;
+			}
+			// Competing panels use 1 stratified jittered sample per occupied cell:
+			// strictly unbiased for arbitrary rational MIS weight w_march(t).
+			const Scalar sampleT = a + sampler.Get1D() * len;
+			const Point3 pt = ray.PointAtLength( sampleT );
+			const Scalar eps = GetChemEmissionNM( pt, nm );
+			if( eps <= 0.0 ) continue;
+			const Scalar w = weightFn( sampleT, pt, userData );
+			if( !RISE::IsFiniteDouble(w) || w <= 0.0 ) continue;
+			// Query original `ray` directly so OpticalDepthRayCache advances its
+			// cached KnotWalker monotonically without evicting `ray`'s slot.
+			const Scalar tr = zeroExtinction ? Scalar( 1.0 )
+				: exp( -EvalDeterministicOpticalDepthNM( ray, sampleT, nm ) );
+			totalEmission += len * tr * eps * w;
+		}
+		return RISE::IsFiniteDouble( totalEmission ) && totalEmission > 0.0 ? totalEmission : 0.0;
+	}
+
+	// Non-exact (schema v1/v3) 50/50 uniform + reaction-panel 1-sample estimator
+	// multiplied by exact MIS weight at sampleT.
+	std::vector<Scalar> boundaries;
+	boundaries.reserve( 18 );
+	boundaries.push_back( segmentStart );
+	AppendChemPanelBreakpoints( ray, segmentStart, segmentEnd, boundaries );
+	if( RISE::IsFiniteDouble(competingSplitDist) &&
+		competingSplitDist > segmentStart && competingSplitDist < segmentEnd ) {
+		boundaries.push_back( competingSplitDist );
+	}
+	boundaries.push_back( segmentEnd );
+	std::sort( boundaries.begin(), boundaries.end() );
+	boundaries.erase( std::unique( boundaries.begin(), boundaries.end() ), boundaries.end() );
+	if( boundaries.size() < 2u ) return 0.0;
+
+	std::vector<Scalar> support;
+	support.reserve( boundaries.size() - 1u );
+	Scalar totalWeight = 0.0;
+	for( size_t panel = 0; panel + 1u < boundaries.size(); ++panel ) {
+		const Scalar length = boundaries[panel + 1u] - boundaries[panel];
+		const Scalar bound = length > 0.0
+			? ChemPanelSupport( ray, boundaries[panel], boundaries[panel + 1u] ) : 0.0;
+		const Scalar weight = bound > 0.0
+			? StablePositiveProduct( {length, bound} ) : 0.0;
+		if( weight < 0.0 ) return 0.0;
+		support.push_back( weight );
+		totalWeight += weight;
+		if( !RISE::IsFiniteDouble( totalWeight ) ) return 0.0;
+	}
+
+	const Scalar segmentLength = segmentEnd - segmentStart;
+	Scalar sampleT = 0.0;
+	if( totalWeight > 0.0 && sampler.Get1D() >= 0.5 ) {
+		const Scalar target = sampler.Get1D() * totalWeight;
+		Scalar cumulative = 0.0;
+		size_t selected = support.size() - 1u;
+		for( size_t panel = 0; panel < support.size(); ++panel ) {
+			cumulative += support[panel];
+			if( target < cumulative ) {
+				selected = panel;
+				break;
+			}
+		}
+		sampleT = boundaries[selected] + sampler.Get1D() *
+			(boundaries[selected + 1u] - boundaries[selected]);
+	} else {
+		sampleT = segmentStart + sampler.Get1D() * segmentLength;
+	}
+
+	Scalar reactionDensity = 0.0;
+	if( totalWeight > 0.0 ) {
+		for( size_t panel = 0; panel < support.size(); ++panel ) {
+			const bool contains = sampleT >= boundaries[panel] &&
+				(panel + 1u == support.size()
+					? sampleT <= boundaries[panel + 1u]
+					: sampleT < boundaries[panel + 1u]);
+			if( contains ) {
+				const Scalar length = boundaries[panel + 1u] - boundaries[panel];
+				reactionDensity = length > 0.0
+					? (support[panel] / totalWeight) / length : 0.0;
+				break;
+			}
+		}
+	}
+	const Scalar proposalDensity = totalWeight > 0.0
+		? 0.5 / segmentLength + 0.5 * reactionDensity : 1.0 / segmentLength;
+	if( !RISE::IsFiniteDouble(proposalDensity) || proposalDensity <= 0.0 ) {
+		return 0.0;
+	}
+	const Point3 pt = ray.PointAtLength( sampleT );
+	const Scalar epsilon = GetChemEmissionNM( pt, nm );
+	if( epsilon <= 0.0 ) return 0.0;
+	const Scalar w = weightFn( sampleT, pt, userData );
+	if( !RISE::IsFiniteDouble(w) || w <= 0.0 ) return 0.0;
+	const Scalar tau = EvalDeterministicOpticalDepthNM( ray, sampleT, nm );
+	const Scalar val = exp( -tau ) * epsilon * w / proposalDensity;
+	return RISE::IsFiniteDouble( val ) && val > 0.0 ? val : 0.0;
+}
+
+void MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentWeightedHWSS(
+	const Ray& ray,
+	const Scalar segmentStart,
+	const Scalar segmentEnd,
+	const Scalar nms[4],
+	const bool active[4],
+	ISampler& sampler,
+	const ChemSegmentWeightCallback weightFn,
+	void* userData,
+	const Scalar competingSplitDist,
+	Scalar outEmission[4]
+	) const
+{
+	for( unsigned int w = 0; w < 4u; ++w ) outEmission[w] = 0.0;
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] ||
+		!RISE::IsFiniteDouble(segmentStart) ||
+		!RISE::IsFiniteDouble(segmentEnd) || segmentEnd <= segmentStart ) {
+		return;
+	}
+	bool anyActive = false;
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( active[w] ) { anyActive = true; break; }
+	}
+	if( !anyActive ) return;
+
+	// Precompute per-band SPD values for all 4 lanes once per segment.
+	Scalar spd[3][4];
+	for( unsigned int band = 0; band < 3u; ++band ) {
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			spd[band][w] = active[w] ? NormalizedChemSPD( band, nms[w] ) : Scalar( 0.0 );
+		}
+	}
+	const Scalar unitScale = m_sceneUnitMeters / FOUR_PI;
+	auto evalChemAt = [&]( const Point3& pt, Scalar epsOut[4] ) -> bool {
+		Scalar bands[3];
+		if( !FetchFlatChem( pt, bands ) ) {
+			for( unsigned int band = 0; band < 3u; ++band ) {
+				bands[band] = LookupChemBand( band, pt );
+			}
+		}
+		bool anyPos = false;
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !active[w] ) { epsOut[w] = 0.0; continue; }
+			const Scalar s = bands[0]*spd[0][w] + bands[1]*spd[1][w] + bands[2]*spd[2][w];
+			epsOut[w] = ( s > 0.0 ) ? ( unitScale * s ) : Scalar( 0.0 );
+			if( epsOut[w] > 0.0 ) anyPos = true;
+		}
+		return anyPos;
+	};
+
+	const bool useWeight = ( weightFn != 0 && m_chemEmissionImportance > 0.0 );
+
+	if( m_exactChemQuadrature ) {
+		Scalar tBoxEntry = 0.0, tBoxExit = 0.0;
+		if( !IntersectBBox( ray, tBoxEntry, tBoxExit ) ) return;
+		const Scalar clippedStart = fmax( segmentStart, tBoxEntry );
+		const Scalar clippedEnd   = fmin( segmentEnd,   tBoxExit );
+		if( clippedEnd <= clippedStart ) return;
+
+		std::vector<Scalar> clippedBounds;
+		clippedBounds.reserve( 18 );
+		clippedBounds.push_back( clippedStart );
+		AppendChemPanelBreakpoints( ray, clippedStart, clippedEnd, clippedBounds );
+		if( useWeight && RISE::IsFiniteDouble(competingSplitDist) &&
+			competingSplitDist > clippedStart && competingSplitDist < clippedEnd ) {
+			clippedBounds.push_back( competingSplitDist );
+		}
+		clippedBounds.push_back( clippedEnd );
+		std::sort( clippedBounds.begin(), clippedBounds.end() );
+		clippedBounds.erase( std::unique( clippedBounds.begin(), clippedBounds.end() ), clippedBounds.end() );
+
+		const bool zeroExtinction = ( m_flatCurrent && !m_hasAnyExtinction ) || ( m_sigma_t_majorant <= 0.0 );
+		static constexpr Scalar kInvSqrt3 = 0.57735026918962576451;
+
+		for( size_t panel = 0; panel + 1u < clippedBounds.size(); ++panel ) {
+			const Scalar a = clippedBounds[panel];
+			const Scalar b = clippedBounds[panel + 1u];
+			const Scalar len = b - a;
+			if( len <= 0.0 ) continue;
+			if( ChemPanelSupport( ray, a, b ) <= 0.0 ) continue;
+			const bool panelUnweighted = !useWeight ||
+				( RISE::IsFiniteDouble(competingSplitDist) && a >= competingSplitDist );
+			if( panelUnweighted && zeroExtinction ) {
+				const Scalar mid = 0.5 * ( a + b );
+				const Scalar half = 0.5 * len;
+				const Scalar off = half * kInvSqrt3;
+				Scalar e1[4], e2[4];
+				evalChemAt( ray.PointAtLength( mid - off ), e1 );
+				evalChemAt( ray.PointAtLength( mid + off ), e2 );
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( active[w] ) outEmission[w] += half * ( e1[w] + e2[w] );
+				}
+				continue;
+			}
+			const Scalar sampleT = a + sampler.Get1D() * len;
+			const Point3 pt = ray.PointAtLength( sampleT );
+			Scalar eps[4];
+			if( !evalChemAt( pt, eps ) ) continue;
+			const Scalar wMis = panelUnweighted ? Scalar( 1.0 ) : weightFn( sampleT, pt, userData );
+			if( !RISE::IsFiniteDouble(wMis) || wMis <= 0.0 ) continue;
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( active[w] && eps[w] > 0.0 ) {
+					const Scalar tr = zeroExtinction ? Scalar( 1.0 )
+						: exp( -EvalDeterministicOpticalDepthNM( ray, sampleT, nms[w] ) );
+					outEmission[w] += len * tr * eps[w] * wMis;
+				}
+			}
+		}
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !RISE::IsFiniteDouble(outEmission[w]) || outEmission[w] <= 0.0 ) outEmission[w] = 0.0;
+		}
+		return;
+	}
+
+	// Non-exact (schema v1/v3) shared 50/50 uniform + reaction-panel 1-sample estimator
+	std::vector<Scalar> boundaries;
+	boundaries.reserve( 18 );
+	boundaries.push_back( segmentStart );
+	AppendChemPanelBreakpoints( ray, segmentStart, segmentEnd, boundaries );
+	if( useWeight && RISE::IsFiniteDouble(competingSplitDist) &&
+		competingSplitDist > segmentStart && competingSplitDist < segmentEnd ) {
+		boundaries.push_back( competingSplitDist );
+	}
+	boundaries.push_back( segmentEnd );
+	std::sort( boundaries.begin(), boundaries.end() );
+	boundaries.erase( std::unique( boundaries.begin(), boundaries.end() ), boundaries.end() );
+	if( boundaries.size() < 2u ) return;
+
+	std::vector<Scalar> support;
+	support.reserve( boundaries.size() - 1u );
+	Scalar totalWeight = 0.0;
+	for( size_t panel = 0; panel + 1u < boundaries.size(); ++panel ) {
+		const Scalar length = boundaries[panel + 1u] - boundaries[panel];
+		const Scalar bound = length > 0.0
+			? ChemPanelSupport( ray, boundaries[panel], boundaries[panel + 1u] ) : 0.0;
+		const Scalar weight = bound > 0.0
+			? StablePositiveProduct( {length, bound} ) : 0.0;
+		if( weight < 0.0 ) return;
+		support.push_back( weight );
+		totalWeight += weight;
+		if( !RISE::IsFiniteDouble( totalWeight ) ) return;
+	}
+
+	const Scalar segmentLength = segmentEnd - segmentStart;
+	Scalar sampleT = 0.0;
+	if( totalWeight > 0.0 && sampler.Get1D() >= 0.5 ) {
+		const Scalar target = sampler.Get1D() * totalWeight;
+		Scalar cumulative = 0.0;
+		size_t selected = support.size() - 1u;
+		for( size_t panel = 0; panel < support.size(); ++panel ) {
+			cumulative += support[panel];
+			if( target < cumulative ) {
+				selected = panel;
+				break;
+			}
+		}
+		sampleT = boundaries[selected] + sampler.Get1D() *
+			(boundaries[selected + 1u] - boundaries[selected]);
+	} else {
+		sampleT = segmentStart + sampler.Get1D() * segmentLength;
+	}
+
+	Scalar reactionDensity = 0.0;
+	if( totalWeight > 0.0 ) {
+		for( size_t panel = 0; panel < support.size(); ++panel ) {
+			const bool contains = sampleT >= boundaries[panel] &&
+				(panel + 1u == support.size()
+					? sampleT <= boundaries[panel + 1u]
+					: sampleT < boundaries[panel + 1u]);
+			if( contains ) {
+				const Scalar length = boundaries[panel + 1u] - boundaries[panel];
+				reactionDensity = length > 0.0
+					? (support[panel] / totalWeight) / length : 0.0;
+				break;
+			}
+		}
+	}
+	const Scalar proposalDensity = totalWeight > 0.0
+		? 0.5 / segmentLength + 0.5 * reactionDensity : 1.0 / segmentLength;
+	if( !RISE::IsFiniteDouble(proposalDensity) || proposalDensity <= 0.0 ) return;
+	const Point3 pt = ray.PointAtLength( sampleT );
+	Scalar eps[4];
+	if( !evalChemAt( pt, eps ) ) return;
+	const Scalar wMis = useWeight ? weightFn( sampleT, pt, userData ) : Scalar( 1.0 );
+	if( !RISE::IsFiniteDouble(wMis) || wMis <= 0.0 ) return;
+	const bool zeroExtinction = ( m_flatCurrent && !m_hasAnyExtinction ) || ( m_sigma_t_majorant <= 0.0 );
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( active[w] && eps[w] > 0.0 ) {
+			const Scalar tr = zeroExtinction ? Scalar( 1.0 )
+				: exp( -EvalDeterministicOpticalDepthNM( ray, sampleT, nms[w] ) );
+			const Scalar val = tr * eps[w] * wMis / proposalDensity;
+			outEmission[w] = ( RISE::IsFiniteDouble(val) && val > 0.0 ) ? val : Scalar( 0.0 );
+		}
+	}
+}
+
+Scalar MultichannelHeterogeneousMedium::EvalEquiangularStrategyWeight(
+	const Ray& ray,
+	const Scalar tStart,
+	const Scalar tEnd
+	) const
+{
+	if( !m_bound || !m_valid || m_sigma_t_majorant <= 0.0 ||
+		!RISE::IsFiniteDouble( tStart ) || !RISE::IsFiniteDouble( tEnd ) ||
+		!(tEnd > tStart) ) {
+		return 0.0;
+	}
+	// Fast majorant early-out: if the conservative cell majorant optical depth
+	// is zero along [tStart, tEnd], skip equiangular mixing completely so rays
+	// traversing empty macrocells keep w_dt = 1.0 with zero extra lookups.
+	if( m_pMajorantGrid ) {
+		struct MajorantTauVisitor
+		{
+			Scalar tau;
+			bool operator()( Scalar tEntry, Scalar tExit, Scalar cellMajorant )
+			{
+				if( cellMajorant > 0.0 && tExit > tEntry ) {
+					tau += cellMajorant * ( tExit - tEntry );
+					if( tau >= Scalar(1.0) ) {
+						return false;
+					}
+				}
+				return true;
+			}
+		};
+		MajorantTauVisitor visitor = { 0.0 };
+		m_pMajorantGrid->TraverseRay( ray, tStart, tEnd, visitor );
+		if( visitor.tau <= 0.0 ) {
+			return 0.0;
+		}
+	}
+	// Deterministic ray-invariant optical-depth estimate along [tStart, tEnd].
+	// Coarse multi-species majorant cells (soot + steam) can exceed tau = 1
+	// across near-empty air where actual optical depth is ~1e-5; matching
+	// HeterogeneousMedium's [1e-4, 0.5] ramp on actual optical depth keeps
+	// clear-air rays at w_eq = 1e-4 (w_dt = 0.9999, eliminating the 1/(1-w_eq)
+	// background variance penalty) while preserving exact MIS consistency
+	// between SampleDistanceWithEquiangularMIS and EvaluateVolumeEmissionDistanceLogDensity.
+	static const unsigned int kSamples = 16u;
+	const Scalar dt = (tEnd - tStart) / Scalar(kSamples);
+	Scalar tauEst = 0.0;
+	for( unsigned int i = 0; i < kSamples; ++i ) {
+		const Scalar t = tStart + (Scalar(i) + Scalar(0.5)) * dt;
+		const MediumCoefficients c = GetCoefficients( ray.PointAtLength( t ) );
+		const Scalar s = IMedium::PelProposalExtinction( c.sigma_t );
+		if( RISE::IsFiniteDouble( s ) && s > 0.0 ) {
+			tauEst += s * dt;
+		}
+	}
+	if( !RISE::IsFiniteDouble( tauEst ) || !(tauEst > 0.0) ) {
+		return 0.0;
+	}
+	if( tauEst >= Scalar(1.0) ) {
+		return Scalar(0.5);
+	}
+	return fmax( Scalar(1e-4), Scalar(0.5) * tauEst );
 }

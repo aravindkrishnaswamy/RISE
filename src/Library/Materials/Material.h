@@ -19,6 +19,7 @@
 
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/IPainter.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "../Utilities/Reference.h"
 
 namespace RISE
@@ -30,9 +31,23 @@ namespace RISE
 			public virtual Reference
 		{
 		public:
-			inline IBSDF* GetBSDF( ) const		{	return 0; };
-			inline ISPF* GetSPF() const {			return 0; };
-			inline IEmitter* GetEmitter() const {	return 0; };
+			inline IBSDF* GetBSDF( ) const override		{	return 0; };
+			inline ISPF* GetSPF() const override {			return 0; };
+			inline IEmitter* GetEmitter() const override {	return 0; };
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric&,
+				const IORStack&,
+				const ContinuationPathState& ) const override
+			{
+				return CreateNullContinuationClosurePel();
+			}
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric&,
+				const IORStack&, const Scalar,
+				const ContinuationPathState& ) const override
+			{
+				return CreateNullContinuationClosureNM();
+			}
 		};
 	}
 }

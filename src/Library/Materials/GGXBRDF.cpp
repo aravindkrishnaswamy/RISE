@@ -27,7 +27,11 @@
 #include "../Utilities/MicrofacetUtils.h"
 #include "../Utilities/MicrofacetEnergyLUT.h"
 #include "../Utilities/ThinFilm.h"
+#include "../Utilities/GeometricUtilities.h"
+#include "../Utilities/FiniteMath.h"
 #include "../Interfaces/ISPF.h"
+#include "../Interfaces/IContinuationClosure.h"
+#include <cmath>
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -2529,4 +2533,695 @@ bool GGXBRDF::hemisphericalAlbedoNM( const RayIntersectionGeometric& ri, const S
 
 	out = R_ss + R_ms + ReflectanceColorNM( *pDiffuse, ri, nm ) * GGXInterfaceFresnel::Transmission( mean, mean );
 	return true;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Phase-B Continuation Closures for GGXMaterial (Pel & NM)
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	inline bool GGXFiniteNonnegative( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v >= Scalar( 0 );
+	}
+
+	inline bool GGXFiniteNonnegative( const RISEPel& v )
+	{
+		return GGXFiniteNonnegative( v[0] ) && GGXFiniteNonnegative( v[1] ) && GGXFiniteNonnegative( v[2] );
+	}
+
+	inline bool GGXFinitePositive( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v > Scalar( 0 );
+	}
+
+	inline Scalar GGXMaxComp( const RISEPel& v )
+	{
+		return r_max( v[0], r_max( v[1], v[2] ) );
+	}
+
+	inline Scalar GGXThroughputMag( const RISEPel& v )
+	{
+		return GGXMaxComp( v );
+	}
+
+	inline Scalar GGXThroughputMag( const Scalar v )
+	{
+		return std::fabs( v );
+	}
+
+	inline RISEPel GGXDivScalar( const RISEPel& v, const Scalar d )
+	{
+		return v * ( Scalar( 1 ) / d );
+	}
+
+	inline Scalar GGXDivScalar( const Scalar v, const Scalar d )
+	{
+		return v / d;
+	}
+
+	template<class Value>
+	struct GGXFrozenData
+	{
+		Point3 ptIntersection;
+		Vector3 rayDir;
+		OrthonormalBasis3D effOnb;
+		Vector3 n;
+		Vector3 geomN;
+		Vector3 r;
+		Vector3 woLocal;
+		Scalar nr;
+		Scalar ambientIOR;
+		Scalar alphaX;
+		Scalar alphaY;
+		Scalar alphaEff;
+		Scalar Eavg;
+		Scalar Ess_o;
+		Scalar msZ;
+		bool hasMS;
+		FresnelMode fresnelMode;
+		Value diffColor;
+		Value specColor;
+		Value F_in;
+		Value F_ms;
+		// Conductor parameters (for Pel: 3-channel RISEPel; for NM: scalar)
+		Value condIOR;
+		Value condExt;
+		// Thin-film frozen parameters (Pel: 32 spectral strata; NM: single wavelength)
+		Scalar filmThickness;
+		Scalar nm;
+		Scalar filmN1NM;
+		Scalar filmK1NM;
+		Scalar filmN2NM;
+		Scalar filmK2NM;
+		Scalar filmN1Pel[ThinFilm::kRGBIntegrationSamples];
+		Scalar filmK1Pel[ThinFilm::kRGBIntegrationSamples];
+		Scalar filmN2Pel[ThinFilm::kRGBIntegrationSamples];
+		Scalar filmK2Pel[ThinFilm::kRGBIntegrationSamples];
+		// Direction-independent selection masses
+		Scalar wd;
+		Scalar ws;
+		Scalar wms;
+		Scalar mDiffuse;
+		Scalar mGlossy;
+		ContinuationPathState pathState;
+
+		RISEPel EvalThinFilmPel( const Scalar cosI ) const
+		{
+			const Scalar loNm = Scalar( 380 );
+			const Scalar hiNm = Scalar( 780 );
+			const Scalar step = ( hiNm - loNm ) / Scalar( ThinFilm::kRGBIntegrationSamples );
+			auto stackAt = [&]( Scalar lam, Scalar& n0, Scalar& k0, Scalar& n1, Scalar& k1, Scalar& n2, Scalar& k2 ) {
+				int idx = static_cast<int>( ( lam - loNm ) / step );
+				if( idx < 0 ) idx = 0;
+				if( idx >= ThinFilm::kRGBIntegrationSamples ) idx = ThinFilm::kRGBIntegrationSamples - 1;
+				n0 = ambientIOR; k0 = Scalar( 0 );
+				n1 = filmN1Pel[idx]; k1 = filmK1Pel[idx];
+				n2 = filmN2Pel[idx]; k2 = filmK2Pel[idx];
+			};
+			return ThinFilm::ReflectanceConductorRGBSpectral( cosI, filmThickness, stackAt );
+		}
+
+		Value InterfaceDirectional( const Scalar cosine ) const
+		{
+			if( fresnelMode == eFresnelConstant ) return specColor;
+			if( fresnelMode == eFresnelSchlickF0 ) {
+				return Optics::CalculateFresnelReflectanceSchlick<Value>( specColor, cosine );
+			}
+			if( fresnelMode == eFresnelThinFilmConductor ) {
+				if constexpr ( std::is_same<Value, RISEPel>::value ) {
+					const RISEPel preview = specColor * EvalThinFilmPel( cosine );
+					return RISEPel(
+						r_min( Scalar( 1 ), r_max( Scalar( 0 ), preview[0] ) ),
+						r_min( Scalar( 1 ), r_max( Scalar( 0 ), preview[1] ) ),
+						r_min( Scalar( 1 ), r_max( Scalar( 0 ), preview[2] ) ) );
+				} else {
+					return specColor * ThinFilm::ReflectanceConductor(
+						cosine, nm, ambientIOR, Scalar( 0 ),
+						filmN1NM, filmK1NM, filmThickness, filmN2NM, filmK2NM );
+				}
+			}
+			const Vector3 dir( sqrt( r_max( Scalar( 0 ), Scalar( 1 ) - cosine * cosine ) ), 0, -cosine );
+			if constexpr ( std::is_same<Value, RISEPel>::value ) {
+				return specColor * Optics::CalculateConductorReflectance<RISEPel>(
+					dir, Vector3( 0, 0, 1 ), RISEPel( ambientIOR ), condIOR, condExt );
+			} else {
+				return specColor * Optics::CalculateConductorReflectance<Scalar>(
+					dir, Vector3( 0, 0, 1 ), ambientIOR, condIOR, condExt );
+			}
+		}
+
+		Value SpecularFresnel( const Vector3& h ) const
+		{
+			if( fresnelMode == eFresnelConstant ) return specColor;
+			if( fresnelMode == eFresnelSchlickF0 ) {
+				const Scalar cosWoH = r_max( Scalar( 0 ), Vector3Ops::Dot( r, h ) );
+				return Optics::CalculateFresnelReflectanceSchlick<Value>( specColor, cosWoH );
+			}
+			if( fresnelMode == eFresnelThinFilmConductor ) {
+				const Scalar cosWoH = r_max( Scalar( 0 ), Vector3Ops::Dot( r, h ) );
+				if constexpr ( std::is_same<Value, RISEPel>::value ) {
+					return specColor * EvalThinFilmPel( cosWoH );
+				} else {
+					const Scalar Rfilm = ThinFilm::ReflectanceConductor(
+						cosWoH, nm, ambientIOR, Scalar( 0 ),
+						filmN1NM, filmK1NM, filmThickness, filmN2NM, filmK2NM );
+					return Rfilm > Scalar( 0 ) ? specColor * Rfilm : Scalar( 0 );
+				}
+			}
+			if constexpr ( std::is_same<Value, RISEPel>::value ) {
+				const RISEPel niPel( ambientIOR, ambientIOR, ambientIOR );
+				return specColor * Optics::CalculateConductorReflectance<RISEPel>(
+					rayDir, h, niPel, condIOR, condExt );
+			} else {
+				const Scalar fresnel = Optics::CalculateConductorReflectance(
+					rayDir, h, ambientIOR, condIOR, condExt );
+				return fresnel > Scalar( 0 ) ? specColor * fresnel : Scalar( 0 );
+			}
+		}
+	};
+
+	template<class Value>
+	class GGXClosureBase
+	{
+	protected:
+		const GGXFrozenData<Value> d;
+
+		explicit GGXClosureBase( const GGXFrozenData<Value>& data ) : d( data ) {}
+
+		unsigned int LobeMask() const
+		{
+			unsigned int mask = 0;
+			if( d.mDiffuse > Scalar( 0 ) ) mask |= eContinuationLobeDiffuse;
+			if( d.mGlossy > Scalar( 0 ) )  mask |= eContinuationLobeGlossy;
+			return mask;
+		}
+
+		Scalar LobeMass( const unsigned int lobe ) const
+		{
+			if( lobe == eContinuationLobeDiffuse ) return d.mDiffuse;
+			if( lobe == eContinuationLobeGlossy )  return d.mGlossy;
+			return Scalar( 0 );
+		}
+
+		bool AboveHorizon( const Vector3& direction ) const
+		{
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			return Vector3Ops::Dot( v, d.n ) > Scalar( 0 ) &&
+				Vector3Ops::Dot( v, d.geomN ) > Scalar( 0 );
+		}
+
+		Scalar LobeBasePdf( const unsigned int lobe, const Vector3& direction ) const
+		{
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			const Scalar nv = Vector3Ops::Dot( v, d.n );
+			if( nv <= Scalar( 0 ) ) return Scalar( 0 );
+			if( lobe == eContinuationLobeDiffuse ) {
+				if( !( d.mDiffuse > Scalar( 0 ) ) ) return Scalar( 0 );
+				const Scalar diffPdf = nv * INV_PI;
+				const Scalar msPdf = d.hasMS
+					? MicrofacetEnergyLUT::MSPdfG2Aniso( nv, d.alphaX, d.alphaY, d.msZ )
+					: Scalar( 0 );
+				return ( d.wd * diffPdf + d.wms * msPdf ) / d.mDiffuse;
+			}
+			if( lobe == eContinuationLobeGlossy ) {
+				if( !( d.mGlossy > Scalar( 0 ) ) ) return Scalar( 0 );
+				return MicrofacetUtils::VNDF_Pdf_Aniso( d.r, v, d.effOnb, d.alphaX, d.alphaY );
+			}
+			return Scalar( 0 );
+		}
+
+		Value Evaluate( const unsigned int mask, const Vector3& direction ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+
+			if( ( mask & LobeMask() ) == 0 ) return zero;
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			const Scalar nv = Vector3Ops::Dot( v, d.n );
+			if( d.nr < NEARZERO || nv < NEARZERO ) return zero;
+			if( Vector3Ops::Dot( v, d.geomN ) <= Scalar( 0 ) ) return zero;
+
+			const Vector3 wi_local(
+				Vector3Ops::Dot( v, d.effOnb.u() ),
+				Vector3Ops::Dot( v, d.effOnb.v() ),
+				nv );
+
+			Value result = zero;
+			if( ( mask & eContinuationLobeDiffuse ) && d.mDiffuse > Scalar( 0 ) ) {
+				if( d.wd > Scalar( 0 ) ) {
+					result = result + d.diffColor * INV_PI *
+						GGXInterfaceFresnel::Transmission( d.InterfaceDirectional( nv ), d.F_in );
+				}
+				if( d.hasMS && d.wms > Scalar( 0 ) ) {
+					const Scalar Ess_i = MicrofacetEnergyLUT::LookupEssG2AnisoDirectional(
+						nv, wi_local.x, wi_local.y, d.alphaX, d.alphaY );
+					const Scalar f_ms = ( Scalar( 1 ) - d.Ess_o ) * ( Scalar( 1 ) - Ess_i ) / ( PI * ( Scalar( 1 ) - d.Eavg ) );
+					result = result + d.F_ms * f_ms;
+				}
+			}
+			if( ( mask & eContinuationLobeGlossy ) && d.mGlossy > Scalar( 0 ) ) {
+				const Vector3 h = Vector3Ops::Normalize( v + d.r );
+				const Vector3 h_local(
+					Vector3Ops::Dot( h, d.effOnb.u() ),
+					Vector3Ops::Dot( h, d.effOnb.v() ),
+					Vector3Ops::Dot( h, d.effOnb.w() ) );
+				const Scalar D = MicrofacetUtils::GGX_D_Aniso<Scalar>( d.alphaX, d.alphaY, h_local );
+				const Scalar G2 = MicrofacetUtils::GGX_G2_Aniso( d.alphaX, d.alphaY, wi_local, d.woLocal );
+				const Scalar specFactor = D * G2 / ( Scalar( 4 ) * nv * d.nr );
+				if( specFactor > Scalar( 0 ) ) {
+					result = result + d.SpecularFresnel( h ) * specFactor;
+				}
+			}
+			return result;
+		}
+
+		Scalar Pdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			if( !AboveHorizon( direction ) ) return Scalar( 0 );
+			const unsigned int active = mask & LobeMask();
+			Scalar total = Scalar( 0 );
+			if( active & eContinuationLobeDiffuse ) total += d.mDiffuse;
+			if( active & eContinuationLobeGlossy )  total += d.mGlossy;
+			if( !( total > Scalar( 0 ) ) ) return Scalar( 0 );
+			Scalar pdf = Scalar( 0 );
+			if( active & eContinuationLobeDiffuse ) {
+				pdf += ( d.mDiffuse / total ) * LobeBasePdf( eContinuationLobeDiffuse, direction );
+			}
+			if( active & eContinuationLobeGlossy ) {
+				pdf += ( d.mGlossy / total ) * LobeBasePdf( eContinuationLobeGlossy, direction );
+			}
+			return RISE::IsFiniteDouble( pdf ) && pdf > Scalar( 0 ) ? pdf : Scalar( 0 );
+		}
+
+		Value ScatterThroughput( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+			if( !( pdf > Scalar( 0 ) ) ) return zero;
+			const Scalar cosine = Vector3Ops::Dot( Vector3Ops::Normalize( direction ), d.n );
+			if( !( cosine > Scalar( 0 ) ) ) return zero;
+			return GGXDivScalar( Evaluate( mask, direction ) * cosine, pdf );
+		}
+
+		bool PassesDeterministicGate( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			if( !( pdf > Scalar( 0 ) ) ) return false;
+			const Scalar mag = GGXThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return RISE::IsFiniteDouble( mag ) && mag > Scalar( 0 );
+		}
+
+		Scalar SurvivalProb( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			if( !PassesDeterministicGate( mask, direction, pdf ) ) return Scalar( 0 );
+			if( d.pathState.pathDepth < d.pathState.rrMinDepth ) return Scalar( 1 );
+			const Scalar denom = r_max( d.pathState.importance, d.pathState.rrThreshold );
+			if( !RISE::IsFiniteDouble( denom ) || denom <= Scalar( 0 ) ) return Scalar( 0 );
+			const Scalar mag = GGXThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return r_min( Scalar( 1 ), d.pathState.importance * mag / denom );
+		}
+
+		Scalar MarchPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			return PassesDeterministicGate( mask, direction, pdf ) ? pdf : Scalar( 0 );
+		}
+
+		Scalar ReachPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			return Pdf( mask, direction ) * SurvivalProb( mask, direction );
+		}
+
+		bool SelectAndSample(
+			const unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			unsigned int& lobe, Vector3& direction, bool& sampledValid ) const
+		{
+			sampledValid = false;
+			const unsigned int active = mask & LobeMask();
+			Scalar total = Scalar( 0 );
+			if( active & eContinuationLobeDiffuse ) total += d.mDiffuse;
+			if( active & eContinuationLobeGlossy )  total += d.mGlossy;
+			if( !( total > Scalar( 0 ) ) || !RISE::IsFiniteDouble( total ) ) return false;
+
+			Scalar u = xiLobe * total;
+			if( active & eContinuationLobeDiffuse ) {
+				if( u < d.mDiffuse || !( active & eContinuationLobeGlossy ) ) {
+					lobe = eContinuationLobeDiffuse;
+					if( d.wd > Scalar( 0 ) && ( u < d.wd || !( d.hasMS && d.wms > Scalar( 0 ) ) ) ) {
+						direction = GeometricUtilities::CreateDiffuseVector( d.effOnb, xiDirection );
+						sampledValid = true;
+					} else {
+						const Scalar cosTheta = MicrofacetEnergyLUT::SampleMSCosThetaG2Aniso(
+							d.alphaX, d.alphaY, xiDirection.x );
+						const Scalar sinTheta = sqrt( r_max( Scalar( 0 ), Scalar( 1 ) - cosTheta * cosTheta ) );
+						const Scalar phi = TWO_PI * xiDirection.y;
+						direction = Vector3Ops::Normalize( d.effOnb.Transform(
+							Vector3( sinTheta * cos( phi ), sinTheta * sin( phi ), cosTheta ) ) );
+						sampledValid = true;
+					}
+					return true;
+				}
+				u -= d.mDiffuse;
+			}
+			if( active & eContinuationLobeGlossy ) {
+				lobe = eContinuationLobeGlossy;
+				const Vector3 m = MicrofacetUtils::VNDF_Sample_Aniso(
+					d.r, d.effOnb, d.alphaX, d.alphaY, xiDirection.x, xiDirection.y );
+				const Scalar wiDotM = Vector3Ops::Dot( d.r, m );
+				if( d.nr >= Scalar( 1e-10 ) && wiDotM >= Scalar( 1e-10 ) &&
+					Vector3Ops::Dot( m, d.effOnb.w() ) > Scalar( 0 ) ) {
+					direction = Vector3Ops::Normalize( m * ( Scalar( 2 ) * wiDotM ) - d.r );
+					sampledValid = true;
+				} else {
+					direction = -d.n;
+					sampledValid = false;
+				}
+				return true;
+			}
+			return false;
+		}
+	};
+
+	class GGXPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference,
+		private GGXClosureBase<RISEPel>
+	{
+	public:
+		explicit GGXPelClosure( const GGXFrozenData<RISEPel>& data ) : GGXClosureBase<RISEPel>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return ( lobe & LobeMask() ) != 0 && AboveHorizon( direction ); }
+		RISEPel EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSamplePel& sample ) const override
+		{
+			sample = ContinuationSamplePel();
+			Vector3 direction;
+			bool sampledValid = false;
+			if( !SelectAndSample( mask, xiLobe, xiDirection, sample.lobe, direction, sampledValid ) ) return false;
+			sample.ray = Ray( d.ptIntersection, direction );
+			sample.horizonPassed = sampledValid && AboveHorizon( direction );
+			if( !sample.horizonPassed ) return true;
+			sample.response = Evaluate( mask, direction );
+			sample.pdf = Pdf( mask, direction );
+			sample.throughput = ScatterThroughput( mask, direction, sample.pdf );
+			if( !PassesDeterministicGate( mask, direction, sample.pdf ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.reachPdf = Scalar( 0 );
+				return true;
+			}
+			sample.survivalProbability = applyRoulette ? SurvivalProb( mask, direction ) : Scalar( 1 );
+			sample.reachPdf = sample.pdf * sample.survivalProbability;
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = GGXDivScalar( sample.throughput, sample.survivalProbability );
+			}
+			sample.type = ( sample.lobe == eContinuationLobeDiffuse ) ? ScatteredRay::eRayDiffuse : ScatteredRay::eRayReflection;
+			return true;
+		}
+	};
+
+	class GGXNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference,
+		private GGXClosureBase<Scalar>
+	{
+	public:
+		explicit GGXNMClosure( const GGXFrozenData<Scalar>& data ) : GGXClosureBase<Scalar>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return ( lobe & LobeMask() ) != 0 && AboveHorizon( direction ); }
+		Scalar EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSampleNM& sample ) const override
+		{
+			sample = ContinuationSampleNM();
+			Vector3 direction;
+			bool sampledValid = false;
+			if( !SelectAndSample( mask, xiLobe, xiDirection, sample.lobe, direction, sampledValid ) ) return false;
+			sample.ray = Ray( d.ptIntersection, direction );
+			sample.horizonPassed = sampledValid && AboveHorizon( direction );
+			if( !sample.horizonPassed ) return true;
+			sample.response = Evaluate( mask, direction );
+			sample.pdf = Pdf( mask, direction );
+			sample.throughput = ScatterThroughput( mask, direction, sample.pdf );
+			if( !PassesDeterministicGate( mask, direction, sample.pdf ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.reachPdf = Scalar( 0 );
+				return true;
+			}
+			sample.survivalProbability = applyRoulette ? SurvivalProb( mask, direction ) : Scalar( 1 );
+			sample.reachPdf = sample.pdf * sample.survivalProbability;
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = GGXDivScalar( sample.throughput, sample.survivalProbability );
+			}
+			sample.type = ( sample.lobe == eContinuationLobeDiffuse ) ? ScatteredRay::eRayDiffuse : ScatteredRay::eRayReflection;
+			return true;
+		}
+	};
+
+	template<class Value>
+	bool PopulateCommonGGXFrame(
+		const GGXBRDF& brdf, const RayIntersectionGeometric& ri,
+		const Scalar rawAlphaX, const Scalar rawAlphaY,
+		GGXFrozenData<Value>& d, bool& emptyGrazing )
+	{
+		emptyGrazing = false;
+		if( !GGXFinitePositive( ri.ambientIOR ) ||
+			!GGXFiniteNonnegative( ri.glossyFilterWidth ) ||
+			!GGXFiniteNonnegative( rawAlphaX ) ||
+			!GGXFiniteNonnegative( rawAlphaY ) ) {
+			return false;
+		}
+		if( const IScalarPainter* rotS = brdf.GetTangentRotationScalar() ) {
+			if( !RISE::IsFiniteDouble( rotS->GetValuesAt( ri ).v[0] ) ) return false;
+		} else if( const IPainter* pRotation = brdf.GetTangentRotation() ) {
+			const RISEPel c = pRotation->GetColor( ri );
+			if( !RISE::IsFiniteDouble( c[0] ) || !RISE::IsFiniteDouble( c[1] ) || !RISE::IsFiniteDouble( c[2] ) ) return false;
+		}
+
+		OrthonormalBasis3D myonb = ri.onb;
+		if( Vector3Ops::Dot( ri.ray.Dir(), ri.onb.w() ) > NEARZERO ) {
+			myonb.FlipW();
+		}
+		d.effOnb = ResolveTangentONB( myonb, brdf.GetTangentRotation(), brdf.GetTangentRotationScalar(), ri );
+		d.ptIntersection = ri.ptIntersection;
+		d.rayDir = ri.ray.Dir();
+		d.n = d.effOnb.w();
+		d.r = Vector3Ops::Normalize( -ri.ray.Dir() );
+		d.nr = Vector3Ops::Dot( d.n, d.r );
+		const Vector3& geomNRaw = ( Vector3Ops::SquaredModulus( ri.vGeomNormal ) > Scalar( 1e-12 ) )
+			? ri.vGeomNormal : d.n;
+		d.geomN = ( Vector3Ops::Dot( geomNRaw, ri.ray.Dir() ) < Scalar( 0 ) ) ? geomNRaw : -geomNRaw;
+		if( d.nr < NEARZERO || Vector3Ops::Dot( d.r, d.geomN ) <= Scalar( 0 ) ) {
+			emptyGrazing = true;
+			return true;
+		}
+
+		d.ambientIOR = ri.ambientIOR;
+		d.alphaX = r_max( rawAlphaX, Scalar( 1e-4 ) );
+		d.alphaY = r_max( rawAlphaY, Scalar( 1e-4 ) );
+		if( ri.glossyFilterWidth > Scalar( 0 ) ) {
+			d.alphaX = r_min( d.alphaX + ri.glossyFilterWidth, Scalar( 1 ) );
+			d.alphaY = r_min( d.alphaY + ri.glossyFilterWidth, Scalar( 1 ) );
+		}
+		d.alphaEff = sqrt( d.alphaX * d.alphaY );
+		d.woLocal = Vector3(
+			Vector3Ops::Dot( d.r, d.effOnb.u() ),
+			Vector3Ops::Dot( d.r, d.effOnb.v() ),
+			d.nr );
+		d.Eavg = MicrofacetEnergyLUT::LookupEavgG2Aniso( d.alphaX, d.alphaY );
+		d.hasMS = ( Scalar( 1 ) - d.Eavg ) > Scalar( 1e-10 );
+		d.Ess_o = MicrofacetEnergyLUT::LookupEssG2AnisoDirectional(
+			d.nr, d.woLocal.x, d.woLocal.y, d.alphaX, d.alphaY );
+		d.msZ = MicrofacetEnergyLUT::MSLobeZG2Aniso( d.alphaX, d.alphaY );
+		d.fresnelMode = brdf.GetFresnelMode();
+		return true;
+	}
+}
+
+const IContinuationClosurePel* RISE::Implementation::CreateGGXContinuationClosurePel(
+	const GGXBRDF& brdf, const RayIntersectionGeometric& ri,
+	const ContinuationPathState& pathState )
+{
+	const RISEPel rawDiff = ReflectanceColor( brdf.GetDiffuse(), ri );
+	const RISEPel rawSpec = ReflectanceColor( brdf.GetSpecular(), ri );
+	if( !GGXFiniteNonnegative( rawDiff ) || !GGXFiniteNonnegative( rawSpec ) ) return 0;
+
+	const Scalar rawAlphaX = brdf.GetAlphaX().GetValuesAt( ri ).v[0];
+	const Scalar rawAlphaY = brdf.GetAlphaY().GetValuesAt( ri ).v[0];
+
+	GGXFrozenData<RISEPel> d = {};
+	d.pathState = pathState;
+	d.diffColor = rawDiff;
+	d.specColor = rawSpec;
+
+	bool emptyGrazing = false;
+	if( !PopulateCommonGGXFrame( brdf, ri, rawAlphaX, rawAlphaY, d, emptyGrazing ) ) return 0;
+
+	// Validate Fresnel inputs even on grazing hits (fail-closed parameter validation).
+	if( brdf.GetFresnelMode() == eFresnelConductor ) {
+		const ScalarTriple iorT = brdf.GetIOR().GetValuesAt( ri );
+		const ScalarTriple extT = brdf.GetExtinction().GetValuesAt( ri );
+		for( int c = 0; c < 3; ++c ) {
+			if( !GGXFinitePositive( iorT.v[c] ) || !GGXFiniteNonnegative( extT.v[c] ) ) return 0;
+		}
+		d.condIOR = RISEPel( iorT.v[0], iorT.v[1], iorT.v[2] );
+		d.condExt = RISEPel( extT.v[0], extT.v[1], extT.v[2] );
+	} else if( brdf.GetFresnelMode() == eFresnelThinFilmConductor ) {
+		if( !brdf.GetFilmIOR() || !brdf.GetFilmThickness() ) return 0;
+		d.filmThickness = brdf.GetFilmThickness()->GetValueAtNM( ri, Scalar( 550 ) );
+		if( !GGXFiniteNonnegative( d.filmThickness ) ) return 0;
+		const Scalar loNm = Scalar( 380 );
+		const Scalar step = Scalar( 400 ) / Scalar( ThinFilm::kRGBIntegrationSamples );
+		for( int s = 0; s < ThinFilm::kRGBIntegrationSamples; ++s ) {
+			const Scalar lam = loNm + ( Scalar( s ) + Scalar( 0.5 ) ) * step;
+			const Scalar n1 = brdf.GetFilmIOR()->GetValueAtNM( ri, lam );
+			const Scalar k1 = brdf.GetFilmExtinction() ? brdf.GetFilmExtinction()->GetValueAtNM( ri, lam ) : Scalar( 0 );
+			const Scalar n2 = brdf.GetIOR().GetValueAtNM( ri, lam );
+			const Scalar k2 = brdf.GetExtinction().GetValueAtNM( ri, lam );
+			if( !GGXFinitePositive( n1 ) || !GGXFiniteNonnegative( k1 ) ||
+				!GGXFinitePositive( n2 ) || !GGXFiniteNonnegative( k2 ) ) return 0;
+			d.filmN1Pel[s] = n1; d.filmK1Pel[s] = k1;
+			d.filmN2Pel[s] = n2; d.filmK2Pel[s] = k2;
+		}
+	}
+
+	if( emptyGrazing ) return CreateNullContinuationClosurePel();
+
+	d.F_in = d.InterfaceDirectional( d.nr );
+	if( d.hasMS ) {
+		if( d.fresnelMode == eFresnelConstant ) {
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<RISEPel>( d.specColor, d.Eavg );
+		} else if( d.fresnelMode == eFresnelSchlickF0 ) {
+			const RISEPel F_avg = SchlickFresnelAvg<RISEPel>( d.specColor );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<RISEPel>( F_avg, d.Eavg );
+		} else if( d.fresnelMode == eFresnelThinFilmConductor ) {
+			const Scalar loNm = Scalar( 380 );
+			const Scalar step = Scalar( 400 ) / Scalar( ThinFilm::kRGBIntegrationSamples );
+			auto stackAt = [&]( Scalar lam, Scalar& n0, Scalar& k0, Scalar& n1, Scalar& k1, Scalar& n2, Scalar& k2 ) {
+				int idx = static_cast<int>( ( lam - loNm ) / step );
+				if( idx < 0 ) idx = 0;
+				if( idx >= ThinFilm::kRGBIntegrationSamples ) idx = ThinFilm::kRGBIntegrationSamples - 1;
+				n0 = d.ambientIOR; k0 = Scalar( 0 );
+				n1 = d.filmN1Pel[idx]; k1 = d.filmK1Pel[idx];
+				n2 = d.filmN2Pel[idx]; k2 = d.filmK2Pel[idx];
+			};
+			const RISEPel F_avg = ThinFilm::FresnelAvgConductorRGBSpectral( d.filmThickness, stackAt );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<RISEPel>( d.specColor * F_avg, d.Eavg );
+		} else {
+			const RISEPel niPel( d.ambientIOR, d.ambientIOR, d.ambientIOR );
+			const RISEPel F_avg = MicrofacetEnergyLUT::ComputeFresnelAvg<RISEPel>( d.n, niPel, d.condIOR, d.condExt );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<RISEPel>( d.specColor * F_avg, d.Eavg );
+		}
+	} else {
+		d.F_ms = RISEPel( 0, 0, 0 );
+	}
+
+	d.wd = GGXMaxComp( d.diffColor );
+	d.ws = ( d.fresnelMode == eFresnelSchlickF0 )
+		? GGXMaxComp( SchlickFresnelAvg<RISEPel>( d.specColor ) )
+		: GGXMaxComp( d.specColor );
+	d.wms = d.hasMS ? d.ws * r_max( Scalar( 0 ), Scalar( 1 ) - d.Ess_o ) : Scalar( 0 );
+	d.mDiffuse = d.wd + d.wms;
+	d.mGlossy = ( d.alphaEff >= Scalar( 1e-6 ) ) ? d.ws : Scalar( 0 );
+	if( !( d.mDiffuse > Scalar( 0 ) || d.mGlossy > Scalar( 0 ) ) ) {
+		return CreateNullContinuationClosurePel();
+	}
+	return new GGXPelClosure( d );
+}
+
+const IContinuationClosureNM* RISE::Implementation::CreateGGXContinuationClosureNM(
+	const GGXBRDF& brdf, const RayIntersectionGeometric& ri,
+	const Scalar nm, const ContinuationPathState& pathState )
+{
+	const Scalar rawDiff = ReflectanceColorNM( brdf.GetDiffuse(), ri, nm );
+	const Scalar rawSpec = ReflectanceColorNM( brdf.GetSpecular(), ri, nm );
+	if( !GGXFiniteNonnegative( rawDiff ) || !GGXFiniteNonnegative( rawSpec ) ) return 0;
+
+	const Scalar rawAlphaX = brdf.GetAlphaX().GetValueAtNM( ri, nm );
+	const Scalar rawAlphaY = brdf.GetAlphaY().GetValueAtNM( ri, nm );
+
+	GGXFrozenData<Scalar> d = {};
+	d.pathState = pathState;
+	d.nm = nm;
+	d.diffColor = rawDiff;
+	d.specColor = rawSpec;
+
+	bool emptyGrazing = false;
+	if( !PopulateCommonGGXFrame( brdf, ri, rawAlphaX, rawAlphaY, d, emptyGrazing ) ) return 0;
+
+	if( brdf.GetFresnelMode() == eFresnelConductor ) {
+		const Scalar iorVal = brdf.GetIOR().GetValueAtNM( ri, nm );
+		const Scalar extVal = brdf.GetExtinction().GetValueAtNM( ri, nm );
+		if( !GGXFinitePositive( iorVal ) || !GGXFiniteNonnegative( extVal ) ) return 0;
+		d.condIOR = iorVal;
+		d.condExt = extVal;
+	} else if( brdf.GetFresnelMode() == eFresnelThinFilmConductor ) {
+		if( !brdf.GetFilmIOR() || !brdf.GetFilmThickness() ) return 0;
+		d.filmN1NM = brdf.GetFilmIOR()->GetValueAtNM( ri, nm );
+		d.filmK1NM = brdf.GetFilmExtinction() ? brdf.GetFilmExtinction()->GetValueAtNM( ri, nm ) : Scalar( 0 );
+		d.filmThickness = brdf.GetFilmThickness()->GetValueAtNM( ri, nm );
+		d.filmN2NM = brdf.GetIOR().GetValueAtNM( ri, nm );
+		d.filmK2NM = brdf.GetExtinction().GetValueAtNM( ri, nm );
+		if( !GGXFinitePositive( d.filmN1NM ) || !GGXFiniteNonnegative( d.filmK1NM ) ||
+			!GGXFiniteNonnegative( d.filmThickness ) ||
+			!GGXFinitePositive( d.filmN2NM ) || !GGXFiniteNonnegative( d.filmK2NM ) ) return 0;
+	}
+
+	if( emptyGrazing ) return CreateNullContinuationClosureNM();
+
+	d.F_in = d.InterfaceDirectional( d.nr );
+	if( d.hasMS ) {
+		if( d.fresnelMode == eFresnelConstant ) {
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<Scalar>( d.specColor, d.Eavg );
+		} else if( d.fresnelMode == eFresnelSchlickF0 ) {
+			const Scalar F_avg = SchlickFresnelAvg<Scalar>( d.specColor );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<Scalar>( F_avg, d.Eavg );
+		} else if( d.fresnelMode == eFresnelThinFilmConductor ) {
+			const Scalar F_avg = ThinFilm::FresnelAvgConductor(
+				nm, d.ambientIOR, Scalar( 0 ),
+				d.filmN1NM, d.filmK1NM, d.filmThickness, d.filmN2NM, d.filmK2NM );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<Scalar>( d.specColor * F_avg, d.Eavg );
+		} else {
+			const Scalar F_avg = MicrofacetEnergyLUT::ComputeFresnelAvg<Scalar>(
+				d.n, d.ambientIOR, d.condIOR, d.condExt );
+			d.F_ms = MicrofacetEnergyLUT::ComputeFms<Scalar>( d.specColor * F_avg, d.Eavg );
+		}
+	} else {
+		d.F_ms = Scalar( 0 );
+	}
+
+	d.wd = d.diffColor;
+	d.ws = ( d.fresnelMode == eFresnelSchlickF0 )
+		? SchlickFresnelAvg<Scalar>( d.specColor )
+		: d.specColor;
+	d.wms = d.hasMS ? d.ws * r_max( Scalar( 0 ), Scalar( 1 ) - d.Ess_o ) : Scalar( 0 );
+	d.mDiffuse = d.wd + d.wms;
+	d.mGlossy = ( d.alphaEff >= Scalar( 1e-6 ) ) ? d.ws : Scalar( 0 );
+	if( !( d.mDiffuse > Scalar( 0 ) || d.mGlossy > Scalar( 0 ) ) ) {
+		return CreateNullContinuationClosureNM();
+	}
+	return new GGXNMClosure( d );
 }

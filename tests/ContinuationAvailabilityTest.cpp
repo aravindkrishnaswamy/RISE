@@ -16,6 +16,13 @@
 #include "../src/Library/Materials/LambertianMaterial.h"
 #include "../src/Library/Materials/OrenNayarMaterial.h"
 #include "../src/Library/Materials/PhongLuminaireMaterial.h"
+#include "../src/Library/Materials/GGXMaterial.h"
+#include "../src/Library/Materials/CoatedMaterial.h"
+#include "../src/Library/Materials/HairMaterial.h"
+#include "../src/Library/Materials/DielectricMaterial.h"
+#include "../src/Library/Materials/RoughDielectricMaterial.h"
+#include "../src/Library/Materials/MixMaterial.h"
+#include "../src/Library/Materials/Material.h"
 #include "../src/Library/Painters/UniformColorPainter.h"
 #include "../src/Library/Painters/UniformScalarPainter.h"
 #include "../src/Library/Shaders/PathTracingIntegrator.h"
@@ -24,6 +31,8 @@
 #include "../src/Library/Utilities/PathTransportUtilities.h"
 #include "../src/Library/Utilities/Reference.h"
 #include "../src/Library/Utilities/StabilityConfig.h"
+#include "../src/Library/Utilities/RandomNumbers.h"
+#include "../src/Library/Utilities/IndependentSampler.h"
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -1195,6 +1204,767 @@ namespace
 		}
 		safe_release(rd); safe_release(rs);
 	}
+
+	// =========================================================================
+	// Phase 1 Production Material Closure Tests
+	// =========================================================================
+
+	Scalar SmoothSphereTestFn( const Vector3& w )
+	{
+		return 0.5 + 0.3 * w.x + 0.2 * w.y * w.y + 0.4 * (w.z + 1.0);
+	}
+
+	template<class Closure, class Sample>
+	void GateMultiLobeNormalizationAndUnbiasedness(
+		const Closure& closure,
+		const unsigned int mask,
+		const Vector3& fallbackNormal,
+		const bool applyRoulette,
+		const Scalar normTol,
+		const Scalar mcRelTol,
+		const char* label )
+	{
+		const unsigned int zSteps = 120;
+		const unsigned int phiSteps = 240;
+		const Scalar dOmega = 4.0 * PI / Scalar(zSteps * phiSteps);
+		Scalar pdfIntegral = 0.0;
+		Scalar quadTarget = 0.0;
+		for( unsigned int iz = 0; iz < zSteps; ++iz ) {
+			const Scalar z = -1.0 + (Scalar(iz) + 0.5) * (2.0 / Scalar(zSteps));
+			const Scalar radius = std::sqrt(r_max(Scalar(0), 1.0 - z * z));
+			for( unsigned int ip = 0; ip < phiSteps; ++ip ) {
+				const Scalar phi = TWO_PI * (Scalar(ip) + 0.5) / Scalar(phiSteps);
+				const Vector3 dir(radius * std::cos(phi), radius * std::sin(phi), z);
+				pdfIntegral += closure.PdfMarginal(mask, dir) * dOmega;
+				const auto fc = closure.EvaluateCosWeightedSubset(mask, dir, fallbackNormal);
+				const Scalar val = [&]() {
+					if constexpr ( std::is_same_v<decltype(fc), const RISEPel> || std::is_same_v<decltype(fc), RISEPel> ) {
+						return (fc[0] + fc[1] + fc[2]) / 3.0;
+					} else {
+						return fc;
+					}
+				}();
+				quadTarget += val * SmoothSphereTestFn(dir) * dOmega;
+			}
+		}
+
+		const unsigned int sampleCount = 80000;
+		unsigned int nullCount = 0;
+		unsigned int pdfMismatch = 0;
+		unsigned int reachMismatch = 0;
+		long double mcSum = 0.0;
+		RandomNumberGenerator rng(133742);
+		for( unsigned int i = 0; i < sampleCount; ++i ) {
+			const Scalar xiLobe = rng.CanonicalRandom();
+			const Scalar u = rng.CanonicalRandom();
+			const Scalar v = rng.CanonicalRandom();
+			const Scalar xiRR = rng.CanonicalRandom();
+			Sample sample;
+			const bool selected = closure.SampleSubset(
+				mask, xiLobe, Point2(u, v), xiRR, applyRoulette, sample);
+			if( !selected || !sample.horizonPassed ) {
+				++nullCount;
+				continue;
+			}
+			const Scalar expectedPdf = closure.PdfMarginal(mask, sample.ray.Dir());
+			if( std::fabs(sample.pdf - expectedPdf) > 1e-9 * r_max(Scalar(1), expectedPdf) ) {
+				++pdfMismatch;
+			}
+			const Scalar expectedReach = applyRoulette
+				? closure.PdfReachMarginal(mask, sample.ray.Dir())
+				: closure.PdfMarchMarginal(mask, sample.ray.Dir());
+			if( sample.rouletteSurvived &&
+				std::fabs(sample.reachPdf - expectedReach) > 1e-9 * r_max(Scalar(1), expectedReach) ) {
+				++reachMismatch;
+			}
+			if( sample.rouletteSurvived ) {
+				const Scalar tVal = [&]() {
+					if constexpr ( std::is_same_v<decltype(sample.throughput), RISEPel> ) {
+						return (sample.throughput[0] + sample.throughput[1] + sample.throughput[2]) / 3.0;
+					} else {
+						return sample.throughput;
+					}
+				}();
+				mcSum += static_cast<long double>(tVal) * SmoothSphereTestFn(sample.ray.Dir());
+			}
+		}
+		const Scalar nullMass = Scalar(nullCount) / Scalar(sampleCount);
+		const Scalar mcEst = static_cast<Scalar>(mcSum / static_cast<long double>(sampleCount));
+
+		Check(pdfMismatch == 0, (std::string(label) + ": sampled pdf == PdfMarginal").c_str());
+		Check(reachMismatch == 0, (std::string(label) + ": sampled reachPdf matches marginal").c_str());
+		CheckNear(pdfIntegral + nullMass, 1.0, normTol,
+			(std::string(label) + ": int(PdfMarginal) + P_null == 1").c_str());
+		const Scalar absTol = r_max(Scalar(1e-4), mcRelTol * std::fabs(quadTarget));
+		CheckNear(mcEst, quadTarget, absTol,
+			(std::string(label) + ": MC E[throughput*g] == int(f*cos*g)").c_str());
+	}
+
+	class DerivedGGXMaterial final : public GGXMaterial
+	{
+	public:
+		DerivedGGXMaterial( const IPainter& d, const IPainter& s,
+			const IScalarPainter& ax, const IScalarPainter& ay,
+			const IScalarPainter& ior, const IScalarPainter& ext ) :
+			GGXMaterial( d, s, ax, ay, ior, ext ) {}
+	};
+
+	class DerivedCoatedMaterial final : public CoatedMaterial
+	{
+	public:
+		DerivedCoatedMaterial( const IMaterial& b,
+			const IScalarPainter& w, const IScalarPainter& ior,
+			const IScalarPainter& r, const IScalarPainter& th,
+			const IScalarPainter& ab, const IPainter& tint ) :
+			CoatedMaterial( b, w, ior, r, th, ab, tint ) {}
+	};
+
+	class DerivedHairMaterial final : public HairMaterial
+	{
+	public:
+		explicit DerivedHairMaterial( const HairPainters& p ) : HairMaterial( p ) {}
+	};
+
+	class DerivedDielectricMaterial final : public DielectricMaterial
+	{
+	public:
+		DerivedDielectricMaterial( const IScalarPainter& tau, const IScalarPainter& ri,
+			const IScalarPainter& scat, const bool hg ) :
+			DielectricMaterial( tau, ri, scat, hg ) {}
+	};
+
+	class DerivedRoughDielectricMaterial final : public RoughDielectricMaterial
+	{
+	public:
+		DerivedRoughDielectricMaterial( const IScalarPainter& ior,
+			const IScalarPainter& ax, const IScalarPainter& ay ) :
+			RoughDielectricMaterial( ior, ax, ay ) {}
+	};
+
+	class DerivedMixMaterial final : public MixMaterial
+	{
+	public:
+		DerivedMixMaterial( const IMaterial* const* c, const IScalarPainter* const* w,
+			const IRayIntersectionModifier* const* m, unsigned int n, const IScalarPainter* pt ) :
+			MixMaterial( c, w, m, n, pt ) {}
+	};
+
+	void TestPhase1AllowlistAndRedControls()
+	{
+		UniformColorPainter* c0 = new UniformColorPainter(RISEPel(0.4, 0.3, 0.2));
+		UniformColorPainter* white = new UniformColorPainter(RISEPel(1.0, 1.0, 1.0));
+		UniformScalarPainter* s02 = new UniformScalarPainter(0.2);
+		UniformScalarPainter* s05 = new UniformScalarPainter(0.5);
+		UniformScalarPainter* s15 = new UniformScalarPainter(1.5);
+		UniformScalarPainter* s00 = new UniformScalarPainter(0.0);
+		UniformScalarPainter* s10 = new UniformScalarPainter(1.0);
+		UniformScalarPainter* s90 = new UniformScalarPainter(9.0);
+		c0->addref(); white->addref(); s02->addref(); s05->addref();
+		s15->addref(); s00->addref(); s10->addref(); s90->addref();
+
+		LambertianMaterial* lamb = new LambertianMaterial(*c0); lamb->addref();
+		OrenNayarMaterial* oren = new OrenNayarMaterial(*c0, *s05); oren->addref();
+		IsotropicPhongMaterial* phong = new IsotropicPhongMaterial(*c0, *c0, *s90); phong->addref();
+		GGXMaterial* ggx = new GGXMaterial(*c0, *white, *s02, *s02, *s15, *s00, eFresnelSchlickF0); ggx->addref();
+		CoatedMaterial* coatedOren = new CoatedMaterial(*oren, *s10, *s15, *s02, *s00, *s00, *white); coatedOren->addref();
+		CoatedMaterial* coatedGGX = new CoatedMaterial(*ggx, *s10, *s15, *s02, *s00, *s00, *white); coatedGGX->addref();
+		HairPainters hp = {};
+		hp.color = c0; hp.beta_m = s02; hp.beta_n = s02; hp.alpha = s00; hp.ior = s15;
+		HairMaterial* hair = new HairMaterial(hp); hair->addref();
+		DielectricMaterial* diel = new DielectricMaterial(*s10, *s15, *s00, false); diel->addref();
+		RoughDielectricMaterial* rdiel = new RoughDielectricMaterial(*s15, *s02, *s02); rdiel->addref();
+		NullMaterial* nullMat = new NullMaterial(); nullMat->addref();
+		LambertianLuminaireMaterial* lumNull = new LambertianLuminaireMaterial(*white, 1.0, *nullMat); lumNull->addref();
+		LambertianLuminaireMaterial* lumGGX = new LambertianLuminaireMaterial(*white, 1.0, *ggx); lumGGX->addref();
+
+		const IMaterial* mixChildren[2] = { ggx, oren };
+		const IScalarPainter* mixWeights[2] = { s02, s05 };
+		const IRayIntersectionModifier* mixMods[2] = { nullptr, nullptr };
+		MixMaterial* mixValid = new MixMaterial(mixChildren, mixWeights, mixMods, 2, s02); mixValid->addref();
+
+		ClosureCapableUnsupportedMaterial* unsup = new ClosureCapableUnsupportedMaterial(*lamb); unsup->addref();
+		const IMaterial* mixBadChildren[2] = { ggx, unsup };
+		MixMaterial* mixInvalid = new MixMaterial(mixBadChildren, mixWeights, mixMods, 2, nullptr); mixInvalid->addref();
+
+		DerivedGGXMaterial* dGGX = new DerivedGGXMaterial(*c0, *white, *s02, *s02, *s15, *s00); dGGX->addref();
+		DerivedCoatedMaterial* dCoated = new DerivedCoatedMaterial(*oren, *s10, *s15, *s02, *s00, *s00, *white); dCoated->addref();
+		DerivedHairMaterial* dHair = new DerivedHairMaterial(hp); dHair->addref();
+		DerivedDielectricMaterial* dDiel = new DerivedDielectricMaterial(*s10, *s15, *s00, false); dDiel->addref();
+		DerivedRoughDielectricMaterial* dRDiel = new DerivedRoughDielectricMaterial(*s15, *s02, *s02); dRDiel->addref();
+		DerivedMixMaterial* dMix = new DerivedMixMaterial(mixChildren, mixWeights, mixMods, 2, s02); dMix->addref();
+
+		Check(IsExactSupportedContinuationMaterial(ggx), "exact GGXMaterial allowlisted");
+		Check(IsExactSupportedContinuationMaterial(coatedOren), "exact CoatedMaterial(OrenNayar) allowlisted");
+		Check(IsExactSupportedContinuationMaterial(coatedGGX), "exact CoatedMaterial(GGX) allowlisted");
+		Check(IsExactSupportedContinuationMaterial(hair), "exact HairMaterial allowlisted");
+		Check(IsExactSupportedContinuationMaterial(diel), "exact DielectricMaterial allowlisted");
+		Check(IsExactSupportedContinuationMaterial(rdiel), "exact RoughDielectricMaterial allowlisted");
+		Check(IsExactSupportedContinuationMaterial(nullMat), "exact NullMaterial allowlisted");
+		Check(IsExactSupportedContinuationMaterial(lumNull), "LambertianLuminaire(NullMaterial) allowlisted");
+		Check(IsExactSupportedContinuationMaterial(lumGGX), "LambertianLuminaire(GGXMaterial) allowlisted");
+		Check(IsExactSupportedContinuationMaterial(mixValid), "exact MixMaterial(GGX+OrenNayar+passthrough) allowlisted");
+
+		// RED controls
+		Check(!IsExactSupportedContinuationMaterial(nullptr), "nullptr rejected");
+		Check(!IsExactSupportedContinuationMaterial(unsup), "unsupported wrapper rejected");
+		Check(!IsExactSupportedContinuationMaterial(mixInvalid), "MixMaterial with unsupported child rejected");
+		Check(!IsExactSupportedContinuationMaterial(dGGX), "derived GGXMaterial rejected");
+		Check(!IsExactSupportedContinuationMaterial(dCoated), "derived CoatedMaterial rejected");
+		Check(!IsExactSupportedContinuationMaterial(dHair), "derived HairMaterial rejected");
+		Check(!IsExactSupportedContinuationMaterial(dDiel), "derived DielectricMaterial rejected");
+		Check(!IsExactSupportedContinuationMaterial(dRDiel), "derived RoughDielectricMaterial rejected");
+		Check(!IsExactSupportedContinuationMaterial(dMix), "derived MixMaterial rejected");
+
+		// NullMaterial closure checks
+		{
+			const RayIntersectionGeometric ri = MakeIntersection();
+			const IORStack ior(1.0);
+			const IContinuationClosurePel* np = nullMat->MakeContinuationClosurePel(ri, ior, NoRouletteState());
+			const IContinuationClosureNM* nn = nullMat->MakeContinuationClosureNM(ri, ior, 550.0, NoRouletteState());
+			Check(np && nn && np->GetLobeMask() == eContinuationLobeNone && !np->HasContinuousLobes() &&
+				nn->GetLobeMask() == eContinuationLobeNone && !nn->HasContinuousLobes(),
+				"NullMaterial constructs empty non-competing closure");
+			safe_release(np);
+			safe_release(nn);
+		}
+
+		safe_release(dMix); safe_release(dRDiel); safe_release(dDiel);
+		safe_release(dHair); safe_release(dCoated); safe_release(dGGX);
+		safe_release(mixInvalid); safe_release(unsup); safe_release(mixValid);
+		safe_release(lumGGX); safe_release(lumNull); safe_release(nullMat);
+		safe_release(rdiel); safe_release(diel); safe_release(hair);
+		safe_release(coatedGGX); safe_release(coatedOren); safe_release(ggx);
+		safe_release(phong); safe_release(oren); safe_release(lamb);
+		safe_release(s90); safe_release(s10); safe_release(s00); safe_release(s15);
+		safe_release(s05); safe_release(s02); safe_release(white); safe_release(c0);
+	}
+
+	void TestGGXClosureParityAndNormalization()
+	{
+		UniformColorPainter* diff = new UniformColorPainter(RISEPel(0.25, 0.18, 0.12));
+		UniformColorPainter* spec = new UniformColorPainter(RISEPel(0.75, 0.55, 0.35));
+		UniformScalarPainter* ax = new UniformScalarPainter(0.25);
+		UniformScalarPainter* ay = new UniformScalarPainter(0.45);
+		UniformScalarPainter* ior = new UniformScalarPainter(1.5);
+		UniformScalarPainter* ext = new UniformScalarPainter(2.8);
+		UniformScalarPainter* filmIor = new UniformScalarPainter(1.38);
+		UniformScalarPainter* filmExt = new UniformScalarPainter(0.0);
+		UniformScalarPainter* filmTh = new UniformScalarPainter(320.0);
+		diff->addref(); spec->addref(); ax->addref(); ay->addref();
+		ior->addref(); ext->addref(); filmIor->addref(); filmExt->addref(); filmTh->addref();
+
+		const FresnelMode modes[4] = {
+			eFresnelConstant, eFresnelSchlickF0, eFresnelConductor, eFresnelThinFilmConductor
+		};
+		const char* modeNames[4] = {
+			"GGX-Constant", "GGX-SchlickF0", "GGX-Conductor", "GGX-ThinFilm"
+		};
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.4, -0.2, -0.89));
+		const Vector3 tiltedNormal = Vector3Ops::Normalize(Vector3(0.25, 0.1, 0.96));
+		RayIntersectionGeometric ri = MakeIntersection(tiltedNormal, viewDir);
+		ri.glossyFilterWidth = 0.05;
+		const IORStack iorStack(1.0);
+		ContinuationPathState rrState;
+		rrState.pathDepth = 4; rrState.rrMinDepth = 2; rrState.rrThreshold = 1.5; rrState.importance = 1.0;
+
+		for( int m = 0; m < 4; ++m ) {
+			GGXMaterial* mat = (m == 3)
+				? new GGXMaterial(*diff, *spec, *ax, *ay, *ior, *ext, modes[m], nullptr, filmIor, filmExt, filmTh)
+				: new GGXMaterial(*diff, *spec, *ax, *ay, *ior, *ext, modes[m]);
+			mat->addref();
+
+			const IContinuationClosurePel* pel = mat->MakeContinuationClosurePel(ri, iorStack, rrState);
+			const IContinuationClosureNM* nm = mat->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+			Check(pel && nm && pel->HasContinuousLobes() && !pel->SupportsPerLobeGuiding(),
+				(std::string(modeNames[m]) + " constructs continuous closure").c_str());
+
+			// Pointwise value parity with IBSDF::value / valueNM
+			if( pel && nm ) {
+				const IBSDF* brdf = mat->GetBSDF();
+				const Vector3 dirs[3] = {
+					Vector3Ops::Normalize(Vector3(0.1, 0.2, 0.97)),
+					Vector3Ops::Normalize(Vector3(-0.5, 0.3, 0.81)),
+					Vector3Ops::Normalize(Vector3(0.3, -0.6, 0.74))
+				};
+				for( int d = 0; d < 3; ++d ) {
+					const RISEPel evPel = pel->EvaluateSubset(pel->GetLobeMask(), dirs[d]);
+					const RISEPel refPel = brdf->value(dirs[d], ri);
+					CheckPelNear(evPel, refPel, 1e-11, (std::string(modeNames[m]) + " Pel value parity").c_str());
+					const Scalar evNM = nm->EvaluateSubset(nm->GetLobeMask(), dirs[d]);
+					const Scalar refNM = brdf->valueNM(dirs[d], ri, 550.0);
+					CheckNear(evNM, refNM, 1e-11, (std::string(modeNames[m]) + " NM value parity").c_str());
+				}
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+					*pel, pel->GetLobeMask(), ri.vNormal, false, 0.015, 0.025,
+					(std::string(modeNames[m]) + " Pel noRR").c_str());
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+					*nm, nm->GetLobeMask(), ri.vNormal, true, 0.015, 0.035,
+					(std::string(modeNames[m]) + " NM withRR").c_str());
+			}
+			safe_release(pel);
+			safe_release(nm);
+			safe_release(mat);
+		}
+
+		// Fail-closed NaN / negative roughness test
+		const Scalar nan = BitsToScalar(0x7FF8000000000000ULL);
+		UniformScalarPainter* badAx = new UniformScalarPainter(nan); badAx->addref();
+		GGXMaterial* badGGX = new GGXMaterial(*diff, *spec, *badAx, *ay, *ior, *ext, eFresnelSchlickF0); badGGX->addref();
+		const IContinuationClosureNM* badCl = badGGX->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(badCl == nullptr, "GGX NaN alphaX fails closed");
+		safe_release(badCl); safe_release(badGGX); safe_release(badAx);
+
+		safe_release(filmTh); safe_release(filmExt); safe_release(filmIor);
+		safe_release(ext); safe_release(ior); safe_release(ay); safe_release(ax);
+		safe_release(spec); safe_release(diff);
+	}
+
+	void TestCoatedClosureParityAndNormalization()
+	{
+		UniformColorPainter* albedo = new UniformColorPainter(RISEPel(0.45, 0.32, 0.22));
+		UniformColorPainter* spec = new UniformColorPainter(RISEPel(0.6, 0.5, 0.4));
+		UniformColorPainter* black = new UniformColorPainter(RISEPel(0.0, 0.0, 0.0));
+		UniformColorPainter* tint = new UniformColorPainter(RISEPel(0.9, 0.85, 0.75));
+		UniformScalarPainter* r04 = new UniformScalarPainter(0.4);
+		UniformScalarPainter* r015 = new UniformScalarPainter(0.15);
+		UniformScalarPainter* w08 = new UniformScalarPainter(0.8);
+		UniformScalarPainter* w00 = new UniformScalarPainter(0.0);
+		UniformScalarPainter* ior15 = new UniformScalarPainter(1.5);
+		UniformScalarPainter* th02 = new UniformScalarPainter(0.2);
+		UniformScalarPainter* ab03 = new UniformScalarPainter(0.3);
+		UniformScalarPainter* ext00 = new UniformScalarPainter(0.0);
+		albedo->addref(); spec->addref(); black->addref(); tint->addref();
+		r04->addref(); r015->addref(); w08->addref(); w00->addref();
+		ior15->addref(); th02->addref(); ab03->addref(); ext00->addref();
+
+		OrenNayarMaterial* oren = new OrenNayarMaterial(*albedo, *r04); oren->addref();
+		GGXMaterial* ggx = new GGXMaterial(*albedo, *spec, *r04, *r04, *ior15, *ext00, eFresnelSchlickF0); ggx->addref();
+		GGXMaterial* blackGGX = new GGXMaterial(*black, *black, *r04, *r04, *ior15, *ext00, eFresnelSchlickF0); blackGGX->addref();
+
+		CoatedMaterial* coatedOren = new CoatedMaterial(*oren, *w08, *ior15, *r015, *th02, *ab03, *tint); coatedOren->addref();
+		CoatedMaterial* coatedGGX = new CoatedMaterial(*ggx, *w08, *ior15, *r015, *th02, *ab03, *tint); coatedGGX->addref();
+		CoatedMaterial* coatedGGXZeroW = new CoatedMaterial(*ggx, *w00, *ior15, *r015, *th02, *ab03, *tint); coatedGGXZeroW->addref();
+		CoatedMaterial* coatedBlackGGX = new CoatedMaterial(*blackGGX, *w08, *ior15, *r015, *th02, *ab03, *tint); coatedBlackGGX->addref();
+
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.55, 0.15, -0.82));
+		const Vector3 tiltedNormal = Vector3Ops::Normalize(Vector3(0.3, -0.1, 0.95));
+		const RayIntersectionGeometric ri = MakeIntersection(tiltedNormal, viewDir);
+		const IORStack iorStack(1.0);
+		ContinuationPathState rrState;
+		rrState.pathDepth = 4; rrState.rrMinDepth = 2; rrState.rrThreshold = 1.5; rrState.importance = 1.0;
+
+		CoatedMaterial* mats[4] = { coatedOren, coatedGGX, coatedGGXZeroW, coatedBlackGGX };
+		const char* names[4] = { "Coated(OrenNayar)", "Coated(GGX)", "Coated(GGX,w=0)", "Coated(BlackGGX)" };
+		for( int i = 0; i < 4; ++i ) {
+			const IContinuationClosurePel* pel = mats[i]->MakeContinuationClosurePel(ri, iorStack, rrState);
+			const IContinuationClosureNM* nm = mats[i]->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+			Check(pel && nm && pel->HasContinuousLobes() && !pel->SupportsPerLobeGuiding(),
+				(std::string(names[i]) + " constructs closure").c_str());
+			if( pel && nm ) {
+				const IBSDF* brdf = mats[i]->GetBSDF();
+				const Vector3 testDir = Vector3Ops::Normalize(Vector3(-0.3, 0.4, 0.86));
+				CheckPelNear(pel->EvaluateSubset(pel->GetLobeMask(), testDir),
+					brdf->value(testDir, ri), 1e-11, (std::string(names[i]) + " Pel value parity").c_str());
+				CheckNear(nm->EvaluateSubset(nm->GetLobeMask(), testDir),
+					brdf->valueNM(testDir, ri, 550.0), 1e-11, (std::string(names[i]) + " NM value parity").c_str());
+
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+					*pel, pel->GetLobeMask(), ri.vNormal, false, 0.02, 0.03,
+					(std::string(names[i]) + " Pel noRR").c_str());
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+					*nm, nm->GetLobeMask(), ri.vNormal, true, 0.02, 0.04,
+					(std::string(names[i]) + " NM withRR").c_str());
+			}
+			safe_release(pel);
+			safe_release(nm);
+		}
+
+		// Fail-closed negative coat weight
+		UniformScalarPainter* negW = new UniformScalarPainter(-0.1); negW->addref();
+		CoatedMaterial* badCoat = new CoatedMaterial(*oren, *negW, *ior15, *r015, *th02, *ab03, *tint); badCoat->addref();
+		const IContinuationClosureNM* badCl = badCoat->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(badCl == nullptr, "Coated negative weight fails closed");
+		safe_release(badCl); safe_release(badCoat); safe_release(negW);
+
+		safe_release(coatedBlackGGX); safe_release(coatedGGXZeroW);
+		safe_release(coatedGGX); safe_release(coatedOren);
+		safe_release(blackGGX); safe_release(ggx); safe_release(oren);
+		safe_release(ext00); safe_release(ab03); safe_release(th02); safe_release(ior15);
+		safe_release(w00); safe_release(w08); safe_release(r015); safe_release(r04);
+		safe_release(tint); safe_release(black); safe_release(spec); safe_release(albedo);
+	}
+
+	void TestHairClosureParityAndNormalization()
+	{
+		UniformColorPainter* color = new UniformColorPainter(RISEPel(0.28, 0.35, 0.16));
+		UniformScalarPainter* betaM = new UniformScalarPainter(0.32);
+		UniformScalarPainter* betaN = new UniformScalarPainter(0.45);
+		UniformScalarPainter* alpha = new UniformScalarPainter(2.5);
+		UniformScalarPainter* ior = new UniformScalarPainter(1.55);
+		UniformScalarPainter* medRatio = new UniformScalarPainter(0.45);
+		UniformScalarPainter* medScat = new UniformScalarPainter(3.5);
+		UniformScalarPainter* medG = new UniformScalarPainter(0.3);
+		color->addref(); betaM->addref(); betaN->addref(); alpha->addref();
+		ior->addref(); medRatio->addref(); medScat->addref(); medG->addref();
+
+		HairPainters hpBase = {};
+		hpBase.color = color; hpBase.beta_m = betaM; hpBase.beta_n = betaN; hpBase.alpha = alpha; hpBase.ior = ior;
+		HairMaterial* hairBase = new HairMaterial(hpBase); hairBase->addref();
+
+		HairPainters hpMed = hpBase;
+		hpMed.medulla_ratio = medRatio; hpMed.medulla_scatter = medScat; hpMed.medulla_g = medG;
+		HairMaterial* hairMed = new HairMaterial(hpMed); hairMed->addref();
+
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.3, 0.5, -0.81));
+		RayIntersectionGeometric ri = MakeIntersection(Vector3(0, 0, 1), viewDir);
+		ri.ptCoord = Point2(0.35, 0.25); // non-center h offset on fiber
+		const IORStack iorStack(1.0);
+		ContinuationPathState rrState;
+		rrState.pathDepth = 4; rrState.rrMinDepth = 2; rrState.rrThreshold = 1.5; rrState.importance = 1.0;
+
+		HairMaterial* mats[2] = { hairBase, hairMed };
+		const char* names[2] = { "Hair(Chiang)", "Hair(YanMedulla)" };
+		for( int i = 0; i < 2; ++i ) {
+			const IContinuationClosurePel* pel = mats[i]->MakeContinuationClosurePel(ri, iorStack, rrState);
+			const IContinuationClosureNM* nm = mats[i]->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+			Check(pel && nm && pel->HasContinuousLobes() && !pel->SupportsPerLobeGuiding(),
+				(std::string(names[i]) + " constructs closure").c_str());
+			if( pel && nm ) {
+				const IBSDF* brdf = mats[i]->GetBSDF();
+				// Check both reflection AND far-side transmission AND equatorial (n.wo == 0)!
+				const Vector3 dirs[3] = {
+					Vector3Ops::Normalize(Vector3(0.2, -0.3, 0.93)),
+					Vector3Ops::Normalize(Vector3(-0.4, 0.2, -0.89)),
+					Vector3Ops::Normalize(Vector3(0.8, 0.6, 0.0)) // equator: dot(n, wo) == 0!
+				};
+				for( int d = 0; d < 3; ++d ) {
+					const RISEPel evPel = pel->EvaluateSubset(pel->GetLobeMask(), dirs[d]);
+					const RISEPel refPel = brdf->value(dirs[d], ri);
+					CheckPelNear(evPel, refPel, 1e-10, (std::string(names[i]) + " Pel value parity").c_str());
+					const Scalar absCos = std::fabs(Vector3Ops::Dot(dirs[d], ri.vNormal));
+					const RISEPel cwPel = pel->EvaluateCosWeightedSubset(pel->GetLobeMask(), dirs[d], ri.vNormal);
+					const Scalar evNM = nm->EvaluateSubset(nm->GetLobeMask(), dirs[d]);
+					const Scalar refNM = brdf->valueNM(dirs[d], ri, 550.0);
+					CheckNear(evNM, refNM, 1e-10, (std::string(names[i]) + " NM value parity").c_str());
+					const Scalar cwNM = nm->EvaluateCosWeightedSubset(nm->GetLobeMask(), dirs[d], ri.vNormal);
+					if( absCos > 1e-3 ) {
+						// Off-equator: HairBRDF::value returns fsum / |n.wo|, so EvaluateCosWeightedSubset == EvaluateSubset * |n.wo|
+						CheckPelNear(cwPel, evPel * absCos, 1e-12, (std::string(names[i]) + " Pel EvaluateCosWeightedSubset == fsum").c_str());
+						CheckNear(cwNM, evNM * absCos, 1e-12, (std::string(names[i]) + " NM EvaluateCosWeightedSubset == fsum").c_str());
+					} else {
+						// [P0 #10] Equator (|n.wo| == 0): EvaluateCosWeightedSubset returns exact positive fsum without 0/0 drop!
+						Check(cwPel[0] > 0.0 && cwPel[1] > 0.0 && cwPel[2] > 0.0 && cwNM > 0.0,
+							(std::string(names[i]) + " equator EvaluateCosWeightedSubset remains positive").c_str());
+					}
+				}
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+					*pel, pel->GetLobeMask(), ri.vNormal, false, 0.025, 0.035,
+					(std::string(names[i]) + " Pel noRR").c_str());
+				GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+					*nm, nm->GetLobeMask(), ri.vNormal, true, 0.025, 0.045,
+					(std::string(names[i]) + " NM withRR").c_str());
+			}
+			safe_release(pel);
+			safe_release(nm);
+		}
+
+		// Fail-closed invalid IOR <= 1.0
+		UniformScalarPainter* badIor = new UniformScalarPainter(0.9); badIor->addref();
+		HairPainters hpBad = hpBase; hpBad.ior = badIor;
+		HairMaterial* badHair = new HairMaterial(hpBad); badHair->addref();
+		const IContinuationClosureNM* badCl = badHair->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(badCl == nullptr, "Hair IOR <= 1 fails closed");
+		safe_release(badCl); safe_release(badHair); safe_release(badIor);
+
+		safe_release(hairMed); safe_release(hairBase);
+		safe_release(medG); safe_release(medScat); safe_release(medRatio);
+		safe_release(ior); safe_release(alpha); safe_release(betaN); safe_release(betaM);
+		safe_release(color);
+	}
+
+	void TestDielectricClosurePureDeltaAndIORStack()
+	{
+		UniformScalarPainter* tau = new UniformScalarPainter(0.95);
+		UniformScalarPainter* ior = new UniformScalarPainter(1.5);
+		UniformScalarPainter* scatSharp = new UniformScalarPainter(1000000.0);
+		UniformScalarPainter* scatZero = new UniformScalarPainter(0.0);
+		UniformScalarPainter* scatHG = new UniformScalarPainter(0.5);
+		UniformScalarPainter* scatBadHG = new UniformScalarPainter(1.5);
+		tau->addref(); ior->addref(); scatSharp->addref(); scatZero->addref(); scatHG->addref(); scatBadHG->addref();
+
+		DielectricMaterial* diel = new DielectricMaterial(*tau, *ior, *scatSharp, false); diel->addref();
+		DielectricMaterial* dielHGZero = new DielectricMaterial(*tau, *ior, *scatZero, true); dielHGZero->addref();
+		DielectricMaterial* dielHGValid = new DielectricMaterial(*tau, *ior, *scatHG, true); dielHGValid->addref();
+		DielectricMaterial* dielHGBad = new DielectricMaterial(*tau, *ior, *scatBadHG, true); dielHGBad->addref();
+
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.4, 0.0, -0.9165));
+		const RayIntersectionGeometric ri = MakeIntersection(Vector3(0, 0, 1), viewDir);
+		IORStack iorStack(1.0);
+		iorStack.SetCurrentObject(reinterpret_cast<const IObject*>(0x1000));
+
+		const IContinuationClosurePel* pel = diel->MakeContinuationClosurePel(ri, iorStack, NoRouletteState());
+		const IContinuationClosureNM* nm = diel->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(pel && nm && !pel->HasContinuousLobes() && !nm->HasContinuousLobes() &&
+			!pel->SupportsPerLobeGuiding() && !nm->SupportsPerLobeGuiding(),
+			"Dielectric constructs pure-delta non-competing closure");
+
+		if( nm ) {
+			Check(nm->EvaluateSubset(nm->GetLobeMask(), Vector3(0, 0, 1)) == 0.0 &&
+				nm->PdfMarginal(nm->GetLobeMask(), Vector3(0, 0, 1)) == 0.0,
+				"Dielectric closure reports zero continuous BSDF/PDF");
+			// Verify expected throughput matches Fresnel R + tau*T*(eta_i/eta_t)^2
+			const unsigned int N = 20000;
+			long double sumRefl = 0.0, sumTrans = 0.0;
+			unsigned int transCount = 0;
+			unsigned int badSamples = 0;
+			RandomNumberGenerator rng(9911);
+			for( unsigned int i = 0; i < N; ++i ) {
+				ContinuationSampleNM s;
+				const bool ok = nm->SampleSubset(
+					nm->GetLobeMask(), rng.CanonicalRandom(), Point2(0.5, 0.5), 0.0, false, s);
+				if( !ok || !s.singular || !s.horizonPassed || !s.rouletteSurvived ) {
+					++badSamples;
+					continue;
+				}
+				if( s.type == ScatteredRay::eRayReflection ) {
+					sumRefl += s.throughput;
+					if( s.hasIORStackTransition ) ++badSamples;
+				} else if( s.type == ScatteredRay::eRayRefraction ) {
+					sumTrans += s.throughput;
+					++transCount;
+					if( !s.hasIORStackTransition || !s.nextIORStack ||
+						std::fabs(s.nextIORStack->top() - 1.5) >= 1e-12 ) ++badSamples;
+				}
+			}
+			Check(badSamples == 0, "Dielectric all samples valid singular with exact IORStack transitions");
+			// Compare against DielectricSPF directly
+			ScatteredRayContainer spfRays;
+			RandomNumberGenerator spfRng(42);
+			IndependentSampler spfSampler(spfRng);
+			diel->GetSPF()->ScatterNM(ri, spfSampler, 550.0, spfRays, iorStack);
+			Scalar refRefl = 0.0, refTrans = 0.0;
+			for( unsigned int k = 0; k < spfRays.Count(); ++k ) {
+				const ScatteredRay& sr = spfRays[k];
+				if( sr.type == ScatteredRay::eRayReflection ) refRefl += sr.krayNM;
+				else if( sr.type == ScatteredRay::eRayRefraction ) {
+					const Scalar etaScale = sr.ior_stack
+						? (iorStack.top() / sr.ior_stack->top()) * (iorStack.top() / sr.ior_stack->top())
+						: 1.0;
+					refTrans += sr.krayNM * etaScale;
+				}
+			}
+			Check(transCount > 0, "Dielectric samples transmission rays");
+			CheckNear(static_cast<Scalar>(sumRefl / N), refRefl, 0.015,
+				"Dielectric closure reflection expectation matches SPF");
+			CheckNear(static_cast<Scalar>(sumTrans / N), refTrans, 0.015,
+				"Dielectric closure transmission expectation matches SPF * eta^2");
+		}
+
+		// [P1 #19]: bHG && g == 0 guards against 1/(2g) NaN and stays finite; out-of-range g fails closed
+		const IContinuationClosureNM* hgZeroCl = dielHGZero->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		const IContinuationClosureNM* hgValidCl = dielHGValid->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		const IContinuationClosureNM* hgBadCl = dielHGBad->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(hgZeroCl != nullptr && !hgZeroCl->HasContinuousLobes(), "Dielectric bHG g==0 constructs guarded singular closure");
+		if( hgZeroCl ) {
+			ContinuationSampleNM s;
+			Check(hgZeroCl->SampleSubset(eContinuationLobeTransmission, 0.5, Point2(0.3, 0.7), 0.0, false, s) &&
+				RISE::IsFiniteDouble(s.ray.Dir().x) && RISE::IsFiniteDouble(s.ray.Dir().y) && RISE::IsFiniteDouble(s.ray.Dir().z),
+				"Dielectric bHG g==0 produces finite direction (no 1/(2g) NaN)");
+		}
+		Check(hgValidCl != nullptr && !hgValidCl->HasContinuousLobes(), "Dielectric bHG g==0.5 constructs singular closure");
+		Check(hgBadCl == nullptr, "Dielectric bHG g>1 fails closed");
+		safe_release(hgBadCl); safe_release(hgValidCl); safe_release(hgZeroCl);
+
+		safe_release(nm); safe_release(pel);
+		safe_release(dielHGBad); safe_release(dielHGValid); safe_release(dielHGZero); safe_release(diel);
+		safe_release(scatBadHG); safe_release(scatHG); safe_release(scatZero); safe_release(scatSharp);
+		safe_release(ior); safe_release(tau);
+	}
+
+	void TestRoughDielectricClosureParityAndNormalization()
+	{
+		UniformScalarPainter* ior15 = new UniformScalarPainter(1.5);
+		UniformScalarPainter* ior10 = new UniformScalarPainter(1.0);
+		UniformScalarPainter* ax = new UniformScalarPainter(0.25);
+		UniformScalarPainter* ay = new UniformScalarPainter(0.40);
+		ior15->addref(); ior10->addref(); ax->addref(); ay->addref();
+
+		RoughDielectricMaterial* rd = new RoughDielectricMaterial(*ior15, *ax, *ay); rd->addref();
+		RoughDielectricMaterial* rdEq = new RoughDielectricMaterial(*ior10, *ax, *ay); rdEq->addref();
+
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.35, -0.2, -0.915));
+		const Vector3 tiltedNormal = Vector3Ops::Normalize(Vector3(0.2, 0.1, 0.974));
+		const RayIntersectionGeometric ri = MakeIntersection(tiltedNormal, viewDir);
+		IORStack iorStack(1.0);
+		iorStack.SetCurrentObject(reinterpret_cast<const IObject*>(0x1000));
+		ContinuationPathState rrState;
+		rrState.pathDepth = 4; rrState.rrMinDepth = 2; rrState.rrThreshold = 1.5; rrState.importance = 1.0;
+
+		const IContinuationClosurePel* pel = rd->MakeContinuationClosurePel(ri, iorStack, rrState);
+		const IContinuationClosureNM* nm = rd->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+		Check(pel && nm && pel->HasContinuousLobes() && !pel->SupportsPerLobeGuiding(),
+			"RoughDielectric(eta!=1) constructs continuous closure");
+		if( pel && nm ) {
+			const IBSDF* brdf = rd->GetBSDF();
+			const Vector3 reflDir = Vector3Ops::Normalize(Vector3(-0.3, 0.2, 0.93));
+			const Vector3 transDir = Vector3Ops::Normalize(Vector3(0.25, -0.15, -0.956));
+			CheckPelNear(pel->EvaluateSubset(pel->GetLobeMask(), reflDir),
+				brdf->valueStateful(reflDir, ri, &iorStack), 1e-11,
+				"RoughDielectric Pel reflection value parity");
+			CheckPelNear(pel->EvaluateSubset(pel->GetLobeMask(), transDir),
+				brdf->valueStateful(transDir, ri, &iorStack), 1e-11,
+				"RoughDielectric Pel transmission value parity");
+			CheckNear(nm->EvaluateSubset(nm->GetLobeMask(), transDir),
+				brdf->valueStatefulNM(transDir, ri, 550.0, &iorStack), 1e-11,
+				"RoughDielectric NM transmission value parity");
+
+			// ResolveOutgoingIORStack checks
+			IORStack outStack(1.0);
+			Check(!nm->ResolveOutgoingIORStack(reflDir, outStack),
+				"RoughDielectric reflection does not transition IOR stack");
+			Check(nm->ResolveOutgoingIORStack(transDir, outStack) &&
+				std::fabs(outStack.top() - 1.5) < 1e-12,
+				"RoughDielectric transmission transitions IOR stack to 1.5");
+
+			// Full-sphere normalization & unbiasedness (full mask AND glossy-only capped mask!)
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+				*pel, pel->GetLobeMask(), ri.vNormal, false, 0.02, 0.03,
+				"RoughDielectric Pel full-mask noRR");
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+				*nm, nm->GetLobeMask(), ri.vNormal, true, 0.02, 0.04,
+				"RoughDielectric NM full-mask withRR");
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+				*nm, eContinuationLobeGlossy, ri.vNormal, false, 0.02, 0.03,
+				"RoughDielectric NM glossy-only cap sub-density");
+		}
+		safe_release(nm); safe_release(pel);
+
+		// eta == 1 pure-delta straight-through check
+		const IContinuationClosureNM* eqNM = rdEq->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(eqNM && !eqNM->HasContinuousLobes(), "RoughDielectric(eta==1) is pure delta");
+		if( eqNM ) {
+			ContinuationSampleNM s;
+			Check(eqNM->SampleSubset(eqNM->GetLobeMask(), 0.5, Point2(0.5, 0.5), 0.0, false, s) &&
+				s.singular && s.horizonPassed && s.rouletteSurvived &&
+				Vector3Ops::Dot(s.ray.Dir(), viewDir) > 1.0 - 1e-12,
+				"RoughDielectric(eta==1) transmits straight through");
+		}
+		safe_release(eqNM);
+
+		safe_release(rdEq); safe_release(rd);
+		safe_release(ay); safe_release(ax); safe_release(ior10); safe_release(ior15);
+	}
+
+	void TestMixClosureParityAndNormalization()
+	{
+		UniformColorPainter* diff = new UniformColorPainter(RISEPel(0.35, 0.25, 0.15));
+		UniformColorPainter* spec = new UniformColorPainter(RISEPel(0.65, 0.65, 0.65));
+		UniformScalarPainter* ax = new UniformScalarPainter(0.3);
+		UniformScalarPainter* ior15 = new UniformScalarPainter(1.5);
+		UniformScalarPainter* ext0 = new UniformScalarPainter(0.0);
+		UniformScalarPainter* w028 = new UniformScalarPainter(0.28);
+		UniformScalarPainter* w040 = new UniformScalarPainter(0.40);
+		UniformScalarPainter* w035 = new UniformScalarPainter(0.35);
+		UniformScalarPainter* w072 = new UniformScalarPainter(0.72);
+		diff->addref(); spec->addref(); ax->addref(); ior15->addref(); ext0->addref();
+		w028->addref(); w040->addref(); w035->addref(); w072->addref();
+
+		GGXMaterial* ggx = new GGXMaterial(*diff, *spec, *ax, *ax, *ior15, *ext0, eFresnelSchlickF0); ggx->addref();
+		OrenNayarMaterial* oren = new OrenNayarMaterial(*diff, *ax); oren->addref();
+		RoughDielectricMaterial* rd = new RoughDielectricMaterial(*ior15, *ax, *ax); rd->addref();
+
+		// Mix 1: GGX (0.28) + passthrough (0.72) -- campfire mat_rain pattern!
+		const IMaterial* c1[1] = { ggx };
+		const IScalarPainter* w1[1] = { w028 };
+		const IRayIntersectionModifier* m1[1] = { nullptr };
+		MixMaterial* mixRain = new MixMaterial(c1, w1, m1, 1, w072); mixRain->addref();
+
+		// Mix 2: OrenNayar (0.40) + GGX (0.35) + shortfall absorber (0.25)
+		const IMaterial* c2[2] = { oren, ggx };
+		const IScalarPainter* w2[2] = { w040, w035 };
+		const IRayIntersectionModifier* m2[2] = { nullptr, nullptr };
+		MixMaterial* mixTwo = new MixMaterial(c2, w2, m2, 2, nullptr); mixTwo->addref();
+
+		// RED control [P0 #2]: Mix containing interior-containment RoughDielectric fails closed
+		const IMaterial* cForbidden[2] = { oren, rd };
+		MixMaterial* mixForbidden = new MixMaterial(cForbidden, w2, m2, 2, nullptr); mixForbidden->addref();
+		Check(!IsExactSupportedContinuationMaterial(mixForbidden),
+			"Mix containing TracksInteriorContainment RoughDielectric rejected by allowlist");
+
+		const Vector3 viewDir = Vector3Ops::Normalize(Vector3(0.3, 0.2, -0.93));
+		const RayIntersectionGeometric ri = MakeIntersection(Vector3(0, 0, 1), viewDir);
+		IORStack iorStack(1.0);
+		iorStack.SetCurrentObject(reinterpret_cast<const IObject*>(0x1000));
+		ContinuationPathState rrState;
+		rrState.pathDepth = 4; rrState.rrMinDepth = 2; rrState.rrThreshold = 1.5; rrState.importance = 1.0;
+
+		{
+			const IContinuationClosureNM* forbiddenCl =
+				mixForbidden->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+			Check(forbiddenCl == nullptr, "Mix containing RoughDielectric MakeContinuationClosureNM fails closed");
+			safe_release(forbiddenCl);
+		}
+		safe_release(mixForbidden);
+
+		const IContinuationClosurePel* rainPel = mixRain->MakeContinuationClosurePel(ri, iorStack, rrState);
+		const IContinuationClosureNM* rainNM = mixRain->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+		Check(rainPel && rainNM && rainPel->HasContinuousLobes(), "Mix(GGX+passthrough) constructs closure");
+		if( rainPel && rainNM ) {
+			// [P1 #4]: Verify Mix(GGX) BasePdf(lobe, dir) matches child's normalized PdfMarginal(lobe, dir)
+			const IContinuationClosureNM* ggxRef = ggx->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+			Check(ggxRef != nullptr, "reference GGX NM closure constructs");
+			if( ggxRef ) {
+				const Vector3 dirs[3] = {
+					Vector3Ops::Normalize(Vector3(0.1, 0.2, 0.97)),
+					Vector3Ops::Normalize(Vector3(-0.4, 0.3, 0.86)),
+					Vector3Ops::Normalize(Vector3(0.5, -0.5, 0.707))
+				};
+				for( int d = 0; d < 3; ++d ) {
+					CheckNear(rainNM->BasePdf(eContinuationLobeDiffuse, dirs[d]),
+						ggxRef->PdfMarginal(eContinuationLobeDiffuse, dirs[d]), 1e-12,
+						"Mix(GGX) BasePdf(Diffuse) matches GGX normalized diffuse PDF");
+					CheckNear(rainNM->BasePdf(eContinuationLobeGlossy, dirs[d]),
+						ggxRef->PdfMarginal(eContinuationLobeGlossy, dirs[d]), 1e-12,
+						"Mix(GGX) BasePdf(Glossy) matches GGX normalized glossy PDF");
+				}
+			}
+			safe_release(ggxRef);
+
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+				*rainPel, rainPel->GetLobeMask(), ri.vNormal, false, 0.02, 0.03,
+				"Mix(GGX+passthrough) Pel noRR");
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+				*rainNM, rainNM->GetLobeMask(), ri.vNormal, true, 0.02, 0.04,
+				"Mix(GGX+passthrough) NM withRR");
+		}
+		safe_release(rainNM); safe_release(rainPel);
+
+		const IContinuationClosurePel* twoPel = mixTwo->MakeContinuationClosurePel(ri, iorStack, rrState);
+		const IContinuationClosureNM* twoNM = mixTwo->MakeContinuationClosureNM(ri, iorStack, 550.0, rrState);
+		Check(twoPel && twoNM && twoPel->HasContinuousLobes(), "Mix(OrenNayar+GGX+absorber) constructs closure");
+		if( twoPel && twoNM ) {
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosurePel, ContinuationSamplePel>(
+				*twoPel, twoPel->GetLobeMask(), ri.vNormal, false, 0.02, 0.03,
+				"Mix(OrenNayar+GGX) Pel noRR");
+			GateMultiLobeNormalizationAndUnbiasedness<IContinuationClosureNM, ContinuationSampleNM>(
+				*twoNM, twoNM->GetLobeMask(), ri.vNormal, true, 0.02, 0.04,
+				"Mix(OrenNayar+GGX) NM withRR");
+		}
+		safe_release(twoNM); safe_release(twoPel);
+
+		// Fail-closed invalid negative weight
+		UniformScalarPainter* negW = new UniformScalarPainter(-0.2); negW->addref();
+		const IScalarPainter* wBad[1] = { negW };
+		MixMaterial* mixBad = new MixMaterial(c1, wBad, m1, 1, nullptr); mixBad->addref();
+		const IContinuationClosureNM* badCl = mixBad->MakeContinuationClosureNM(ri, iorStack, 550.0, NoRouletteState());
+		Check(badCl == nullptr, "Mix negative weight fails closed");
+		safe_release(badCl); safe_release(mixBad); safe_release(negW);
+
+		safe_release(mixTwo); safe_release(mixRain);
+		safe_release(rd); safe_release(oren); safe_release(ggx);
+		safe_release(w072); safe_release(w035); safe_release(w040); safe_release(w028);
+		safe_release(ext0); safe_release(ior15); safe_release(ax); safe_release(spec); safe_release(diff);
+	}
 }
 
 int main()
@@ -1211,6 +1981,13 @@ int main()
 	TestPhongTiltedNormalSamplingIdentity();
 	TestDeterministicZeroContinuationGate();
 	TestInvalidParametersFailClosed();
+	TestPhase1AllowlistAndRedControls();
+	TestGGXClosureParityAndNormalization();
+	TestCoatedClosureParityAndNormalization();
+	TestHairClosureParityAndNormalization();
+	TestDielectricClosurePureDeltaAndIORStack();
+	TestRoughDielectricClosureParityAndNormalization();
+	TestMixClosureParityAndNormalization();
 	std::cout << "Passed: " << passed << " Failed: " << failed << std::endl;
 	return failed==0 ? 0 : 1;
 }

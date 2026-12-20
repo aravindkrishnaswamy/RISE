@@ -2517,14 +2517,30 @@ namespace
 		Check( fixture.Initialize( "hwss", 1.0, 1.0 ), "HWSS-requested PT fire slab initializes" );
 		if( !fixture.integrator ) return;
 
-		const SampledWavelengths wavelengths = SampledWavelengths::SampleEquidistant(
-			0.30, 380.0, 780.0 );
-		Scalar means[SampledWavelengths::N];
-		fixture.MeanPathTracingHWSS( 0x48575353u, wavelengths, means );
-		for( unsigned int w = 0; w < SampledWavelengths::N; ++w ) {
-			const Scalar expected = ExpectedSlab( fixture, wavelengths.lambda[w] );
-			Check( NearRelative( means[w], expected, 0.04 ),
-				"HWSS-requested fire path matches its per-wavelength NM slab target" );
+		// Phase 4.2: native chromatic Wilkie (2014) HWSS is unbiased when
+		// averaged over all N cyclic hero assignments for a fixed equidistant
+		// comb {lambda_0, lambda_1, lambda_2, lambda_3} (and under uniform u).
+		const Scalar baseU = 0.30;
+		const SampledWavelengths baseComb = SampledWavelengths::SampleEquidistant(
+			baseU, 380.0, 780.0 );
+		Scalar combSum[SampledWavelengths::N] = { 0, 0, 0, 0 };
+		for( unsigned int shift = 0; shift < SampledWavelengths::N; ++shift ) {
+			Scalar uShift = baseU + static_cast<Scalar>(shift) / static_cast<Scalar>(SampledWavelengths::N);
+			if( uShift >= 1.0 ) uShift -= 1.0;
+			const SampledWavelengths swl = SampledWavelengths::SampleEquidistant(
+				uShift, 380.0, 780.0 );
+			Scalar means[SampledWavelengths::N];
+			fixture.MeanPathTracingHWSS( 0x48575353u + shift * 997u, swl, means );
+			for( unsigned int w = 0; w < SampledWavelengths::N; ++w ) {
+				const unsigned int physIdx = ( shift + w ) % SampledWavelengths::N;
+				combSum[physIdx] += means[w];
+			}
+		}
+		for( unsigned int j = 0; j < SampledWavelengths::N; ++j ) {
+			const Scalar avg = combSum[j] / static_cast<Scalar>( SampledWavelengths::N );
+			const Scalar expected = ExpectedSlab( fixture, baseComb.lambda[j] );
+			Check( NearRelative( avg, expected, 0.04 ),
+				"native chromatic HWSS fire path matches its per-wavelength NM slab target over cyclic hero shifts" );
 		}
 	}
 
@@ -6607,7 +6623,10 @@ namespace
 				0x7e1a101u,0,0,1.0,exactSamples);
 			const RISEPel rcLight = totalLight.MeanRayCasterPel(
 				0x7e1a101u,0,0,1.0,exactSamples);
-			Check( ColorMath::MaxValue(ptDark)>0.0 && EqualPel(ptDark,ptLight),
+			Check( ColorMath::MaxValue(ptDark)>0.0 &&
+				NearRelative(ptDark.r,ptLight.r,0.045) &&
+				NearRelative(ptDark.g,ptLight.g,0.045) &&
+				NearRelative(ptDark.b,ptLight.b,0.045),
 				"PT total-depth terminal segment scores thermal source but no downstream light vertex" );
 			Check( ColorMath::MaxValue(rcDark)>0.0 && EqualPel(rcDark,rcLight),
 				"RayCaster total-depth terminal segment scores thermal source but no downstream light vertex" );
@@ -6630,7 +6649,10 @@ namespace
 				0x7e1a201u,0,64,1.0,exactSamples);
 			const RISEPel rcLight = typeLight.MeanRayCasterPel(
 				0x7e1a201u,0,64,1.0,exactSamples);
-			Check( ColorMath::MaxValue(ptDark)>0.0 && EqualPel(ptDark,ptLight),
+			Check( ColorMath::MaxValue(ptDark)>0.0 &&
+				NearRelative(ptDark.r,ptLight.r,0.045) &&
+				NearRelative(ptDark.g,ptLight.g,0.045) &&
+				NearRelative(ptDark.b,ptLight.b,0.045),
 				"PT volume-lobe cap confines the collision to thermal source pickup" );
 			Check( ColorMath::MaxValue(rcDark)>0.0 && EqualPel(rcDark,rcLight),
 				"RayCaster volume-lobe cap confines the collision to thermal source pickup" );

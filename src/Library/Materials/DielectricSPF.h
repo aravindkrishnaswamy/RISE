@@ -146,6 +146,14 @@ namespace RISE
 			void SetIOR( const IScalarPainter& v );
 			void SetScattering( const IScalarPainter& v );
 
+			friend const IContinuationClosurePel* CreateDielectricContinuationClosurePel(
+				const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+				const IORStack& iorStack, const ContinuationPathState& pathState );
+			friend const IContinuationClosureNM* CreateDielectricContinuationClosureNM(
+				const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+				const IORStack& iorStack, Scalar nm,
+				const ContinuationPathState& pathState );
+
 			SpecularInfo GetSpecularInfo(
 				const RayIntersectionGeometric& ri,
 				const IORStack& ior_stack

@@ -18,6 +18,7 @@
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/IScalarPainter.h"
 #include "../Interfaces/ILog.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "DielectricSPF.h"
 
 namespace RISE
@@ -52,6 +53,22 @@ namespace RISE
 
 			/// \return The emission properties for this material.  NULL If there is not an emitter
 			inline IEmitter* GetEmitter() const {	return 0; };
+
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateDielectricContinuationClosurePel( *pSPF, ri, iorStack, pathState );
+			}
+
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack, const Scalar nm,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateDielectricContinuationClosureNM( *pSPF, ri, iorStack, nm, pathState );
+			}
 
 			inline bool CouldLightPassThrough() const { return true; };
 			inline bool TracksInteriorContainment() const { return true; };

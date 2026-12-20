@@ -570,3 +570,437 @@ unsigned int MixMaterial::GetPathDependence() const
 	}
 	return mask;
 }
+
+//////////////////////////////////////////////////////////////////////
+// Phase-B Continuation Closures for MixMaterial (Pel & NM)
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	inline Scalar MixThroughputMag( const RISEPel& v )
+	{
+		return r_max( v[0], r_max( v[1], v[2] ) );
+	}
+
+	inline Scalar MixThroughputMag( const Scalar v )
+	{
+		return std::fabs( v );
+	}
+
+	inline RISEPel MixDivScalar( const RISEPel& v, const Scalar d )
+	{
+		return v * ( Scalar( 1 ) / d );
+	}
+
+	inline Scalar MixDivScalar( const Scalar v, const Scalar d )
+	{
+		return v / d;
+	}
+
+	template<class Value>
+	inline Value MixZero();
+	template<> inline RISEPel MixZero<RISEPel>() { return RISEPel( 0, 0, 0 ); }
+	template<> inline Scalar  MixZero<Scalar>()  { return Scalar( 0 ); }
+
+	template<class ClosureIface>
+	struct MixClosureChild
+	{
+		Scalar prob;
+		const ClosureIface* closure;
+		Vector3 normal;
+	};
+
+	template<class Value, class ClosureIface, class SampleType>
+	class MixClosureBase
+	{
+	protected:
+		Point3 ptIntersection;
+		Vector3 defaultNormal;
+		std::vector<MixClosureChild<ClosureIface>> children;
+		unsigned int combinedMask;
+		bool anyContinuous;
+		ContinuationPathState pathState;
+
+		MixClosureBase(
+			const Point3& pt, const Vector3& defN,
+			std::vector<MixClosureChild<ClosureIface>>&& kids,
+			const ContinuationPathState& ps ) :
+			ptIntersection( pt ), defaultNormal( defN ),
+			children( std::move( kids ) ), combinedMask( 0u ),
+			anyContinuous( false ), pathState( ps )
+		{
+			for( const auto& c : children ) {
+				if( c.closure ) {
+					combinedMask |= c.closure->GetLobeMask();
+					if( c.closure->HasContinuousLobes() ) anyContinuous = true;
+				}
+			}
+		}
+
+		~MixClosureBase()
+		{
+			for( auto& c : children ) {
+				safe_release( c.closure );
+			}
+		}
+
+		Scalar LobeMass( const unsigned int lobe ) const
+		{
+			Scalar sum = Scalar( 0 );
+			for( const auto& c : children ) {
+				if( c.closure && ( c.closure->GetLobeMask() & lobe ) != 0u ) {
+					Scalar childTot = Scalar( 0 );
+					const unsigned int m = c.closure->GetLobeMask();
+					for( unsigned int b = 1u; b <= eContinuationLobeTranslucent; b <<= 1u ) {
+						if( m & b ) childTot += c.closure->GetSelectionMass( b );
+					}
+					if( childTot > Scalar( 0 ) ) {
+						sum += c.prob * ( c.closure->GetSelectionMass( lobe ) / childTot );
+					}
+				}
+			}
+			return sum;
+		}
+
+		Scalar LobeBasePdf( const unsigned int lobe, const Vector3& direction ) const
+		{
+			const Scalar m = LobeMass( lobe );
+			if( !( m > Scalar( 0 ) ) ) return Scalar( 0 );
+			Scalar sum = Scalar( 0 );
+			for( const auto& c : children ) {
+				if( c.closure && ( c.closure->GetLobeMask() & lobe ) != 0u ) {
+					Scalar childTot = Scalar( 0 );
+					const unsigned int cm = c.closure->GetLobeMask();
+					for( unsigned int b = 1u; b <= eContinuationLobeTranslucent; b <<= 1u ) {
+						if( cm & b ) childTot += c.closure->GetSelectionMass( b );
+					}
+					if( childTot > Scalar( 0 ) ) {
+						sum += c.prob * ( c.closure->GetSelectionMass( lobe ) / childTot ) *
+							c.closure->PdfMarginal( lobe, direction );
+					}
+				}
+			}
+			return sum / m;
+		}
+
+		bool PassesAnyHorizon( const unsigned int lobe, const Vector3& direction ) const
+		{
+			for( const auto& c : children ) {
+				if( c.closure && c.closure->PassesHorizon( lobe, direction ) ) return true;
+			}
+			return false;
+		}
+
+		Value Evaluate( const unsigned int mask, const Vector3& direction ) const
+		{
+			Value out = MixZero<Value>();
+			for( const auto& c : children ) {
+				if( c.closure && ( c.closure->GetLobeMask() & mask ) != 0u ) {
+					out = out + c.closure->EvaluateSubset( mask, direction ) * c.prob;
+				}
+			}
+			return out;
+		}
+
+		Value EvaluateCosWeighted( const unsigned int mask, const Vector3& direction ) const
+		{
+			Value out = MixZero<Value>();
+			for( const auto& c : children ) {
+				if( c.closure && ( c.closure->GetLobeMask() & mask ) != 0u ) {
+					out = out + c.closure->EvaluateCosWeightedSubset( mask, direction, c.normal ) * c.prob;
+				}
+			}
+			return out;
+		}
+
+		Scalar Pdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			Scalar pdf = Scalar( 0 );
+			for( const auto& c : children ) {
+				if( c.closure && ( c.closure->GetLobeMask() & mask ) != 0u ) {
+					pdf += c.prob * c.closure->PdfMarginal( mask, direction );
+				}
+			}
+			return ( RISE::IsFiniteDouble( pdf ) && pdf > Scalar( 0 ) ) ? pdf : Scalar( 0 );
+		}
+
+		Value ScatterThroughput( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			if( !( pdf > Scalar( 0 ) ) ) return MixZero<Value>();
+			return MixDivScalar( EvaluateCosWeighted( mask, direction ), pdf );
+		}
+
+		bool PassesDeterministicGate( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			if( !( pdf > Scalar( 0 ) ) ) return false;
+			const Scalar mag = MixThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return RISE::IsFiniteDouble( mag ) && mag > Scalar( 0 );
+		}
+
+		Scalar SurvivalProb( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			if( !PassesDeterministicGate( mask, direction, pdf ) ) return Scalar( 0 );
+			if( pathState.pathDepth < pathState.rrMinDepth ) return Scalar( 1 );
+			const Scalar denom = r_max( pathState.importance, pathState.rrThreshold );
+			if( !RISE::IsFiniteDouble( denom ) || denom <= Scalar( 0 ) ) return Scalar( 0 );
+			const Scalar mag = MixThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return r_min( Scalar( 1 ), pathState.importance * mag / denom );
+		}
+
+		Scalar MarchPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			return PassesDeterministicGate( mask, direction, pdf ) ? pdf : Scalar( 0 );
+		}
+
+		Scalar ReachPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			return Pdf( mask, direction ) * SurvivalProb( mask, direction );
+		}
+
+		bool SampleImpl(
+			const unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			const Scalar xiRoulette, const bool applyRoulette,
+			SampleType& sample ) const
+		{
+			sample = SampleType();
+			if( ( mask & combinedMask ) == 0u ) return false;
+
+			if( !( xiLobe >= Scalar( 0 ) ) ) xiLobe = Scalar( 0 );
+			if( xiLobe >= Scalar( 1 ) ) xiLobe = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
+
+			Scalar acc = Scalar( 0 );
+			const MixClosureChild<ClosureIface>* picked = 0;
+			Scalar xiChild = Scalar( 0 );
+			for( const auto& c : children ) {
+				if( xiLobe < acc + c.prob ) {
+					picked = &c;
+					xiChild = ( xiLobe - acc ) / c.prob;
+					if( xiChild < Scalar( 0 ) ) xiChild = Scalar( 0 );
+					if( xiChild >= Scalar( 1 ) ) xiChild = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
+					break;
+				}
+				acc += c.prob;
+			}
+			// Shortfall (1 - sum(p_i)) absorbs as an explicit null atom.
+			if( !picked || !picked->closure || ( picked->closure->GetLobeMask() & mask ) == 0u ) {
+				sample.horizonPassed = false;
+				return true;
+			}
+
+			SampleType childSample;
+			if( !picked->closure->SampleSubset(
+				mask, xiChild, xiDirection, Scalar( 0 ), false, childSample ) ) {
+				sample.horizonPassed = false;
+				return true;
+			}
+			// Check ONLY childSample.horizonPassed (not childSample.rouletteSurvived):
+			// another overlapping child may have positive response at this direction.
+			sample.ray = childSample.ray;
+			sample.lobe = childSample.lobe;
+			sample.type = childSample.type;
+			sample.singular = childSample.singular;
+			sample.horizonPassed = childSample.horizonPassed;
+			if( !sample.horizonPassed ) return true;
+
+			const Vector3 wo = Vector3Ops::Normalize( sample.ray.Dir() );
+			sample.response = Evaluate( mask, wo );
+			sample.pdf = Pdf( mask, wo );
+			sample.throughput = ScatterThroughput( mask, wo, sample.pdf );
+			if( !PassesDeterministicGate( mask, wo, sample.pdf ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.reachPdf = Scalar( 0 );
+				return true;
+			}
+			sample.survivalProbability = applyRoulette ? SurvivalProb( mask, wo ) : Scalar( 1 );
+			sample.reachPdf = sample.pdf * sample.survivalProbability;
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = MixDivScalar( sample.throughput, sample.survivalProbability );
+			}
+			return true;
+		}
+	};
+
+	class MixPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference,
+		private MixClosureBase<RISEPel, IContinuationClosurePel, ContinuationSamplePel>
+	{
+	public:
+		MixPelClosure(
+			const Point3& pt, const Vector3& defN,
+			std::vector<MixClosureChild<IContinuationClosurePel>>&& kids,
+			const ContinuationPathState& ps ) :
+			MixClosureBase<RISEPel, IContinuationClosurePel, ContinuationSamplePel>(
+				pt, defN, std::move( kids ), ps ) {}
+		unsigned int GetLobeMask() const override { return combinedMask; }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return PassesAnyHorizon( lobe, direction ); }
+		RISEPel EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		RISEPel EvaluateCosWeightedSubset( unsigned int mask, const Vector3& direction, const Vector3& ) const override
+		{ return EvaluateCosWeighted( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool HasContinuousLobes() const override { return anyContinuous; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSamplePel& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	class MixNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference,
+		private MixClosureBase<Scalar, IContinuationClosureNM, ContinuationSampleNM>
+	{
+	public:
+		MixNMClosure(
+			const Point3& pt, const Vector3& defN,
+			std::vector<MixClosureChild<IContinuationClosureNM>>&& kids,
+			const ContinuationPathState& ps ) :
+			MixClosureBase<Scalar, IContinuationClosureNM, ContinuationSampleNM>(
+				pt, defN, std::move( kids ), ps ) {}
+		unsigned int GetLobeMask() const override { return combinedMask; }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return PassesAnyHorizon( lobe, direction ); }
+		Scalar EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		Scalar EvaluateCosWeightedSubset( unsigned int mask, const Vector3& direction, const Vector3& ) const override
+		{ return EvaluateCosWeighted( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool HasContinuousLobes() const override { return anyContinuous; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSampleNM& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	bool ValidateAndComputeMixWeights(
+		const std::vector<MixMaterialChild>& children,
+		const IScalarPainter* pPassthrough,
+		const RayIntersectionGeometric& ri,
+		std::vector<Scalar>& outWeights,
+		Scalar& outEffectiveAMix )
+	{
+		outWeights.resize( children.size(), Scalar( 0 ) );
+		Scalar sum = Scalar( 0 );
+		for( size_t i = 0; i < children.size(); ++i ) {
+			const IMaterial* childMat = children[i].pMaterial;
+			if( childMat && ( childMat->TracksInteriorContainment() ||
+				childMat->IsUnresolvedMix() ||
+				!IsExactSupportedContinuationMaterial( childMat ) ) ) {
+				return false;
+			}
+			if( !children[i].pWeight ) return false;
+			const Scalar raw = children[i].pWeight->GetValuesAt( ri ).v[ScalarPainterRGB::kSingleSampleChannel];
+			if( !RISE::IsFiniteDouble( raw ) || raw < Scalar( 0 ) ) return false;
+			outWeights[i] = raw;
+			sum += raw;
+		}
+		Scalar wClear = Scalar( 0 );
+		if( pPassthrough ) {
+			const Scalar rawClear = pPassthrough->GetValuesAt( ri ).v[ScalarPainterRGB::kSingleSampleChannel];
+			if( !RISE::IsFiniteDouble( rawClear ) || rawClear < Scalar( 0 ) ) return false;
+			wClear = rawClear;
+			sum += rawClear;
+		}
+		if( sum > Scalar( 1 ) ) {
+			const Scalar invS = Scalar( 1 ) / sum;
+			for( size_t i = 0; i < children.size(); ++i ) outWeights[i] *= invS;
+			wClear *= invS;
+		}
+		const Scalar aMix = r_max( Scalar( 0 ), Scalar( 1 ) - wClear );
+		Scalar shortfall = aMix;
+		for( size_t i = 0; i < children.size(); ++i ) shortfall -= outWeights[i];
+		if( shortfall < Scalar( 0 ) ) shortfall = Scalar( 0 );
+		// Fold per-child alpha coverage into accepted-hit conditional weights
+		// (matching ObjectManager::ResolveMixHit and EvaluateExpectedGuides).
+		Scalar effTotal = shortfall;
+		for( size_t i = 0; i < children.size(); ++i ) {
+			if( !( outWeights[i] > Scalar( 0 ) ) ) continue;
+			const IMaterial* childMat = children[i].pMaterial;
+			Scalar leafAlpha = Scalar( 1 );
+			if( childMat && childMat->HasAlphaCoverage() ) {
+				leafAlpha = childMat->AlphaCoverage( ri );
+				if( !RISE::IsFiniteDouble( leafAlpha ) || leafAlpha < Scalar( 0 ) || leafAlpha > Scalar( 1 ) ) {
+					return false;
+				}
+			}
+			outWeights[i] *= leafAlpha;
+			effTotal += outWeights[i];
+		}
+		outEffectiveAMix = effTotal;
+		return true;
+	}
+}
+
+const IContinuationClosurePel* MixMaterial::MakeContinuationClosurePel(
+	const RayIntersectionGeometric& ri,
+	const IORStack& iorStack,
+	const ContinuationPathState& pathState ) const
+{
+	std::vector<Scalar> w;
+	Scalar aMix = Scalar( 0 );
+	if( !ValidateAndComputeMixWeights( children, pPassthroughWeight, ri, w, aMix ) ) return 0;
+	if( !( aMix > Scalar( 0 ) ) ) return CreateNullContinuationClosurePel();
+
+	std::vector<MixClosureChild<IContinuationClosurePel>> kids;
+	kids.reserve( children.size() );
+	for( size_t i = 0; i < children.size(); ++i ) {
+		if( !( w[i] > Scalar( 0 ) ) || !children[i].pMaterial ) continue;
+		RayIntersectionGeometric childGeom( ri );
+		if( children[i].pModifier ) children[i].pModifier->Modify( childGeom );
+		const IContinuationClosurePel* c =
+			children[i].pMaterial->MakeContinuationClosurePel( childGeom, iorStack, pathState );
+		if( !c ) {
+			for( auto& k : kids ) safe_release( k.closure );
+			return 0;
+		}
+		kids.push_back( { w[i] / aMix, c, childGeom.vNormal } );
+	}
+	if( kids.empty() ) return CreateNullContinuationClosurePel();
+	return new MixPelClosure( ri.ptIntersection, ri.vNormal, std::move( kids ), pathState );
+}
+
+const IContinuationClosureNM* MixMaterial::MakeContinuationClosureNM(
+	const RayIntersectionGeometric& ri,
+	const IORStack& iorStack,
+	const Scalar nm,
+	const ContinuationPathState& pathState ) const
+{
+	std::vector<Scalar> w;
+	Scalar aMix = Scalar( 0 );
+	if( !ValidateAndComputeMixWeights( children, pPassthroughWeight, ri, w, aMix ) ) return 0;
+	if( !( aMix > Scalar( 0 ) ) ) return CreateNullContinuationClosureNM();
+
+	std::vector<MixClosureChild<IContinuationClosureNM>> kids;
+	kids.reserve( children.size() );
+	for( size_t i = 0; i < children.size(); ++i ) {
+		if( !( w[i] > Scalar( 0 ) ) || !children[i].pMaterial ) continue;
+		RayIntersectionGeometric childGeom( ri );
+		if( children[i].pModifier ) children[i].pModifier->Modify( childGeom );
+		const IContinuationClosureNM* c =
+			children[i].pMaterial->MakeContinuationClosureNM( childGeom, iorStack, nm, pathState );
+		if( !c ) {
+			for( auto& k : kids ) safe_release( k.closure );
+			return 0;
+		}
+		kids.push_back( { w[i] / aMix, c, childGeom.vNormal } );
+	}
+	if( kids.empty() ) return CreateNullContinuationClosureNM();
+	return new MixNMClosure( ri.ptIntersection, ri.vNormal, std::move( kids ), pathState );
+}

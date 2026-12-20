@@ -38,6 +38,7 @@
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/IScalarPainter.h"
 #include "../Interfaces/IRayIntersectionModifier.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "../Utilities/Reference.h"
 #include <atomic>
 #include <vector>
@@ -157,6 +158,17 @@ namespace RISE
 			unsigned int GetChildCount() const { return static_cast<unsigned int>( children.size() ); }
 			const MixMaterialChild& GetChild( const unsigned int i ) const { return children[i]; }
 			const IScalarPainter* GetPassthroughWeight() const { return pPassthroughWeight; }
+
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack,
+				const ContinuationPathState& pathState ) const override;
+
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack,
+				Scalar nm,
+				const ContinuationPathState& pathState ) const override;
 		};
 	}
 }

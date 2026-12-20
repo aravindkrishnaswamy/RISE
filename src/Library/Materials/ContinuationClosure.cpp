@@ -22,6 +22,13 @@
 #include "IsotropicPhongMaterial.h"
 #include "LambertianLuminaireMaterial.h"
 #include "PhongLuminaireMaterial.h"
+#include "GGXMaterial.h"
+#include "CoatedMaterial.h"
+#include "HairMaterial.h"
+#include "DielectricMaterial.h"
+#include "RoughDielectricMaterial.h"
+#include "MixMaterial.h"
+#include "Material.h"
 #include <typeinfo>
 #include <type_traits>
 
@@ -494,6 +501,53 @@ namespace
 			return true;
 		}
 	};
+	class NullPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference
+	{
+	public:
+		unsigned int GetLobeMask() const override { return eContinuationLobeNone; }
+		Scalar GetSelectionMass( unsigned int ) const override { return Scalar( 0 ); }
+		Scalar BasePdf( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool PassesHorizon( unsigned int, const Vector3& ) const override { return false; }
+		RISEPel EvaluateSubset( unsigned int, const Vector3& ) const override { return RISEPel( 0, 0, 0 ); }
+		Scalar PdfMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfReachMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarchMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool HasContinuousLobes() const override { return false; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int, Scalar, const Point2&, Scalar, bool,
+			ContinuationSamplePel& sample ) const override
+		{
+			sample = ContinuationSamplePel();
+			return false;
+		}
+	};
+
+	class NullNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference
+	{
+	public:
+		unsigned int GetLobeMask() const override { return eContinuationLobeNone; }
+		Scalar GetSelectionMass( unsigned int ) const override { return Scalar( 0 ); }
+		Scalar BasePdf( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool PassesHorizon( unsigned int, const Vector3& ) const override { return false; }
+		Scalar EvaluateSubset( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfReachMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		Scalar PdfMarchMarginal( unsigned int, const Vector3& ) const override { return Scalar( 0 ); }
+		bool HasContinuousLobes() const override { return false; }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int, Scalar, const Point2&, Scalar, bool,
+			ContinuationSampleNM& sample ) const override
+		{
+			sample = ContinuationSampleNM();
+			return false;
+		}
+	};
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -509,6 +563,20 @@ ContinuationAvailability RISE::Implementation::ResolveContinuationAvailability(
 	const unsigned int glossyBounces,
 	const StabilityConfig& config )
 {
+	return ResolveContinuationAvailability(
+		closureMask, downstreamVertexAllowedByTotalDepth,
+		diffuseBounces, glossyBounces, 0u, 0u, config );
+}
+
+ContinuationAvailability RISE::Implementation::ResolveContinuationAvailability(
+	const unsigned int closureMask,
+	const bool downstreamVertexAllowedByTotalDepth,
+	const unsigned int diffuseBounces,
+	const unsigned int glossyBounces,
+	const unsigned int transmissionBounces,
+	const unsigned int translucentBounces,
+	const StabilityConfig& config )
+{
 	ContinuationAvailability result;
 	result.marchMask = closureMask;
 	if( diffuseBounces >= config.maxDiffuseBounce ) {
@@ -516,6 +584,12 @@ ContinuationAvailability RISE::Implementation::ResolveContinuationAvailability(
 	}
 	if( glossyBounces >= config.maxGlossyBounce ) {
 		result.marchMask &= ~static_cast<unsigned int>(eContinuationLobeGlossy);
+	}
+	if( transmissionBounces >= config.maxTransmissionBounce ) {
+		result.marchMask &= ~static_cast<unsigned int>(eContinuationLobeTransmission);
+	}
+	if( translucentBounces >= config.maxTranslucentBounce ) {
+		result.marchMask &= ~static_cast<unsigned int>(eContinuationLobeTranslucent);
 	}
 	result.vertexMask = downstreamVertexAllowedByTotalDepth ? result.marchMask : 0;
 	return result;
@@ -546,14 +620,40 @@ RISE::Implementation::ResolveMediumContinuationAvailability(
 }
 
 // Fail-closed allowlist of materials whose BSDF/SPF laws match this closure
-// implementation exactly; luminaire wrappers delegate to their base material.
+// implementation exactly; composite/luminaire wrappers delegate recursively.
 bool RISE::Implementation::IsExactSupportedContinuationMaterial(
 	const IMaterial* material )
 {
 	if( !material ) return false;
 	const std::type_info& type = typeid(*material);
 	if( type==typeid(LambertianMaterial) || type==typeid(OrenNayarMaterial) ||
-		type==typeid(IsotropicPhongMaterial) ) return true;
+		type==typeid(IsotropicPhongMaterial) || type==typeid(GGXMaterial) ||
+		type==typeid(HairMaterial) || type==typeid(DielectricMaterial) ||
+		type==typeid(RoughDielectricMaterial) || type==typeid(NullMaterial) ) {
+		return true;
+	}
+	if( type==typeid(CoatedMaterial) ) {
+		const CoatedMaterial* coated =
+			dynamic_cast<const CoatedMaterial*>(material);
+		if( !coated || coated->ScattersFullSphere() ) return false;
+		const IMaterial& base = coated->GetBase();
+		const std::type_info& baseType = typeid(base);
+		if( baseType!=typeid(LambertianMaterial) &&
+			baseType!=typeid(OrenNayarMaterial) &&
+			baseType!=typeid(GGXMaterial) ) return false;
+		return IsExactSupportedContinuationMaterial(&base);
+	}
+	if( type==typeid(MixMaterial) ) {
+		const MixMaterial* mix = dynamic_cast<const MixMaterial*>(material);
+		if( !mix ) return false;
+		for( unsigned int i = 0; i < mix->GetChildCount(); ++i ) {
+			const IMaterial* child = mix->GetChild(i).pMaterial;
+			if( child && ( child->TracksInteriorContainment() ||
+				child->IsUnresolvedMix() ||
+				!IsExactSupportedContinuationMaterial(child) ) ) return false;
+		}
+		return true;
+	}
 	if( type==typeid(LambertianLuminaireMaterial) ) {
 		const LambertianLuminaireMaterial* luminaire =
 			dynamic_cast<const LambertianLuminaireMaterial*>(material);
@@ -567,6 +667,16 @@ bool RISE::Implementation::IsExactSupportedContinuationMaterial(
 			luminaire ? &luminaire->GetBaseMaterial() : 0);
 	}
 	return false;
+}
+
+const IContinuationClosurePel* RISE::Implementation::CreateNullContinuationClosurePel()
+{
+	return new NullPelClosure();
+}
+
+const IContinuationClosureNM* RISE::Implementation::CreateNullContinuationClosureNM()
+{
+	return new NullNMClosure();
 }
 
 const IContinuationClosurePel* RISE::Implementation::CreateLambertianContinuationClosurePel(

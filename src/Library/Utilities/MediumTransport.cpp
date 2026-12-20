@@ -41,7 +41,7 @@ CollisionPhaseClosure::CollisionPhaseClosure(
 		if( spectral && IsContinuationPhaseClosureNMPreflightAllowlisted(medium) ) {
 			m_pPhase = medium.MakeContinuationPhaseClosureNM(scatterPoint,nm);
 			m_owned = m_pPhase != 0;
-		} else if( !spectral ) {
+		} else if( !spectral && IsContinuationPhaseClosurePelPreflightAllowlisted(medium) ) {
 			m_pPhase = medium.MakeContinuationPhaseClosurePel(scatterPoint);
 			m_owned = m_pPhase != 0;
 		}
@@ -94,6 +94,13 @@ bool MediumTransport::IsContinuationPhaseClosureNMPreflightAllowlisted(
 	return false;
 }
 
+
+bool MediumTransport::IsContinuationPhaseClosurePelPreflightAllowlisted(
+	const IMedium& medium
+	)
+{
+	return IsContinuationPhaseClosureNMPreflightAllowlisted( medium );
+}
 
 //
 // MediumScatterBSDF

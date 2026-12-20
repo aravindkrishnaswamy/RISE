@@ -109,6 +109,7 @@ namespace RISE
 		/// Derived and plugin types remain default-denied even when they inherit an
 		/// eligible built-in.
 		bool IsContinuationPhaseClosureNMPreflightAllowlisted( const IMedium& medium );
+		bool IsContinuationPhaseClosurePelPreflightAllowlisted( const IMedium& medium );
 
 		/// Adapts an IPhaseFunction to the IBSDF interface so that
 		/// LightSampler::EvaluateDirectLighting can evaluate the

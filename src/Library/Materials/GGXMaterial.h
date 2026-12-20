@@ -16,6 +16,7 @@
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/IScalarPainter.h"
 #include "../Interfaces/ILog.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "GGXBRDF.h"
 #include "GGXSPF.h"
 #include "LambertianEmitter.h"
@@ -112,6 +113,22 @@ namespace RISE
 
 			/// \return The emission properties for this material.  NULL If there is not an emitter
 			inline IEmitter* GetEmitter() const {	return pEmitter; };
+
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IORStack&,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateGGXContinuationClosurePel( *pBRDF, ri, pathState );
+			}
+
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IORStack&, const Scalar nm,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateGGXContinuationClosureNM( *pBRDF, ri, nm, pathState );
+			}
 
 			//! Rescales emissive output (backs `> modify material <name> scale`).
 			//! Non-emissive GGX (pEmitter NULL) rejects; an emissive GGX rebuilds

@@ -473,6 +473,96 @@ namespace RISE
 			const bool /*spectralDomain*/
 			) const { return IsFireMedium(); }
 
+		/// Phase 4.1: callback supplying the MIS weight w_march(t, pt) in [0, 1]
+		/// for competing chemiluminescence segment integrals.
+		typedef Scalar (*ChemSegmentWeightCallback)(
+			const Scalar sampleT,
+			const Point3& worldPt,
+			void* userData );
+
+		/// Phase 4.1: spectral chemiluminescence volume-emission source and CDF
+		/// (CH*/C2*/CO2*).  Appended strictly at the absolute vtable tail;
+		/// ordinary media have zero chem emission.
+		virtual Scalar GetChemEmissionNM(
+			const Point3& /*pt*/,
+			const Scalar /*nm*/
+			) const { return 0.0; }
+
+		virtual Scalar GetChemEmissionImportance() const { return 0.0; }
+		virtual Scalar GetChemEmissionPowerProxy() const { return 0.0; }
+		virtual bool SampleChemEmission(
+			ISampler& /*sampler*/,
+			Point3& /*point*/,
+			Scalar& pdf
+			) const { pdf = 0.0; return false; }
+		virtual Scalar ChemEmissionPdf( const Point3& /*point*/ ) const { return 0.0; }
+		virtual Scalar GetMinimumPositiveChemEmissionPdf() const { return 0.0; }
+
+		/// Phase 4.1: MIS-weighted absorption-independent chemiluminescence
+		/// segment estimator.  When `weightFn == 0` (camera rays, non-competing
+		/// segments, or media with zero chem NEE importance), delegates directly
+		/// to EstimateChemEmissionSegmentNM so exact 2-pt Gauss-Legendre on
+		/// non-competing rays is preserved bit-for-bit.  Optional
+		/// `competingSplitDist` splits quadrature panels cleanly at an
+		/// alpha-passthrough boundary (`firstAlphaPassRange`); callers guarantee
+		/// `weightFn(t, pt) == 1.0` identically for `t >= competingSplitDist`,
+		/// so implementations may skip invoking `weightFn` on panels with
+		/// `a >= competingSplitDist`.
+		/// Appended strictly at the absolute vtable tail.
+		virtual Scalar EstimateChemEmissionSegmentWeightedNM(
+			const Ray& ray,
+			const Scalar segmentStart,
+			const Scalar segmentEnd,
+			const Scalar nm,
+			ISampler& sampler,
+			const ChemSegmentWeightCallback weightFn,
+			void* userData,
+			const Scalar competingSplitDist = RISE_INFINITY
+			) const
+		{
+			(void)userData;
+			(void)competingSplitDist;
+			if( !weightFn || GetChemEmissionImportance() <= 0.0 ) {
+				return EstimateChemEmissionSegmentNM(
+					ray, segmentStart, segmentEnd, nm, sampler );
+			}
+			return 0.0;
+		}
+
+		/// Phase 4.2: shared-ray 4-wavelength HWSS chemiluminescence segment
+		/// estimator.  Evaluates up to 4 wavelengths simultaneously using one
+		/// shared panel traversal, shared sampleT, and incremental optical depth.
+		/// Appended strictly at the absolute vtable tail.
+		virtual void EstimateChemEmissionSegmentWeightedHWSS(
+			const Ray& ray,
+			const Scalar segmentStart,
+			const Scalar segmentEnd,
+			const Scalar nms[4],
+			const bool active[4],
+			ISampler& sampler,
+			const ChemSegmentWeightCallback weightFn,
+			void* userData,
+			const Scalar competingSplitDist,
+			Scalar outEmission[4]
+			) const
+		{
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				outEmission[w] = active[w]
+					? EstimateChemEmissionSegmentWeightedNM(
+						ray, segmentStart, segmentEnd, nms[w], sampler,
+						weightFn, userData, competingSplitDist )
+					: Scalar( 0.0 );
+			}
+		}
+
+		/// Phase 4.1: true iff this medium implements MIS-weighted chem march
+		/// (`EstimateChemEmissionSegmentWeightedNM`).  LightSampler admits a
+		/// medium to `chemEmissionMedia` only when this returns true, so a
+		/// custom IMedium that opts into GetChemEmissionImportance() without
+		/// overriding weighted march cannot silently drop w_march energy.
+		/// Appended strictly at the absolute vtable tail.
+		virtual bool SupportsWeightedChemEmissionSegment() const { return false; }
+
 	};
 }
 

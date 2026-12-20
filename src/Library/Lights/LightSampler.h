@@ -209,11 +209,13 @@ namespace RISE
 		{
 		public:
 			VolumeEmissionVertexSample() : pivotsReady(false), endpointAttempted(false),
-			  endpointReady(false) {}
+			  endpointReady(false), isChemEndpoint(false), familySelectionProb(1.0) {}
 
 			bool HasPivots() const { return pivotsReady; }
 			bool WasEndpointAttempted() const { return endpointAttempted; }
 			bool HasEndpoint() const { return endpointReady; }
+			bool IsChemEndpoint() const { return isChemEndpoint; }
+			Scalar FamilySelectionProb() const { return familySelectionProb; }
 			const VolumeEmissionPivotState& Pivots() const { return pivots; }
 			const VolumeEmissionSample& Endpoint() const { return endpoint; }
 
@@ -224,6 +226,8 @@ namespace RISE
 			bool pivotsReady;
 			bool endpointAttempted;
 			bool endpointReady;
+			bool isChemEndpoint;
+			Scalar familySelectionProb;
 		};
 
 		class LightSampler : public virtual Reference
@@ -281,6 +285,12 @@ namespace RISE
 			std::vector<const IMedium*>	volumeEmissionMedia;	///< Deduplicated labeled thermal emitters
 			AliasTable					volumeEmissionAlias;	///< q_m^V proportional to W_m
 			bool						volumeEmissionDistributionValid;
+			std::vector<const IMedium*>	chemEmissionMedia;		///< Phase 4.1: deduplicated spectral chem emitters
+			AliasTable					chemEmissionAlias;		///< q_m^chem proportional to W_m^chem
+			bool						chemEmissionDistributionValid;
+			std::vector<Scalar>		chemEmissionPowerProxies;
+			Scalar						spectralThermalFamilyProb;	///< q_thermal for combined spectral volume NEE
+			Scalar						spectralChemFamilyProb;		///< q_chem for combined spectral volume NEE
 			std::vector<Scalar>		positionalLightBandPowers;
 			std::vector<Scalar>		volumeEmissionPowerProxies;
 			AliasTable					equiangularPivotAlias;	///< a_r over positional lights plus emissive media
@@ -525,7 +535,9 @@ namespace RISE
 				const bool bBsdfSamplingPartnerExists = true,
 				const IORStack* pGradedIndexStack = 0,
 				const bool bSMSCoversDeltaLights = false,
-				const IORStack* pMediumStack = 0
+				const IORStack* pMediumStack = 0,
+				const IContinuationClosurePel* pClosure = 0,
+				const unsigned int closureMarchMask = 0
 				) const;
 
 			/// Spectral variant of EvaluateDirectLighting.
@@ -546,7 +558,9 @@ namespace RISE
 				const bool bBsdfSamplingPartnerExists = true,
 				const IORStack* pGradedIndexStack = 0,
 				const bool bSMSCoversDeltaLights = false,
-				const IORStack* pMediumStack = 0
+				const IORStack* pMediumStack = 0,
+				const IContinuationClosureNM* pClosure = 0,
+				const unsigned int closureMarchMask = 0
 				) const;
 
 			/// Draw a labeled thermal-emission endpoint using q_m^V p_m(y).
@@ -580,10 +594,170 @@ namespace RISE
 
 			/// Draw the shared per-vertex auxiliary state in the required order:
 			/// every medium pivot U_m unconditionally precedes the independent
-			/// labeled volume-NEE endpoint Y.
+			/// labeled volume-NEE endpoint Y.  Remains thermal-only (q_thermal=1)
+			/// so frozen RayCaster and thermal-only tests stay unchanged.
 			bool SampleVolumeEmissionVertex(
 				ISampler& sampler,
 				VolumeEmissionVertexSample& sample
+				) const;
+
+			/// Phase 4.1: draw a labeled chemiluminescence endpoint using
+			/// q_m^chem p_m^chem(y) (within the chem family).
+			bool SampleChemEmission(
+				ISampler& sampler,
+				VolumeEmissionSample& sample
+				) const;
+
+			/// Phase 4.1: labeled chemiluminescence density q_m^chem p_m^chem(y)
+			/// within the chem family.
+			Scalar ChemEmissionPdf(
+				const IMedium& medium,
+				const Point3& point
+				) const;
+
+			/// Phase 4.1: combined spectral NEE densities including family split
+			/// q_thermal / q_chem so PT's 1-sample spectral volume NEE competes
+			/// against both thermal collisions and continuous chem quadrature.
+			Scalar SpectralThermalVolumeEmissionPdf(
+				const IMedium& medium,
+				const Point3& point
+				) const;
+
+			Scalar SpectralChemVolumeEmissionPdf(
+				const IMedium& medium,
+				const Point3& point
+				) const;
+
+			/// Phase 4.1: unclipped infinite-line chord length of (pt + s*dir)
+			/// through `medium`'s world AABB (fallback 1.0 if unbounded).
+			/// Invariant to 1e-8 launch offsets and inside/outside ray origins.
+			static Scalar ComputeChemMediumLineChordLength(
+				const IMedium& medium,
+				const Point3& pt,
+				const Vector3& dir
+				);
+
+			/// Phase 4.1: draw thermal pivots U unconditionally first, then select
+			/// a single thermal or chem endpoint according to (q_thermal, q_chem).
+			bool SampleSpectralVolumeEmissionVertex(
+				ISampler& sampler,
+				VolumeEmissionVertexSample& sample
+				) const;
+
+			/// Phase 4.1: exact-null connection walk to a chem endpoint returning
+			/// transmittance, endpoint medium, and continuous chem march density
+			/// log(dirPdf) + logBoundarySurvival - 2*log(vertexDist) - log(L_line).
+			bool EvaluateChemEmissionConnectionNM(
+				const Ray& ray,
+				const Scalar walkDistance,
+				const Scalar vertexDistance,
+				const Point3& endpointPoint,
+				const IMedium& targetMedium,
+				const IMedium* pOriginMedium,
+				const IObject* pOriginMediumObject,
+				const IORStack* pOriginStack,
+				const Scalar nm,
+				const VolumeEmissionPivotState& pivots,
+				const Scalar directionPdf,
+				Scalar& outTransmittance,
+				const IMedium** pEndpointMedium,
+				MISWeights::LogDensity& outMarchDensity,
+				const bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// Phase 4.1: combined spectral (thermal + chem) surface-closure NEE.
+			Scalar EvaluateSpectralVolumeDirectLightingFromClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IContinuationClosureNM& closure,
+				const ContinuationAvailability& availability,
+				Scalar nm,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// Phase 4.1: combined spectral (thermal + chem) medium-phase NEE.
+			Scalar EvaluateSpectralVolumeDirectLightingFromPhaseClosureNM(
+				const Point3& scatterPoint,
+				const Vector3& incomingDirection,
+				const IPhaseFunction& phaseClosure,
+				const MediumContinuationAvailability& availability,
+				Scalar rouletteSurvivalProbability,
+				Scalar nm,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// Phase 4.2: native chromatic HWSS surface-closure spectral volume NEE.
+			/// Runs ONE exact-null connection walk across all active wavelengths,
+			/// pairing bundle logPBarMarch against the wavelength-independent NEE density.
+			void EvaluateSpectralVolumeDirectLightingFromClosureFireHWSS(
+				const RayIntersectionGeometric& ri,
+				const IContinuationClosureNM* const closures[4],
+				const ContinuationAvailability& availability,
+				const Scalar nms[4],
+				const bool active[4],
+				const Scalar relLogPAtVertex[4],
+				Scalar sVert,
+				unsigned int nOrig,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack,
+				bool nonEmissiveMediaDeterministic,
+				Scalar outLd[4]
+				) const;
+
+			/// Phase 4.2: native chromatic HWSS medium-phase spectral volume NEE.
+			void EvaluateSpectralVolumeDirectLightingFromPhaseClosureFireHWSS(
+				const Point3& scatterPoint,
+				const Vector3& incomingDirection,
+				const IPhaseFunction* const phaseClosures[4],
+				const MediumContinuationAvailability& availability,
+				Scalar rouletteSurvivalProbability,
+				const Scalar nms[4],
+				const bool active[4],
+				const Scalar relLogPAtVertex[4],
+				Scalar sVert,
+				unsigned int nOrig,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack,
+				bool nonEmissiveMediaDeterministic,
+				Scalar outLd[4]
+				) const;
+
+			/// Phase 4.2: native chromatic HWSS ordinary direct lighting (area,
+			/// delta, directional, ambient, env) with one shared shadow ray and
+			/// bundle-weighted BSDF/phase MIS partner `bar_p_bsdf`.
+			void EvaluateDirectLightingFireHWSS(
+				const RayIntersectionGeometric& ri,
+				const IBSDF* pBrdf,
+				const IMaterial* pMaterial,
+				const Scalar nms[4],
+				const bool active[4],
+				const Scalar priorWeights[4],
+				const IRayCaster& caster,
+				ISampler& sampler,
+				const IObject* pShadingObject,
+				const IMedium* pMedium,
+				bool isVolumeScatter,
+				const IObject* pMediumObject,
+				const IORStack* pMisIorStack,
+				Scalar neeTrainingScale,
+				bool bBsdfSamplingPartnerExists,
+				const IORStack* pMediumStack,
+				const IContinuationClosureNM* const closures[4],
+				unsigned int closureVertexMask,
+				const IPhaseFunction* const phaseClosures[4],
+				const Vector3& incomingVolDir,
+				Scalar outResult[4]
 				) const;
 
 			/// Select one equiangular pivot from the watt-dimensioned mixture.
@@ -623,6 +797,17 @@ namespace RISE
 				const bool scattered
 				) const;
 
+			/// RGB (Pel) sibling of EvaluateVolumeEmissionDistanceLogDensityNM.
+			MISWeights::LogDensity EvaluateVolumeEmissionDistanceLogDensityPel(
+				const IMedium& medium,
+				const Ray& ray,
+				const Scalar proposalMaxDist,
+				const bool surfaceBounded,
+				const VolumeEmissionPivotState* pivots,
+				const Scalar eventDistance,
+				const bool scattered
+				) const;
+
 			/// Walk the exact-null connection from a vertex to a labeled volume
 			/// endpoint once, returning physical transmittance, endpoint-medium
 			/// identity, and the competing march density conditioned on the same U.
@@ -637,7 +822,24 @@ namespace RISE
 				const Scalar directionPdf,
 				Scalar& outTransmittance,
 				const IMedium** pEndpointMedium,
-				MISWeights::LogDensity& outMarchDensity
+				MISWeights::LogDensity& outMarchDensity,
+				const bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// RGB (Pel) sibling of EvaluateVolumeEmissionConnectionNM using
+			/// deterministic channel transmittance.
+			bool EvaluateVolumeEmissionConnectionPel(
+				const Ray& ray,
+				const Scalar endpointDistance,
+				const IMedium* pOriginMedium,
+				const IObject* pOriginMediumObject,
+				const IORStack* pOriginStack,
+				const VolumeEmissionPivotState& pivots,
+				const Scalar directionPdf,
+				RISEPel& outTransmittance,
+				const IMedium** pEndpointMedium,
+				MISWeights::LogDensity& outMarchDensity,
+				const bool nonEmissiveMediaDeterministic = false
 				) const;
 
 			unsigned int GetEquiangularPivotEntryCount() const
@@ -687,7 +889,20 @@ namespace RISE
 				const VolumeEmissionVertexSample& vertexSample,
 				const IMedium* pMedium,
 				const IObject* pMediumObject,
-				const IORStack* pMediumStack = 0
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// RGB (Pel) surface-closure Phase-B volume-emission NEE estimator.
+			RISEPel EvaluateVolumeDirectLightingFromClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IContinuationClosurePel& closure,
+				const ContinuationAvailability& availability,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
 				) const;
 
 			/// Medium-vertex sibling.  A retained wavelength-bound phase closure
@@ -703,7 +918,29 @@ namespace RISE
 				const VolumeEmissionVertexSample& vertexSample,
 				const IMedium* pMedium,
 				const IObject* pMediumObject,
-				const IORStack* pMediumStack = 0
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
+				) const;
+
+			/// RGB (Pel) medium-vertex volume-emission NEE estimator.
+			/// Computes the direction-dependent post-scatter RR survival
+			/// probability from `preScatterThroughput * EvaluatePel / PdfProposal`
+			/// so chromatic phase closures maintain exact MIS partition unity.
+			RISEPel EvaluateVolumeDirectLightingFromPhaseClosurePel(
+				const Point3& scatterPoint,
+				const Vector3& incomingDirection,
+				const IPhaseFunction& phaseClosure,
+				const MediumContinuationAvailability& availability,
+				const RISEPel& preScatterThroughput,
+				unsigned int rrDepth,
+				unsigned int rrMinDepth,
+				Scalar rrThreshold,
+				Scalar rrImportance,
+				const VolumeEmissionVertexSample& vertexSample,
+				const IMedium* pMedium,
+				const IObject* pMediumObject,
+				const IORStack* pMediumStack = 0,
+				bool nonEmissiveMediaDeterministic = false
 				) const;
 
 			unsigned int GetVolumeEmissionMediumCount() const
@@ -714,6 +951,40 @@ namespace RISE
 			bool IsVolumeEmissionDistributionValid() const
 			{
 				return volumeEmissionDistributionValid;
+			}
+
+			unsigned int GetChemEmissionMediumCount() const
+			{
+				return static_cast<unsigned int>( chemEmissionMedia.size() );
+			}
+
+			bool IsChemEmissionDistributionValid() const
+			{
+				return chemEmissionDistributionValid;
+			}
+
+			bool HasVolumeEmission( const bool spectral ) const
+			{
+				return ( volumeEmissionDistributionValid && !volumeEmissionMedia.empty() ) ||
+					( spectral && chemEmissionDistributionValid && !chemEmissionMedia.empty() );
+			}
+
+			bool HasChemEmissionMedium( const IMedium& medium ) const
+			{
+				for( unsigned int i = 0; i < chemEmissionMedia.size(); ++i ) {
+					if( chemEmissionMedia[i] == &medium ) return true;
+				}
+				return false;
+			}
+
+			Scalar GetSpectralThermalFamilyProb() const
+			{
+				return spectralThermalFamilyProb;
+			}
+
+			Scalar GetSpectralChemFamilyProb() const
+			{
+				return spectralChemFamilyProb;
 			}
 
 			/// PT NEE selection PMF for a mesh luminary (LightBVH when built, else alias;

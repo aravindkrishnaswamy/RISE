@@ -56,6 +56,8 @@ namespace RISE
 		Scalar directionPdf;
 		Scalar logBoundarySurvival;
 		Scalar distanceOffset;
+		Point3 vertexOrigin;
+		bool hasVertexOrigin;
 
 		VolumeEmissionSegmentState(
 			const bool competitionAvailable_ = false,
@@ -63,13 +65,17 @@ namespace RISE
 			const Implementation::VolumeEmissionPivotState* pivots_ = 0,
 			const Scalar directionPdf_ = 0.0,
 			const Scalar logBoundarySurvival_ = 0.0,
-			const Scalar distanceOffset_ = 0.0 ) :
+			const Scalar distanceOffset_ = 0.0,
+			const Point3& vertexOrigin_ = Point3( 0, 0, 0 ),
+			const bool hasVertexOrigin_ = false ) :
 			competitionAvailable( competitionAvailable_ ),
 			continuationSingular( continuationSingular_ ),
 			pivots( pivots_ ),
 			directionPdf( directionPdf_ ),
 			logBoundarySurvival( logBoundarySurvival_ ),
-			distanceOffset( distanceOffset_ )
+			distanceOffset( distanceOffset_ ),
+			vertexOrigin( vertexOrigin_ ),
+			hasVertexOrigin( hasVertexOrigin_ )
 		{}
 	};
 
@@ -97,7 +103,34 @@ namespace RISE
 		return VolumeEmissionSegmentState(
 			state.competitionAvailable, state.continuationSingular,
 			state.pivots, state.directionPdf, nextLogSurvival,
-			nextDistanceOffset );
+			nextDistanceOffset, state.vertexOrigin, state.hasVertexOrigin );
+	}
+
+	/// Log-space sibling of AdvanceVolumeEmissionSegmentState for optically
+	/// thick segments where linear noEventProbability would underflow double.
+	inline VolumeEmissionSegmentState AdvanceVolumeEmissionSegmentStateLog(
+		const VolumeEmissionSegmentState& state,
+		const Scalar logNoEventProbability,
+		const Scalar segmentDistance
+		)
+	{
+		Scalar nextLogSurvival = -RISE_INFINITY;
+		Scalar nextDistanceOffset = RISE_INFINITY;
+		if( RISE::IsFiniteDouble(state.logBoundarySurvival) &&
+			RISE::IsFiniteDouble(logNoEventProbability) &&
+			RISE::IsFiniteDouble(state.distanceOffset) &&
+			RISE::IsFiniteDouble(segmentDistance) &&
+			state.logBoundarySurvival > -RISE_INFINITY &&
+			logNoEventProbability <= 0.0 && logNoEventProbability > -RISE_INFINITY &&
+			state.distanceOffset >= 0.0 && state.distanceOffset < RISE_INFINITY &&
+			segmentDistance >= 0.0 && segmentDistance < RISE_INFINITY ) {
+			nextLogSurvival = state.logBoundarySurvival + logNoEventProbability;
+			nextDistanceOffset = state.distanceOffset + segmentDistance;
+		}
+		return VolumeEmissionSegmentState(
+			state.competitionAvailable, state.continuationSingular,
+			state.pivots, state.directionPdf, nextLogSurvival,
+			nextDistanceOffset, state.vertexOrigin, state.hasVertexOrigin );
 	}
 
 	inline const VolumeEmissionSegmentState*& ActiveVolumeEmissionSegmentState()
@@ -356,6 +389,32 @@ namespace RISE
 			const Scalar result = log(state.directionPdf) + logDistancePdf +
 				state.logBoundarySurvival - 2.0*log(distance);
 			return RISE::IsFiniteDouble(result) ? LogDensity(true,result) : LogDensity();
+		}
+
+		/// Phase 4.1: arriving continuous chem-march MIS density in log
+		/// scene-volume measure: log(directionPdf) + logBoundarySurvival -
+		/// 2*log(distance) - log(chordLength), where distance is measured from
+		/// the un-offset originating vertex and chordLength is the unclipped
+		/// infinite-line AABB chord length through the emitting medium.
+		inline LogDensity VolumeEmissionChemMarchLogDensity(
+			const VolumeEmissionSegmentState& state,
+			const Scalar vertexDistance,
+			const Scalar chordLength
+			)
+		{
+			if( !RISE::IsFiniteDouble(state.directionPdf) ||
+				!RISE::IsFiniteDouble(state.logBoundarySurvival) ||
+				!RISE::IsFiniteDouble(vertexDistance) ||
+				!RISE::IsFiniteDouble(chordLength) ||
+				state.directionPdf <= 0.0 ||
+				state.logBoundarySurvival > 0.0 ||
+				state.logBoundarySurvival <= -RISE_INFINITY ||
+				vertexDistance <= 0.0 || chordLength <= 0.0 ) return LogDensity();
+			const Scalar result = log(state.directionPdf) +
+				state.logBoundarySurvival - 2.0*log(vertexDistance) -
+				log(chordLength);
+			return (RISE::IsFiniteDouble(result) && result > -RISE_INFINITY)
+				? LogDensity(true,result) : LogDensity();
 		}
 
 		/// Balance heuristic weight: w = pa / (pa + pb)

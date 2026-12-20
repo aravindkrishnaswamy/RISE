@@ -13,14 +13,18 @@
 
 #include "pch.h"
 #include "CoatedBRDF.h"
+#include "CoatedMaterial.h"
 #include "CoatedLayer.h"
 #include "GGXBRDF.h"
 #include "LambertianBRDF.h"
 #include "OrenNayarBRDF.h"
 #include "../Utilities/MicrofacetUtils.h"
 #include "../Utilities/MicrofacetEnergyLUT.h"
+#include "../Utilities/GeometricUtilities.h"
+#include "../Utilities/FiniteMath.h"
 #include "../Modifiers/ModifierFrame.h"
 #include "../Interfaces/ILog.h"
+#include "../Interfaces/IContinuationClosure.h"
 
 #include "../Painters/UniformScalarPainter.h"
 #include <typeinfo>
@@ -2207,4 +2211,765 @@ bool CoatedBRDF::hemisphericalAlbedoNM( const RayIntersectionGeometric& ri, cons
 	const Scalar result = cp.weight * ( F + sub ) + ( Scalar(1) - cp.weight ) * R;
 	out = r_min( r_max( result, Scalar(0) ), Scalar(1) );
 	return true;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Phase-B Continuation Closures for CoatedMaterial (Pel & NM)
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	inline bool CoatedFiniteNonnegative( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v >= Scalar( 0 );
+	}
+
+	inline bool CoatedFiniteNonnegative( const RISEPel& v )
+	{
+		return CoatedFiniteNonnegative( v[0] ) && CoatedFiniteNonnegative( v[1] ) && CoatedFiniteNonnegative( v[2] );
+	}
+
+	inline bool CoatedFinitePositive( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v > Scalar( 0 );
+	}
+
+	inline Scalar CoatedThroughputMag( const RISEPel& v )
+	{
+		return r_max( v[0], r_max( v[1], v[2] ) );
+	}
+
+	inline Scalar CoatedThroughputMag( const Scalar v )
+	{
+		return std::fabs( v );
+	}
+
+	inline RISEPel CoatedDivScalar( const RISEPel& v, const Scalar d )
+	{
+		return v * ( Scalar( 1 ) / d );
+	}
+
+	inline Scalar CoatedDivScalar( const Scalar v, const Scalar d )
+	{
+		return v / d;
+	}
+
+	inline Scalar CoatedClampUnit( const Scalar u )
+	{
+		if( !( u >= Scalar( 0 ) ) ) return Scalar( 0 );
+		const Scalar hi = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
+		return u >= Scalar( 1 ) ? hi : u;
+	}
+
+	enum CoatedSubTechnique
+	{
+		eCoatTechCoat = 0,
+		eCoatTechOuterGlossy,
+		eCoatTechInnerGlossy,
+		eCoatTechOuterDiffuse,
+		eCoatTechInnerDiffuse,
+		eCoatTechRecycledDiffuse,
+		eCoatTechCount
+	};
+
+	template<class Value, class ClosureIface>
+	struct CoatedFrozenData
+	{
+		Point3 ptIntersection;
+		OrthonormalBasis3D onb;
+		OrthonormalBasis3D coatOnb;
+		Vector3 n;
+		Vector3 geomN;
+		Vector3 r;
+		Scalar nr;
+		Scalar coatNr;
+		CoatedBRDF::CoatParams cp;
+		CoatedBRDF::SubstrateModel substrateModel;
+		bool bRecycling;
+		Scalar Tin;
+		Value Ain;
+		Value recFactor; // Used by Lambertian & RefractedCosine models
+		// Frozen DL-388 GGX lobe-reservoir data (for RefractedLobe model)
+		bool hasLobeReservoir;
+		LobeBasis lobeBasis[3];
+		LobeChannel lobeCh[3];
+		LobeTotals lobeTotals[3];
+		Scalar lobeReturnI[3];
+		// Selection weights for the 6 flat sub-techniques
+		Scalar pCoat;
+		Scalar omega;
+		Scalar omegaC;
+		Scalar omegaOuter;
+		Scalar techWeight[eCoatTechCount];
+		Scalar mGlossy;
+		Scalar mDiffuse;
+		bool outerHasDiffuse;
+		bool outerHasGlossy;
+		bool innerHasDiffuse;
+		bool innerHasGlossy;
+		// Retained immutable substrate closures (ref-counted by CoatedClosureBase)
+		const ClosureIface* pBaseOuter;
+		const ClosureIface* pBaseInner;
+		ContinuationPathState pathState;
+	};
+
+	template<class Value, class ClosureIface, class SampleType>
+	class CoatedClosureBase
+	{
+	protected:
+		CoatedFrozenData<Value, ClosureIface> d;
+
+		explicit CoatedClosureBase( const CoatedFrozenData<Value, ClosureIface>& data ) : d( data )
+		{
+			if( d.pBaseOuter ) d.pBaseOuter->addref();
+			if( d.pBaseInner ) d.pBaseInner->addref();
+		}
+
+		~CoatedClosureBase()
+		{
+			safe_release( d.pBaseOuter );
+			safe_release( d.pBaseInner );
+		}
+
+		unsigned int LobeMask() const
+		{
+			unsigned int mask = 0;
+			if( d.mDiffuse > Scalar( 0 ) ) mask |= eContinuationLobeDiffuse;
+			if( d.mGlossy > Scalar( 0 ) )  mask |= eContinuationLobeGlossy;
+			return mask;
+		}
+
+		Scalar LobeMass( const unsigned int lobe ) const
+		{
+			if( lobe == eContinuationLobeDiffuse ) return d.mDiffuse;
+			if( lobe == eContinuationLobeGlossy )  return d.mGlossy;
+			return Scalar( 0 );
+		}
+
+		bool AboveHorizon( const Vector3& direction ) const
+		{
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			return Vector3Ops::Dot( v, d.n ) > Scalar( 0 ) &&
+				Vector3Ops::Dot( v, d.geomN ) > Scalar( 0 );
+		}
+
+		Scalar RefractedBasePdf(
+			const unsigned int subLobe, const bool hasSubLobe,
+			const Vector3& v, const Scalar nv ) const
+		{
+			const Vector3 woIn = CoatedLayer::RefractIntoCoat( v, d.n, d.cp.eta );
+			const Scalar muIn = Vector3Ops::Dot( woIn, d.n );
+			if( !( muIn > Scalar( 0 ) ) ) return Scalar( 0 );
+			Scalar qIn = Scalar( 0 );
+			if( hasSubLobe && d.pBaseInner ) {
+				qIn = d.pBaseInner->PassesHorizon( subLobe, woIn )
+					? d.pBaseInner->BasePdf( subLobe, woIn ) : Scalar( 0 );
+			} else if( subLobe == eContinuationLobeDiffuse ) {
+				qIn = muIn * INV_PI;
+			}
+			return qIn * nv / ( d.cp.eta * d.cp.eta * muIn );
+		}
+
+		Scalar LobeBasePdf( const unsigned int lobe, const Vector3& direction ) const
+		{
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			const Scalar nv = Vector3Ops::Dot( v, d.n );
+			if( !( nv > Scalar( 0 ) ) ) return Scalar( 0 );
+			if( lobe == eContinuationLobeGlossy ) {
+				if( !( d.mGlossy > Scalar( 0 ) ) ) return Scalar( 0 );
+				Scalar sum = Scalar( 0 );
+				if( d.techWeight[eCoatTechCoat] > Scalar( 0 ) ) {
+					sum += d.techWeight[eCoatTechCoat] *
+						MicrofacetUtils::VNDF_Pdf_Aniso( d.r, v, d.coatOnb, d.cp.alpha, d.cp.alpha );
+				}
+				if( d.techWeight[eCoatTechOuterGlossy] > Scalar( 0 ) && d.pBaseOuter ) {
+					sum += d.techWeight[eCoatTechOuterGlossy] *
+						d.pBaseOuter->BasePdf( eContinuationLobeGlossy, v );
+				}
+				if( d.techWeight[eCoatTechInnerGlossy] > Scalar( 0 ) ) {
+					sum += d.techWeight[eCoatTechInnerGlossy] *
+						RefractedBasePdf( eContinuationLobeGlossy, d.innerHasGlossy, v, nv );
+				}
+				return sum / d.mGlossy;
+			}
+			if( lobe == eContinuationLobeDiffuse ) {
+				if( !( d.mDiffuse > Scalar( 0 ) ) ) return Scalar( 0 );
+				Scalar sum = Scalar( 0 );
+				if( d.techWeight[eCoatTechOuterDiffuse] > Scalar( 0 ) ) {
+					const Scalar qOut = ( d.outerHasDiffuse && d.pBaseOuter )
+						? d.pBaseOuter->BasePdf( eContinuationLobeDiffuse, v )
+						: ( nv * INV_PI );
+					sum += d.techWeight[eCoatTechOuterDiffuse] * qOut;
+				}
+				if( d.techWeight[eCoatTechInnerDiffuse] > Scalar( 0 ) ) {
+					sum += d.techWeight[eCoatTechInnerDiffuse] *
+						RefractedBasePdf( eContinuationLobeDiffuse, d.innerHasDiffuse, v, nv );
+				}
+				if( d.techWeight[eCoatTechRecycledDiffuse] > Scalar( 0 ) ) {
+					sum += d.techWeight[eCoatTechRecycledDiffuse] * ( nv * INV_PI );
+				}
+				return sum / d.mDiffuse;
+			}
+			return Scalar( 0 );
+		}
+
+		Value Evaluate( const unsigned int mask, const Vector3& direction ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+
+			if( ( mask & LobeMask() ) == 0 ) return zero;
+			const Vector3 v = Vector3Ops::Normalize( direction );
+			const Scalar nv = Vector3Ops::Dot( v, d.n );
+			if( d.nr < NEARZERO || nv < NEARZERO ) return zero;
+			if( Vector3Ops::Dot( v, d.geomN ) <= Scalar( 0 ) ) return zero;
+
+			if( d.cp.weight <= Scalar( 0 ) ) {
+				return d.pBaseOuter ? d.pBaseOuter->EvaluateSubset( mask, v ) : zero;
+			}
+
+			Value result = zero;
+			if( mask & eContinuationLobeGlossy ) {
+				const Scalar coatNv = Vector3Ops::Dot( d.coatOnb.w(), v );
+				const Scalar fCoat = CoatLobeValue(
+					v, d.r, d.coatOnb, coatNv, d.coatNr, d.cp.alpha, d.cp.eta, d.cp.re );
+				if constexpr ( std::is_same<Value, RISEPel>::value ) {
+					result = result + RISEPel( fCoat, fCoat, fCoat ) * d.cp.weight;
+				} else {
+					result = result + fCoat * d.cp.weight;
+				}
+			}
+
+			const Scalar Tout = Scalar( 1 ) - CoatedLayer::Fresnel( nv, d.cp.eta );
+			Value Aout;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) {
+				Aout = CoatedLayer::PassTransmittanceRGB(
+					nv, d.cp.eta, d.cp.thickness, d.cp.absorption, d.cp.tint, d.cp.tinted );
+			} else {
+				Aout = CoatedLayer::PassTransmittance(
+					nv, d.cp.eta, d.cp.thickness, d.cp.absorption, d.cp.tint[0], d.cp.tinted );
+			}
+			const Value K0 = d.Ain * Aout * ( d.Tin * Tout / ( d.cp.eta * d.cp.eta ) );
+
+			if( d.substrateModel == CoatedBRDF::eSubstrateLambertian ) {
+				const Value fBase = d.pBaseOuter ? d.pBaseOuter->EvaluateSubset( mask, v ) : zero;
+				const Value K = K0 * d.recFactor;
+				if constexpr ( std::is_same<Value, RISEPel>::value ) {
+					result = result + fBase * ( K * d.cp.weight + RISEPel( 1, 1, 1 ) * ( Scalar( 1 ) - d.cp.weight ) );
+				} else {
+					result = result + fBase * ( K * d.cp.weight + ( Scalar( 1 ) - d.cp.weight ) );
+				}
+				return result;
+			}
+
+			const Vector3 vIn = CoatedLayer::RefractIntoCoat( v, d.n, d.cp.eta );
+			const Value fIn = d.pBaseInner ? d.pBaseInner->EvaluateSubset( mask, vIn ) : zero;
+			Value sub = zero;
+			if( d.substrateModel == CoatedBRDF::eSubstrateRefractedLobe ) {
+				sub = fIn;
+				if( ( mask & eContinuationLobeDiffuse ) && d.bRecycling && d.hasLobeReservoir ) {
+					const Scalar muL = Vector3Ops::Dot( vIn, d.n );
+					if constexpr ( std::is_same<Value, RISEPel>::value ) {
+						RISEPel recM( 0, 0, 0 );
+						for( int c = 0; c < 3; ++c ) {
+							const LobeDir dL = LobeDirection( d.lobeBasis[c], muL );
+							recM[c] = LobeKernel( d.lobeTotals[c], LobeReturn( d.lobeBasis[c], d.lobeCh[c], dL ), d.lobeReturnI[c] );
+						}
+						sub = sub + recM;
+					} else {
+						const LobeDir dL = LobeDirection( d.lobeBasis[0], muL );
+						sub = sub + LobeKernel( d.lobeTotals[0], LobeReturn( d.lobeBasis[0], d.lobeCh[0], dL ), d.lobeReturnI[0] );
+					}
+				}
+			} else {
+				sub = fIn * d.recFactor;
+			}
+			result = result + ( K0 * sub ) * d.cp.weight;
+			if( d.cp.weight < Scalar( 1 ) && d.pBaseOuter ) {
+				result = result + d.pBaseOuter->EvaluateSubset( mask, v ) * ( Scalar( 1 ) - d.cp.weight );
+			}
+			return result;
+		}
+
+		Scalar Pdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			if( !AboveHorizon( direction ) ) return Scalar( 0 );
+			const unsigned int active = mask & LobeMask();
+			Scalar total = Scalar( 0 );
+			if( active & eContinuationLobeDiffuse ) total += d.mDiffuse;
+			if( active & eContinuationLobeGlossy )  total += d.mGlossy;
+			if( !( total > Scalar( 0 ) ) ) return Scalar( 0 );
+			Scalar pdf = Scalar( 0 );
+			if( active & eContinuationLobeDiffuse ) {
+				pdf += ( d.mDiffuse / total ) * LobeBasePdf( eContinuationLobeDiffuse, direction );
+			}
+			if( active & eContinuationLobeGlossy ) {
+				pdf += ( d.mGlossy / total ) * LobeBasePdf( eContinuationLobeGlossy, direction );
+			}
+			return RISE::IsFiniteDouble( pdf ) && pdf > Scalar( 0 ) ? pdf : Scalar( 0 );
+		}
+
+		Value ScatterThroughput( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+			if( !( pdf > Scalar( 0 ) ) ) return zero;
+			const Scalar cosine = Vector3Ops::Dot( Vector3Ops::Normalize( direction ), d.n );
+			if( !( cosine > Scalar( 0 ) ) ) return zero;
+			return CoatedDivScalar( Evaluate( mask, direction ) * cosine, pdf );
+		}
+
+		bool PassesDeterministicGate( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			if( !( pdf > Scalar( 0 ) ) ) return false;
+			const Scalar mag = CoatedThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return RISE::IsFiniteDouble( mag ) && mag > Scalar( 0 );
+		}
+
+		Scalar SurvivalProb( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			if( !PassesDeterministicGate( mask, direction, pdf ) ) return Scalar( 0 );
+			if( d.pathState.pathDepth < d.pathState.rrMinDepth ) return Scalar( 1 );
+			const Scalar denom = r_max( d.pathState.importance, d.pathState.rrThreshold );
+			if( !RISE::IsFiniteDouble( denom ) || denom <= Scalar( 0 ) ) return Scalar( 0 );
+			const Scalar mag = CoatedThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return r_min( Scalar( 1 ), d.pathState.importance * mag / denom );
+		}
+
+		Scalar MarchPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			return PassesDeterministicGate( mask, direction, pdf ) ? pdf : Scalar( 0 );
+		}
+
+		Scalar ReachPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			return Pdf( mask, direction ) * SurvivalProb( mask, direction );
+		}
+
+		bool SampleImpl(
+			const unsigned int mask, const Scalar xiLobe, const Point2& xiDirection,
+			const Scalar xiRoulette, const bool applyRoulette,
+			SampleType& sample ) const
+		{
+			sample = SampleType();
+			const unsigned int active = mask & LobeMask();
+			Scalar weights[eCoatTechCount] = {};
+			Scalar total = Scalar( 0 );
+			if( active & eContinuationLobeGlossy ) {
+				weights[eCoatTechCoat]        = d.techWeight[eCoatTechCoat];
+				weights[eCoatTechOuterGlossy] = d.techWeight[eCoatTechOuterGlossy];
+				weights[eCoatTechInnerGlossy] = d.techWeight[eCoatTechInnerGlossy];
+			}
+			if( active & eContinuationLobeDiffuse ) {
+				weights[eCoatTechOuterDiffuse]    = d.techWeight[eCoatTechOuterDiffuse];
+				weights[eCoatTechInnerDiffuse]    = d.techWeight[eCoatTechInnerDiffuse];
+				weights[eCoatTechRecycledDiffuse] = d.techWeight[eCoatTechRecycledDiffuse];
+			}
+			for( int i = 0; i < eCoatTechCount; ++i ) total += weights[i];
+			if( !( total > Scalar( 0 ) ) || !RISE::IsFiniteDouble( total ) ) return false;
+
+			Scalar u = CoatedClampUnit( xiLobe ) * total;
+			int chosen = -1;
+			int lastPos = -1;
+			Scalar rescaled = Scalar( 0 );
+			for( int i = 0; i < eCoatTechCount; ++i ) {
+				if( !( weights[i] > Scalar( 0 ) ) ) continue;
+				lastPos = i;
+				if( u < weights[i] ) {
+					chosen = i;
+					rescaled = CoatedClampUnit( u / weights[i] );
+					break;
+				}
+				u -= weights[i];
+			}
+			if( chosen < 0 ) {
+				if( lastPos < 0 ) return false;
+				chosen = lastPos;
+				rescaled = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
+			}
+
+			sample.lobe = ( chosen <= eCoatTechInnerGlossy )
+				? eContinuationLobeGlossy : eContinuationLobeDiffuse;
+			sample.type = ( sample.lobe == eContinuationLobeDiffuse )
+				? ScatteredRay::eRayDiffuse : ScatteredRay::eRayReflection;
+
+			Vector3 direction = -d.n;
+			bool sampledValid = false;
+			switch( chosen ) {
+			case eCoatTechCoat:
+				if( d.coatNr >= Scalar( 1e-10 ) ) {
+					const Vector3 m = MicrofacetUtils::VNDF_Sample_Aniso(
+						d.r, d.coatOnb, d.cp.alpha, d.cp.alpha, xiDirection.x, xiDirection.y );
+					const Scalar wiDotM = Vector3Ops::Dot( d.r, m );
+					if( wiDotM >= Scalar( 1e-10 ) &&
+						Vector3Ops::Dot( m, d.coatOnb.w() ) > Scalar( 0 ) ) {
+						direction = Vector3Ops::Normalize( m * ( Scalar( 2 ) * wiDotM ) - d.r );
+						sampledValid = true;
+					}
+				}
+				break;
+			case eCoatTechOuterGlossy:
+			case eCoatTechOuterDiffuse:
+				if( ( chosen == eCoatTechOuterGlossy ? d.outerHasGlossy : d.outerHasDiffuse ) && d.pBaseOuter ) {
+					SampleType child;
+					if( d.pBaseOuter->SampleSubset(
+						sample.lobe, rescaled, xiDirection, Scalar( 0 ), false, child ) &&
+						child.horizonPassed ) {
+						direction = Vector3Ops::Normalize( child.ray.Dir() );
+						sampledValid = true;
+					}
+				} else if( chosen == eCoatTechOuterDiffuse ) {
+					direction = GeometricUtilities::CreateDiffuseVector( d.onb, xiDirection );
+					sampledValid = true;
+				}
+				break;
+			case eCoatTechInnerGlossy:
+			case eCoatTechInnerDiffuse:
+				{
+					Vector3 woIn;
+					bool hasIn = false;
+					if( ( chosen == eCoatTechInnerGlossy ? d.innerHasGlossy : d.innerHasDiffuse ) && d.pBaseInner ) {
+						SampleType child;
+						if( d.pBaseInner->SampleSubset(
+							sample.lobe, rescaled, xiDirection, Scalar( 0 ), false, child ) &&
+							child.horizonPassed ) {
+							woIn = Vector3Ops::Normalize( child.ray.Dir() );
+							hasIn = true;
+						}
+					} else if( chosen == eCoatTechInnerDiffuse ) {
+						woIn = GeometricUtilities::CreateDiffuseVector( d.onb, xiDirection );
+						hasIn = true;
+					}
+					if( hasIn ) {
+						Scalar cosOut = Scalar( 0 );
+						if( CoatedLayer::RefractOutOfCoat( woIn, d.n, d.cp.eta, direction, cosOut ) ) {
+							sampledValid = true;
+						}
+					}
+				}
+				break;
+			case eCoatTechRecycledDiffuse:
+				direction = GeometricUtilities::CreateDiffuseVector( d.onb, xiDirection );
+				sampledValid = true;
+				break;
+			default:
+				break;
+			}
+
+			sample.ray = Ray( d.ptIntersection, direction );
+			sample.horizonPassed = sampledValid && AboveHorizon( direction );
+			if( !sample.horizonPassed ) return true;
+
+			sample.response = Evaluate( mask, direction );
+			sample.pdf = Pdf( mask, direction );
+			sample.throughput = ScatterThroughput( mask, direction, sample.pdf );
+			if( !PassesDeterministicGate( mask, direction, sample.pdf ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.reachPdf = Scalar( 0 );
+				return true;
+			}
+			sample.survivalProbability = applyRoulette ? SurvivalProb( mask, direction ) : Scalar( 1 );
+			sample.reachPdf = sample.pdf * sample.survivalProbability;
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = CoatedDivScalar( sample.throughput, sample.survivalProbability );
+			}
+			return true;
+		}
+	};
+
+	class CoatedPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference,
+		private CoatedClosureBase<RISEPel, IContinuationClosurePel, ContinuationSamplePel>
+	{
+	public:
+		explicit CoatedPelClosure( const CoatedFrozenData<RISEPel, IContinuationClosurePel>& data ) :
+			CoatedClosureBase<RISEPel, IContinuationClosurePel, ContinuationSamplePel>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return ( lobe & LobeMask() ) != 0 && AboveHorizon( direction ); }
+		RISEPel EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSamplePel& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	class CoatedNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference,
+		private CoatedClosureBase<Scalar, IContinuationClosureNM, ContinuationSampleNM>
+	{
+	public:
+		explicit CoatedNMClosure( const CoatedFrozenData<Scalar, IContinuationClosureNM>& data ) :
+			CoatedClosureBase<Scalar, IContinuationClosureNM, ContinuationSampleNM>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override { return LobeBasePdf( lobe, direction ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override { return ( lobe & LobeMask() ) != 0 && AboveHorizon( direction ); }
+		Scalar EvaluateSubset( unsigned int mask, const Vector3& direction ) const override { return Evaluate( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override { return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override { return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override { return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSampleNM& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	template<class Value, class ClosureIface>
+	bool ValidateAndPopulateCoatedCommon(
+		const CoatedMaterial& material, const CoatedBRDF& brdf,
+		const RayIntersectionGeometric& ri, const Scalar nm,
+		const bool spectral, CoatedFrozenData<Value, ClosureIface>& d,
+		bool& emptyGrazing )
+	{
+		emptyGrazing = false;
+		if( material.ScattersFullSphere() ||
+			!IsExactSupportedContinuationMaterial( &material.GetBase() ) ) {
+			return false;
+		}
+		if( brdf.GetSubstrateModel() == CoatedBRDF::eSubstrateOuterFrame ) {
+			return false;
+		}
+
+		// Validate raw coat parameters fail-closed before ResolveCoat clamping.
+		const Scalar rawW  = spectral ? brdf.GetCoatWeight().GetValueAtNM( ri, nm )     : brdf.GetCoatWeight().GetValuesAt( ri ).v[0];
+		const Scalar rawN  = spectral ? brdf.GetCoatIOR().GetValueAtNM( ri, nm )        : brdf.GetCoatIOR().GetValuesAt( ri ).v[0];
+		const Scalar rawA  = spectral ? brdf.GetCoatRoughness().GetValueAtNM( ri, nm )  : brdf.GetCoatRoughness().GetValuesAt( ri ).v[0];
+		const Scalar rawTh = spectral ? brdf.GetCoatThickness().GetValueAtNM( ri, nm )  : brdf.GetCoatThickness().GetValuesAt( ri ).v[0];
+		const Scalar rawAb = spectral ? brdf.GetCoatAbsorption().GetValueAtNM( ri, nm ) : brdf.GetCoatAbsorption().GetValuesAt( ri ).v[0];
+		const RISEPel rawTintRGB = ReflectanceColor( brdf.GetCoatTint(), ri );
+		if( !CoatedFiniteNonnegative( rawW ) || !CoatedFinitePositive( rawN ) ||
+			!CoatedFiniteNonnegative( rawA ) || !CoatedFiniteNonnegative( rawTh ) ||
+			!CoatedFiniteNonnegative( rawAb ) || !CoatedFiniteNonnegative( rawTintRGB ) ||
+			!CoatedFinitePositive( ri.ambientIOR ) ) {
+			return false;
+		}
+		if( spectral && !IsUntintedWhitePainter( brdf.GetCoatTint(), rawTintRGB ) ) {
+			const Scalar rawTintNM = ReflectanceColorNM( brdf.GetCoatTint(), ri, nm );
+			if( !CoatedFiniteNonnegative( rawTintNM ) ) return false;
+		}
+		if( const IPainter* pCoatNorm = brdf.GetCoatNormal() ) {
+			const IPainter& coatNormalPainter = *pCoatNorm;
+			const RISEPel enc = coatNormalPainter.GetColor( ri );
+			if( !RISE::IsFiniteDouble( enc[0] ) || !RISE::IsFiniteDouble( enc[1] ) ||
+				!RISE::IsFiniteDouble( enc[2] ) ) return false;
+		}
+
+		d.ptIntersection = ri.ptIntersection;
+		d.onb = RayFacingONB( ri );
+		d.n = d.onb.w();
+		d.r = Vector3Ops::Normalize( -ri.ray.Dir() );
+		d.nr = Vector3Ops::Dot( d.n, d.r );
+		const Vector3& geomNRaw = ( Vector3Ops::SquaredModulus( ri.vGeomNormal ) > Scalar( 1e-12 ) )
+			? ri.vGeomNormal : d.n;
+		d.geomN = ( Vector3Ops::Dot( geomNRaw, ri.ray.Dir() ) < Scalar( 0 ) ) ? geomNRaw : -geomNRaw;
+		d.substrateModel = brdf.GetSubstrateModel();
+		d.bRecycling = brdf.GetRecyclingCompensation();
+		brdf.ResolveCoat( ri, spectral ? nm : Scalar( -1 ), d.cp );
+
+		if( d.nr < NEARZERO || Vector3Ops::Dot( d.r, d.geomN ) <= Scalar( 0 ) ) {
+			emptyGrazing = true;
+			return true;
+		}
+
+		d.coatOnb = brdf.ResolveCoatFrame( ri, d.onb );
+		d.coatNr = Vector3Ops::Dot( d.coatOnb.w(), d.r );
+		d.Tin = Scalar( 1 ) - CoatedLayer::Fresnel( d.nr, d.cp.eta );
+		d.pCoat = d.cp.weight * CoatedLayer::Fresnel( d.nr, d.cp.eta );
+		d.omega = brdf.RefractedSampleFraction();
+		d.omegaC = brdf.RecycledSampleFraction();
+		d.omegaOuter = r_max( Scalar( 0 ), Scalar( 1 ) - d.omega - d.omegaC );
+		return true;
+	}
+
+	template<class Value, class ClosureIface>
+	void PopulateCoatedSelectionWeights( CoatedFrozenData<Value, ClosureIface>& d )
+	{
+		for( int i = 0; i < eCoatTechCount; ++i ) d.techWeight[i] = Scalar( 0 );
+
+		const Scalar subMass = r_max( Scalar( 0 ), Scalar( 1 ) - d.pCoat );
+		d.techWeight[eCoatTechCoat] = d.pCoat;
+
+		const unsigned int outMask = d.pBaseOuter ? d.pBaseOuter->GetLobeMask() : 0u;
+		d.outerHasDiffuse = ( outMask & eContinuationLobeDiffuse ) != 0u;
+		d.outerHasGlossy  = ( outMask & eContinuationLobeGlossy )  != 0u;
+		const Scalar outD = d.outerHasDiffuse ? d.pBaseOuter->GetSelectionMass( eContinuationLobeDiffuse ) : Scalar( 0 );
+		const Scalar outG = d.outerHasGlossy  ? d.pBaseOuter->GetSelectionMass( eContinuationLobeGlossy )  : Scalar( 0 );
+		const Scalar outTot = outD + outG;
+		const Scalar pOutD = ( outTot > Scalar( 0 ) ) ? ( outD / outTot ) : Scalar( 1 );
+		const Scalar pOutG = ( outTot > Scalar( 0 ) ) ? ( outG / outTot ) : Scalar( 0 );
+
+		d.techWeight[eCoatTechOuterDiffuse] = subMass * d.omegaOuter * pOutD;
+		d.techWeight[eCoatTechOuterGlossy]  = subMass * d.omegaOuter * pOutG;
+
+		if( d.omega > Scalar( 0 ) ) {
+			const unsigned int inMask = d.pBaseInner ? d.pBaseInner->GetLobeMask() : 0u;
+			d.innerHasDiffuse = ( inMask & eContinuationLobeDiffuse ) != 0u;
+			d.innerHasGlossy  = ( inMask & eContinuationLobeGlossy )  != 0u;
+			const Scalar inD = d.innerHasDiffuse ? d.pBaseInner->GetSelectionMass( eContinuationLobeDiffuse ) : Scalar( 0 );
+			const Scalar inG = d.innerHasGlossy  ? d.pBaseInner->GetSelectionMass( eContinuationLobeGlossy )  : Scalar( 0 );
+			const Scalar inTot = inD + inG;
+			const Scalar pInD = ( inTot > Scalar( 0 ) ) ? ( inD / inTot ) : Scalar( 1 );
+			const Scalar pInG = ( inTot > Scalar( 0 ) ) ? ( inG / inTot ) : Scalar( 0 );
+
+			d.techWeight[eCoatTechInnerDiffuse] = subMass * d.omega * pInD;
+			d.techWeight[eCoatTechInnerGlossy]  = subMass * d.omega * pInG;
+		}
+		if( d.omegaC > Scalar( 0 ) ) {
+			d.techWeight[eCoatTechRecycledDiffuse] = subMass * d.omegaC;
+		}
+
+		d.mGlossy = d.techWeight[eCoatTechCoat] +
+			d.techWeight[eCoatTechOuterGlossy] +
+			d.techWeight[eCoatTechInnerGlossy];
+		d.mDiffuse = d.techWeight[eCoatTechOuterDiffuse] +
+			d.techWeight[eCoatTechInnerDiffuse] +
+			d.techWeight[eCoatTechRecycledDiffuse];
+	}
+}
+
+const IContinuationClosurePel* RISE::Implementation::CreateCoatedContinuationClosurePel(
+	const CoatedMaterial& material, const CoatedBRDF& brdf,
+	const RayIntersectionGeometric& ri, const IORStack& iorStack,
+	const ContinuationPathState& pathState )
+{
+	CoatedFrozenData<RISEPel, IContinuationClosurePel> d = {};
+	d.pathState = pathState;
+	bool emptyGrazing = false;
+	if( !ValidateAndPopulateCoatedCommon( material, brdf, ri, Scalar( -1 ), false, d, emptyGrazing ) ) {
+		return 0;
+	}
+
+	const IContinuationClosurePel* pBaseOuter =
+		material.GetBase().MakeContinuationClosurePel( ri, iorStack, pathState );
+	if( !pBaseOuter ) return 0;
+
+	const IContinuationClosurePel* pBaseInner = 0;
+	RayIntersectionGeometric riIn( ri );
+	if( !emptyGrazing &&
+		( d.substrateModel == CoatedBRDF::eSubstrateRefractedCosine ||
+		  d.substrateModel == CoatedBRDF::eSubstrateRefractedLobe ) ) {
+		riIn = brdf.MakeSubstrateRecord( ri, d.onb, d.cp );
+		pBaseInner = material.GetBase().MakeContinuationClosurePel( riIn, iorStack, pathState );
+		if( !pBaseInner ) {
+			safe_release( pBaseOuter );
+			return 0;
+		}
+	}
+
+	if( emptyGrazing ) {
+		safe_release( pBaseOuter );
+		safe_release( pBaseInner );
+		return CreateNullContinuationClosurePel();
+	}
+
+	d.pBaseOuter = pBaseOuter;
+	d.pBaseInner = pBaseInner;
+	d.Ain = CoatedLayer::PassTransmittanceRGB(
+		d.nr, d.cp.eta, d.cp.thickness, d.cp.absorption, d.cp.tint, d.cp.tinted );
+
+	if( d.substrateModel == CoatedBRDF::eSubstrateRefractedLobe ) {
+		if( const GGXBRDF* pGGX = dynamic_cast<const GGXBRDF*>( &brdf.GetBase() ) ) {
+			Scalar alpha = Scalar( 0 );
+			ReadGGXLobeRGB( *pGGX, riIn, alpha, d.lobeCh );
+			const Scalar muV = -Vector3Ops::Dot( riIn.ray.Dir(), d.n );
+			for( int c = 0; c < 3; ++c ) {
+				const Scalar tau = ChannelTau( d.cp, d.cp.tint[c] );
+				LobeBasisCached( d.lobeBasis[c], alpha, d.cp.eta, tau );
+				d.lobeTotals[c] = LobeHemispherical( d.lobeBasis[c], d.lobeCh[c] );
+				d.lobeReturnI[c] = LobeReturn( d.lobeBasis[c], d.lobeCh[c], LobeDirection( d.lobeBasis[c], muV ) );
+			}
+			d.hasLobeReservoir = true;
+		}
+	} else {
+		const RISEPel R = brdf.SubstrateAlbedo( ri );
+		d.recFactor = RecyclingFactorRGB( d.bRecycling, InteriorDiffuseRGB( d.cp ).returned, R );
+	}
+
+	PopulateCoatedSelectionWeights( d );
+	CoatedPelClosure* closure = new CoatedPelClosure( d );
+	safe_release( pBaseOuter );
+	safe_release( pBaseInner );
+	return closure;
+}
+
+const IContinuationClosureNM* RISE::Implementation::CreateCoatedContinuationClosureNM(
+	const CoatedMaterial& material, const CoatedBRDF& brdf,
+	const RayIntersectionGeometric& ri, const IORStack& iorStack,
+	const Scalar nm, const ContinuationPathState& pathState )
+{
+	CoatedFrozenData<Scalar, IContinuationClosureNM> d = {};
+	d.pathState = pathState;
+	bool emptyGrazing = false;
+	if( !ValidateAndPopulateCoatedCommon( material, brdf, ri, nm, true, d, emptyGrazing ) ) {
+		return 0;
+	}
+
+	const IContinuationClosureNM* pBaseOuter =
+		material.GetBase().MakeContinuationClosureNM( ri, iorStack, nm, pathState );
+	if( !pBaseOuter ) return 0;
+
+	const IContinuationClosureNM* pBaseInner = 0;
+	RayIntersectionGeometric riIn( ri );
+	if( !emptyGrazing &&
+		( d.substrateModel == CoatedBRDF::eSubstrateRefractedCosine ||
+		  d.substrateModel == CoatedBRDF::eSubstrateRefractedLobe ) ) {
+		riIn = brdf.MakeSubstrateRecord( ri, d.onb, d.cp );
+		pBaseInner = material.GetBase().MakeContinuationClosureNM( riIn, iorStack, nm, pathState );
+		if( !pBaseInner ) {
+			safe_release( pBaseOuter );
+			return 0;
+		}
+	}
+
+	if( emptyGrazing ) {
+		safe_release( pBaseOuter );
+		safe_release( pBaseInner );
+		return CreateNullContinuationClosureNM();
+	}
+
+	d.pBaseOuter = pBaseOuter;
+	d.pBaseInner = pBaseInner;
+	d.Ain = CoatedLayer::PassTransmittance(
+		d.nr, d.cp.eta, d.cp.thickness, d.cp.absorption, d.cp.tint[0], d.cp.tinted );
+
+	if( d.substrateModel == CoatedBRDF::eSubstrateRefractedLobe ) {
+		if( const GGXBRDF* pGGX = dynamic_cast<const GGXBRDF*>( &brdf.GetBase() ) ) {
+			Scalar alpha = Scalar( 0 );
+			ReadGGXLobeNM( *pGGX, riIn, nm, alpha, d.lobeCh[0] );
+			const Scalar muV = -Vector3Ops::Dot( riIn.ray.Dir(), d.n );
+			LobeBasisCached( d.lobeBasis[0], alpha, d.cp.eta, ChannelTau( d.cp, d.cp.tint[0] ) );
+			d.lobeTotals[0] = LobeHemispherical( d.lobeBasis[0], d.lobeCh[0] );
+			d.lobeReturnI[0] = LobeReturn( d.lobeBasis[0], d.lobeCh[0], LobeDirection( d.lobeBasis[0], muV ) );
+			d.hasLobeReservoir = true;
+		}
+	} else {
+		const Scalar R = brdf.SubstrateAlbedoNM( ri, nm );
+		d.recFactor = RecyclingFactorNM( d.bRecycling, InteriorAt( d.cp, d.cp.tint[0] ).returned, R );
+	}
+
+	PopulateCoatedSelectionWeights( d );
+	CoatedNMClosure* closure = new CoatedNMClosure( d );
+	safe_release( pBaseOuter );
+	safe_release( pBaseInner );
+	return closure;
 }

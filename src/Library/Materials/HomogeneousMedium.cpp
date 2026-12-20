@@ -288,6 +288,21 @@ Scalar HomogeneousMedium::EvalTransmittanceNM(
 	return exp( -sigma_t_nm * dist );
 }
 
+Scalar HomogeneousMedium::EvalLogDistancePdf(
+	const Ray& /*ray*/,
+	const Scalar t,
+	const bool scattered,
+	const Scalar maxDist
+	) const
+{
+	if( m_sigma_t_max <= 0.0 ) {
+		return scattered ? -RISE_INFINITY : 0.0;
+	}
+	return scattered
+		? log( m_sigma_t_max ) - m_sigma_t_max * t
+		: -m_sigma_t_max * maxDist;
+}
+
 bool HomogeneousMedium::IsHomogeneous() const
 {
 	return true;

@@ -59,6 +59,9 @@ public:
     MicrofacetUtils::RoughDielectric::Evaluation Evaluate(const Vector3& wo,bool radiance) const;
     // Draws a direction from the SS/MS mixture; all uniform variates must lie in [0, 1).
     MicrofacetUtils::RoughDielectric::Sample Draw(Scalar u,Scalar v,Scalar lobe,Scalar technique,bool radiance) const;
+    // 3-variate sibling splitting xiLobe directly across the MS/SS mixture
+    // probability without synthetic technique values; all inputs clamped < 1.
+    MicrofacetUtils::RoughDielectric::Sample DrawFrom3(Scalar u,Scalar v,Scalar xiLobe,bool radiance) const;
 };
 } }
 #endif

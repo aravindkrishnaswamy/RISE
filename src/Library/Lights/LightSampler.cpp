@@ -40,6 +40,7 @@
 #include "../Intersection/RayIntersectionGeometric.h"
 #include "../Utilities/PathTransportUtilities.h"
 #include "../Utilities/IORStack.h"
+#include "../Utilities/MediumTracking.h"
 #include "../Utilities/OptimalMISAccumulator.h"
 #include "../Utilities/MISWeights.h"
 #include "../Utilities/EquiangularSampler.h"
@@ -53,6 +54,44 @@ using namespace RISE;
 using namespace RISE::Implementation;
 
 namespace {
+static inline RISEPel ApplyClosureMISWeightPel(
+	const RISEPel& contrib, const Scalar w,
+	const IContinuationClosurePel* pClosure, const unsigned int marchMask,
+	const Vector3& dir )
+{
+	if( !pClosure ) return contrib * w;
+	const unsigned int fullMask = pClosure->GetLobeMask();
+	const unsigned int directOnlyMask = fullMask & ~marchMask;
+	if( directOnlyMask == eContinuationLobeNone ) return contrib * w;
+	const RISEPel fMarch = pClosure->EvaluateSubset( marchMask, dir );
+	const RISEPel fDirect = pClosure->EvaluateSubset( directOnlyMask, dir );
+	RISEPel out = contrib;
+	for( int c = 0; c < 3; ++c ) {
+		const Scalar denom = fMarch[c] + fDirect[c];
+		out[c] = ( denom > Scalar( 0 ) )
+			? contrib[c] * ( ( fMarch[c] * w + fDirect[c] ) / denom )
+			: contrib[c] * w;
+	}
+	return out;
+}
+
+static inline Scalar ApplyClosureMISWeightNM(
+	const Scalar contrib, const Scalar w,
+	const IContinuationClosureNM* pClosure, const unsigned int marchMask,
+	const Vector3& dir )
+{
+	if( !pClosure ) return contrib * w;
+	const unsigned int fullMask = pClosure->GetLobeMask();
+	const unsigned int directOnlyMask = fullMask & ~marchMask;
+	if( directOnlyMask == eContinuationLobeNone ) return contrib * w;
+	const Scalar fMarch = pClosure->EvaluateSubset( marchMask, dir );
+	const Scalar fDirect = pClosure->EvaluateSubset( directOnlyMask, dir );
+	const Scalar denom = fMarch + fDirect;
+	return ( denom > Scalar( 0 ) )
+		? contrib * ( ( fMarch * w + fDirect ) / denom )
+		: contrib * w;
+}
+
 template<class Light> Scalar PhysicalProductNM(const void* light,const Vector3& out,const Scalar nm,
     std::initializer_list<PhysicalLightSpectrum::ProductTerm> factors,
     std::initializer_list<PhysicalLightSpectrum::ProductTerm> divisors)
@@ -246,6 +285,23 @@ struct ShadowTransmittanceRGB
 	}
 };
 
+struct ShadowTransmittanceDeterministicPel
+{
+	typedef RISEPel Value;
+	Value Identity() const { return RISEPel( 1, 1, 1 ); }
+	Value Zero() const { return RISEPel( 0, 0, 0 ); }
+	bool IsValid( const Value& value ) const
+	{
+		return IsFiniteDouble( value.r ) && IsFiniteDouble( value.g ) &&
+			IsFiniteDouble( value.b ) && value.r >= 0.0 && value.g >= 0.0 &&
+			value.b >= 0.0;
+	}
+	Value Evaluate( const IMedium& medium, const Ray& ray, const Scalar dist ) const
+	{
+		return medium.EvalDeterministicTransmittancePel( ray, dist );
+	}
+};
+
 struct ShadowTransmittanceNM
 {
 	typedef Scalar Value;
@@ -285,10 +341,12 @@ public:
 		const LightSampler& sampler,
 		const Scalar nm,
 		const VolumeEmissionPivotState& pivots,
-		const Scalar directionPdf ) :
+		const Scalar directionPdf,
+		const bool nonEmissiveMediaDeterministic = false ) :
 		sampler_( sampler ), nm_( nm ), pivots_( pivots ),
 		logDirection_( MISWeights::MakeLogDensity(directionPdf) ),
-		logBoundarySurvival_( 0.0 ), endpointSeen_( false ), supported_( true )
+		logBoundarySurvival_( 0.0 ), endpointSeen_( false ), supported_( true ),
+		nonEmissiveMediaDeterministic_( nonEmissiveMediaDeterministic )
 	{}
 
 	bool RequiresGeometry() const { return true; }
@@ -304,6 +362,10 @@ public:
 		if( !supported_ ) return true;
 		if( !pMedium ) {
 			if( endpointSegment ) supported_ = false;
+			return true;
+		}
+		if( !endpointSegment && nonEmissiveMediaDeterministic_ &&
+			!pMedium->HasActiveVolumeEmission(true) ) {
 			return true;
 		}
 		const MISWeights::LogDensity distanceDensity =
@@ -348,6 +410,392 @@ private:
 	MISWeights::LogDensity logEndpointDistance_;
 	bool endpointSeen_;
 	bool supported_;
+	bool nonEmissiveMediaDeterministic_;
+};
+
+class VolumeMarchProposalObserverPel
+{
+public:
+	VolumeMarchProposalObserverPel(
+		const LightSampler& sampler,
+		const VolumeEmissionPivotState& pivots,
+		const Scalar directionPdf,
+		const bool nonEmissiveMediaDeterministic = false ) :
+		sampler_( sampler ), pivots_( pivots ),
+		logDirection_( MISWeights::MakeLogDensity(directionPdf) ),
+		logBoundarySurvival_( 0.0 ), endpointSeen_( false ), supported_( true ),
+		nonEmissiveMediaDeterministic_( nonEmissiveMediaDeterministic )
+	{}
+
+	bool RequiresGeometry() const { return true; }
+
+	bool Accumulate(
+		const IMedium* pMedium,
+		const Ray& ray,
+		const Scalar travelDistance,
+		const Scalar proposalMaxDist,
+		const bool surfaceBounded,
+		const bool endpointSegment )
+	{
+		if( !supported_ ) return true;
+		if( !pMedium ) {
+			if( endpointSegment ) supported_ = false;
+			return true;
+		}
+		if( !endpointSegment && nonEmissiveMediaDeterministic_ &&
+			!pMedium->HasActiveVolumeEmission(false) ) {
+			return true;
+		}
+		const MISWeights::LogDensity distanceDensity =
+			sampler_.EvaluateVolumeEmissionDistanceLogDensityPel(
+				*pMedium,ray,proposalMaxDist,surfaceBounded,&pivots_,
+				travelDistance,endpointSegment);
+		if( !distanceDensity.hasSupport ) {
+			supported_ = false;
+			return true;
+		}
+		if( endpointSegment ) {
+			endpointSeen_ = true;
+			logEndpointDistance_ = distanceDensity;
+		} else {
+			logBoundarySurvival_ += distanceDensity.value;
+			if( !RISE::IsFiniteDouble(logBoundarySurvival_) ||
+				logBoundarySurvival_ > 0.0 ) supported_ = false;
+		}
+		return true;
+	}
+
+	void Blocked() { supported_ = false; }
+
+	MISWeights::LogDensity Finish( const Scalar endpointDistance ) const
+	{
+		if( !supported_ || !endpointSeen_ || !logDirection_.hasSupport ||
+			!logEndpointDistance_.hasSupport ||
+			!RISE::IsFiniteDouble(endpointDistance) || endpointDistance <= 0.0 ) {
+			return MISWeights::LogDensity();
+		}
+		return MISWeights::MakeLogDensityFromLogValue(
+			logDirection_.value + logBoundarySurvival_ +
+			logEndpointDistance_.value - 2.0*log(endpointDistance) );
+	}
+
+private:
+	const LightSampler& sampler_;
+	const VolumeEmissionPivotState& pivots_;
+	MISWeights::LogDensity logDirection_;
+	Scalar logBoundarySurvival_;
+	MISWeights::LogDensity logEndpointDistance_;
+	bool endpointSeen_;
+	bool supported_;
+	bool nonEmissiveMediaDeterministic_;
+};
+
+/// Phase 4.1: march-density observer for continuous chemiluminescence segment
+/// quadrature.  Accumulates preceding null-boundary no-event survival along
+/// segments i < k, never evaluates a collision distance PDF inside the
+/// endpoint segment (chem quadrature runs deterministically on every ray that
+/// enters the segment, including zero-soot sigma_t == 0 blue flames), and
+/// projects to scene-volume measure with 1 / (vertexDistance^2 * L_line).
+class VolumeChemMarchProposalObserverNM
+{
+public:
+	VolumeChemMarchProposalObserverNM(
+		const LightSampler& sampler,
+		const Scalar nm,
+		const VolumeEmissionPivotState& pivots,
+		const Scalar directionPdf,
+		const bool nonEmissiveMediaDeterministic = false ) :
+		sampler_( sampler ), nm_( nm ), pivots_( pivots ),
+		logDirection_( MISWeights::MakeLogDensity(directionPdf) ),
+		logBoundarySurvival_( 0.0 ), endpointSeen_( false ), supported_( true ),
+		nonEmissiveMediaDeterministic_( nonEmissiveMediaDeterministic )
+	{}
+
+	bool RequiresGeometry() const { return true; }
+
+	bool Accumulate(
+		const IMedium* pMedium,
+		const Ray& ray,
+		const Scalar travelDistance,
+		const Scalar proposalMaxDist,
+		const bool surfaceBounded,
+		const bool endpointSegment )
+	{
+		if( !supported_ ) return true;
+		if( !pMedium ) {
+			if( endpointSegment ) supported_ = false;
+			return true;
+		}
+		if( endpointSegment ) {
+			endpointSeen_ = true;
+			return true;
+		}
+		if( nonEmissiveMediaDeterministic_ &&
+			!pMedium->HasActiveVolumeEmission(true) ) {
+			return true;
+		}
+		const MISWeights::LogDensity distanceDensity =
+			sampler_.EvaluateVolumeEmissionDistanceLogDensityNM(
+				*pMedium, ray, proposalMaxDist, surfaceBounded, &pivots_, nm_,
+				travelDistance, false );
+		if( !distanceDensity.hasSupport ) {
+			supported_ = false;
+			return true;
+		}
+		logBoundarySurvival_ += distanceDensity.value;
+		if( !RISE::IsFiniteDouble(logBoundarySurvival_) ||
+			logBoundarySurvival_ > 0.0 ) supported_ = false;
+		return true;
+	}
+
+	void Blocked() { supported_ = false; }
+
+	MISWeights::LogDensity Finish(
+		const Scalar vertexDistance,
+		const Scalar chordLength ) const
+	{
+		if( !supported_ || !endpointSeen_ || !logDirection_.hasSupport ||
+			!RISE::IsFiniteDouble(vertexDistance) || vertexDistance <= 0.0 ||
+			!RISE::IsFiniteDouble(chordLength) || chordLength <= 0.0 ) {
+			return MISWeights::LogDensity();
+		}
+		return MISWeights::MakeLogDensityFromLogValue(
+			logDirection_.value + logBoundarySurvival_ -
+			2.0*log(vertexDistance) - log(chordLength) );
+	}
+
+private:
+	const LightSampler& sampler_;
+	const Scalar nm_;
+	const VolumeEmissionPivotState& pivots_;
+	MISWeights::LogDensity logDirection_;
+	Scalar logBoundarySurvival_;
+	bool endpointSeen_;
+	bool supported_;
+	bool nonEmissiveMediaDeterministic_;
+};
+
+struct HWSSQuadValue
+{
+	Scalar v[4];
+	HWSSQuadValue operator*( const HWSSQuadValue& o ) const
+	{
+		HWSSQuadValue r;
+		for( unsigned int i = 0; i < 4u; ++i ) r.v[i] = v[i] * o.v[i];
+		return r;
+	}
+};
+
+struct ShadowTransmittanceHWSS
+{
+	typedef HWSSQuadValue Value;
+	Scalar nms[4];
+	bool active[4];
+	ShadowTransmittanceHWSS( const Scalar nms_[4], const bool active_[4] )
+	{
+		for( unsigned int i = 0; i < 4u; ++i ) {
+			nms[i] = nms_[i];
+			active[i] = active_[i];
+		}
+	}
+	Value Identity() const
+	{
+		Value r;
+		for( unsigned int i = 0; i < 4u; ++i ) r.v[i] = active[i] ? Scalar(1.0) : Scalar(0.0);
+		return r;
+	}
+	Value Zero() const
+	{
+		Value r = { { 0.0, 0.0, 0.0, 0.0 } };
+		return r;
+	}
+	bool IsValid( const Value& val ) const
+	{
+		for( unsigned int i = 0; i < 4u; ++i ) {
+			if( !active[i] ) continue;
+			if( !RISE::IsFiniteDouble(val.v[i]) || val.v[i] < 0.0 ) return false;
+		}
+		return true;
+	}
+	Value Evaluate( const IMedium& medium, const Ray& ray, const Scalar dist ) const
+	{
+		Value r = Zero();
+		for( unsigned int i = 0; i < 4u; ++i ) {
+			if( active[i] ) r.v[i] = medium.EvalTransmittanceNM( ray, dist, nms[i] );
+		}
+		return r;
+	}
+};
+
+static inline bool IsValidLogVal( const Scalar v )
+{
+	return RISE::IsFiniteDouble(v) && v > -RISE_INFINITY && v < RISE_INFINITY;
+}
+
+class HWSSVolumeMarchProposalObserver
+{
+public:
+	HWSSVolumeMarchProposalObserver(
+		const LightSampler& sampler,
+		const Scalar nms[4],
+		const bool active[4],
+		const VolumeEmissionPivotState& pivots,
+		const Scalar relLogPAtVertex[4],
+		const Scalar sVert,
+		const unsigned int nOrig,
+		const Scalar logDirPdf[4],
+		const bool chemMode,
+		const bool nonEmissiveMediaDeterministic = false ) :
+		sampler_( sampler ), pivots_( pivots ), sVert_( sVert ),
+		nOrig_( nOrig ), chemMode_( chemMode ),
+		endpointSeen_( false ), blocked_( false ),
+		nonEmissiveMediaDeterministic_( nonEmissiveMediaDeterministic )
+	{
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			nms_[w] = nms[w];
+			relLogP_[w] = relLogPAtVertex[w];
+			logDirPdf_[w] = logDirPdf[w];
+			logBoundarySurv_[w] = 0.0;
+			logEndpointDist_[w] = 0.0;
+			laneSupported_[w] = active[w] &&
+				IsValidLogVal( relLogP_[w] ) &&
+				IsValidLogVal( logDirPdf_[w] );
+		}
+	}
+
+	bool RequiresGeometry() const { return true; }
+
+	bool Accumulate(
+		const IMedium* pMedium,
+		const Ray& ray,
+		const Scalar travelDistance,
+		const Scalar proposalMaxDist,
+		const bool surfaceBounded,
+		const bool endpointSegment )
+	{
+		if( blocked_ ) return true;
+		if( !pMedium ) {
+			if( endpointSegment ) blocked_ = true;
+			return true;
+		}
+		if( endpointSegment && chemMode_ ) {
+			endpointSeen_ = true;
+			return true;
+		}
+		if( !endpointSegment && nonEmissiveMediaDeterministic_ &&
+			!pMedium->HasActiveVolumeEmission(true) ) {
+			return true;
+		}
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !laneSupported_[w] ) continue;
+			if( endpointSegment && !chemMode_ ) {
+				// Match March's sigma_t > 0 requirement so zero-sigma_t lanes
+				// under equiangular MIS (wEq > 0) are excluded symmetrically.
+				const Point3 ep = ray.PointAtLength( travelDistance );
+				if( !( pMedium->GetCoefficientsNM( ep, nms_[w] ).sigma_t > 0.0 ) ) {
+					laneSupported_[w] = false;
+					continue;
+				}
+			}
+			const MISWeights::LogDensity d =
+				sampler_.EvaluateVolumeEmissionDistanceLogDensityNM(
+					*pMedium, ray, proposalMaxDist, surfaceBounded, &pivots_,
+					nms_[w], travelDistance, endpointSegment );
+			if( !d.hasSupport ) {
+				laneSupported_[w] = false;
+			} else if( endpointSegment ) {
+				logEndpointDist_[w] = d.value;
+			} else {
+				logBoundarySurv_[w] += d.value;
+				if( !RISE::IsFiniteDouble(logBoundarySurv_[w]) ||
+					logBoundarySurv_[w] > 0.0 ) {
+					laneSupported_[w] = false;
+				}
+			}
+		}
+		if( endpointSegment ) endpointSeen_ = true;
+		return true;
+	}
+
+	void Blocked() { blocked_ = true; }
+
+	MISWeights::LogDensity Finish(
+		const Scalar vertexDistance,
+		const Scalar chordLength = 1.0 ) const
+	{
+		if( blocked_ || !endpointSeen_ || nOrig_ == 0u ||
+			!IsValidLogVal( sVert_ ) ||
+			!RISE::IsFiniteDouble(vertexDistance) || vertexDistance <= 0.0 ||
+			( chemMode_ && ( !RISE::IsFiniteDouble(chordLength) || chordLength <= 0.0 ) ) ) {
+			return MISWeights::LogDensity();
+		}
+		const Scalar geomLog = chemMode_
+			? ( -2.0 * log(vertexDistance) - log(chordLength) )
+			: ( -2.0 * log(vertexDistance) );
+		Scalar terms[4];
+		bool hasAny = false;
+		Scalar maxTerm = -RISE_INFINITY;
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !laneSupported_[w] ) {
+				terms[w] = -RISE_INFINITY;
+				continue;
+			}
+			const Scalar t = relLogP_[w] + logDirPdf_[w] + logBoundarySurv_[w] +
+				( chemMode_ ? Scalar(0.0) : logEndpointDist_[w] ) + geomLog;
+			if( IsValidLogVal( t ) ) {
+				terms[w] = t;
+				if( !hasAny || t > maxTerm ) maxTerm = t;
+				hasAny = true;
+			} else {
+				terms[w] = -RISE_INFINITY;
+			}
+		}
+		if( !hasAny ) return MISWeights::LogDensity();
+		Scalar sumExp = 0.0;
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( IsValidLogVal( terms[w] ) ) {
+				sumExp += exp( terms[w] - maxTerm );
+			}
+		}
+		if( !(sumExp > 0.0) ) return MISWeights::LogDensity();
+		const Scalar logPBar = maxTerm + log( sumExp ) -
+			log( static_cast<Scalar>(nOrig_) ) - sVert_;
+		return MISWeights::MakeLogDensityFromLogValue( logPBar );
+	}
+
+private:
+	const LightSampler& sampler_;
+	const VolumeEmissionPivotState& pivots_;
+	Scalar nms_[4];
+	Scalar relLogP_[4];
+	Scalar logDirPdf_[4];
+	Scalar logBoundarySurv_[4];
+	Scalar logEndpointDist_[4];
+	bool laneSupported_[4];
+	Scalar sVert_;
+	unsigned int nOrig_;
+	bool chemMode_;
+	bool endpointSeen_;
+	bool blocked_;
+	bool nonEmissiveMediaDeterministic_;
+};
+
+class HWSSPhaseBSDFAdapter final : public virtual IBSDF
+{
+public:
+	HWSSPhaseBSDFAdapter( const IPhaseFunction& phase, const Vector3& inDir ) :
+		phase_( phase ), inDir_( inDir ) {}
+	void addref() const override {}
+	bool release() const override { return false; }
+	unsigned int refcount() const override { return 1u; }
+	RISEPel value( const Vector3&, const RayIntersectionGeometric& ) const override { return RISEPel(0,0,0); }
+	Scalar valueNM( const Vector3& vLightIn, const RayIntersectionGeometric&, const Scalar ) const override
+	{
+		return phase_.Evaluate( inDir_, vLightIn );
+	}
+private:
+	const IPhaseFunction& phase_;
+	const Vector3 inDir_;
 };
 
 template<typename Evaluator>
@@ -1356,6 +1804,9 @@ LightSampler::LightSampler() :
   bSceneHasObjectFireMedia( false ),
   bSceneHasNullBoundaries( false ),
   volumeEmissionDistributionValid( true ),
+  chemEmissionDistributionValid( true ),
+  spectralThermalFamilyProb( 0 ),
+  spectralChemFamilyProb( 0 ),
   equiangularPivotDistributionValid( true ),
   pLightBVH( 0 ),
   bUseLightBVH( false ),
@@ -1935,6 +2386,10 @@ void LightSampler::Prepare(
 	bSceneHasObjectFireMedia = false;
 	bSceneHasNullBoundaries = false;
 	volumeEmissionMedia.clear();
+	chemEmissionMedia.clear();
+	chemEmissionPowerProxies.clear();
+	spectralThermalFamilyProb = 0.0;
+	spectralChemFamilyProb = 0.0;
 	{
 		struct MediaScan : public IEnumCallback<IObject>
 		{
@@ -1943,6 +2398,7 @@ void LightSampler::Prepare(
 			bool foundNullBoundary;
 			bool alpha;
 			std::vector<const IMedium*> emitters;
+			std::vector<const IMedium*> chemEmitters;
 			MediaScan() : found(false), foundFire(false), foundNullBoundary(false), alpha(false) {}
 			void AddEmitter( const IMedium* medium )
 			{
@@ -1952,6 +2408,16 @@ void LightSampler::Prepare(
 					if( *i == medium ) return;
 				}
 				emitters.push_back( medium );
+			}
+			void AddChemEmitter( const IMedium* medium )
+			{
+				if( !medium || !medium->SupportsWeightedChemEmissionSegment() ||
+					medium->GetChemEmissionImportance() <= 0.0 ) return;
+				for( std::vector<const IMedium*>::const_iterator i = chemEmitters.begin();
+					i != chemEmitters.end(); ++i ) {
+					if( *i == medium ) return;
+				}
+				chemEmitters.push_back( medium );
 			}
 			bool operator()( const IObject& obj )
 			{
@@ -1965,6 +2431,7 @@ void LightSampler::Prepare(
 						foundFire = true;
 					}
 					AddEmitter( medium );
+					AddChemEmitter( medium );
 				}
 				// Continue: alpha is an independent scene capability.
 				alpha |= HasEffectiveAlphaCoverage( &obj );
@@ -1979,7 +2446,9 @@ void LightSampler::Prepare(
 		bSceneHasAlphaCoverage = scan.alpha;
 		const IMedium* globalMedium = scene.GetGlobalMedium();
 		scan.AddEmitter( globalMedium );
+		scan.AddChemEmitter( globalMedium );
 		volumeEmissionMedia.swap( scan.emitters );
+		chemEmissionMedia.swap( scan.chemEmitters );
 	}
 	volumeEmissionDistributionValid = true;
 	std::vector<double> volumeWeights( volumeEmissionMedia.size(), 0.0 );
@@ -2021,6 +2490,56 @@ void LightSampler::Prepare(
 		GlobalLog()->PrintEasyError(
 			"LightSampler:: thermal-emission medium weights exceed the representable labeled-density range" );
 		volumeEmissionAlias.Build( std::vector<double>() );
+	}
+
+	// Phase 4.1: build spectral chemiluminescence medium alias table and
+	// validate representable labeled densities + watt-dimensioned power proxies.
+	chemEmissionDistributionValid = true;
+	chemEmissionPowerProxies.assign( chemEmissionMedia.size(), 0.0 );
+	std::vector<double> chemWeights( chemEmissionMedia.size(), 0.0 );
+	double maxChemWeight = 0.0;
+	for( unsigned int i = 0; i < chemEmissionMedia.size(); ++i ) {
+		chemWeights[i] = static_cast<double>(
+			chemEmissionMedia[i]->GetChemEmissionImportance() );
+		chemEmissionPowerProxies[i] =
+			chemEmissionMedia[i]->GetChemEmissionPowerProxy();
+		if( !RISE::IsFiniteDouble(chemWeights[i]) || chemWeights[i] <= 0.0 ||
+			!RISE::IsFiniteDouble(chemEmissionPowerProxies[i]) ||
+			chemEmissionPowerProxies[i] <= 0.0 ) {
+			chemEmissionDistributionValid = false;
+		} else if( chemWeights[i] > maxChemWeight ) {
+			maxChemWeight = chemWeights[i];
+		}
+	}
+	if( chemEmissionDistributionValid && !chemWeights.empty() ) {
+		for( unsigned int i = 0; i < chemWeights.size(); ++i ) {
+			chemWeights[i] /= maxChemWeight;
+			if( chemWeights[i] <= 0.0 || !RISE::IsFiniteDouble(chemWeights[i]) ) {
+				chemEmissionDistributionValid = false;
+			}
+		}
+	}
+	if( chemEmissionDistributionValid ) {
+		chemEmissionAlias.Build( chemWeights );
+		for( unsigned int i = 0; i < chemWeights.size(); ++i ) {
+			const Scalar mediumPdf = static_cast<Scalar>(
+				chemEmissionAlias.Pdf(i) );
+			const Scalar minPointPdf =
+				chemEmissionMedia[i]->GetMinimumPositiveChemEmissionPdf();
+			const Scalar minLabeledPdf = mediumPdf * minPointPdf;
+			const Scalar minSplitLabeledPdf = Scalar( 0.05 ) * minLabeledPdf;
+			if( mediumPdf <= 0.0 || minPointPdf <= 0.0 ||
+				minLabeledPdf <= 0.0 || !RISE::IsFiniteDouble(minLabeledPdf) ||
+				minSplitLabeledPdf <= 0.0 || !RISE::IsFiniteDouble(minSplitLabeledPdf) ) {
+				chemEmissionDistributionValid = false;
+				break;
+			}
+		}
+	}
+	if( !chemEmissionDistributionValid ) {
+		GlobalLog()->PrintEasyError(
+			"LightSampler:: chem-emission medium weights exceed the representable labeled-density range" );
+		chemEmissionAlias.Build( std::vector<double>() );
 	}
 
 	// Build the equiangular pivot mixture in one common watt-dimensioned
@@ -2073,6 +2592,61 @@ void LightSampler::Prepare(
 		equiangularPivotAlias.Build( std::vector<double>() );
 		GlobalLog()->PrintEasyError(
 			"LightSampler:: equiangular pivot powers are invalid" );
+	}
+
+	// Phase 4.1: split spectral volume-NEE draws between thermal and chem
+	// emission families using watt-dimensioned power proxies, clamped to
+	// [0.05, 0.95] when both families are active so neither is starved.
+	{
+		const bool hasThermal = volumeEmissionDistributionValid &&
+			volumeEmissionAlias.IsValid() && !volumeEmissionMedia.empty();
+		const bool hasChem = chemEmissionDistributionValid &&
+			chemEmissionAlias.IsValid() && !chemEmissionMedia.empty();
+		if( hasThermal && !hasChem ) {
+			spectralThermalFamilyProb = Scalar( 1.0 );
+			spectralChemFamilyProb = Scalar( 0.0 );
+		} else if( !hasThermal && hasChem ) {
+			spectralThermalFamilyProb = Scalar( 0.0 );
+			spectralChemFamilyProb = Scalar( 1.0 );
+		} else if( hasThermal && hasChem ) {
+			Scalar maxP = 0.0;
+			for( unsigned int i = 0; i < volumeEmissionPowerProxies.size(); ++i ) {
+				if( RISE::IsFiniteDouble(volumeEmissionPowerProxies[i]) &&
+					volumeEmissionPowerProxies[i] > maxP ) {
+					maxP = volumeEmissionPowerProxies[i];
+				}
+			}
+			for( unsigned int i = 0; i < chemEmissionPowerProxies.size(); ++i ) {
+				if( RISE::IsFiniteDouble(chemEmissionPowerProxies[i]) &&
+					chemEmissionPowerProxies[i] > maxP ) {
+					maxP = chemEmissionPowerProxies[i];
+				}
+			}
+			Scalar sumTh = 0.0;
+			Scalar sumCh = 0.0;
+			if( maxP > 0.0 && RISE::IsFiniteDouble( maxP ) ) {
+				for( unsigned int i = 0; i < volumeEmissionPowerProxies.size(); ++i ) {
+					if( RISE::IsFiniteDouble(volumeEmissionPowerProxies[i]) &&
+						volumeEmissionPowerProxies[i] > 0.0 ) {
+						sumTh += volumeEmissionPowerProxies[i] / maxP;
+					}
+				}
+				for( unsigned int i = 0; i < chemEmissionPowerProxies.size(); ++i ) {
+					if( RISE::IsFiniteDouble(chemEmissionPowerProxies[i]) &&
+						chemEmissionPowerProxies[i] > 0.0 ) {
+						sumCh += chemEmissionPowerProxies[i] / maxP;
+					}
+				}
+			}
+			const Scalar rawQTh = ( sumTh + sumCh > 0.0 )
+				? ( sumTh / ( sumTh + sumCh ) )
+				: Scalar( 0.5 );
+			spectralThermalFamilyProb = fmax( Scalar( 0.05 ), fmin( Scalar( 0.95 ), rawQTh ) );
+			spectralChemFamilyProb = Scalar( 1.0 ) - spectralThermalFamilyProb;
+		} else {
+			spectralThermalFamilyProb = Scalar( 0.0 );
+			spectralChemFamilyProb = Scalar( 0.0 );
+		}
 	}
 
 	// Compute scene bounding sphere from visible objects' world AABBs.
@@ -2168,15 +2742,16 @@ void LightSampler::Prepare(
         pPreparedScene = nullptr;
         pPreparedLuminaries = nullptr;
         lightEntries.clear(); luminaryEntryIndex.clear(); positionalLightIndices.clear();
-        aliasTable.Build({}); volumeEmissionAlias.Build({}); equiangularPivotAlias.Build({});
-        volumeEmissionMedia.clear(); positionalLightBandPowers.clear(); volumeEmissionPowerProxies.clear();
+        aliasTable.Build({}); volumeEmissionAlias.Build({}); chemEmissionAlias.Build({}); equiangularPivotAlias.Build({});
+        volumeEmissionMedia.clear(); chemEmissionMedia.clear(); positionalLightBandPowers.clear(); volumeEmissionPowerProxies.clear(); chemEmissionPowerProxies.clear();
+        spectralThermalFamilyProb = 0; spectralChemFamilyProb = 0;
         cachedTotalExitance = 0; positionalLightTotalExitance = 0;
         cachedEnvSelectProb = 0; cachedSceneRadius = 0;
         SetEnvironmentSampler(nullptr,nullptr);
         delete pLightBVH; pLightBVH = nullptr;
         bSceneHasObjectMedia = false; bSceneHasObjectFireMedia = false;
         bSceneHasNullBoundaries = false; bSceneHasAlphaCoverage = false;
-        volumeEmissionDistributionValid = false; equiangularPivotDistributionValid = false;
+        volumeEmissionDistributionValid = false; chemEmissionDistributionValid = false; equiangularPivotDistributionValid = false;
         ClearMotionSweep();
         throw;
     }
@@ -2992,7 +3567,9 @@ RISEPel LightSampler::EvaluateDirectLighting(
 	const bool bBsdfSamplingPartnerExists,
 	const IORStack* pGradedIndexStack,
 	const bool bSMSCoversDeltaLights,
-	const IORStack* pMediumStack
+	const IORStack* pMediumStack,
+	const IContinuationClosurePel* pClosure,
+	const unsigned int closureMarchMask
 	) const
 {
     MediumBoundaryHits boundaryHits;
@@ -3678,7 +4255,9 @@ RISEPel LightSampler::EvaluateDirectLighting(
 						// direction the GUIDED MIXTURE reaches, and the
 						// hook is what knows that (see
 						// IGuidedNEEPdfBlend's contract).
-						Scalar p_bsdf = pMaterial->Pdf( vToLight, ri, misIOR );
+						Scalar p_bsdf = pClosure
+							? pClosure->PdfMarginal( closureMarchMask, vToLight )
+							: pMaterial->Pdf( vToLight, ri, misIOR );
 						if( pGuidedBlend && !isVolumeScatter ) {
 							p_bsdf = pGuidedBlend->Blend( vToLight, p_bsdf );
 						}
@@ -3748,7 +4327,8 @@ RISEPel LightSampler::EvaluateDirectLighting(
 							{
 								w = PowerHeuristic( p_light, p_bsdf );
 							}
-							contrib = contrib * w;
+							contrib = ApplyClosureMISWeightPel(
+								contrib, w, pClosure, closureMarchMask, vToLight );
 						}
 					}
 
@@ -3883,7 +4463,9 @@ RISEPel LightSampler::EvaluateDirectLighting(
 					// DL-74 P2: live stack, not the 1.0 sentinel -- see the
 					// area-light arm above for the derivation.
 					const IORStack& misIOR = pMisIorStack ? *pMisIorStack : defaultIOR;
-					Scalar pBsdf = pMaterial->Pdf( envDir, ri, misIOR );
+					Scalar pBsdf = pClosure
+						? pClosure->PdfMarginal( closureMarchMask, envDir )
+						: pMaterial->Pdf( envDir, ri, misIOR );
 					// DL-74 P2-2 (round-4 review): the blend runs OUTSIDE
 					// the `pBsdf > 0` gate.  Round 3 kept it inside on the
 					// rationale that a zero aggregate pdf means "the
@@ -3913,7 +4495,8 @@ RISEPel LightSampler::EvaluateDirectLighting(
 						{
 							w = PowerHeuristic( envPdf, pBsdf );
 						}
-						envContrib = envContrib * w;
+						envContrib = ApplyClosureMISWeightPel(
+							envContrib, w, pClosure, closureMarchMask, envDir );
 					}
 				}
 
@@ -4010,8 +4593,140 @@ bool LightSampler::SampleVolumeEmissionVertex(
 	sample = VolumeEmissionVertexSample();
 	sample.pivotsReady = SampleVolumeEmissionPivots( sampler, sample.pivots );
 	if( !sample.pivotsReady ) return false;
+	if( !volumeEmissionDistributionValid || !volumeEmissionAlias.IsValid() || volumeEmissionMedia.empty() ) {
+		sample.endpointReady = false;
+		return false;
+	}
 	sample.endpointAttempted = true;
 	sample.endpointReady = SampleVolumeEmission( sampler, sample.endpoint );
+	return sample.endpointReady;
+}
+
+Scalar LightSampler::ComputeChemMediumLineChordLength(
+	const IMedium& medium,
+	const Point3& pt,
+	const Vector3& dir
+	)
+{
+	Point3 bbMin, bbMax;
+	if( !medium.GetBoundingBox( bbMin, bbMax ) ) {
+		return Scalar( 1.0 );
+	}
+	Scalar tEntry = -RISE_INFINITY;
+	Scalar tExit = RISE_INFINITY;
+	const Scalar o[3] = { pt.x, pt.y, pt.z };
+	const Scalar d[3] = { dir.x, dir.y, dir.z };
+	const Scalar mn[3] = { bbMin.x, bbMin.y, bbMin.z };
+	const Scalar mx[3] = { bbMax.x, bbMax.y, bbMax.z };
+	for( int a = 0; a < 3; ++a ) {
+		if( std::fabs( d[a] ) > Scalar( 1e-20 ) ) {
+			Scalar t0 = ( mn[a] - o[a] ) / d[a];
+			Scalar t1 = ( mx[a] - o[a] ) / d[a];
+			if( t0 > t1 ) { const Scalar tmp = t0; t0 = t1; t1 = tmp; }
+			if( t0 > tEntry ) tEntry = t0;
+			if( t1 < tExit ) tExit = t1;
+		} else if( o[a] < mn[a] || o[a] > mx[a] ) {
+			return Scalar( 0.0 );
+		}
+	}
+	const Scalar chord = tExit - tEntry;
+	return ( RISE::IsFiniteDouble( chord ) && chord > Scalar( 0.0 ) ) ? chord : Scalar( 0.0 );
+}
+
+bool LightSampler::SampleChemEmission(
+	ISampler& sampler,
+	VolumeEmissionSample& sample
+	) const
+{
+	sample = VolumeEmissionSample();
+	if( !chemEmissionDistributionValid || !chemEmissionAlias.IsValid() ||
+		chemEmissionMedia.empty() ) return false;
+	const unsigned int mediumIndex = chemEmissionAlias.Sample( sampler.Get1D() );
+	if( mediumIndex >= chemEmissionMedia.size() ) return false;
+	sample.pMedium = chemEmissionMedia[mediumIndex];
+	sample.mediumSelectionPdf = static_cast<Scalar>(
+		chemEmissionAlias.Pdf( mediumIndex ) );
+	if( !sample.pMedium || sample.mediumSelectionPdf <= 0.0 ||
+		!sample.pMedium->SampleChemEmission(
+			sampler, sample.point, sample.pointPdf ) ) {
+		sample = VolumeEmissionSample();
+		return false;
+	}
+	sample.pdf = sample.mediumSelectionPdf * sample.pointPdf;
+	return RISE::IsFiniteDouble( sample.pdf ) && sample.pdf > 0.0;
+}
+
+Scalar LightSampler::ChemEmissionPdf(
+	const IMedium& medium,
+	const Point3& point
+	) const
+{
+	if( !chemEmissionDistributionValid || !chemEmissionAlias.IsValid() ) return 0.0;
+	for( unsigned int i = 0; i < chemEmissionMedia.size(); ++i ) {
+		if( chemEmissionMedia[i] == &medium ) {
+			return static_cast<Scalar>( chemEmissionAlias.Pdf(i) ) *
+				medium.ChemEmissionPdf( point );
+		}
+	}
+	return 0.0;
+}
+
+Scalar LightSampler::SpectralThermalVolumeEmissionPdf(
+	const IMedium& medium,
+	const Point3& point
+	) const
+{
+	if( spectralThermalFamilyProb <= 0.0 ) return 0.0;
+	return spectralThermalFamilyProb * VolumeEmissionPdf( medium, point );
+}
+
+Scalar LightSampler::SpectralChemVolumeEmissionPdf(
+	const IMedium& medium,
+	const Point3& point
+	) const
+{
+	if( spectralChemFamilyProb <= 0.0 ) return 0.0;
+	return spectralChemFamilyProb * ChemEmissionPdf( medium, point );
+}
+
+bool LightSampler::SampleSpectralVolumeEmissionVertex(
+	ISampler& sampler,
+	VolumeEmissionVertexSample& sample
+	) const
+{
+	RecordSSSContainedVolumeEndpointAttempt();
+	sample = VolumeEmissionVertexSample();
+	sample.pivotsReady = SampleVolumeEmissionPivots( sampler, sample.pivots );
+	if( !sample.pivotsReady ) return false;
+
+	const bool hasThermal = volumeEmissionDistributionValid &&
+		volumeEmissionAlias.IsValid() && !volumeEmissionMedia.empty() &&
+		spectralThermalFamilyProb > 0.0;
+	const bool hasChem = chemEmissionDistributionValid &&
+		chemEmissionAlias.IsValid() && !chemEmissionMedia.empty() &&
+		spectralChemFamilyProb > 0.0;
+	if( !hasThermal && !hasChem ) {
+		sample.endpointReady = false;
+		return false;
+	}
+	sample.endpointAttempted = true;
+
+	bool chooseChem = false;
+	if( hasThermal && hasChem ) {
+		chooseChem = ( sampler.Get1D() >= spectralThermalFamilyProb );
+	} else {
+		chooseChem = hasChem;
+	}
+
+	if( chooseChem ) {
+		sample.isChemEndpoint = true;
+		sample.familySelectionProb = spectralChemFamilyProb;
+		sample.endpointReady = SampleChemEmission( sampler, sample.endpoint );
+	} else {
+		sample.isChemEndpoint = false;
+		sample.familySelectionProb = spectralThermalFamilyProb;
+		sample.endpointReady = SampleVolumeEmission( sampler, sample.endpoint );
+	}
 	return sample.endpointReady;
 }
 
@@ -4162,6 +4877,46 @@ MISWeights::LogDensity LightSampler::EvaluateVolumeEmissionDistanceLogDensityNM(
 		wDt,deltaTracking,wEq,MISWeights::MakeLogDensity(equiangularPdf));
 }
 
+MISWeights::LogDensity LightSampler::EvaluateVolumeEmissionDistanceLogDensityPel(
+	const IMedium& medium,
+	const Ray& ray,
+	const Scalar proposalMaxDist,
+	const bool surfaceBounded,
+	const VolumeEmissionPivotState* pivots,
+	const Scalar eventDistance,
+	const bool scattered
+	) const
+{
+	if( !RISE::IsFiniteDouble(eventDistance) || eventDistance <= 0.0 ||
+		!RISE::IsFiniteDouble(proposalMaxDist) || proposalMaxDist <= 0.0 ||
+		eventDistance > proposalMaxDist ) return MISWeights::LogDensity();
+	const MISWeights::LogDensity deltaTracking =
+		MISWeights::MakeLogDensityFromLogValue(
+			medium.EvalLogDistancePdf(
+				ray,eventDistance,scattered,proposalMaxDist) );
+	const bool hasSharedPivots = pivots &&
+		pivots->mediumPivots.size()==volumeEmissionMedia.size();
+	Scalar tNear = 0.0;
+	Scalar tFar = proposalMaxDist;
+	const bool useEquiangular = hasSharedPivots &&
+		equiangularPivotDistributionValid && equiangularPivotAlias.IsValid() &&
+		equiangularPivotAlias.Size() > 0 &&
+		ResolveEquiangularSegmentInterval(
+			medium,ray,proposalMaxDist,surfaceBounded,tNear,tFar);
+	const Scalar wEq = useEquiangular ?
+		medium.EvalEquiangularStrategyWeight(ray,tNear,tFar) : 0.0;
+	if( !(wEq > 0.0) ) return deltaTracking;
+	const Scalar wDt = 1.0 - wEq;
+	if( !scattered ) {
+		return deltaTracking.hasSupport ? MISWeights::LogDensity(
+			true,deltaTracking.value+log(wDt)) : MISWeights::LogDensity();
+	}
+	const Scalar equiangularPdf = EquiangularDistancePdf(
+		*pivots,ray,tNear,tFar,true,eventDistance);
+	return MISWeights::WeightedMixtureLogDensity(
+		wDt,deltaTracking,wEq,MISWeights::MakeLogDensity(equiangularPdf));
+}
+
 bool LightSampler::EvaluateVolumeEmissionConnectionNM(
 	const Ray& ray,
 	const Scalar endpointDistance,
@@ -4173,7 +4928,8 @@ bool LightSampler::EvaluateVolumeEmissionConnectionNM(
 	const Scalar directionPdf,
 	Scalar& outTransmittance,
 	const IMedium** pEndpointMedium,
-	MISWeights::LogDensity& outMarchDensity
+	MISWeights::LogDensity& outMarchDensity,
+	const bool nonEmissiveMediaDeterministic
 	) const
 {
 	outTransmittance = 0.0;
@@ -4182,10 +4938,77 @@ bool LightSampler::EvaluateVolumeEmissionConnectionNM(
 	if( !pPreparedScene || !RISE::IsFiniteDouble(endpointDistance) ||
 		endpointDistance <= 0.0 ) return false;
 	VolumeMarchProposalObserverNM marchObserver(
-		*this,nm,pivots,directionPdf);
+		*this,nm,pivots,directionPdf,nonEmissiveMediaDeterministic);
 	const bool walked = EvaluateShadowMediumTransmittanceImpl(
 		ray,endpointDistance,pOriginMedium,pOriginMediumObject,pPreparedScene,
 		bSceneHasObjectMedia,ShadowTransmittanceNM(nm),outTransmittance,
+		pOriginStack,pEndpointMedium,eShadowBoundaryExactNullOnly,marchObserver);
+	if( walked ) outMarchDensity = marchObserver.Finish(endpointDistance);
+	return walked;
+}
+
+bool LightSampler::EvaluateChemEmissionConnectionNM(
+	const Ray& ray,
+	const Scalar walkDistance,
+	const Scalar vertexDistance,
+	const Point3& endpointPoint,
+	const IMedium& targetMedium,
+	const IMedium* pOriginMedium,
+	const IObject* pOriginMediumObject,
+	const IORStack* pOriginStack,
+	const Scalar nm,
+	const VolumeEmissionPivotState& pivots,
+	const Scalar directionPdf,
+	Scalar& outTransmittance,
+	const IMedium** pEndpointMedium,
+	MISWeights::LogDensity& outMarchDensity,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	outTransmittance = 0.0;
+	outMarchDensity = MISWeights::LogDensity();
+	if( pEndpointMedium ) *pEndpointMedium = 0;
+	if( !pPreparedScene || !RISE::IsFiniteDouble(walkDistance) ||
+		walkDistance <= 0.0 || !RISE::IsFiniteDouble(vertexDistance) ||
+		vertexDistance <= 0.0 ) return false;
+	VolumeChemMarchProposalObserverNM marchObserver(
+		*this, nm, pivots, directionPdf, nonEmissiveMediaDeterministic );
+	const bool walked = EvaluateShadowMediumTransmittanceImpl(
+		ray, walkDistance, pOriginMedium, pOriginMediumObject, pPreparedScene,
+		bSceneHasObjectMedia, ShadowTransmittanceNM(nm), outTransmittance,
+		pOriginStack, pEndpointMedium, eShadowBoundaryExactNullOnly, marchObserver );
+	if( walked ) {
+		const Scalar chordLength = ComputeChemMediumLineChordLength(
+			targetMedium, endpointPoint, ray.Dir() );
+		outMarchDensity = marchObserver.Finish( vertexDistance, chordLength );
+	}
+	return walked;
+}
+
+bool LightSampler::EvaluateVolumeEmissionConnectionPel(
+	const Ray& ray,
+	const Scalar endpointDistance,
+	const IMedium* pOriginMedium,
+	const IObject* pOriginMediumObject,
+	const IORStack* pOriginStack,
+	const VolumeEmissionPivotState& pivots,
+	const Scalar directionPdf,
+	RISEPel& outTransmittance,
+	const IMedium** pEndpointMedium,
+	MISWeights::LogDensity& outMarchDensity,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	outTransmittance = RISEPel( 0, 0, 0 );
+	outMarchDensity = MISWeights::LogDensity();
+	if( pEndpointMedium ) *pEndpointMedium = 0;
+	if( !pPreparedScene || !RISE::IsFiniteDouble(endpointDistance) ||
+		endpointDistance <= 0.0 ) return false;
+	VolumeMarchProposalObserverPel marchObserver(
+		*this,pivots,directionPdf,nonEmissiveMediaDeterministic);
+	const bool walked = EvaluateShadowMediumTransmittanceImpl(
+		ray,endpointDistance,pOriginMedium,pOriginMediumObject,pPreparedScene,
+		bSceneHasObjectMedia,ShadowTransmittanceDeterministicPel(),outTransmittance,
 		pOriginStack,pEndpointMedium,eShadowBoundaryExactNullOnly,marchObserver);
 	if( walked ) outMarchDensity = marchObserver.Finish(endpointDistance);
 	return walked;
@@ -4258,7 +5081,8 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromClosureNM(
 	const VolumeEmissionVertexSample& vertexSample,
 	const IMedium* pMedium,
 	const IObject* pMediumObject,
-	const IORStack* pMediumStack
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
 	) const
 {
 	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
@@ -4270,28 +5094,51 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromClosureNM(
 		endpoint.point,ri.ptIntersection);
 	const Scalar distance = Vector3Ops::NormalizeMag(direction);
 	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return 0.0;
-	const Scalar cosine = fabs(Vector3Ops::Dot(direction,ri.vNormal));
-	if( cosine <= 0.0 ) return 0.0;
 
 	const unsigned int fullMask = closure.GetLobeMask();
 	const unsigned int marchMask = availability.marchMask&fullMask;
 	const unsigned int directOnlyMask = fullMask&~marchMask;
-	const Scalar responseMarch = closure.EvaluateSubset(marchMask,direction);
-	const Scalar responseDirectOnly =
-		closure.EvaluateSubset(directOnlyMask,direction);
+	const Scalar responseMarch = closure.EvaluateCosWeightedSubset(
+		marchMask,direction,ri.vNormal);
+	const Scalar responseDirectOnly = closure.EvaluateCosWeightedSubset(
+		directOnlyMask,direction,ri.vNormal);
 	if( responseMarch <= 0.0 && responseDirectOnly <= 0.0 ) return 0.0;
 	const bool terminalSourceOnly = availability.vertexMask != marchMask;
 	const Scalar directionPdf = terminalSourceOnly ?
 		closure.PdfMarchMarginal(marchMask,direction) :
 		closure.PdfReachMarginal(marchMask,direction);
 
+	// Transmissive interfaces (e.g. RoughDielectricMaterial): when connecting
+	// across the boundary into the far side, advance the ray origin by 1e-8
+	// (matching PathTracingIntegrator's continuation launch) so the ray clears
+	// Object::IntersectRay's 1e-12 incident backoff, and walk in the post-
+	// crossing IORStack and its resolved medium.
+	Ray shadowRay( ri.ptIntersection, direction );
+	Scalar walkDistance = distance;
+	const IMedium* walkMedium = pMedium;
+	const IObject* walkMediumObject = pMediumObject;
+	const IORStack* walkStack = pMediumStack;
+	IORStack transmittedStack( 1.0 );
+	if( closure.ResolveOutgoingIORStack( direction, transmittedStack ) ) {
+		const Scalar kCrossingOffset = Scalar( 1e-8 );
+		if( distance <= kCrossingOffset ) return 0.0;
+		shadowRay.Advance( kCrossingOffset );
+		walkDistance = distance - kCrossingOffset;
+		walkStack = &transmittedStack;
+		walkMediumObject = 0;
+		walkMedium = pPreparedScene
+			? MediumTracking::GetCurrentMediumWithObject(
+				transmittedStack, pPreparedScene, walkMediumObject )
+			: 0;
+	}
+
 	Scalar transmittance = 0.0;
 	const IMedium* endpointMedium = 0;
 	MISWeights::LogDensity marchDensity;
 	if( !EvaluateVolumeEmissionConnectionNM(
-		Ray(ri.ptIntersection,direction),distance,pMedium,pMediumObject,
-		pMediumStack,nm,vertexSample.Pivots(),directionPdf,transmittance,
-		&endpointMedium,marchDensity) ) return 0.0;
+		shadowRay,walkDistance,walkMedium,walkMediumObject,
+		walkStack,nm,vertexSample.Pivots(),directionPdf,transmittance,
+		&endpointMedium,marchDensity,nonEmissiveMediaDeterministic) ) return 0.0;
 	if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
 	const Scalar emission = endpoint.pMedium->GetThermalEmissionNM(
 		endpoint.point,nm);
@@ -4301,8 +5148,84 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromClosureNM(
 	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
 		neeDensity,marchDensity);
 	const Scalar response = responseMarch*neeWeight + responseDirectOnly;
-	return response*cosine*transmittance*emission/
+	return response*transmittance*emission/
 		(distance*distance*endpoint.pdf);
+}
+
+RISEPel LightSampler::EvaluateVolumeDirectLightingFromClosurePel(
+	const RayIntersectionGeometric& ri,
+	const IContinuationClosurePel& closure,
+	const ContinuationAvailability& availability,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	const RISEPel zero( 0, 0, 0 );
+	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
+		!vertexSample.HasEndpoint() ) return zero;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(endpoint.pdf) ||
+		endpoint.pdf <= 0.0 ) return zero;
+	Vector3 direction = Vector3Ops::mkVector3(
+		endpoint.point,ri.ptIntersection);
+	const Scalar distance = Vector3Ops::NormalizeMag(direction);
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return zero;
+
+	const unsigned int fullMask = closure.GetLobeMask();
+	const unsigned int marchMask = availability.marchMask&fullMask;
+	const unsigned int directOnlyMask = fullMask&~marchMask;
+	const RISEPel responseMarch = closure.EvaluateCosWeightedSubset(
+		marchMask,direction,ri.vNormal);
+	const RISEPel responseDirectOnly = closure.EvaluateCosWeightedSubset(
+		directOnlyMask,direction,ri.vNormal);
+	if( ColorMath::MaxValue(responseMarch) <= 0.0 &&
+		ColorMath::MaxValue(responseDirectOnly) <= 0.0 ) return zero;
+	const bool terminalSourceOnly = availability.vertexMask != marchMask;
+	const Scalar directionPdf = terminalSourceOnly ?
+		closure.PdfMarchMarginal(marchMask,direction) :
+		closure.PdfReachMarginal(marchMask,direction);
+
+	Ray shadowRay( ri.ptIntersection, direction );
+	Scalar walkDistance = distance;
+	const IMedium* walkMedium = pMedium;
+	const IObject* walkMediumObject = pMediumObject;
+	const IORStack* walkStack = pMediumStack;
+	IORStack transmittedStack( 1.0 );
+	if( closure.ResolveOutgoingIORStack( direction, transmittedStack ) ) {
+		const Scalar kCrossingOffset = Scalar( 1e-8 );
+		if( distance <= kCrossingOffset ) return zero;
+		shadowRay.Advance( kCrossingOffset );
+		walkDistance = distance - kCrossingOffset;
+		walkStack = &transmittedStack;
+		walkMediumObject = 0;
+		walkMedium = pPreparedScene
+			? MediumTracking::GetCurrentMediumWithObject(
+				transmittedStack, pPreparedScene, walkMediumObject )
+			: 0;
+	}
+
+	RISEPel transmittance( 0, 0, 0 );
+	const IMedium* endpointMedium = 0;
+	MISWeights::LogDensity marchDensity;
+	if( !EvaluateVolumeEmissionConnectionPel(
+		shadowRay,walkDistance,walkMedium,walkMediumObject,
+		walkStack,vertexSample.Pivots(),directionPdf,transmittance,
+		&endpointMedium,marchDensity,nonEmissiveMediaDeterministic) ) return zero;
+	if( endpointMedium != endpoint.pMedium ||
+		ColorMath::MaxValue(transmittance) <= 0.0 ) return zero;
+	const RISEPel emission = endpoint.pMedium->GetThermalEmissionPel(
+		endpoint.point);
+	if( ColorMath::MaxValue(emission) <= 0.0 ) return zero;
+	const MISWeights::LogDensity neeDensity =
+		MISWeights::MakeLogDensity(endpoint.pdf);
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		neeDensity,marchDensity);
+	const RISEPel response = responseMarch*neeWeight + responseDirectOnly;
+	return (response*transmittance*emission) *
+		(Scalar(1.0) / (distance*distance*endpoint.pdf));
 }
 
 Scalar LightSampler::EvaluateVolumeDirectLightingFromPhaseClosureNM(
@@ -4315,7 +5238,8 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromPhaseClosureNM(
 	const VolumeEmissionVertexSample& vertexSample,
 	const IMedium* pMedium,
 	const IObject* pMediumObject,
-	const IORStack* pMediumStack
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
 	) const
 {
 	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
@@ -4354,7 +5278,7 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromPhaseClosureNM(
 	if( !EvaluateVolumeEmissionConnectionNM(
 		Ray(scatterPoint,direction),distance,pMedium,pMediumObject,pMediumStack,
 		nm,vertexSample.Pivots(),directionPdf,transmittance,&endpointMedium,
-		marchDensity) ) return 0.0;
+		marchDensity,nonEmissiveMediaDeterministic) ) return 0.0;
 	if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
 	const Scalar emission = endpoint.pMedium->GetThermalEmissionNM(
 		endpoint.point,nm);
@@ -4363,6 +5287,898 @@ Scalar LightSampler::EvaluateVolumeDirectLightingFromPhaseClosureNM(
 		MISWeights::MakeLogDensity(endpoint.pdf),marchDensity);
 	return (responseMarch*neeWeight+responseDirectOnly)*transmittance*emission/
 		(distance*distance*endpoint.pdf);
+}
+
+Scalar LightSampler::EvaluateSpectralVolumeDirectLightingFromClosureNM(
+	const RayIntersectionGeometric& ri,
+	const IContinuationClosureNM& closure,
+	const ContinuationAvailability& availability,
+	const Scalar nm,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
+		!vertexSample.HasEndpoint() ) return 0.0;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	const Scalar familyProb = vertexSample.FamilySelectionProb();
+	const Scalar totalEndpointPdf = endpoint.pdf * familyProb;
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(totalEndpointPdf) ||
+		totalEndpointPdf <= 0.0 ) return 0.0;
+	Vector3 direction = Vector3Ops::mkVector3(
+		endpoint.point, ri.ptIntersection );
+	const Scalar distance = Vector3Ops::NormalizeMag( direction );
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return 0.0;
+
+	const unsigned int fullMask = closure.GetLobeMask();
+	const unsigned int marchMask = availability.marchMask & fullMask;
+	const unsigned int directOnlyMask = fullMask & ~marchMask;
+	const Scalar responseMarch = closure.EvaluateCosWeightedSubset(
+		marchMask, direction, ri.vNormal );
+	const Scalar responseDirectOnly = closure.EvaluateCosWeightedSubset(
+		directOnlyMask, direction, ri.vNormal );
+	if( responseMarch <= 0.0 && responseDirectOnly <= 0.0 ) return 0.0;
+	const bool terminalSourceOnly = availability.vertexMask != marchMask;
+	const Scalar directionPdf = terminalSourceOnly ?
+		closure.PdfMarchMarginal( marchMask, direction ) :
+		closure.PdfReachMarginal( marchMask, direction );
+
+	Ray shadowRay( ri.ptIntersection, direction );
+	Scalar walkDistance = distance;
+	const IMedium* walkMedium = pMedium;
+	const IObject* walkMediumObject = pMediumObject;
+	const IORStack* walkStack = pMediumStack;
+	IORStack transmittedStack( 1.0 );
+	if( closure.ResolveOutgoingIORStack( direction, transmittedStack ) ) {
+		const Scalar kCrossingOffset = Scalar( 1e-8 );
+		if( distance <= kCrossingOffset ) return 0.0;
+		shadowRay.Advance( kCrossingOffset );
+		walkDistance = distance - kCrossingOffset;
+		walkStack = &transmittedStack;
+		walkMediumObject = 0;
+		walkMedium = pPreparedScene
+			? MediumTracking::GetCurrentMediumWithObject(
+				transmittedStack, pPreparedScene, walkMediumObject )
+			: 0;
+	}
+
+	Scalar transmittance = 0.0;
+	const IMedium* endpointMedium = 0;
+	MISWeights::LogDensity marchDensity;
+	Scalar emission = 0.0;
+	if( vertexSample.IsChemEndpoint() ) {
+		if( !EvaluateChemEmissionConnectionNM(
+			shadowRay, walkDistance, distance, endpoint.point, *endpoint.pMedium,
+			walkMedium, walkMediumObject, walkStack, nm, vertexSample.Pivots(),
+			directionPdf, transmittance, &endpointMedium, marchDensity,
+			nonEmissiveMediaDeterministic ) ) return 0.0;
+		if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
+		emission = endpoint.pMedium->GetChemEmissionNM( endpoint.point, nm );
+	} else {
+		if( !EvaluateVolumeEmissionConnectionNM(
+			shadowRay, walkDistance, walkMedium, walkMediumObject, walkStack,
+			nm, vertexSample.Pivots(), directionPdf, transmittance,
+			&endpointMedium, marchDensity, nonEmissiveMediaDeterministic ) ) return 0.0;
+		if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
+		emission = endpoint.pMedium->GetThermalEmissionNM( endpoint.point, nm );
+	}
+	if( !RISE::IsFiniteDouble(emission) || emission <= 0.0 ) return 0.0;
+	const MISWeights::LogDensity neeDensity =
+		MISWeights::MakeLogDensity( totalEndpointPdf );
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		neeDensity, marchDensity );
+	const Scalar response = responseMarch * neeWeight + responseDirectOnly;
+	return response * transmittance * emission /
+		( distance * distance * totalEndpointPdf );
+}
+
+Scalar LightSampler::EvaluateSpectralVolumeDirectLightingFromPhaseClosureNM(
+	const Point3& scatterPoint,
+	const Vector3& incomingDirection,
+	const IPhaseFunction& phaseClosure,
+	const MediumContinuationAvailability& availability,
+	const Scalar rouletteSurvivalProbability,
+	const Scalar nm,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
+		!vertexSample.HasEndpoint() ) return 0.0;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	const Scalar familyProb = vertexSample.FamilySelectionProb();
+	const Scalar totalEndpointPdf = endpoint.pdf * familyProb;
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(totalEndpointPdf) ||
+		totalEndpointPdf <= 0.0 ) return 0.0;
+	Vector3 direction = Vector3Ops::mkVector3( endpoint.point, scatterPoint );
+	const Scalar distance = Vector3Ops::NormalizeMag( direction );
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return 0.0;
+	const Scalar phaseResponse = phaseClosure.Evaluate(
+		incomingDirection, direction );
+	if( !RISE::IsFiniteDouble(phaseResponse) || phaseResponse <= 0.0 ) return 0.0;
+
+	Scalar responseMarch = 0.0;
+	Scalar responseDirectOnly = phaseResponse;
+	Scalar directionPdf = 0.0;
+	if( availability.marchAllowed ) {
+		responseMarch = phaseResponse;
+		responseDirectOnly = 0.0;
+		const Scalar phasePdf = phaseClosure.Pdf( incomingDirection, direction );
+		const bool terminalSourceOnly = availability.vertexAllowed !=
+			availability.marchAllowed;
+		if( terminalSourceOnly ) {
+			directionPdf = phasePdf;
+		} else if( RISE::IsFiniteDouble(rouletteSurvivalProbability) &&
+			rouletteSurvivalProbability >= 0.0 &&
+			rouletteSurvivalProbability <= 1.0 ) {
+			directionPdf = phasePdf * rouletteSurvivalProbability;
+		}
+	}
+
+	Scalar transmittance = 0.0;
+	const IMedium* endpointMedium = 0;
+	MISWeights::LogDensity marchDensity;
+	Scalar emission = 0.0;
+	if( vertexSample.IsChemEndpoint() ) {
+		if( !EvaluateChemEmissionConnectionNM(
+			Ray(scatterPoint, direction), distance, distance, endpoint.point,
+			*endpoint.pMedium, pMedium, pMediumObject, pMediumStack, nm,
+			vertexSample.Pivots(), directionPdf, transmittance, &endpointMedium,
+			marchDensity, nonEmissiveMediaDeterministic ) ) return 0.0;
+		if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
+		emission = endpoint.pMedium->GetChemEmissionNM( endpoint.point, nm );
+	} else {
+		if( !EvaluateVolumeEmissionConnectionNM(
+			Ray(scatterPoint, direction), distance, pMedium, pMediumObject,
+			pMediumStack, nm, vertexSample.Pivots(), directionPdf, transmittance,
+			&endpointMedium, marchDensity, nonEmissiveMediaDeterministic ) ) return 0.0;
+		if( endpointMedium != endpoint.pMedium || transmittance <= 0.0 ) return 0.0;
+		emission = endpoint.pMedium->GetThermalEmissionNM( endpoint.point, nm );
+	}
+	if( !RISE::IsFiniteDouble(emission) || emission <= 0.0 ) return 0.0;
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		MISWeights::MakeLogDensity( totalEndpointPdf ), marchDensity );
+	return ( responseMarch * neeWeight + responseDirectOnly ) * transmittance * emission /
+		( distance * distance * totalEndpointPdf );
+}
+
+void LightSampler::EvaluateSpectralVolumeDirectLightingFromClosureFireHWSS(
+	const RayIntersectionGeometric& ri,
+	const IContinuationClosureNM* const closures[4],
+	const ContinuationAvailability& availability,
+	const Scalar nms[4],
+	const bool active[4],
+	const Scalar relLogPAtVertex[4],
+	const Scalar sVert,
+	const unsigned int nOrig,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic,
+	Scalar outLd[4]
+	) const
+{
+	for( unsigned int w = 0; w < 4u; ++w ) outLd[w] = 0.0;
+	if( !pPreparedScene || !vertexSample.HasPivots() ||
+		!vertexSample.WasEndpointAttempted() || !vertexSample.HasEndpoint() ) return;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	const Scalar totalEndpointPdf = endpoint.pdf * vertexSample.FamilySelectionProb();
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(totalEndpointPdf) ||
+		totalEndpointPdf <= 0.0 ) return;
+
+	Vector3 direction = Vector3Ops::mkVector3( endpoint.point, ri.ptIntersection );
+	const Scalar distance = Vector3Ops::NormalizeMag( direction );
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return;
+
+	Scalar responseMarch[4] = { 0, 0, 0, 0 };
+	Scalar responseDirectOnly[4] = { 0, 0, 0, 0 };
+	Scalar logDirPdf[4] = { -RISE_INFINITY, -RISE_INFINITY, -RISE_INFINITY, -RISE_INFINITY };
+	bool anyResponse = false;
+	const IContinuationClosureNM* pFirstClosure = 0;
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( !active[w] || !closures[w] ) continue;
+		if( !pFirstClosure ) pFirstClosure = closures[w];
+		const unsigned int fullMask = closures[w]->GetLobeMask();
+		const unsigned int marchMask = availability.marchMask & fullMask;
+		const unsigned int directOnlyMask = fullMask & ~marchMask;
+		responseMarch[w] = closures[w]->EvaluateCosWeightedSubset(
+			marchMask, direction, ri.vNormal );
+		responseDirectOnly[w] = closures[w]->EvaluateCosWeightedSubset(
+			directOnlyMask, direction, ri.vNormal );
+		if( responseMarch[w] > 0.0 || responseDirectOnly[w] > 0.0 ) anyResponse = true;
+		const bool terminalSourceOnly = ( availability.vertexMask & fullMask ) != marchMask;
+		const Scalar dPdf = terminalSourceOnly
+			? closures[w]->PdfMarchMarginal( marchMask, direction )
+			: closures[w]->PdfReachMarginal( marchMask, direction );
+		if( RISE::IsFiniteDouble(dPdf) && dPdf > 0.0 ) {
+			logDirPdf[w] = log( dPdf );
+		}
+	}
+	if( !anyResponse || !pFirstClosure ) return;
+
+	Ray shadowRay( ri.ptIntersection, direction );
+	Scalar walkDistance = distance;
+	const IMedium* walkMedium = pMedium;
+	const IObject* walkMediumObject = pMediumObject;
+	const IORStack* walkStack = pMediumStack;
+	IORStack transmittedStack( 1.0 );
+	if( pFirstClosure->ResolveOutgoingIORStack( direction, transmittedStack ) ) {
+		const Scalar kCrossingOffset = Scalar( 1e-8 );
+		if( distance <= kCrossingOffset ) return;
+		shadowRay.Advance( kCrossingOffset );
+		walkDistance = distance - kCrossingOffset;
+		walkStack = &transmittedStack;
+		walkMediumObject = 0;
+		walkMedium = pPreparedScene
+			? MediumTracking::GetCurrentMediumWithObject(
+				transmittedStack, pPreparedScene, walkMediumObject )
+			: 0;
+	}
+
+	const bool isChem = vertexSample.IsChemEndpoint();
+	HWSSVolumeMarchProposalObserver marchObserver(
+		*this, nms, active, vertexSample.Pivots(), relLogPAtVertex,
+		sVert, nOrig, logDirPdf, isChem, nonEmissiveMediaDeterministic );
+	HWSSQuadValue tr = { { 0, 0, 0, 0 } };
+	const IMedium* endpointMedium = 0;
+	if( !EvaluateShadowMediumTransmittanceImpl(
+		shadowRay, walkDistance, walkMedium, walkMediumObject, pPreparedScene,
+		bSceneHasObjectMedia, ShadowTransmittanceHWSS( nms, active ), tr,
+		walkStack, &endpointMedium, eShadowBoundaryExactNullOnly, marchObserver ) ) {
+		return;
+	}
+	if( endpointMedium != endpoint.pMedium ) return;
+
+	const Scalar chordLength = isChem
+		? ComputeChemMediumLineChordLength( *endpoint.pMedium, endpoint.point, direction )
+		: Scalar( 1.0 );
+	const MISWeights::LogDensity marchDensity =
+		marchObserver.Finish( isChem ? distance : walkDistance, chordLength );
+	const MISWeights::LogDensity neeDensity =
+		MISWeights::MakeLogDensity( totalEndpointPdf );
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		neeDensity, marchDensity );
+	const Scalar invDenom = Scalar( 1.0 ) / ( distance * distance * totalEndpointPdf );
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( !active[w] || !(tr.v[w] > 0.0) ) continue;
+		const Scalar resp = responseMarch[w] * neeWeight + responseDirectOnly[w];
+		if( !(resp > 0.0) ) continue;
+		const Scalar em = isChem
+			? endpoint.pMedium->GetChemEmissionNM( endpoint.point, nms[w] )
+			: endpoint.pMedium->GetThermalEmissionNM( endpoint.point, nms[w] );
+		if( RISE::IsFiniteDouble(em) && em > 0.0 ) {
+			outLd[w] = resp * tr.v[w] * em * invDenom;
+		}
+	}
+}
+
+void LightSampler::EvaluateSpectralVolumeDirectLightingFromPhaseClosureFireHWSS(
+	const Point3& scatterPoint,
+	const Vector3& incomingDirection,
+	const IPhaseFunction* const phaseClosures[4],
+	const MediumContinuationAvailability& availability,
+	const Scalar rouletteSurvivalProbability,
+	const Scalar nms[4],
+	const bool active[4],
+	const Scalar relLogPAtVertex[4],
+	const Scalar sVert,
+	const unsigned int nOrig,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic,
+	Scalar outLd[4]
+	) const
+{
+	for( unsigned int w = 0; w < 4u; ++w ) outLd[w] = 0.0;
+	if( !pPreparedScene || !vertexSample.HasPivots() ||
+		!vertexSample.WasEndpointAttempted() || !vertexSample.HasEndpoint() ) return;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	const Scalar totalEndpointPdf = endpoint.pdf * vertexSample.FamilySelectionProb();
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(totalEndpointPdf) ||
+		totalEndpointPdf <= 0.0 ) return;
+
+	Vector3 direction = Vector3Ops::mkVector3( endpoint.point, scatterPoint );
+	const Scalar distance = Vector3Ops::NormalizeMag( direction );
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return;
+
+	Scalar responseMarch[4] = { 0, 0, 0, 0 };
+	Scalar responseDirectOnly[4] = { 0, 0, 0, 0 };
+	Scalar logDirPdf[4] = { -RISE_INFINITY, -RISE_INFINITY, -RISE_INFINITY, -RISE_INFINITY };
+	bool anyResponse = false;
+	const bool terminalSourceOnly = availability.vertexAllowed != availability.marchAllowed;
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( !active[w] || !phaseClosures[w] ) continue;
+		const Scalar phaseResp = phaseClosures[w]->Evaluate( incomingDirection, direction );
+		if( !RISE::IsFiniteDouble(phaseResp) || phaseResp <= 0.0 ) continue;
+		anyResponse = true;
+		if( availability.marchAllowed ) {
+			responseMarch[w] = phaseResp;
+			responseDirectOnly[w] = 0.0;
+			const Scalar phasePdf = phaseClosures[w]->Pdf( incomingDirection, direction );
+			Scalar dPdf = 0.0;
+			if( terminalSourceOnly ) {
+				dPdf = phasePdf;
+			} else if( RISE::IsFiniteDouble(rouletteSurvivalProbability) &&
+				rouletteSurvivalProbability >= 0.0 &&
+				rouletteSurvivalProbability <= 1.0 ) {
+				dPdf = phasePdf * rouletteSurvivalProbability;
+			}
+			if( RISE::IsFiniteDouble(dPdf) && dPdf > 0.0 ) {
+				logDirPdf[w] = log( dPdf );
+			}
+		} else {
+			responseMarch[w] = 0.0;
+			responseDirectOnly[w] = phaseResp;
+		}
+	}
+	if( !anyResponse ) return;
+
+	const bool isChem = vertexSample.IsChemEndpoint();
+	HWSSVolumeMarchProposalObserver marchObserver(
+		*this, nms, active, vertexSample.Pivots(), relLogPAtVertex,
+		sVert, nOrig, logDirPdf, isChem, nonEmissiveMediaDeterministic );
+	HWSSQuadValue tr = { { 0, 0, 0, 0 } };
+	const IMedium* endpointMedium = 0;
+	if( !EvaluateShadowMediumTransmittanceImpl(
+		Ray(scatterPoint, direction), distance, pMedium, pMediumObject,
+		pPreparedScene, bSceneHasObjectMedia, ShadowTransmittanceHWSS( nms, active ),
+		tr, pMediumStack, &endpointMedium, eShadowBoundaryExactNullOnly,
+		marchObserver ) ) {
+		return;
+	}
+	if( endpointMedium != endpoint.pMedium ) return;
+
+	const Scalar chordLength = isChem
+		? ComputeChemMediumLineChordLength( *endpoint.pMedium, endpoint.point, direction )
+		: Scalar( 1.0 );
+	const MISWeights::LogDensity marchDensity =
+		marchObserver.Finish( distance, chordLength );
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		MISWeights::MakeLogDensity( totalEndpointPdf ), marchDensity );
+	const Scalar invDenom = Scalar( 1.0 ) / ( distance * distance * totalEndpointPdf );
+	for( unsigned int w = 0; w < 4u; ++w ) {
+		if( !active[w] || !(tr.v[w] > 0.0) ) continue;
+		const Scalar resp = responseMarch[w] * neeWeight + responseDirectOnly[w];
+		if( !(resp > 0.0) ) continue;
+		const Scalar em = isChem
+			? endpoint.pMedium->GetChemEmissionNM( endpoint.point, nms[w] )
+			: endpoint.pMedium->GetThermalEmissionNM( endpoint.point, nms[w] );
+		if( RISE::IsFiniteDouble(em) && em > 0.0 ) {
+			outLd[w] = resp * tr.v[w] * em * invDenom;
+		}
+	}
+}
+
+void LightSampler::EvaluateDirectLightingFireHWSS(
+	const RayIntersectionGeometric& ri,
+	const IBSDF* pBrdf,
+	const IMaterial* pMaterial,
+	const Scalar nms[4],
+	const bool active[4],
+	const Scalar priorWeights[4],
+	const IRayCaster& caster,
+	ISampler& sampler,
+	const IObject* pShadingObject,
+	const IMedium* pMedium,
+	const bool isVolumeScatter,
+	const IObject* pMediumObject,
+	const IORStack* pMisIorStack,
+	const Scalar neeTrainingScale,
+	const bool bBsdfSamplingPartnerExists,
+	const IORStack* pMediumStack,
+	const IContinuationClosureNM* const closures[4],
+	const unsigned int closureVertexMask,
+	const IPhaseFunction* const phaseClosures[4],
+	const Vector3& incomingVolDir,
+	Scalar outResult[4]
+	) const
+{
+	for( unsigned int w = 0; w < 4u; ++w ) outResult[w] = 0.0;
+	if( !pPreparedScene || !pPreparedLuminaries ) return;
+	if( !isVolumeScatter && !pBrdf ) return;
+	if( isVolumeScatter && !phaseClosures && !pBrdf ) return;
+
+	MediumBoundaryHits boundaryHits;
+	MediumBoundaryHits laneBoundaryHits[4];
+	const bool bFullSphere = ( pMaterial != 0 && pMaterial->ScattersFullSphere() );
+	const bool bReceivesShadows = pShadingObject ? pShadingObject->DoesReceiveShadows() : true;
+	MediumBoundaryHits* sampledBoundaries =
+		bSceneHasObjectMedia && bSceneHasAlphaCoverage ? &boundaryHits : nullptr;
+	const auto mediumRecords = [&]( const Ray& ray, Scalar distance ) -> const MediumBoundaryHits* {
+		if( sampledBoundaries && !bReceivesShadows ) {
+			pPreparedScene->GetObjects()->CollectMediumBoundaryHitsSampled(
+				ray, distance, sampler, boundaryHits, pPreparedScene->GetCamera() );
+		}
+		return sampledBoundaries;
+	};
+	const RayCaster* pRC = dynamic_cast<const RayCaster*>( &caster );
+	const bool bTransparentShadows = ( pRC != 0 && pRC->GetTransparentShadows() );
+	const bool bDeltaPassThroughActive = ( pRC != 0 && pRC->DeltaPassThroughShadowsActive() );
+	const IORStack* pGradedIndexStack = pMisIorStack ? pMisIorStack : pMediumStack;
+
+	auto evalShadowHWSS = [&]( const Ray& rayToLight, const Scalar shadowDist,
+		const bool isDelta, const Scalar physicalDist, const Point3* pSegEnd,
+		Scalar outShadowT[4],
+		std::optional<GradedIndexMedium::ShadowSegmentTrack>* laneGradedTracks = nullptr ) -> bool
+	{
+		for( unsigned int w = 0; w < 4u; ++w ) outShadowT[w] = active[w] ? Scalar(1.0) : Scalar(0.0);
+		if( !bReceivesShadows ) return false;
+		if( sampledBoundaries ) sampledBoundaries->clear();
+		const bool perLaneShadow = bTransparentShadows || ( isDelta && bDeltaPassThroughActive );
+		if( !perLaneShadow ) {
+			Scalar t0 = 1.0;
+			GradedIndexMedium::ShadowSegmentTrack* pTrack0 =
+				( laneGradedTracks && laneGradedTracks[0] ) ? &*laneGradedTracks[0] : 0;
+			if( ShadowOccludedNM( caster, rayToLight, shadowDist, nms[0], t0, isDelta,
+				sampler, sampledBoundaries, physicalDist, pTrack0, pSegEnd, false ) ) {
+				for( unsigned int w = 0; w < 4u; ++w ) outShadowT[w] = 0.0;
+				return true;
+			}
+			for( unsigned int w = 0; w < 4u; ++w ) outShadowT[w] = active[w] ? t0 : Scalar(0.0);
+			return false;
+		}
+		const bool perLaneAlpha = ( sampledBoundaries != nullptr );
+		bool anyUnoccluded = false;
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !active[w] ) continue;
+			if( perLaneAlpha ) laneBoundaryHits[w].clear();
+			Scalar tw = 1.0;
+			GradedIndexMedium::ShadowSegmentTrack* pTrackW =
+				( laneGradedTracks && laneGradedTracks[w] ) ? &*laneGradedTracks[w] : 0;
+			const bool occ = ShadowOccludedNM( caster, rayToLight, shadowDist, nms[w], tw, isDelta,
+				sampler, perLaneAlpha ? &laneBoundaryHits[w] : nullptr,
+				physicalDist, pTrackW, pSegEnd, false );
+			outShadowT[w] = occ ? Scalar(0.0) : tw;
+			if( !occ && tw > 0.0 ) anyUnoccluded = true;
+		}
+		return !anyUnoccluded;
+	};
+
+	auto evalTransmittanceHWSS = [&]( const Ray& rayToLight, const Scalar dist,
+		const bool perLaneShadow = false ) -> HWSSQuadValue {
+		HWSSQuadValue tr = { { 0, 0, 0, 0 } };
+		if( perLaneShadow && bReceivesShadows && sampledBoundaries != nullptr ) {
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( !active[w] ) continue;
+				tr.v[w] = EvalShadowTransmittanceNM( rayToLight, dist, pMedium, pMediumObject,
+					pPreparedScene, bSceneHasObjectMedia, nms[w], pMediumStack, &laneBoundaryHits[w] );
+			}
+			return tr;
+		}
+		NoMarchProposalObserver noObs;
+		EvaluateShadowMediumTransmittanceImpl(
+			rayToLight, dist, pMedium, pMediumObject, pPreparedScene,
+			bSceneHasObjectMedia, ShadowTransmittanceHWSS( nms, active ), tr,
+			pMediumStack, 0, eShadowBoundaryIgnoreGeometry, noObs,
+			mediumRecords( rayToLight, dist ) );
+		return tr;
+	};
+
+	auto evalResponseW = [&]( const unsigned int w, const Vector3& dir ) -> Scalar {
+		if( isVolumeScatter && phaseClosures && phaseClosures[w] ) {
+			return phaseClosures[w]->Evaluate( incomingVolDir, dir );
+		}
+		return pBrdf ? pBrdf->valueStatefulNM( dir, ri, nms[w], pMisIorStack ) : Scalar(0.0);
+	};
+
+	auto evalBundleBsdfPdf = [&]( const Vector3& dir ) -> Scalar {
+		static const IORStack defaultIOR( 1.0 );
+		const IORStack& misIOR = pMisIorStack ? *pMisIorStack : defaultIOR;
+		Scalar barP = 0.0;
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !active[w] || !(priorWeights[w] > 0.0) ) continue;
+			Scalar pw = 0.0;
+			if( isVolumeScatter && phaseClosures && phaseClosures[w] ) {
+				pw = phaseClosures[w]->Pdf( incomingVolDir, dir );
+			} else if( closures && closures[w] ) {
+				pw = closures[w]->PdfMarginal( closureVertexMask, dir );
+			} else if( !closures && pMaterial ) {
+				pw = pMaterial->PdfNM( dir, ri, nms[w], misIOR );
+			}
+			if( RISE::IsFiniteDouble(pw) && pw > 0.0 ) {
+				barP += priorWeights[w] * pw;
+			}
+		}
+		return barP;
+	};
+
+	// Step 1: Deterministic zero-exitance lights (ambient, directional).
+	const ILightManager* pLightMgr = pPreparedScene->GetLights();
+	if( pLightMgr ) {
+		const ILightManager::LightsList& lights = pLightMgr->getLights();
+		for( ILightManager::LightsList::const_iterator m = lights.begin(); m != lights.end(); ++m ) {
+			const ILightPriv* l = *m;
+			if( soloKind != SoloKind::None && !IsSoloTargetLight( l ) ) continue;
+			const Scalar exitance = ColorMath::MaxValue( l->radiantExitance() );
+			if( !( spectralDomain ? !l->IsPositionalLight() : exitance <= 0 ) ) continue;
+			const bool isDir = ( l->lightType() == ILight::LightType::Directional );
+			HWSSQuadValue dirTr = { { 1, 1, 1, 1 } };
+			bool computedDirTr = false;
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( !active[w] ) continue;
+				if( sampledBoundaries ) sampledBoundaries->clear();
+				Scalar leNM = 0.0;
+				if( isVolumeScatter && phaseClosures && phaseClosures[w] ) {
+					HWSSPhaseBSDFAdapter phaseAdapter( *phaseClosures[w], incomingVolDir );
+					leNM = l->ComputeDirectLightingSampledNM( ri, caster, phaseAdapter,
+						bReceivesShadows, nms[w], bFullSphere, isVolumeScatter, pMisIorStack,
+						sampler, sampledBoundaries );
+				} else if( pBrdf ) {
+					leNM = l->ComputeDirectLightingSampledNM( ri, caster, *pBrdf,
+						bReceivesShadows, nms[w], bFullSphere, isVolumeScatter, pMisIorStack,
+						sampler, sampledBoundaries );
+				}
+				if( leNM > 0.0 && isDir ) {
+					const Ray rayToLight( ri.ptIntersection, l->emissionDirection() );
+					if( sampledBoundaries ) {
+						leNM *= EvalShadowTransmittanceNM( rayToLight, RISE_INFINITY,
+							pMedium, pMediumObject, pPreparedScene, bSceneHasObjectMedia,
+							nms[w], pMediumStack, mediumRecords( rayToLight, RISE_INFINITY ) );
+					} else {
+						if( !computedDirTr ) {
+							dirTr = evalTransmittanceHWSS( rayToLight, RISE_INFINITY );
+							computedDirTr = true;
+						}
+						leNM *= dirTr.v[w];
+					}
+				}
+				outResult[w] += leNM;
+			}
+		}
+	}
+
+	// Step 2: Select one light with nonzero exitance, excluding self.
+	do {
+		const int selfIdx = FindLuminaryIndex( pShadingObject );
+		unsigned int idx = 0;
+		Scalar pdfAlias = 0.0;
+		Scalar risWeight = 1.0;
+
+		if( soloKind != SoloKind::None ) {
+			int soloIdx = -1;
+			if( soloKind == SoloKind::Light ) {
+				for( unsigned int i = 0; i < lightEntries.size(); ++i ) {
+					if( lightEntries[i].pLight == soloLight ) { soloIdx = static_cast<int>(i); break; }
+				}
+			} else if( soloKind == SoloKind::Luminary ) {
+				soloIdx = FindLuminaryIndex( soloLuminaryObject );
+			}
+			if( soloIdx < 0 || soloIdx == selfIdx ) break;
+			idx = static_cast<unsigned int>( soloIdx );
+			pdfAlias = 1.0;
+		} else if( !aliasTable.IsValid() ) {
+			break;
+		} else if( pLightBVH && pLightBVH->IsBuilt() ) {
+			Scalar bvhPdf = 0.0;
+			idx = pLightBVH->Sample( ri.ptIntersection, ri.vNormal, sampler.Get1D(), bvhPdf );
+			if( bvhPdf <= 0.0 || static_cast<int>(idx) == selfIdx ) {
+				sampler.Get1D(); sampler.Get1D(); sampler.Get1D();
+				break;
+			}
+			pdfAlias = bvhPdf;
+		} else if( risCandidates > 0 ) {
+			idx = SelectLightRIS( ri.ptIntersection, sampler, pdfAlias, risWeight, selfIdx );
+			if( idx >= static_cast<unsigned int>(lightEntries.size()) ) {
+				sampler.Get1D(); sampler.Get1D(); sampler.Get1D();
+				break;
+			}
+		} else {
+			idx = aliasTable.Sample( sampler.Get1D() );
+			if( static_cast<int>(idx) == selfIdx ) {
+				sampler.Get1D(); sampler.Get1D(); sampler.Get1D();
+				break;
+			}
+			pdfAlias = static_cast<Scalar>( aliasTable.Pdf( idx ) );
+		}
+
+		const LightEntry& entry = lightEntries[idx];
+		if( entry.pLight ) {
+			const Point3 lightPos = entry.pLight->position();
+			Vector3 vToLight;
+			Scalar dist = 0.0;
+			PhysicalLightSpectrum::ProductTerm distance;
+			if( entry.physicalProductNM ) {
+				if( !PhysicalLightSpectrum::DirectionBetween( lightPos, ri.ptIntersection, vToLight, distance, dist ) ) {
+					GlobalLog()->PrintEasyError( "Physical point/spot NEE requires a finite nonzero representable point distance." );
+					break;
+				}
+			} else {
+				vToLight = Vector3Ops::mkVector3( lightPos, ri.ptIntersection );
+				dist = Vector3Ops::NormalizeMag( vToLight );
+			}
+			const Scalar cosSurfaceSigned = isVolumeScatter ? Scalar(1.0) :
+				ri.RayFacingShadingCosine( vToLight );
+			const Scalar cosSurface = bFullSphere ? std::fabs(cosSurfaceSigned) : cosSurfaceSigned;
+			if( !isVolumeScatter && cosSurface <= 0.0 ) break;
+
+			const Ray rayToLight( ri.ptIntersection, vToLight );
+			Scalar shadowT[4];
+			const bool perLaneDelta = bTransparentShadows || bDeltaPassThroughActive;
+			std::optional<GradedIndexMedium::ShadowSegmentTrack> gradedTracks[4];
+			if( !perLaneDelta ) {
+				gradedTracks[0] = MakeGradedShadowTrack( pGradedIndexStack );
+			} else {
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( active[w] ) gradedTracks[w] = MakeGradedShadowTrack( pGradedIndexStack );
+				}
+			}
+			if( evalShadowHWSS( rayToLight, entry.physicalProductNM ? dist : dist - 0.001,
+				true, dist, &lightPos, shadowT, gradedTracks ) ) break;
+
+			const HWSSQuadValue medTr = evalTransmittanceHWSS( rayToLight, dist, perLaneDelta );
+			Scalar gradedScales[4] = { 1, 1, 1, 1 };
+			if( !perLaneDelta ) {
+				const Scalar g0 = GradedNEESegmentScale( pGradedIndexStack, lightPos,
+					gradedTracks[0] ? &*gradedTracks[0] : 0 );
+				for( unsigned int w = 0; w < 4u; ++w ) gradedScales[w] = g0;
+			} else {
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( active[w] ) {
+						gradedScales[w] = GradedNEESegmentScale( pGradedIndexStack, lightPos,
+							gradedTracks[w] ? &*gradedTracks[w] : 0 );
+					}
+				}
+			}
+			if( entry.physicalProductNM ) {
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( !active[w] || !(shadowT[w] > 0.0) || !(medTr.v[w] > 0.0) ) continue;
+					const Scalar response = evalResponseW( w, vToLight );
+					outResult[w] += entry.physicalProductNM( entry.physicalLight, -vToLight, nms[w],
+						{ response, cosSurface, shadowT[w], risWeight, medTr.v[w], gradedScales[w] },
+						{ distance, distance, pdfAlias } );
+				}
+				break;
+			}
+			const Scalar invDistSq = Scalar(1.0) / ( dist * dist );
+			const Scalar scale = cosSurface * invDistSq * ( risWeight / pdfAlias );
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( !active[w] || !(shadowT[w] > 0.0) || !(medTr.v[w] > 0.0) ) continue;
+				const Scalar LeNM = entry.pLight->emittedRadianceNM( -vToLight, nms[w] );
+				const Scalar fBSDF = evalResponseW( w, vToLight );
+				outResult[w] += LeNM * fBSDF * scale * shadowT[w] * medTr.v[w] * gradedScales[w];
+			}
+			break;
+		}
+
+		// Mesh area luminary
+		const LuminaryManager::LUM_ELEM& lumEntry = (*pPreparedLuminaries)[entry.lumIndex];
+		const IEmitter* pEmitter = lumEntry.pLum->GetMaterial()->GetEmitter();
+		const Scalar area = lumEntry.pLum->GetArea();
+		const Scalar ptRandU = sampler.Get1D();
+		const Scalar ptRandV = sampler.Get1D();
+		const Scalar ptRandW = sampler.Get1D();
+		Point3 ptOnLum;
+		Vector3 lumNormal;
+		Point2 lumCoord;
+		bool buried = false, hasColor = false;
+		RISEPel color;
+		SampleAreaLightPoint( *lumEntry.pLum, &ptOnLum, &lumNormal, &lumCoord,
+			Point3(ptRandU, ptRandV, ptRandW), buried, hasColor, color );
+
+		Vector3 vToLight = Vector3Ops::mkVector3( ptOnLum, ri.ptIntersection );
+		const Scalar dist = Vector3Ops::NormalizeMag( vToLight );
+		const Scalar cosSurfaceSigned = isVolumeScatter ? Scalar(1.0) :
+			ri.RayFacingShadingCosine( vToLight );
+		const Scalar cosSurface = bFullSphere ? std::fabs(cosSurfaceSigned) : cosSurfaceSigned;
+		const Vector3 lumWinding = lumNormal;
+		if( entry.twoSided && Vector3Ops::Dot( -vToLight, lumNormal ) < 0 ) {
+			lumNormal = -lumNormal;
+		}
+		const Scalar cosLight = Vector3Ops::Dot( -vToLight, lumNormal );
+		if( buried || cosLight <= 0 || (!isVolumeScatter && cosSurface <= 0) ) break;
+
+		Scalar rrSurvivalCompensation = 1.0;
+		if( lightSampleRRThreshold > 0 ) {
+			const Scalar estimate = entry.exitance * cosSurface * area * cosLight / ( dist * dist );
+			const Scalar pSurvive = r_min( estimate / lightSampleRRThreshold, Scalar(1.0) );
+			if( pSurvive < Scalar(1.0) ) {
+				if( sampler.Get1D() >= pSurvive ) break;
+				rrSurvivalCompensation = Scalar(1.0) / pSurvive;
+			}
+		}
+
+		const Ray rayToLight( ri.ptIntersection, vToLight );
+		Scalar shadowT[4];
+		std::optional<GradedIndexMedium::ShadowSegmentTrack> areaGradedTracks[4];
+		if( !bTransparentShadows ) {
+			areaGradedTracks[0] = MakeGradedShadowTrack( pGradedIndexStack );
+		} else {
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( active[w] ) areaGradedTracks[w] = MakeGradedShadowTrack( pGradedIndexStack );
+			}
+		}
+		if( evalShadowHWSS( rayToLight, dist - 0.001, false, dist, &ptOnLum, shadowT, areaGradedTracks ) ) break;
+
+		RayIntersectionGeometric lumri( Ray( ptOnLum, -vToLight ), nullRasterizerState );
+		lumri.vNormal = lumNormal;
+		FillEmitterRecord( lumri, ptOnLum, lumNormal, lumCoord,
+			EmitterObjectPoint( lumEntry.pLum, ptOnLum, lumri.ptObjIntersec ),
+			lumEntry.pLum, pPreparedScene ? pPreparedScene->GetCamera() : 0, hasColor, color );
+		if( EmitterProbeWanted() ) {
+			EmitterSurfacePayload lumSurface;
+			ProbeEmitterSurface( lumEntry.pLum, pPreparedScene ? pPreparedScene->GetObjects() : 0,
+				ptOnLum, lumWinding, lumSurface );
+			ApplyEmitterSurface( lumri, lumSurface );
+		}
+		const bool alphaAccepted = AcceptEmitterAlpha(
+			lumEntry.pLum, pPreparedScene ? pPreparedScene->GetObjects() : nullptr,
+			ptOnLum, lumri, sampler, &ri.rast );
+		if( !alphaAccepted ) break;
+
+		const HWSSQuadValue medTr = evalTransmittanceHWSS( rayToLight, dist, bTransparentShadows );
+		const Scalar geom = area * cosLight / ( dist * dist );
+		Scalar contribs[4] = { 0, 0, 0, 0 };
+		for( unsigned int w = 0; w < 4u; ++w ) {
+			if( !active[w] || !(shadowT[w] > 0.0) || !(medTr.v[w] > 0.0) ) continue;
+			const Scalar Le = pEmitter->emittedRadianceNM( lumri, -vToLight, lumNormal, nms[w] );
+			contribs[w] = Le * cosSurface * geom * evalResponseW( w, vToLight ) *
+				shadowT[w] * medTr.v[w];
+		}
+
+		const bool bCanDoMIS = ( pLightBVH && pLightBVH->IsBuilt() ) || risCandidates == 0;
+		(void)neeTrainingScale;
+		if( bCanDoMIS && ( pMaterial || (isVolumeScatter && phaseClosures) ) &&
+			bBsdfSamplingPartnerExists && area > 0 && cosLight > 0 ) {
+			const Scalar p_light = pdfAlias * ( dist * dist ) / ( area * cosLight );
+			const Scalar barPBsdf = evalBundleBsdfPdf( vToLight );
+			if( barPBsdf > 0.0 ) {
+				const Scalar wMis = PowerHeuristic( p_light, barPBsdf );
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( !active[w] ) continue;
+					contribs[w] = ApplyClosureMISWeightNM(
+						contribs[w], wMis, closures ? closures[w] : nullptr,
+						closureVertexMask, vToLight );
+				}
+			}
+		}
+
+		const Scalar scale = rrSurvivalCompensation * risWeight / pdfAlias;
+		if( !bTransparentShadows ) {
+			const Scalar g0 = GradedNEESegmentScale( pGradedIndexStack, ptOnLum,
+				areaGradedTracks[0] ? &*areaGradedTracks[0] : 0 );
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( active[w] ) outResult[w] += contribs[w] * ( scale * g0 );
+			}
+		} else {
+			for( unsigned int w = 0; w < 4u; ++w ) {
+				if( active[w] ) {
+					const Scalar gw = GradedNEESegmentScale( pGradedIndexStack, ptOnLum,
+						areaGradedTracks[w] ? &*areaGradedTracks[w] : 0 );
+					outResult[w] += contribs[w] * ( scale * gw );
+				}
+			}
+		}
+	} while( false );
+
+	// Step 3: Environment map NEE
+	if( ( soloKind == SoloKind::None || soloKind == SoloKind::Environment ) &&
+		pEnvSampler && pEnvSampler->IsValid() && pEnvironmentMap ) {
+		Vector3 envDir;
+		Scalar envPdf = 0.0;
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		pEnvSampler->Sample( xiU, xiV, envDir, envPdf );
+		const Scalar cosEnvSigned = isVolumeScatter ? Scalar(1.0) :
+			ri.RayFacingShadingCosine( envDir );
+		const Scalar cosEnv = bFullSphere ? std::fabs(cosEnvSigned) : cosEnvSigned;
+		if( (isVolumeScatter || cosEnv > 0.0) && envPdf > 0.0 ) {
+			const Ray envRay( ri.ptIntersection, envDir );
+			Scalar shadowT[4];
+			if( !evalShadowHWSS( envRay, RISE_INFINITY, false, -1, 0, shadowT ) ) {
+				const HWSSQuadValue medTr = evalTransmittanceHWSS( envRay, RISE_INFINITY, bTransparentShadows );
+				Scalar envContribs[4] = { 0, 0, 0, 0 };
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( !active[w] || !(shadowT[w] > 0.0) || !(medTr.v[w] > 0.0) ) continue;
+					const Scalar Le = pEnvironmentMap->GetRadianceNM( envRay, nullRasterizerState, nms[w] );
+					const Scalar f = evalResponseW( w, envDir );
+					envContribs[w] = Le * f * cosEnv / envPdf * shadowT[w] * medTr.v[w];
+				}
+				if( ( pMaterial || (isVolumeScatter && phaseClosures) ) && bBsdfSamplingPartnerExists ) {
+					const Scalar barPBsdf = evalBundleBsdfPdf( envDir );
+					if( barPBsdf > 0.0 ) {
+						const Scalar wMis = PowerHeuristic( envPdf, barPBsdf );
+						for( unsigned int w = 0; w < 4u; ++w ) {
+							if( !active[w] ) continue;
+							envContribs[w] = ApplyClosureMISWeightNM(
+								envContribs[w], wMis, closures ? closures[w] : nullptr,
+								closureVertexMask, envDir );
+						}
+					}
+				}
+				for( unsigned int w = 0; w < 4u; ++w ) {
+					if( active[w] ) outResult[w] += envContribs[w];
+				}
+			}
+		}
+	}
+}
+
+RISEPel LightSampler::EvaluateVolumeDirectLightingFromPhaseClosurePel(
+	const Point3& scatterPoint,
+	const Vector3& incomingDirection,
+	const IPhaseFunction& phaseClosure,
+	const MediumContinuationAvailability& availability,
+	const RISEPel& preScatterThroughput,
+	const unsigned int rrDepth,
+	const unsigned int rrMinDepth,
+	const Scalar rrThreshold,
+	const Scalar rrImportance,
+	const VolumeEmissionVertexSample& vertexSample,
+	const IMedium* pMedium,
+	const IObject* pMediumObject,
+	const IORStack* pMediumStack,
+	const bool nonEmissiveMediaDeterministic
+	) const
+{
+	const RISEPel zero( 0, 0, 0 );
+	if( !vertexSample.HasPivots() || !vertexSample.WasEndpointAttempted() ||
+		!vertexSample.HasEndpoint() ) return zero;
+	const VolumeEmissionSample& endpoint = vertexSample.Endpoint();
+	if( !endpoint.pMedium || !RISE::IsFiniteDouble(endpoint.pdf) ||
+		endpoint.pdf <= 0.0 ) return zero;
+	Vector3 direction = Vector3Ops::mkVector3(endpoint.point,scatterPoint);
+	const Scalar distance = Vector3Ops::NormalizeMag(direction);
+	if( !RISE::IsFiniteDouble(distance) || distance <= 0.0 ) return zero;
+	const RISEPel phaseResponse = phaseClosure.EvaluatePel(
+		incomingDirection,direction);
+	if( !RISE::IsFiniteDouble(phaseResponse[0]) ||
+		!RISE::IsFiniteDouble(phaseResponse[1]) ||
+		!RISE::IsFiniteDouble(phaseResponse[2]) ||
+		ColorMath::MaxValue(phaseResponse) <= 0.0 ) return zero;
+
+	RISEPel responseMarch( 0, 0, 0 );
+	RISEPel responseDirectOnly = phaseResponse;
+	Scalar directionPdf = 0.0;
+	if( availability.marchAllowed ) {
+		responseMarch = phaseResponse;
+		responseDirectOnly = zero;
+		const Scalar phasePdf = phaseClosure.PdfProposal(
+			incomingDirection,direction);
+		const bool terminalSourceOnly = availability.vertexAllowed !=
+			availability.marchAllowed;
+		if( PathTransportUtilities::IsPositiveFiniteDensity(phasePdf) ) {
+			if( terminalSourceOnly ) {
+				directionPdf = phasePdf;
+			} else {
+				const RISEPel postScatter = preScatterThroughput *
+					(phaseResponse * (Scalar(1.0) / phasePdf));
+				const Scalar rrSurvival =
+					PathTransportUtilities::RussianRouletteSurvivalProbability(
+						rrDepth,rrMinDepth,rrThreshold,
+						ColorMath::MaxValue(postScatter),rrImportance);
+				if( RISE::IsFiniteDouble(rrSurvival) &&
+					rrSurvival >= 0.0 && rrSurvival <= 1.0 ) {
+					directionPdf = phasePdf * rrSurvival;
+				}
+			}
+		}
+	}
+
+	RISEPel transmittance( 0, 0, 0 );
+	const IMedium* endpointMedium = 0;
+	MISWeights::LogDensity marchDensity;
+	if( !EvaluateVolumeEmissionConnectionPel(
+		Ray(scatterPoint,direction),distance,pMedium,pMediumObject,pMediumStack,
+		vertexSample.Pivots(),directionPdf,transmittance,&endpointMedium,
+		marchDensity,nonEmissiveMediaDeterministic) ) return zero;
+	if( endpointMedium != endpoint.pMedium ||
+		ColorMath::MaxValue(transmittance) <= 0.0 ) return zero;
+	const RISEPel emission = endpoint.pMedium->GetThermalEmissionPel(
+		endpoint.point);
+	if( ColorMath::MaxValue(emission) <= 0.0 ) return zero;
+	const Scalar neeWeight = MISWeights::VolumeEmissionFamilyWeightFromLogDensities(
+		MISWeights::MakeLogDensity(endpoint.pdf),marchDensity);
+	return ((responseMarch*neeWeight+responseDirectOnly)*transmittance*emission) *
+		(Scalar(1.0) / (distance*distance*endpoint.pdf));
 }
 
 Scalar LightSampler::EvaluateDirectLightingNM(
@@ -4382,7 +6198,9 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 	const bool bBsdfSamplingPartnerExists,
 	const IORStack* pGradedIndexStack,
 	const bool bSMSCoversDeltaLights,
-	const IORStack* pMediumStack
+	const IORStack* pMediumStack,
+	const IContinuationClosureNM* pClosure,
+	const unsigned int closureMarchMask
 	) const
 {
     MediumBoundaryHits boundaryHits;
@@ -4824,7 +6642,9 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 			// that block's comment for the derivation.  DL-74 P2: and its
 			// live-IOR-stack rule, for the same reason.
 			const IORStack& misIOR = pMisIorStack ? *pMisIorStack : defaultIOR;
-			Scalar p_bsdf = pMaterial->PdfNM( vToLight, ri, nm, misIOR );
+			Scalar p_bsdf = pClosure
+				? pClosure->PdfMarginal( closureMarchMask, vToLight )
+				: pMaterial->PdfNM( vToLight, ri, nm, misIOR );
 			// DL-74 P2-2: outside the `> 0` gate -- see the RGB copy.
 			if( pGuidedBlend && !isVolumeScatter ) {
 				p_bsdf = pGuidedBlend->Blend( vToLight, p_bsdf );
@@ -4863,7 +6683,8 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 				{
 					w = PowerHeuristic( p_light, p_bsdf );
 				}
-				contrib = contrib * w;
+				contrib = ApplyClosureMISWeightNM(
+					contrib, w, pClosure, closureMarchMask, vToLight );
 			}
 		}
 
@@ -4959,7 +6780,9 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 					static const IORStack defaultIOR( 1.0 );
 					// DL-74 P2: live stack, not the 1.0 sentinel.
 					const IORStack& misIOR = pMisIorStack ? *pMisIorStack : defaultIOR;
-					Scalar pBsdf = pMaterial->PdfNM( envDir, ri, nm, misIOR );
+					Scalar pBsdf = pClosure
+						? pClosure->PdfMarginal( closureMarchMask, envDir )
+						: pMaterial->PdfNM( envDir, ri, nm, misIOR );
 					// DL-74 P2-2: blend OUTSIDE the `> 0` gate -- see the
 					// RGB copy for the derivation.
 					if( pGuidedBlend && !isVolumeScatter )
@@ -4978,7 +6801,8 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 						{
 							w = PowerHeuristic( envPdf, pBsdf );
 						}
-						envContrib = envContrib * w;
+						envContrib = ApplyClosureMISWeightNM(
+							envContrib, w, pClosure, closureMarchMask, envDir );
 					}
 				}
 

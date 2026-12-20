@@ -13,19 +13,22 @@
 #include "../Utilities/Color/Color.h"
 #include "../Utilities/Math3D/Math3D.h"
 #include "../Utilities/Ray.h"
+#include "../Utilities/IORStack.h"
+#include <memory>
 
 namespace RISE
 {
 	class RayIntersectionGeometric;
 	struct StabilityConfig;
 	class IMaterial;
-	class IORStack;
 
 	enum ContinuationLobeMask
 	{
-		eContinuationLobeNone = 0,
-		eContinuationLobeDiffuse = 1u << 0,
-		eContinuationLobeGlossy = 1u << 1
+		eContinuationLobeNone         = 0,
+		eContinuationLobeDiffuse      = 1u << 0,
+		eContinuationLobeGlossy       = 1u << 1,
+		eContinuationLobeTransmission = 1u << 2,
+		eContinuationLobeTranslucent  = 1u << 3
 	};
 
 	struct ContinuationAvailability
@@ -70,11 +73,14 @@ namespace RISE
 		bool singular;
 		bool horizonPassed;
 		bool rouletteSurvived;
+		bool hasIORStackTransition;
+		std::shared_ptr<IORStack> nextIORStack;
 
 		ContinuationSamplePel() : response(0.0), throughput(0.0), pdf(0),
 		  reachPdf(0), survivalProbability(0), lobe(0),
 		  type(ScatteredRay::eRayDiffuse), singular(false),
-		  horizonPassed(false), rouletteSurvived(false) {}
+		  horizonPassed(false), rouletteSurvived(false),
+		  hasIORStackTransition(false) {}
 	};
 
 	struct ContinuationSampleNM
@@ -90,11 +96,14 @@ namespace RISE
 		bool singular;
 		bool horizonPassed;
 		bool rouletteSurvived;
+		bool hasIORStackTransition;
+		std::shared_ptr<IORStack> nextIORStack;
 
 		ContinuationSampleNM() : response(0), throughput(0), pdf(0),
 		  reachPdf(0), survivalProbability(0), lobe(0),
 		  type(ScatteredRay::eRayDiffuse), singular(false),
-		  horizonPassed(false), rouletteSurvived(false) {}
+		  horizonPassed(false), rouletteSurvived(false),
+		  hasIORStackTransition(false) {}
 	};
 
 	class IContinuationClosurePel : public virtual IReference
@@ -123,6 +132,36 @@ namespace RISE
 		/// gates are applied, but ordinary Russian roulette is not.
 		virtual Scalar PdfMarchMarginal(
 			unsigned int mask, const Vector3& direction ) const = 0;
+		/// True iff this closure carries at least one non-delta continuous lobe
+		/// eligible for volume-emission NEE competition.
+		virtual bool HasContinuousLobes() const
+		{
+			return GetLobeMask() != eContinuationLobeNone;
+		}
+		/// True iff the integrator's per-lobe OpenPGL guiding hook may resample
+		/// individual lobes via GetSelectionMass/BasePdf/EvaluateSubset.
+		virtual bool SupportsPerLobeGuiding() const
+		{
+			return HasContinuousLobes();
+		}
+		/// For transmissive interfaces, resolves the post-crossing IORStack when
+		/// `direction` crosses into the far side of the surface.
+		virtual bool ResolveOutgoingIORStack(
+			const Vector3& /*direction*/, IORStack& /*outStack*/ ) const
+		{
+			return false;
+		}
+		/// Cosine-weighted subset response f_mask(wo) * |cos(wo, N)|.
+		/// Overridden by fiber/mix closures to avoid 1/|cos|*|cos| singularities
+		/// or per-child normal mismatches.
+		virtual RISEPel EvaluateCosWeightedSubset(
+			unsigned int mask, const Vector3& direction,
+			const Vector3& fallbackNormal ) const
+		{
+			const Scalar cosine = std::fabs( Vector3Ops::Dot(
+				Vector3Ops::Normalize(direction), fallbackNormal ) );
+			return cosine > 0.0 ? EvaluateSubset(mask,direction) * cosine : RISEPel(0.0);
+		}
 	};
 
 	class IContinuationClosureNM : public virtual IReference
@@ -151,15 +190,59 @@ namespace RISE
 		/// gates are applied, but ordinary Russian roulette is not.
 		virtual Scalar PdfMarchMarginal(
 			unsigned int mask, const Vector3& direction ) const = 0;
+		/// True iff this closure carries at least one non-delta continuous lobe
+		/// eligible for volume-emission NEE competition.
+		virtual bool HasContinuousLobes() const
+		{
+			return GetLobeMask() != eContinuationLobeNone;
+		}
+		/// True iff the integrator's per-lobe OpenPGL guiding hook may resample
+		/// individual lobes via GetSelectionMass/BasePdf/EvaluateSubset.
+		virtual bool SupportsPerLobeGuiding() const
+		{
+			return HasContinuousLobes();
+		}
+		/// For transmissive interfaces, resolves the post-crossing IORStack when
+		/// `direction` crosses into the far side of the surface.
+		virtual bool ResolveOutgoingIORStack(
+			const Vector3& /*direction*/, IORStack& /*outStack*/ ) const
+		{
+			return false;
+		}
+		/// Cosine-weighted subset response f_mask(wo) * |cos(wo, N)|.
+		virtual Scalar EvaluateCosWeightedSubset(
+			unsigned int mask, const Vector3& direction,
+			const Vector3& fallbackNormal ) const
+		{
+			const Scalar cosine = std::fabs( Vector3Ops::Dot(
+				Vector3Ops::Normalize(direction), fallbackNormal ) );
+			return cosine > 0.0 ? EvaluateSubset(mask,direction) * cosine : 0.0;
+		}
 	};
 
 	namespace Implementation
 	{
+		class GGXBRDF;
+		class CoatedBRDF;
+		class CoatedMaterial;
+		class HairBRDF;
+		class DielectricSPF;
+		class RoughDielectricSurface;
+
 		ContinuationAvailability ResolveContinuationAvailability(
 			unsigned int closureMask,
 			bool downstreamVertexAllowedByTotalDepth,
 			unsigned int diffuseBounces,
 			unsigned int glossyBounces,
+			const StabilityConfig& config );
+
+		ContinuationAvailability ResolveContinuationAvailability(
+			unsigned int closureMask,
+			bool downstreamVertexAllowedByTotalDepth,
+			unsigned int diffuseBounces,
+			unsigned int glossyBounces,
+			unsigned int transmissionBounces,
+			unsigned int translucentBounces,
 			const StabilityConfig& config );
 
 		MediumContinuationAvailability ResolveMediumContinuationAvailability(
@@ -173,6 +256,9 @@ namespace RISE
 			const StabilityConfig& config );
 
 		bool IsExactSupportedContinuationMaterial( const IMaterial* material );
+
+		const IContinuationClosurePel* CreateNullContinuationClosurePel();
+		const IContinuationClosureNM* CreateNullContinuationClosureNM();
 
 		const IContinuationClosurePel* CreateLambertianContinuationClosurePel(
 			const RayIntersectionGeometric& ri, const RISEPel& reflectance,
@@ -200,6 +286,46 @@ namespace RISE
 			const RayIntersectionGeometric& ri, Scalar rd, Scalar rs,
 			Scalar exponent,
 			const ContinuationPathState& pathState );
+
+		const IContinuationClosurePel* CreateGGXContinuationClosurePel(
+			const GGXBRDF& brdf, const RayIntersectionGeometric& ri,
+			const ContinuationPathState& pathState );
+		const IContinuationClosureNM* CreateGGXContinuationClosureNM(
+			const GGXBRDF& brdf, const RayIntersectionGeometric& ri,
+			Scalar nm, const ContinuationPathState& pathState );
+
+		const IContinuationClosurePel* CreateCoatedContinuationClosurePel(
+			const CoatedMaterial& material, const CoatedBRDF& brdf,
+			const RayIntersectionGeometric& ri, const IORStack& iorStack,
+			const ContinuationPathState& pathState );
+		const IContinuationClosureNM* CreateCoatedContinuationClosureNM(
+			const CoatedMaterial& material, const CoatedBRDF& brdf,
+			const RayIntersectionGeometric& ri, const IORStack& iorStack,
+			Scalar nm, const ContinuationPathState& pathState );
+
+		const IContinuationClosurePel* CreateHairContinuationClosurePel(
+			const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+			const ContinuationPathState& pathState );
+		const IContinuationClosureNM* CreateHairContinuationClosureNM(
+			const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+			Scalar nm, const ContinuationPathState& pathState );
+
+		const IContinuationClosurePel* CreateDielectricContinuationClosurePel(
+			const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+			const IORStack& iorStack, const ContinuationPathState& pathState );
+		const IContinuationClosureNM* CreateDielectricContinuationClosureNM(
+			const DielectricSPF& spf, const RayIntersectionGeometric& ri,
+			const IORStack& iorStack, Scalar nm,
+			const ContinuationPathState& pathState );
+
+		const IContinuationClosurePel* CreateRoughDielectricContinuationClosurePel(
+			const RoughDielectricSurface& surface,
+			const RayIntersectionGeometric& ri, const IORStack& iorStack,
+			const ContinuationPathState& pathState );
+		const IContinuationClosureNM* CreateRoughDielectricContinuationClosureNM(
+			const RoughDielectricSurface& surface,
+			const RayIntersectionGeometric& ri, const IORStack& iorStack,
+			Scalar nm, const ContinuationPathState& pathState );
 	}
 }
 

@@ -320,6 +320,13 @@ namespace RISE
 				Scalar& nmOut,
 				const Scalar nm
 				) const;
+
+			friend const IContinuationClosurePel* CreateHairContinuationClosurePel(
+				const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+				const ContinuationPathState& pathState );
+			friend const IContinuationClosureNM* CreateHairContinuationClosureNM(
+				const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+				Scalar nm, const ContinuationPathState& pathState );
 		};
 
 		//! Exact Chiang importance sampler.  Populates exactly ONE

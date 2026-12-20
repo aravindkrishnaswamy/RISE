@@ -543,6 +543,40 @@ namespace RISE
 				bool enteredFromVolumeScatter = false,
 				bool lastScatterWasCameraDirect = false
 				) const;
+
+			/// Phase 4.2: fire-isolated native chromatic HWSS transport using
+			/// Wilkie (2014) fixed-N_orig bundle MIS, shared shadow/connection
+			/// walks, and clean CRN NM delegation for SSS/SMS/dispersive glass.
+			void IntegrateFromHitFireHWSS(
+				const RuntimeContext& rc,
+				const RasterizerState& rast,
+				const RayIntersection& firstHit,
+				const SampledWavelengths& swl,
+				const IScene& scene,
+				const IRayCaster& caster,
+				ISampler& sampler,
+				const IRadianceMap* pRadianceMap,
+				unsigned int startDepth,
+				const IORStack& initialIorStack,
+				Scalar bsdfPdf,
+				bool considerEmission,
+				Scalar importance,
+				IRayCaster::RAY_STATE::RayType rayType,
+				unsigned int diffuseBounces,
+				unsigned int glossyBounces,
+				unsigned int transmissionBounces,
+				unsigned int translucentBounces,
+				unsigned int volumeBounces,
+				Scalar glossyFilterWidth,
+				Scalar hwssResult[SampledWavelengths::N],
+				PixelAOV* pAOV,
+				Scalar bsdfMisPdf_,
+				Scalar castRRCompensation_,
+				const IObject* pNEESelfObject_,
+				Scalar* pDirectResult,
+				bool lastScatterWasCameraDirect_initial,
+				bool processInitialMedium
+				) const;
 		};
 	}
 }

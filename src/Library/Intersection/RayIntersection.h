@@ -63,6 +63,12 @@ namespace RISE
         //! side meets that body at the same point and must itself be a
         //! contact launch restricted to it.  Null on every ordinary hit.
         const IObject* pContactPartner = 0;
+        //! Distance to the first alpha/passthrough-rejected surface crossed
+        //! during IntersectRaySampled (RISE_INFINITY if none).  Used by
+        //! volume-emission MIS so collisions beyond an alpha-cutout or
+        //! passthrough mix (which deterministic volume-NEE visibility blocks)
+        //! take march weight 1 instead of suffering double-exclusion bias.
+        Scalar firstAlphaPassRange = RISE_INFINITY;
 
 		RayIntersection( const Ray& ray, const RasterizerState& rast ) : 
 		  geometric( ray, rast ),
@@ -97,7 +103,8 @@ namespace RISE
           bMaterialFromMix = r.bMaterialFromMix;
           hasBoundaryRange = r.hasBoundaryRange; hasBoundaryRange2 = r.hasBoundaryRange2;
           boundaryRange = r.boundaryRange; boundaryRange2 = r.boundaryRange2;
-          pContactPartner = r.pContactPartner; }
+          pContactPartner = r.pContactPartner;
+          firstAlphaPassRange = r.firstAlphaPassRange; }
 
 		/// Round 3 P1-2: unified surface coverage composing mix pass-through
 		/// coverage with the resolved leaf material's own alpha coverage.

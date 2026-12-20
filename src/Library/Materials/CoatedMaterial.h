@@ -92,6 +92,7 @@
 #include "../Interfaces/IPainter.h"
 #include "../Interfaces/IScalarPainter.h"
 #include "../Interfaces/ILog.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include <typeinfo>
 #include "CoatedBRDF.h"
 #include "CoatedSPF.h"
@@ -248,6 +249,22 @@ namespace RISE
 			/// \return NULL: a coated surface never emits (the
 			///         allowlist refuses emissive substrates).
 			inline IEmitter* GetEmitter() const { return 0; }
+
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateCoatedContinuationClosurePel( *this, *pBRDF, ri, iorStack, pathState );
+			}
+
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IORStack& iorStack, const Scalar nm,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateCoatedContinuationClosureNM( *this, *pBRDF, ri, iorStack, nm, pathState );
+			}
 
 			unsigned int GetPathDependence() const
 			{

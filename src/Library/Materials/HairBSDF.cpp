@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "HairBSDF.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "HairMedullaProfile.h"
 #include "BioSpecSkinData.h"
 #include "../Utilities/FiniteMath.h"
@@ -1639,4 +1640,529 @@ Scalar HairSPF::EvaluateKrayNM(
 	}
 
 	return f / pdfHero;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Phase-B Continuation Closures for HairMaterial (Pel & NM)
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	inline bool HairFiniteNonnegative( const Scalar v )
+	{
+		return RISE::IsFiniteDouble( v ) && v >= Scalar( 0 );
+	}
+
+	inline bool HairFiniteNonnegative( const RISEPel& v )
+	{
+		return HairFiniteNonnegative( v[0] ) && HairFiniteNonnegative( v[1] ) && HairFiniteNonnegative( v[2] );
+	}
+
+	inline Scalar HairThroughputMag( const RISEPel& v )
+	{
+		return r_max( v[0], r_max( v[1], v[2] ) );
+	}
+
+	inline Scalar HairThroughputMag( const Scalar v )
+	{
+		return std::fabs( v );
+	}
+
+	inline RISEPel HairDivScalar( const RISEPel& v, const Scalar d )
+	{
+		return v * ( Scalar( 1 ) / d );
+	}
+
+	inline Scalar HairDivScalar( const Scalar v, const Scalar d )
+	{
+		return v / d;
+	}
+
+	struct HairFrozenData
+	{
+		Point3 ptIntersection;
+		OrthonormalBasis3D onb;
+		HairResolvedParams R;
+		// Sampling-frame frozen state (achromatic R.etaRef & SigmaAProxy)
+		Geom G_pdf;
+		Medulla M_pdf;
+		RISE::Implementation::HairMedullaProfile prof_pdf;
+		Scalar apPDF[kNumLobes];
+		int nLobes;
+		// Evaluation-frame frozen state (may use dispersive etaEval in NM)
+		Geom G_eval;
+		Medulla M_eval;
+		RISE::Implementation::HairMedullaProfile prof_eval;
+		Scalar apEvalPel[3][kNumLobes];
+		Scalar apEvalNM[kNumLobes];
+		bool valid;
+		ContinuationPathState pathState;
+	};
+
+	template<class Value, class SampleType>
+	class HairClosureBase
+	{
+	protected:
+		const HairFrozenData d;
+
+		explicit HairClosureBase( const HairFrozenData& data ) : d( data ) {}
+
+		unsigned int LobeMask() const
+		{
+			return d.valid ? static_cast<unsigned int>( eContinuationLobeGlossy ) : 0u;
+		}
+
+		Scalar LobeMass( const unsigned int lobe ) const
+		{
+			return ( d.valid && lobe == eContinuationLobeGlossy ) ? Scalar( 1 ) : Scalar( 0 );
+		}
+
+		bool DirectionValid( const Vector3& direction ) const
+		{
+			const Scalar m2 = Vector3Ops::SquaredModulus( direction );
+			return d.valid && RISE::IsFiniteDouble( m2 ) && m2 > Scalar( 0 );
+		}
+
+		Scalar EvalFrozenPdf( const Vector3& direction ) const
+		{
+			if( !DirectionValid( direction ) ) return Scalar( 0 );
+			const Vector3 wiN = Vector3Ops::Normalize( direction );
+			Scalar wiL[3];
+			ToFibreFrame( wiN, d.onb, wiL );
+			const Scalar sinThetaI = Clamp( wiL[0], -1.0, 1.0 );
+			const Scalar cosThetaI = SafeSqrt( 1.0 - Sqr( sinThetaI ) );
+			const Scalar phiI = atan2( wiL[2], wiL[1] );
+			Scalar pdf = Scalar( 0 );
+			if( !d.R.medullaActive ) {
+				Scalar w[kPMax + 1];
+				LobeWeightsBase( d.R, d.G_pdf, sinThetaI, cosThetaI, phiI - d.G_pdf.phiO, w );
+				for( int p = 0; p <= kPMax; ++p ) pdf += w[p] * d.apPDF[p];
+			} else {
+				Scalar w[kNumLobes];
+				LobeWeights( d.R, d.G_pdf, d.prof_pdf, sinThetaI, cosThetaI, phiI - d.G_pdf.phiO, w );
+				for( int p = 0; p <= kPMax; ++p ) pdf += w[p] * d.apPDF[p];
+				pdf += w[kLobeTTs]  * d.apPDF[kLobeTTs];
+				pdf += w[kLobeTRTs] * d.apPDF[kLobeTRTs];
+			}
+			return ( pdf > Scalar( 0 ) && RISE::IsFiniteDouble( pdf ) ) ? pdf : Scalar( 0 );
+		}
+
+		Value EvalFrozenFsum( const unsigned int mask, const Vector3& direction ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+
+			if( !( mask & LobeMask() ) || !DirectionValid( direction ) ) return zero;
+			const Vector3 wiN = Vector3Ops::Normalize( direction );
+			Scalar wiL[3];
+			ToFibreFrame( wiN, d.onb, wiL );
+			const Scalar sinThetaI = Clamp( wiL[0], -1.0, 1.0 );
+			const Scalar cosThetaI = SafeSqrt( 1.0 - Sqr( sinThetaI ) );
+			const Scalar phiI = atan2( wiL[2], wiL[1] );
+
+			if( !d.R.medullaActive ) {
+				Scalar w[kPMax + 1];
+				LobeWeightsBase( d.R, d.G_eval, sinThetaI, cosThetaI, phiI - d.G_eval.phiO, w );
+				if constexpr ( std::is_same<Value, RISEPel>::value ) {
+					RISEPel out( 0, 0, 0 );
+					for( int c = 0; c < 3; ++c ) {
+						Scalar sum = Scalar( 0 );
+						for( int p = 0; p <= kPMax; ++p ) sum += w[p] * d.apEvalPel[c][p];
+						out[c] = ( sum > Scalar( 0 ) && RISE::IsFiniteDouble( sum ) ) ? sum : Scalar( 0 );
+					}
+					return out;
+				} else {
+					Scalar sum = Scalar( 0 );
+					for( int p = 0; p <= kPMax; ++p ) sum += w[p] * d.apEvalNM[p];
+					return ( sum > Scalar( 0 ) && RISE::IsFiniteDouble( sum ) ) ? sum : Scalar( 0 );
+				}
+			}
+
+			Scalar w[kNumLobes];
+			LobeWeights( d.R, d.G_eval, d.prof_eval, sinThetaI, cosThetaI, phiI - d.G_eval.phiO, w );
+			if constexpr ( std::is_same<Value, RISEPel>::value ) {
+				RISEPel out( 0, 0, 0 );
+				for( int c = 0; c < 3; ++c ) {
+					const Scalar sum = DotLobes( w, d.apEvalPel[c], true );
+					out[c] = ( sum > Scalar( 0 ) && RISE::IsFiniteDouble( sum ) ) ? sum : Scalar( 0 );
+				}
+				return out;
+			} else {
+				const Scalar sum = DotLobes( w, d.apEvalNM, true );
+				return ( sum > Scalar( 0 ) && RISE::IsFiniteDouble( sum ) ) ? sum : Scalar( 0 );
+			}
+		}
+
+		Value EvaluateBSDF( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Value fsum = EvalFrozenFsum( mask, direction );
+			if( !DirectionValid( direction ) ) return fsum;
+			const Scalar absCos = std::fabs( Vector3Ops::Dot( Vector3Ops::Normalize( direction ), d.onb.w() ) );
+			if( absCos > Scalar( 0 ) ) {
+				return HairDivScalar( fsum, absCos );
+			}
+			return fsum;
+		}
+
+		Scalar Pdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			if( !( mask & LobeMask() ) ) return Scalar( 0 );
+			return EvalFrozenPdf( direction );
+		}
+
+		Value ScatterThroughput( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			Value zero;
+			if constexpr ( std::is_same<Value, RISEPel>::value ) zero = RISEPel( 0, 0, 0 );
+			else zero = Scalar( 0 );
+			if( !( pdf > Scalar( 0 ) ) ) return zero;
+			return HairDivScalar( EvalFrozenFsum( mask, direction ), pdf );
+		}
+
+		bool PassesDeterministicGate( const unsigned int mask, const Vector3& direction, const Scalar pdf ) const
+		{
+			if( !( pdf > Scalar( 0 ) ) ) return false;
+			const Scalar mag = HairThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return RISE::IsFiniteDouble( mag ) && mag > Scalar( 0 );
+		}
+
+		Scalar SurvivalProb( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			if( !PassesDeterministicGate( mask, direction, pdf ) ) return Scalar( 0 );
+			if( d.pathState.pathDepth < d.pathState.rrMinDepth ) return Scalar( 1 );
+			const Scalar denom = r_max( d.pathState.importance, d.pathState.rrThreshold );
+			if( !RISE::IsFiniteDouble( denom ) || denom <= Scalar( 0 ) ) return Scalar( 0 );
+			const Scalar mag = HairThroughputMag( ScatterThroughput( mask, direction, pdf ) );
+			return r_min( Scalar( 1 ), d.pathState.importance * mag / denom );
+		}
+
+		Scalar MarchPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			const Scalar pdf = Pdf( mask, direction );
+			return PassesDeterministicGate( mask, direction, pdf ) ? pdf : Scalar( 0 );
+		}
+
+		Scalar ReachPdf( const unsigned int mask, const Vector3& direction ) const
+		{
+			return Pdf( mask, direction ) * SurvivalProb( mask, direction );
+		}
+
+		bool SampleImpl(
+			const unsigned int mask, const Scalar xiLobe, const Point2& xiDirection,
+			const Scalar xiRoulette, const bool applyRoulette,
+			SampleType& sample ) const
+		{
+			sample = SampleType();
+			if( !( mask & LobeMask() ) ) return false;
+
+			Scalar uc = Clamp( xiLobe, 0.0, 1.0 - 1e-9 );
+			int p = -1;
+			int lastPositive = -1;
+			{
+				Scalar cdf = 0;
+				for( int i = 0; i < d.nLobes; ++i ) {
+					if( !( d.apPDF[i] > 0 ) ) continue;
+					lastPositive = i;
+					if( uc < cdf + d.apPDF[i] ) {
+						p = i;
+						uc = Clamp( ( uc - cdf ) / d.apPDF[i], 0.0, 1.0 - 1e-9 );
+						break;
+					}
+					cdf += d.apPDF[i];
+				}
+			}
+			if( p < 0 ) {
+				if( lastPositive < 0 ) return false;
+				p = lastPositive;
+				uc = 1.0 - 1e-9;
+			}
+
+			const int tiltP = ( p <= kPMax ) ? p : ( ( p == kLobeTTs ) ? 1 : 2 );
+			Scalar sinThetapO, cosThetapO;
+			ApplyLobeTilt( tiltP, d.R.sin2kAlpha, d.R.cos2kAlpha,
+				d.G_pdf.sinThetaO, d.G_pdf.cosThetaO, sinThetapO, cosThetapO );
+
+			const Scalar u0 = xiDirection.x;
+			const Scalar u1 = xiDirection.y;
+			const Scalar vp = ( p <= kPMax ) ? d.R.v[p] : MedullaLobeVariance( d.R, d.prof_pdf, tiltP );
+			const Scalar cosThetaSample = 1.0 + vp * log( r_max( u0, Scalar( 1e-5 ) ) +
+				( 1.0 - u0 ) * exp( -2.0 / vp ) );
+			const Scalar sinThetaSample = SafeSqrt( 1.0 - Sqr( cosThetaSample ) );
+			const Scalar cosPhiSample = cos( TWO_PI * u1 );
+
+			const Scalar sinThetaI = Clamp(
+				-cosThetaSample * sinThetapO + sinThetaSample * cosPhiSample * cosThetapO,
+				-1.0, 1.0 );
+			const Scalar cosThetaI = SafeSqrt( 1.0 - Sqr( sinThetaI ) );
+
+			const Scalar dphi = ( p < kPMax )
+				? PhiForP( p, d.G_pdf.gammaO, d.G_pdf.gammaT ) + SampleTrimmedLogistic( uc, d.R.s, -PI, PI )
+				: ( ( p == kPMax )
+					? TWO_PI * uc
+					: PhiForP( tiltP, d.G_pdf.gammaO, d.G_pdf.gammaT ) + d.prof_pdf.Sample( uc ) );
+
+			const Scalar phiI = d.G_pdf.phiO + dphi;
+			const Vector3 wi = Vector3Ops::Normalize(
+				  d.onb.u() * sinThetaI
+				+ d.onb.v() * ( cosThetaI * cos( phiI ) )
+				+ d.onb.w() * ( cosThetaI * sin( phiI ) ) );
+
+			sample.lobe = eContinuationLobeGlossy;
+			sample.type = ScatteredRay::eRayReflection;
+			sample.ray = Ray( d.ptIntersection, wi );
+			sample.horizonPassed = RISE::IsFiniteDouble( wi.x ) &&
+				RISE::IsFiniteDouble( wi.y ) && RISE::IsFiniteDouble( wi.z ) &&
+				Vector3Ops::SquaredModulus( wi ) > Scalar( 0 );
+			if( !sample.horizonPassed ) return true;
+
+			sample.response = EvaluateBSDF( mask, wi );
+			sample.pdf = EvalFrozenPdf( wi );
+			sample.throughput = ScatterThroughput( mask, wi, sample.pdf );
+			if( !PassesDeterministicGate( mask, wi, sample.pdf ) ) {
+				sample.survivalProbability = Scalar( 0 );
+				sample.reachPdf = Scalar( 0 );
+				return true;
+			}
+			sample.survivalProbability = applyRoulette ? SurvivalProb( mask, wi ) : Scalar( 1 );
+			sample.reachPdf = sample.pdf * sample.survivalProbability;
+			sample.rouletteSurvived = sample.survivalProbability > Scalar( 0 ) &&
+				( !applyRoulette || xiRoulette < sample.survivalProbability );
+			if( sample.rouletteSurvived && applyRoulette && sample.survivalProbability < Scalar( 1 ) ) {
+				sample.throughput = HairDivScalar( sample.throughput, sample.survivalProbability );
+			}
+			return true;
+		}
+	};
+
+	class HairPelClosure final :
+		public virtual IContinuationClosurePel,
+		public virtual Reference,
+		private HairClosureBase<RISEPel, ContinuationSamplePel>
+	{
+	public:
+		explicit HairPelClosure( const HairFrozenData& data ) :
+			HairClosureBase<RISEPel, ContinuationSamplePel>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override
+		{ return lobe == eContinuationLobeGlossy ? EvalFrozenPdf( direction ) : Scalar( 0 ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override
+		{ return ( lobe & LobeMask() ) != 0 && DirectionValid( direction ); }
+		RISEPel EvaluateSubset( unsigned int mask, const Vector3& direction ) const override
+		{ return EvaluateBSDF( mask, direction ); }
+		RISEPel EvaluateCosWeightedSubset( unsigned int mask, const Vector3& direction, const Vector3& ) const override
+		{ return EvalFrozenFsum( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSamplePel& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+
+	class HairNMClosure final :
+		public virtual IContinuationClosureNM,
+		public virtual Reference,
+		private HairClosureBase<Scalar, ContinuationSampleNM>
+	{
+	public:
+		explicit HairNMClosure( const HairFrozenData& data ) :
+			HairClosureBase<Scalar, ContinuationSampleNM>( data ) {}
+		unsigned int GetLobeMask() const override { return LobeMask(); }
+		Scalar GetSelectionMass( unsigned int lobe ) const override { return LobeMass( lobe ); }
+		Scalar BasePdf( unsigned int lobe, const Vector3& direction ) const override
+		{ return lobe == eContinuationLobeGlossy ? EvalFrozenPdf( direction ) : Scalar( 0 ); }
+		bool PassesHorizon( unsigned int lobe, const Vector3& direction ) const override
+		{ return ( lobe & LobeMask() ) != 0 && DirectionValid( direction ); }
+		Scalar EvaluateSubset( unsigned int mask, const Vector3& direction ) const override
+		{ return EvaluateBSDF( mask, direction ); }
+		Scalar EvaluateCosWeightedSubset( unsigned int mask, const Vector3& direction, const Vector3& ) const override
+		{ return EvalFrozenFsum( mask, direction ); }
+		Scalar PdfMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return Pdf( mask, direction ); }
+		Scalar PdfReachMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return ReachPdf( mask, direction ); }
+		Scalar PdfMarchMarginal( unsigned int mask, const Vector3& direction ) const override
+		{ return MarchPdf( mask, direction ); }
+		bool SupportsPerLobeGuiding() const override { return false; }
+		bool SampleSubset(
+			unsigned int mask, Scalar xiLobe, const Point2& xiDirection,
+			Scalar xiRoulette, bool applyRoulette,
+			ContinuationSampleNM& sample ) const override
+		{
+			return SampleImpl( mask, xiLobe, xiDirection, xiRoulette, applyRoulette, sample );
+		}
+	};
+}
+
+const IContinuationClosurePel* RISE::Implementation::CreateHairContinuationClosurePel(
+	const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+	const ContinuationPathState& pathState )
+{
+	if( !brdf.bColorTierValid ) return 0;
+	if( !RISE::IsFiniteDouble( ri.ambientIOR ) || !( ri.ambientIOR > Scalar( 0 ) ) ) return 0;
+	if( brdf.pBetaM && !HairFiniteNonnegative( brdf.pBetaM->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pBetaN && !HairFiniteNonnegative( brdf.pBetaN->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pAlpha && !RISE::IsFiniteDouble( brdf.pAlpha->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pIOR ) {
+		const Scalar rawIOR = brdf.pIOR->GetValuesAt( ri ).v[0];
+		if( !RISE::IsFiniteDouble( rawIOR ) || !( rawIOR > Scalar( 1 ) + Scalar( 1e-6 ) ) ) return 0;
+	}
+	if( brdf.pColor && !HairFiniteNonnegative( ReflectanceColor( *brdf.pColor, ri ) ) ) return 0;
+	if( brdf.pSigmaA ) {
+		const ScalarTriple s = brdf.pSigmaA->GetValuesAt( ri );
+		if( !HairFiniteNonnegative( s.v[0] ) || !HairFiniteNonnegative( s.v[1] ) || !HairFiniteNonnegative( s.v[2] ) ) return 0;
+	}
+	if( brdf.pEumelanin && !HairFiniteNonnegative( brdf.pEumelanin->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pPheomelanin && !HairFiniteNonnegative( brdf.pPheomelanin->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pMedullaRatio ) {
+		const Scalar mr = brdf.pMedullaRatio->GetValuesAt( ri ).v[0];
+		if( !HairFiniteNonnegative( mr ) || mr > Scalar( 1 ) ) return 0;
+	}
+	if( brdf.pMedullaScatter && !HairFiniteNonnegative( brdf.pMedullaScatter->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pMedullaG ) {
+		const Scalar mg = brdf.pMedullaG->GetValuesAt( ri ).v[0];
+		if( !RISE::IsFiniteDouble( mg ) || mg <= Scalar( -1 ) || mg >= Scalar( 1 ) ) return 0;
+	}
+
+	HairFrozenData d = {};
+	d.ptIntersection = ri.ptIntersection;
+	d.onb = ri.onb;
+	d.pathState = pathState;
+	brdf.Resolve( ri, d.R );
+
+	const Vector3 wo = Vector3Ops::Normalize( -ri.ray.Dir() );
+	Scalar woL[3];
+	ToFibreFrame( wo, ri.onb, woL );
+	MakeGeom( d.R.h, d.R.etaRef, woL, d.G_pdf );
+	MakeMedulla( d.R, d.G_pdf, d.M_pdf );
+	d.nLobes = d.R.medullaActive ? kNumLobes : ( kPMax + 1 );
+	if( d.R.medullaActive ) {
+		LoadMedullaProfile( d.M_pdf, d.prof_pdf );
+	}
+	const bool pdfOk = d.R.medullaActive
+		? ComputeApPDF( d.G_pdf, d.M_pdf, true, d.R.etaRef, d.R.h, brdf.SigmaAProxy( ri, d.R.betaN ), d.apPDF )
+		: ComputeApPDFBase( d.G_pdf, d.R.etaRef, d.R.h, brdf.SigmaAProxy( ri, d.R.betaN ), d.apPDF );
+	if( !pdfOk ) {
+		return CreateNullContinuationClosurePel();
+	}
+
+	d.G_eval = d.G_pdf;
+	d.M_eval = d.M_pdf;
+	d.prof_eval = d.prof_pdf;
+
+	Scalar sigma[3];
+	brdf.SigmaARGB( ri, d.R.betaN, sigma );
+	for( int c = 0; c < 3; ++c ) {
+		if( d.R.medullaActive ) {
+			ComputeApWithMedulla( d.G_eval.cosThetaO, d.R.etaRef, d.R.h,
+				exp( -sigma[c] * d.G_eval.absorbLen ), d.M_eval, true, d.apEvalPel[c] );
+		} else {
+			ComputeAp( d.G_eval.cosThetaO, d.R.etaRef, d.R.h,
+				exp( -sigma[c] * d.G_eval.absorbLen ), d.apEvalPel[c] );
+		}
+	}
+	d.valid = true;
+	return new HairPelClosure( d );
+}
+
+const IContinuationClosureNM* RISE::Implementation::CreateHairContinuationClosureNM(
+	const HairBRDF& brdf, const RayIntersectionGeometric& ri,
+	const Scalar nm, const ContinuationPathState& pathState )
+{
+	if( !brdf.bColorTierValid ) return 0;
+	if( !RISE::IsFiniteDouble( ri.ambientIOR ) || !( ri.ambientIOR > Scalar( 0 ) ) ) return 0;
+	if( brdf.pBetaM && !HairFiniteNonnegative( brdf.pBetaM->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pBetaN && !HairFiniteNonnegative( brdf.pBetaN->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pAlpha && !RISE::IsFiniteDouble( brdf.pAlpha->GetValuesAt( ri ).v[0] ) ) return 0;
+	Scalar rawIorNM = Scalar( 1.55 );
+	if( brdf.pIOR ) {
+		const Scalar rawIOR = brdf.pIOR->GetValuesAt( ri ).v[0];
+		rawIorNM = brdf.pIOR->GetValueAtNM( ri, nm );
+		if( !RISE::IsFiniteDouble( rawIOR ) || !( rawIOR > Scalar( 1 ) + Scalar( 1e-6 ) ) ||
+			!RISE::IsFiniteDouble( rawIorNM ) || !( rawIorNM > Scalar( 1 ) + Scalar( 1e-6 ) ) ) return 0;
+	}
+	if( brdf.pColor ) {
+		if( !HairFiniteNonnegative( ReflectanceColor( *brdf.pColor, ri ) ) ||
+			!HairFiniteNonnegative( ReflectanceColorNM( *brdf.pColor, ri, nm ) ) ) return 0;
+	}
+	if( brdf.pSigmaA ) {
+		const ScalarTriple s = brdf.pSigmaA->GetValuesAt( ri );
+		if( !HairFiniteNonnegative( s.v[0] ) || !HairFiniteNonnegative( s.v[1] ) ||
+			!HairFiniteNonnegative( s.v[2] ) ||
+			!HairFiniteNonnegative( brdf.pSigmaA->GetValueAtNM( ri, nm ) ) ) return 0;
+	}
+	if( brdf.pEumelanin ) {
+		if( !HairFiniteNonnegative( brdf.pEumelanin->GetValuesAt( ri ).v[0] ) ||
+			!HairFiniteNonnegative( brdf.pEumelanin->GetValueAtNM( ri, nm ) ) ) return 0;
+	}
+	if( brdf.pPheomelanin ) {
+		if( !HairFiniteNonnegative( brdf.pPheomelanin->GetValuesAt( ri ).v[0] ) ||
+			!HairFiniteNonnegative( brdf.pPheomelanin->GetValueAtNM( ri, nm ) ) ) return 0;
+	}
+	if( brdf.pMedullaRatio ) {
+		const Scalar mr = brdf.pMedullaRatio->GetValuesAt( ri ).v[0];
+		if( !HairFiniteNonnegative( mr ) || mr > Scalar( 1 ) ) return 0;
+	}
+	if( brdf.pMedullaScatter && !HairFiniteNonnegative( brdf.pMedullaScatter->GetValuesAt( ri ).v[0] ) ) return 0;
+	if( brdf.pMedullaG ) {
+		const Scalar mg = brdf.pMedullaG->GetValuesAt( ri ).v[0];
+		if( !RISE::IsFiniteDouble( mg ) || mg <= Scalar( -1 ) || mg >= Scalar( 1 ) ) return 0;
+	}
+
+	HairFrozenData d = {};
+	d.ptIntersection = ri.ptIntersection;
+	d.onb = ri.onb;
+	d.pathState = pathState;
+	brdf.Resolve( ri, d.R );
+
+	const Vector3 wo = Vector3Ops::Normalize( -ri.ray.Dir() );
+	Scalar woL[3];
+	ToFibreFrame( wo, ri.onb, woL );
+	MakeGeom( d.R.h, d.R.etaRef, woL, d.G_pdf );
+	MakeMedulla( d.R, d.G_pdf, d.M_pdf );
+	d.nLobes = d.R.medullaActive ? kNumLobes : ( kPMax + 1 );
+	if( d.R.medullaActive ) {
+		LoadMedullaProfile( d.M_pdf, d.prof_pdf );
+	}
+	const bool pdfOk = d.R.medullaActive
+		? ComputeApPDF( d.G_pdf, d.M_pdf, true, d.R.etaRef, d.R.h, brdf.SigmaAProxy( ri, d.R.betaN ), d.apPDF )
+		: ComputeApPDFBase( d.G_pdf, d.R.etaRef, d.R.h, brdf.SigmaAProxy( ri, d.R.betaN ), d.apPDF );
+	if( !pdfOk ) {
+		return CreateNullContinuationClosureNM();
+	}
+
+	// Spectral evaluation frame: handles dispersive fibre IOR cleanly ([P1 #12]).
+	const Scalar etaEval = brdf.pIOR ? RelativeFibreEta( rawIorNM, ri.ambientIOR ) : d.R.etaRef;
+	if( etaEval == d.R.etaRef ) {
+		d.G_eval = d.G_pdf;
+		d.M_eval = d.M_pdf;
+		d.prof_eval = d.prof_pdf;
+	} else {
+		MakeGeom( d.R.h, etaEval, woL, d.G_eval );
+		MakeMedulla( d.R, d.G_eval, d.M_eval );
+		if( d.R.medullaActive ) {
+			LoadMedullaProfile( d.M_eval, d.prof_eval );
+		}
+	}
+
+	const Scalar sigma = brdf.SigmaANM( ri, d.R.betaN, nm );
+	if( d.R.medullaActive ) {
+		ComputeApWithMedulla( d.G_eval.cosThetaO, etaEval, d.R.h,
+			exp( -sigma * d.G_eval.absorbLen ), d.M_eval, true, d.apEvalNM );
+	} else {
+		ComputeAp( d.G_eval.cosThetaO, etaEval, d.R.h,
+			exp( -sigma * d.G_eval.absorbLen ), d.apEvalNM );
+	}
+	d.valid = true;
+	return new HairNMClosure( d );
 }

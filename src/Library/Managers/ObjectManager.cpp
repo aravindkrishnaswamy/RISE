@@ -3479,6 +3479,7 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
     const RasterizerState rast = ri.geometric.rast;
     const RayIntersectionGeometric castInputs = ri.geometric;
     Scalar offset = startDistance;
+    Scalar firstAlphaPass = RISE_INFINITY;
     const auto advanceRay = [&](Scalar parameter) {
         Ray shifted = original;
         shifted.Advance(parameter);
@@ -3488,6 +3489,7 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
         }
         ri = RayIntersection(shifted, rast);
         ri.geometric.PropagateCastInputs(castInputs);
+        ri.firstAlphaPassRange = firstAlphaPass;
     };
     if (offset > 0) advanceRay(offset);
     for (;;) {
@@ -3497,6 +3499,7 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
         if (!ri.geometric.bHit || localBoundary >= maxDistance - offset) {
             ri.geometric.bHit = false;
             ri.geometric.ray = original;
+            ri.firstAlphaPassRange = firstAlphaPass;
             return;
         }
         // Coverage & mix weight painters see the same ray/range context as an unobstructed
@@ -3506,6 +3509,7 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
         if (ri.hasBoundaryRange2) ri.boundaryRange2 += offset;
         if (exit) ri.geometric.range2 += offset;
         ri.geometric.ray = original;
+        ri.firstAlphaPassRange = firstAlphaPass;
 
         // Round 3 P1-2 (Slice 3 R1 A-P1-6): if ResolveCoincidentEntry swaps an
         // SSS entry hit `S` for a coincident transparent decal `D`, and `D` is
@@ -3548,7 +3552,10 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
         Scalar physicalRange = offset + localBoundary;
         bool casts = false;
         bool accepted = testCandidate( ri, physicalRange, casts );
-        if (casts && accepted) return;
+        if (casts && accepted) {
+            ri.firstAlphaPassRange = firstAlphaPass;
+            return;
+        }
         // Slice 3 R2 P1-2: if ResolveCoincidentEntry swapped an SSS body `S`
         // for a coincident neighbor `D` and `D` did not terminate the ray
         // (whether due to alpha rejection, `!DoesCastShadows()` on a shadow
@@ -3558,8 +3565,14 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
             Scalar fallbackRange = offset + localBoundary;
             ri = coincidentFallback;
             accepted = testCandidate( ri, fallbackRange, casts );
-            if (casts && accepted) return;
+            if (casts && accepted) {
+                ri.firstAlphaPassRange = firstAlphaPass;
+                return;
+            }
             physicalRange = r_max(physicalRange, fallbackRange);
+        }
+        if (!accepted && !shadows && !boundariesOnly && physicalRange < firstAlphaPass) {
+            firstAlphaPass = physicalRange;
         }
         // Resume beyond the true boundary when available, so a published
         // shading backoff cannot cause another alpha decision at this event.
@@ -3569,6 +3582,7 @@ void IObjectManager::IntersectRaySampled(RayIntersection& ri, ISampler& sampler,
         if (!(offset < maxDistance)) {
             ri.geometric.bHit = false;
             ri.geometric.ray = original;
+            ri.firstAlphaPassRange = firstAlphaPass;
             return;
         }
         advanceRay(offset);

@@ -518,6 +518,12 @@ namespace RISE
 		Vector3 m_emissionBinSize;
 		Scalar m_thermalEmissionImportance;
 		Scalar m_minPositiveThermalEmissionPdf;
+		AliasTable m_chemEmissionCellAlias;
+		std::vector<EmissionCell> m_chemEmissionCells;
+		std::vector<double> m_chemEmissionBinWeights;
+		std::vector<double> m_chemEmissionBinProbabilities;
+		Scalar m_chemEmissionImportance;
+		Scalar m_minPositiveChemEmissionPdf;
 		unsigned long long m_fireMajorantGeneration;
 		unsigned long long m_fireEmissionGeneration;
 
@@ -638,6 +644,7 @@ namespace RISE
 		Scalar AblatedHotAbsorptionMass( const Scalar nm ) const;
 
 		bool BuildThermalEmissionImportance();
+		bool BuildChemEmissionImportance();
 		unsigned int EmissionBinIndex(
 			const unsigned int x,
 			const unsigned int y,
@@ -653,6 +660,12 @@ namespace RISE
 			const unsigned int x,
 			const unsigned int y,
 			const unsigned int z
+			) const;
+		Scalar ChemBinUpperBound(
+			const unsigned int x,
+			const unsigned int y,
+			const unsigned int z,
+			const Scalar bandVisibleFraction[3]
 			) const;
 		Scalar LookupChemBand(
 			const unsigned int band,
@@ -1005,7 +1018,7 @@ namespace RISE
 		Scalar GetChemEmissionNM(
 			const Point3& pt,
 			const Scalar nm
-			) const;
+			) const override;
 		Scalar GetChemSPDAuthoredArea(
 			const unsigned int band
 			) const
@@ -1057,6 +1070,54 @@ namespace RISE
 			const unsigned int y,
 			const unsigned int z
 			) const;
+		Scalar GetChemEmissionImportance() const override
+		{
+			return ( m_bound && m_valid ) ? m_chemEmissionImportance : 0.0;
+		}
+		bool SupportsWeightedChemEmissionSegment() const override { return true; }
+		Scalar GetChemEmissionPowerProxy() const override;
+		bool SampleChemEmission(
+			ISampler& sampler,
+			Point3& point,
+			Scalar& pdf
+			) const override;
+		Scalar ChemEmissionPdf( const Point3& point ) const override;
+		Scalar GetMinimumPositiveChemEmissionPdf() const override
+		{
+			return ( m_bound && m_valid ) ? m_minPositiveChemEmissionPdf : 0.0;
+		}
+		Scalar GetChemEmissionBinProbability(
+			const unsigned int x,
+			const unsigned int y,
+			const unsigned int z
+			) const;
+		Scalar EstimateChemEmissionSegmentWeightedNM(
+			const Ray& ray,
+			const Scalar segmentStart,
+			const Scalar segmentEnd,
+			const Scalar nm,
+			ISampler& sampler,
+			const ChemSegmentWeightCallback weightFn,
+			void* userData,
+			const Scalar competingSplitDist = RISE_INFINITY
+			) const override;
+		void EstimateChemEmissionSegmentWeightedHWSS(
+			const Ray& ray,
+			const Scalar segmentStart,
+			const Scalar segmentEnd,
+			const Scalar nms[4],
+			const bool active[4],
+			ISampler& sampler,
+			const ChemSegmentWeightCallback weightFn,
+			void* userData,
+			const Scalar competingSplitDist,
+			Scalar outEmission[4]
+			) const override;
+		Scalar EvalEquiangularStrategyWeight(
+			const Ray& ray,
+			const Scalar tStart,
+			const Scalar tEnd
+			) const override;
 	};
 }
 

@@ -221,3 +221,35 @@ RD::Sample Model::Draw(Scalar u,Scalar v,Scalar lobe,Scalar technique,bool radia
     result.valid=evaluated.positiveDensity;
     return result;
 }
+RD::Sample Model::DrawFrom3(Scalar u,Scalar v,Scalar xiLobe,bool radiance) const {
+    if(!(u>=0 && v>=0 && xiLobe>=0 && std::isfinite(u) && std::isfinite(v) && std::isfinite(xiLobe))) return {};
+    const Scalar maxU=std::nextafter(Scalar(1),Scalar(0));
+    if(u>=1) u=maxU;
+    if(v>=1) v=maxU;
+    if(xiLobe>=1) xiLobe=maxU;
+    RD::Sample result;
+    RD::Evaluation ss;
+    if(proposal>0 && xiLobe<proposal) {
+        Scalar lobe=xiLobe/proposal;
+        if(lobe>=1) lobe=maxU;
+        result.transmission=lobe<tailTransmission;
+        result.wo=DrawTail(side^(result.transmission?1:0),u,v);
+        ss=RD::Evaluate(wi,result.wo,ax,ay,eta,false);
+    } else {
+        Scalar lobe=(proposal<1) ? (xiLobe-proposal)/(Scalar(1)-proposal) : Scalar(0);
+        if(lobe<0) lobe=Scalar(0);
+        if(lobe>=1) lobe=maxU;
+        result=RD::Draw(wi,ax,ay,eta,u,v,lobe,false);
+        if(!result.valid) return result;
+        if(result.delta) return RD::Draw(wi,ax,ay,eta,u,v,lobe,radiance);
+        ss.f=result.f; ss.pdf=result.pdf; ss.weight=result.weight; ss.positiveDensity=true;
+        ss.fMantissa=result.fMantissa; ss.fExponent=result.fExponent;
+        ss.pdfMantissa=result.pdfMantissa; ss.pdfExponent=result.pdfExponent;
+    }
+    const auto evaluated=Combine(result.wo,ss,radiance);
+    result.f=evaluated.f; result.pdf=evaluated.pdf; result.weight=evaluated.weight;
+    result.fMantissa=evaluated.fMantissa; result.fExponent=evaluated.fExponent;
+    result.pdfMantissa=evaluated.pdfMantissa; result.pdfExponent=evaluated.pdfExponent;
+    result.valid=evaluated.positiveDensity;
+    return result;
+}

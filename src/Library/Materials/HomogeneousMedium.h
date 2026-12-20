@@ -178,6 +178,13 @@ namespace RISE
 			const Scalar nm
 			) const override;
 
+		Scalar EvalLogDistancePdf(
+			const Ray& ray,
+			const Scalar t,
+			const bool scattered,
+			const Scalar maxDist
+			) const override;
+
 		bool IsHomogeneous() const override;
 
 		//! Read-back + rebind for the interactive editor.  Setters

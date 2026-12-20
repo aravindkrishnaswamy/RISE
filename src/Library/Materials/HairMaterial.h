@@ -39,6 +39,7 @@
 
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/ILog.h"
+#include "../Interfaces/IContinuationClosure.h"
 #include "HairBSDF.h"
 
 namespace RISE
@@ -112,6 +113,22 @@ namespace RISE
 			//! here carries it.)
 			inline bool ScattersFullSphere() const { return true; }
 			inline unsigned int GetPathDependence() const { return IMaterial::GetPathDependence() | pathDependence; }
+
+			const IContinuationClosurePel* MakeContinuationClosurePel(
+				const RayIntersectionGeometric& ri,
+				const IORStack&,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateHairContinuationClosurePel( *pBRDF, ri, pathState );
+			}
+
+			const IContinuationClosureNM* MakeContinuationClosureNM(
+				const RayIntersectionGeometric& ri,
+				const IORStack&, const Scalar nm,
+				const ContinuationPathState& pathState ) const
+			{
+				return CreateHairContinuationClosureNM( *pBRDF, ri, nm, pathState );
+			}
 		};
 	}
 }
