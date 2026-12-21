@@ -166,161 +166,10 @@ standard_object
 	casts_shadows	FALSE
 }
 
-omni_light
-{
-	name		campfire_bounce_0
-	position	1.44 0.92 0.24
-	color		1.00 0.38 0.06
-	power		0.012
-}
-
-omni_light
-{
-	name		campfire_bounce_1
-	position	0.70 1.28 0.24
-	color		1.00 0.38 0.06
-	power		0.012
-}
-
-omni_light
-{
-	name		campfire_bounce_2
-	position	0.94 0.64 0.24
-	color		1.00 0.38 0.06
-	power		0.012
-}
-
-omni_light
-{
-	name		ember_bed_glow
-	position	1.04 1.04 0.08
-	color		1.00 0.16 0.015
-	power		0.008
-}
-
-timeline
-{
-	element_type	light
-	element			campfire_bounce_0
-	param			energy
-	time			0.0000
-	value			0.0120
-	time			1.2500
-	value			0.0125
-	time			1.5000
-	value			0.0135
-	time			1.7500
-	value			0.0118
-	time			2.0000
-	value			0.0130
-	time			2.1250
-	value			0.0118
-	time			2.1875
-	value			0.0105
-	time			2.2500
-	value			0.0052
-	time			2.3125
-	value			0.0020
-	time			2.3750
-	value			0.0006
-	time			2.5000
-	value			0.0000
-	time			3.5000
-	value			0.0000
-}
-
-timeline
-{
-	element_type	light
-	element			campfire_bounce_1
-	param			energy
-	time			0.0000
-	value			0.0120
-	time			1.2500
-	value			0.0125
-	time			1.5000
-	value			0.0135
-	time			1.7500
-	value			0.0118
-	time			2.0000
-	value			0.0130
-	time			2.1250
-	value			0.0118
-	time			2.1875
-	value			0.0105
-	time			2.2500
-	value			0.0052
-	time			2.3125
-	value			0.0020
-	time			2.3750
-	value			0.0006
-	time			2.5000
-	value			0.0000
-	time			3.5000
-	value			0.0000
-}
-
-timeline
-{
-	element_type	light
-	element			campfire_bounce_2
-	param			energy
-	time			0.0000
-	value			0.0120
-	time			1.2500
-	value			0.0125
-	time			1.5000
-	value			0.0135
-	time			1.7500
-	value			0.0118
-	time			2.0000
-	value			0.0130
-	time			2.1250
-	value			0.0118
-	time			2.1875
-	value			0.0105
-	time			2.2500
-	value			0.0052
-	time			2.3125
-	value			0.0020
-	time			2.3750
-	value			0.0006
-	time			2.5000
-	value			0.0000
-	time			3.5000
-	value			0.0000
-}
-
-timeline
-{
-	element_type	light
-	element			ember_bed_glow
-	param			energy
-	time			0.0000
-	value			0.0080
-	time			2.1875
-	value			0.0085
-	time			2.2500
-	value			0.0078
-	time			2.3125
-	value			0.0068
-	time			2.3750
-	value			0.0054
-	time			2.4375
-	value			0.0040
-	time			2.5000
-	value			0.0024
-	time			2.6250
-	value			0.0012
-	time			2.7500
-	value			0.0007
-	time			3.0000
-	value			0.0003
-	time			3.2500
-	value			0.0000
-	time			3.5000
-	value			0.0000
-}
+# Pure physical illumination: volumetric fire_medium NEE (thermal soot + CH*/C2*
+# chemiluminescence) replaces the former perimeter bounce omni lights, and the
+# calibrated blackbody char bed + charred logs (driven by wood_fire.bed) replace
+# ember_bed_glow.  Zero fake omni lights remain in the scene.
 
 ################################################################################
 # SEAMLESS UNEVEN FOREST DIRT TERRAIN (Wet Mud Basins, Lumpy Woodland Loam & Moss)
@@ -22731,60 +22580,8 @@ cylinder_geometry
 	height		0.24
 }
 
-standard_object
-{
-	name			wood_log_01
-	geometry		geo_log_base
-	material		mat_charred_wood
-	modifier		rel_char
-	position		1.020 0.925 0.055
-	orientation		0 2 12
-	object_random	0.17
-}
-
-standard_object
-{
-	name			wood_log_02
-	geometry		geo_log_base
-	material		mat_charred_wood
-	modifier		rel_char
-	position		1.055 1.152 0.056
-	orientation		0 -2 -14
-	object_random	0.43
-}
-
-standard_object
-{
-	name			wood_log_03
-	geometry		geo_log_med
-	material		mat_charred_wood
-	modifier		rel_char
-	position		0.935 1.055 0.079
-	orientation		0 -5 78
-	object_random	0.68
-}
-
-standard_object
-{
-	name			wood_log_04
-	geometry		geo_log_med
-	material		mat_charred_wood
-	modifier		rel_char
-	position		1.148 1.028 0.081
-	orientation		0 6 -104
-	object_random	0.82
-}
-
-standard_object
-{
-	name			wood_log_05
-	geometry		geo_log_short
-	material		mat_charred_wood
-	modifier		rel_char
-	position		0.975 1.128 0.087
-	orientation		0 8 -28
-	object_random	0.29
-}
+# Firewood logs (wood_log_01..05) are placed below mat_glowing_logs so their
+# charred undersides carry wood_fire.bed-driven blackbody ember glow.
 
 clippedplane_geometry
 {
@@ -22912,22 +22709,123 @@ simulated_grid_scalar_painter
 	channel		temperature
 }
 
-expression_painter
+# Map bulk char-bed cell temperature (355..635 K) to incandescent glowing coal
+# skin temperature (740..1390 K in Worley fissures) for Planck blackbody V2
+# emission in physical W/(m^2*nm) units with charcoal emissivity 0.85.
+scalar_painter
 {
-	name		pnt_live_ember_exitance
-	def			t sample_scalar(sp_bed_temp)
+	name		sp_coal_ember_kelvin
+	def			tb sample_scalar(sp_bed_temp)
 	def			q P - vec3(1.04, 1.04, 0.0)
-	def			cr smoothstep(0.34, 0.05, worley_f1(q*78.0, 1.0))
-	def			hot smoothstep(430.0, 600.0, t)
-	expr		vec3(0.014, 0.0020, 0.00015) * hot * hot * (0.20 + 0.80*cr)
+	def			cr smoothstep(0.38, 0.04, worley_f1(q*78.0, 1.0))
+	def			hot clamp((tb - 355.0) / 280.0, 0.0, 1.0)
+	def			te 740.0 + 650.0 * pow(hot, 0.68) * (0.76 + 0.24*cr)
+	expression	mix(300.0, te, smoothstep(0.02, 0.10, hot))
+}
+
+blackbody_painter
+{
+	name				pnt_coal_ember_bb
+	temperature_painter	sp_coal_ember_kelvin
+	normalize			FALSE
+	units				per_nm
+	cutoff_kelvin		750.0
 }
 
 lambertian_luminaire_material
 {
 	name		mat_glowing_coals
-	exitance	pnt_live_ember_exitance
+	exitance	pnt_coal_ember_bb
 	material	mat_charred_wood
-	scale		6.5
+	scale		0.85
+}
+
+# Temperature-driven glowing alligator-char cracks on the undersides and inner
+# hearth faces of the firewood logs, cooling automatically with wood_fire.bed.
+scalar_painter
+{
+	name		sp_log_ember_kelvin
+	def			tb sample_scalar(sp_bed_temp)
+	def			q P - vec3(1.04, 1.04, 0.0)
+	def			rad smoothstep(0.20, 0.06, length(vec3(q.x, q.y, 0.0)))
+	def			under smoothstep(0.118, 0.042, P.z) * (0.72 + 0.28*clamp(-N.z, 0.0, 1.0))
+	def			cr smoothstep(0.40, 0.04, worley_f1(q*68.0, 1.0))
+	def			hot clamp((tb - 355.0) / 280.0, 0.0, 1.0)
+	def			mask smoothstep(0.06, 0.44, rad * under)
+	def			te 740.0 + 560.0 * pow(hot, 0.68) * (0.60 + 0.40*cr)
+	expression	mix(300.0, te, mask * smoothstep(0.02, 0.10, hot))
+}
+
+blackbody_painter
+{
+	name				pnt_log_ember_bb
+	temperature_painter	sp_log_ember_kelvin
+	normalize			FALSE
+	units				per_nm
+	cutoff_kelvin		750.0
+}
+
+lambertian_luminaire_material
+{
+	name		mat_glowing_logs
+	exitance	pnt_log_ember_bb
+	material	mat_charred_wood
+	scale		0.85
+}
+
+standard_object
+{
+	name			wood_log_01
+	geometry		geo_log_base
+	material		mat_glowing_logs
+	modifier		rel_char
+	position		1.020 0.925 0.055
+	orientation		0 2 12
+	object_random	0.17
+}
+
+standard_object
+{
+	name			wood_log_02
+	geometry		geo_log_base
+	material		mat_glowing_logs
+	modifier		rel_char
+	position		1.055 1.152 0.056
+	orientation		0 -2 -14
+	object_random	0.43
+}
+
+standard_object
+{
+	name			wood_log_03
+	geometry		geo_log_med
+	material		mat_glowing_logs
+	modifier		rel_char
+	position		0.935 1.055 0.079
+	orientation		0 -5 78
+	object_random	0.68
+}
+
+standard_object
+{
+	name			wood_log_04
+	geometry		geo_log_med
+	material		mat_glowing_logs
+	modifier		rel_char
+	position		1.148 1.028 0.081
+	orientation		0 6 -104
+	object_random	0.82
+}
+
+standard_object
+{
+	name			wood_log_05
+	geometry		geo_log_short
+	material		mat_glowing_logs
+	modifier		rel_char
+	position		0.975 1.128 0.087
+	orientation		0 8 -28
+	object_random	0.29
 }
 
 cylinder_geometry

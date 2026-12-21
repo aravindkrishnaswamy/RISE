@@ -122,8 +122,19 @@ ScalarTriple SimulatedGridScalarPainter::GetValuesAt(const RayIntersectionGeomet
  const auto* state=state_.get();
  if(!state||!state->present)return ScalarTriple(0);
  const auto& m=state->worldToIndex;const auto& p=hit.ptIntersection;
+ if(!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z))return ScalarTriple(Value(state->channel.background[0]));
+ // A 2D floor/planar grid (dimensions[2]==1 with lateral extent) is sampled
+ // bilinearly in (x,y) on its single z slice so 3D surface geometry above the
+ // floor (char beds, coal chunks, logs on displaced terrain) reads the bed
+ // value beneath it instead of blending to background across z.
+ const bool planarZ=state->channel.dimensions[2]==1u&&
+  (state->channel.dimensions[0]>1u||state->channel.dimensions[1]>1u);
  double coordinate[3];std::int64_t base[3];double weight[3];
  for(unsigned axis=0;axis<3;++axis) {
+  if(planarZ&&axis==2) {
+   base[2]=state->channel.origin[2];weight[2]=0.0;
+   continue;
+  }
   coordinate[axis]=m[axis*4]*p.x+m[axis*4+1]*p.y+m[axis*4+2]*p.z+m[axis*4+3];
   // Grid coordinates are int32; outside this guard every corner is background.
   if(!std::isfinite(coordinate[axis])||coordinate[axis]<double(std::numeric_limits<std::int32_t>::min())-1||
@@ -131,7 +142,8 @@ ScalarTriple SimulatedGridScalarPainter::GetValuesAt(const RayIntersectionGeomet
   base[axis]=std::int64_t(std::floor(coordinate[axis]));weight[axis]=coordinate[axis]-double(base[axis]);
  }
  double value=0;
- for(unsigned z=0;z<2;++z)for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x)
+ const unsigned zCount=planarZ?1u:2u;
+ for(unsigned z=0;z<zCount;++z)for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x)
   value+=(x?weight[0]:1-weight[0])*(y?weight[1]:1-weight[1])*(z?weight[2]:1-weight[2])*
    Voxel(state->channel,base[0]+x,base[1]+y,base[2]+z);
  return ScalarTriple(value);

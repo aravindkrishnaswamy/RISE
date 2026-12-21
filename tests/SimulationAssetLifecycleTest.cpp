@@ -595,6 +595,42 @@ int main() {
   }
   if(lateApi)lateApi->release();
  }
+ {
+  // A 2D floor/planar grid (dimensions={nx,ny,1}, nx>1||ny>1) such as a fire
+  // char bed must sample bilinearly in (x,y) on its single z slice regardless
+  // of surface height z, while still returning background outside (x,y).
+  const auto bedRoot=dir/"planar-bed-cache";
+  Simulation::CacheWriter writer;
+  auto d=GridDescription('b');
+  d.count=1;d.outputs={{"bed","grid.v1",{{"temperature","K","f32"}}}};
+  Simulation::GridFrame frame;Simulation::GridChannel ch;
+  ch.name="temperature";ch.units="K";ch.origin={{0,0,0}};ch.dimensions={{2,2,1}};
+  ch.indexToWorld={{0.1,0,0,0, 0,0.1,0,0, 0,0,0.1,0, 0,0,0,1}};
+  const auto pack=[](float v){std::uint32_t u=0;std::memcpy(&u,&v,sizeof(u));return u;};
+  ch.background[0]=pack(300.0f);
+  Simulation::GridBlock b;b.origin={{0,0,0}};b.dimensions={{2,2,1}};b.constant=false;b.active={0x0f};
+  b.values={pack(500.0f),pack(600.0f),pack(700.0f),pack(800.0f)};
+  ch.blocks.push_back(b);frame.channels.push_back(ch);
+  Simulation::Bytes bytes;
+  check(Simulation::EncodeGrid(frame,std::size_t(16)<<20,bytes,error)&&
+   writer.Begin(bedRoot,d,"",false,std::size_t(16)<<20,error)&&
+   writer.Append(0,"bed",0,bytes,error)&&writer.Seal(error),"2D planar bed cache writes and seals");
+  Simulation::GridSourceOptions bedOpts;bedOpts.output="bed";bedOpts.channel="temperature";
+  auto* bedPainter=Implementation::SimulatedGridScalarPainter::Create(bedRoot.string(),bedOpts,error);
+  check(bedPainter!=nullptr,"2D planar bed painter opens");
+  if(bedPainter) {
+   RayIntersectionGeometric hit(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);
+   hit.ptIntersection=Point3(0.05,0.05,0.0);
+   const double atFloor=bedPainter->GetValuesAt(hit).v[0];
+   hit.ptIntersection=Point3(0.05,0.05,0.08);
+   const double aboveFloor=bedPainter->GetValuesAt(hit).v[0];
+   hit.ptIntersection=Point3(0.50,0.50,0.08);
+   const double outsideXY=bedPainter->GetValuesAt(hit).v[0];
+   check(std::fabs(atFloor-650.0)<1e-3&&std::fabs(aboveFloor-650.0)<1e-3&&std::fabs(outsideXY-300.0)<1e-3,
+    "2D planar bed grid projects z onto its floor slice while preserving XY background");
+   bedPainter->release();
+  }
+ }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
