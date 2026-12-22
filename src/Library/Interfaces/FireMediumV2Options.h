@@ -19,6 +19,7 @@ namespace RISE
 		const char* channelSteam = nullptr;
 		bool chemModelNone = false;
 		double thermalCutoffKelvin = 500.0;
+		double chemScale = 1.0;
 	};
 }
 #endif

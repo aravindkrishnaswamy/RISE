@@ -68,7 +68,7 @@ file_rasterizeroutput
 	bpp					8
 	color_space			sRGB
 	exposure			9.1
-	display_transform	aces
+	display_transform	agx
 }
 
 film
@@ -79,9 +79,9 @@ film
 
 animation_options
 {
-	time_start			1.25
-	time_end			3.50
-	num_frames			37
+	time_start			2.00
+	time_end			6.00
+	num_frames			65
 	sample_seed			fixed
 	temporal_filter		smooth
 }
@@ -22612,26 +22612,26 @@ fire_simulation
 	pool_diameter_m			0.30
 	heat_release_rate_kw	33
 	methane_soot_yield		0.028
-	tier					6
+	tier					8
 	mode					fast
 	backend					metal
 	workers					8
 	char_bed				TRUE
-	char_bed_temperature_k	620
-	char_bed_char_kg_m2		6.0
+	char_bed_temperature_k	680
+	char_bed_char_kg_m2		18.0
 	char_bed_water_kg_m2	0
-	char_bed_radius_m		0.18
+	char_bed_radius_m		0.20
 	char_bed_quench_burner	TRUE
 	ambient_temperature_k	275
 	ambient_rh				0.92
 	frame_origin_s			0.0
-	end_time_s				3.50
+	end_time_s				6.00
 }
 
 liquid_simulation
 {
 	name			puddles
-	frames			57
+	frames			97
 	frame_rate		16
 	domain_min		0.32 0.32 -0.006
 	domain_size		1.44 1.44 0.165
@@ -22664,16 +22664,16 @@ dispersed_parcels_simulation
 	liquid_coupled		TRUE
 	bed_plane_z			0.024
 	liquid_floor_z		0.004
-	frames				113
+	frames				193
 	frame_rate			32
 	substeps			4
 	workers				8
 	parcel_count		0
 	emission_rate		28000
-	emission_start		1.75
-	emission_end		3.50
+	emission_start		2.50
+	emission_end		6.00
 	radius				0.00068
-	multiplicity		750
+	multiplicity		240
 	temperature			282
 	velocity			0.32 -0.14 -2.6
 	gravity				0 0 -9.80665
@@ -22718,7 +22718,7 @@ scalar_painter
 	def			tb sample_scalar(sp_bed_temp)
 	def			q P - vec3(1.04, 1.04, 0.0)
 	def			cr smoothstep(0.38, 0.04, worley_f1(q*78.0, 1.0))
-	def			hot clamp((tb - 355.0) / 280.0, 0.0, 1.0)
+	def			hot clamp((tb - 360.0) / 320.0, 0.0, 1.0)
 	def			te 740.0 + 650.0 * pow(hot, 0.68) * (0.76 + 0.24*cr)
 	expression	mix(300.0, te, smoothstep(0.02, 0.10, hot))
 }
@@ -22750,7 +22750,7 @@ scalar_painter
 	def			rad smoothstep(0.20, 0.06, length(vec3(q.x, q.y, 0.0)))
 	def			under smoothstep(0.118, 0.042, P.z) * (0.72 + 0.28*clamp(-N.z, 0.0, 1.0))
 	def			cr smoothstep(0.40, 0.04, worley_f1(q*68.0, 1.0))
-	def			hot clamp((tb - 355.0) / 280.0, 0.0, 1.0)
+	def			hot clamp((tb - 360.0) / 320.0, 0.0, 1.0)
 	def			mask smoothstep(0.06, 0.44, rad * under)
 	def			te 740.0 + 560.0 * pow(hot, 0.68) * (0.60 + 0.40*cr)
 	expression	mix(300.0, te, mask * smoothstep(0.02, 0.10, hot))
@@ -23011,6 +23011,7 @@ fire_medium
 	channel_chem_co2	chem_CO2
 	channel_reaction	reaction
 	channel_velocity	velocity
+	chem_scale			0.0
 }
 
 global_medium

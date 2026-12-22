@@ -174,6 +174,69 @@ namespace RISE
 			return std::min( std::max( y, Scalar( 0 ) ), Scalar( 1 ) );
 		}
 
+		//! Primaries-aware AgX (Troy Sobotka / Blender 4.0 Rec.709 AgX).
+		//! Applies the Rec.709 inset matrix (normalized to exact unit row
+		//! sums so neutral greys remain strictly achromatic), log2 encoding
+		//! over [-12.47393, +4.026069] EV, 6th-order default-contrast sigmoid,
+		//! inverse outset matrix, and display EOTF linearisation (v^2.2) so
+		//! the return value is display-linear in [0, 1] matching ACES /
+		//! Reinhard / Hable before the downstream sRGB OETF.
+		inline RISEPel ApplyAgXPrimaries( const RISEPel& linear )
+		{
+			const Scalar r = Sanitise( linear.r );
+			const Scalar g = Sanitise( linear.g );
+			const Scalar b = Sanitise( linear.b );
+			if( r <= Scalar( 0 ) && g <= Scalar( 0 ) && b <= Scalar( 0 ) ) {
+				return RISEPel( 0, 0, 0 );
+			}
+
+			// Official Troy Sobotka Rec.709 AgX inset matrix (row-normalized to exact 1.0 sum).
+			static constexpr Scalar kIn00 = 0.8423641566039829, kIn01 = 0.0784229024472067, kIn02 = 0.0792129409488104;
+			static constexpr Scalar kIn10 = 0.0423298081906963, kIn11 = 0.8785011351742856, kIn12 = 0.0791690566350181;
+			static constexpr Scalar kIn20 = 0.0423776794809644, kIn21 = 0.0784373473594726, kIn22 = 0.8791849731595630;
+
+			// Exact inverse (outset) matrix (row-normalized to exact 1.0 sum).
+			static constexpr Scalar kOut00 =  1.1970848636532265, kOut01 = -0.0980377406035059, kOut02 = -0.0990467754980702;
+			static constexpr Scalar kOut10 = -0.0528944714153939, kOut11 =  1.1518512967128816, kOut12 = -0.0989567236869191;
+			static constexpr Scalar kOut20 = -0.0529685100991234, kOut21 = -0.0980376654457211, kOut22 =  1.1510057566510796;
+
+			auto agxCurve = []( Scalar v ) -> Scalar {
+				static constexpr Scalar kMinEv = -12.47393;
+				static constexpr Scalar kMaxEv =   4.026069;
+				static constexpr Scalar kInvSpan = 1.0 / ( kMaxEv - kMinEv );
+				const Scalar clamped = ( v > Scalar( 1e-10 ) ) ? v : Scalar( 1e-10 );
+				Scalar lv = std::log2( clamped );
+				if( lv < kMinEv ) lv = kMinEv;
+				if( lv > kMaxEv ) lv = kMaxEv;
+				const Scalar x = ( lv - kMinEv ) * kInvSpan;
+				const Scalar x2 = x * x;
+				const Scalar x4 = x2 * x2;
+				const Scalar y = Scalar( 15.5 )   * x4 * x2
+				               - Scalar( 40.14 )  * x4 * x
+				               + Scalar( 31.96 )  * x4
+				               - Scalar( 6.868 )  * x2 * x
+				               + Scalar( 0.4298 ) * x2
+				               + Scalar( 0.1191 ) * x
+				               - Scalar( 0.00232 );
+				return std::min( std::max( y, Scalar( 0 ) ), Scalar( 1 ) );
+			};
+
+			const Scalar ix = agxCurve( kIn00 * r + kIn01 * g + kIn02 * b );
+			const Scalar iy = agxCurve( kIn10 * r + kIn11 * g + kIn12 * b );
+			const Scalar iz = agxCurve( kIn20 * r + kIn21 * g + kIn22 * b );
+
+			const Scalar or_ = std::min( std::max( kOut00 * ix + kOut01 * iy + kOut02 * iz, Scalar( 0 ) ), Scalar( 1 ) );
+			const Scalar og_ = std::min( std::max( kOut10 * ix + kOut11 * iy + kOut12 * iz, Scalar( 0 ) ), Scalar( 1 ) );
+			const Scalar ob_ = std::min( std::max( kOut20 * ix + kOut21 * iy + kOut22 * iz, Scalar( 0 ) ), Scalar( 1 ) );
+
+			// Sobotka's AgX polynomial outputs gamma-2.2 display-encoded values;
+			// linearise back to display-linear [0, 1] for the downstream OETF.
+			return RISEPel(
+				std::pow( or_, Scalar( 2.2 ) ),
+				std::pow( og_, Scalar( 2.2 ) ),
+				std::pow( ob_, Scalar( 2.2 ) ) );
+		}
+
 		//! Apply the selected curve to all RGB channels of a RISEPel.
 		//! Caller is responsible for applying exposure (multiplication
 		//! by 2^EV) BEFORE this call — exposure and curve are
@@ -200,10 +263,7 @@ namespace RISE
 					out.b = ACES( linear.b );
 					break;
 				case eDisplayTransform_AgX:
-					out.r = AgX( linear.r );
-					out.g = AgX( linear.g );
-					out.b = AgX( linear.b );
-					break;
+					return ApplyAgXPrimaries( linear );
 				case eDisplayTransform_Hable:
 					out.r = Hable( linear.r );
 					out.g = Hable( linear.g );

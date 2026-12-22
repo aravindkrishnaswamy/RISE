@@ -2456,7 +2456,8 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none, MultichannelHeterogeneousMedium* rebindTarget, bool mutationAlreadyLocked = false,
-			const char* channel_steam = nullptr, bool isV2 = false, double thermalCutoffKelvin = 0.0 );
+			const char* channel_steam = nullptr, bool isV2 = false, double thermalCutoffKelvin = 0.0,
+			double chemScale = 1.0 );
 		std::string SimulationSourceDiskRevision() const;
 		bool RefreshFireSources(bool& changed,std::string& error);
 		bool SetFireFidelityMode( const char* mode );
@@ -2496,7 +2497,7 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none,
-			const char* channel_steam, bool isV2, double thermalCutoffKelvin );
+			const char* channel_steam, bool isV2, double thermalCutoffKelvin, double chemScale = 1.0 );
 
 		//! Simulation M6: an object follows a body of a transform.v1 output
 		//! (IJob::SetObjectTransformSource).

@@ -10926,13 +10926,17 @@ bool Job::AddFireMediumBoundV2(
 		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: thermal_cutoff_kelvin must be finite and >= 0" );
 		return false;
 	}
+	if( !std::isfinite(options.chemScale) || options.chemScale < 0.0 ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: chem_scale must be finite and >= 0" );
+		return false;
+	}
 	return AddFireMediumBoundImpl( name, sequenceManifest,
 		options.channelCarbon, options.channelTemperature,
 		options.channelCondensed, options.channelReaction,
 		options.channelChemCH, options.channelChemC2,
 		options.channelChemCO2, options.channelVelocity,
 		options.chemModelNone, nullptr, false,
-		options.channelSteam, true, options.thermalCutoffKelvin );
+		options.channelSteam, true, options.thermalCutoffKelvin, options.chemScale );
 }
 
 bool Job::AddFireMediumBoundImpl(
@@ -10942,7 +10946,7 @@ bool Job::AddFireMediumBoundImpl(
 	const char* channelChemCH, const char* channelChemC2,
 	const char* channelChemCO2, const char* channelVelocity,
 	const bool chemModelNone, MultichannelHeterogeneousMedium* rebindTarget, const bool mutationAlreadyLocked,
-	const char* channelSteam, const bool isV2, const double thermalCutoffKelvin )
+	const char* channelSteam, const bool isV2, const double thermalCutoffKelvin, const double chemScale )
 {
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex,std::defer_lock);
 	if(!mutationAlreadyLocked)preparedLock.lock();
@@ -11171,6 +11175,7 @@ bool Job::AddFireMediumBoundImpl(
 		(carbon->coreFaceBoundsMeters[4]+translation[1])/scale,
 		(carbon->coreFaceBoundsMeters[5]+translation[2])/scale);
 	const Scalar effectiveThermalCutoff = isV2 ? thermalCutoffKelvin : 0.0;
+	const Scalar effectiveChemScale = isV2 ? chemScale : 1.0;
 	const bool effectiveUseV2Pel = isV2;
 	HenyeyGreensteinPhaseFunction* phase = new HenyeyGreensteinPhaseFunction(0.0);
 	MultichannelHeterogeneousMedium* medium = new MultichannelHeterogeneousMedium(
@@ -11179,7 +11184,7 @@ bool Job::AddFireMediumBoundImpl(
 		static_cast<unsigned int>(carbon->dimensions[1]),
 		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase,
 		manifest->SourceQualification(),
-		effectiveThermalCutoff, effectiveUseV2Pel);
+		effectiveThermalCutoff, effectiveUseV2Pel, effectiveChemScale);
 	phase->release();
 	if( !medium->IsValid() ) {
 		medium->release();
@@ -11813,12 +11818,16 @@ bool Job::AddFireMediumFromSimulationV2(
 		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: thermal_cutoff_kelvin must be finite and >= 0" );
 		return false;
 	}
+	if( !std::isfinite(options.chemScale) || options.chemScale < 0.0 ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: chem_scale must be finite and >= 0" );
+		return false;
+	}
 	return AddFireMediumFromSimulationImpl( name, source,
 		options.channelCarbon, options.channelTemperature,
 		options.channelCondensed, options.channelReaction,
 		options.channelChemCH, options.channelChemC2,
 		options.channelChemCO2, options.channelVelocity,
-		options.chemModelNone, options.channelSteam, true, options.thermalCutoffKelvin );
+		options.chemModelNone, options.channelSteam, true, options.thermalCutoffKelvin, options.chemScale );
 }
 
 bool Job::AddFireMediumFromSimulationImpl(
@@ -11828,7 +11837,7 @@ bool Job::AddFireMediumFromSimulationImpl(
 	const char* channel_chem_ch, const char* channel_chem_c2,
 	const char* channel_chem_co2, const char* channel_velocity,
 	const bool chem_model_none,
-	const char* channel_steam, const bool isV2, const double thermalCutoffKelvin )
+	const char* channel_steam, const bool isV2, const double thermalCutoffKelvin, const double chemScale )
 {
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddFireMedium:: `%s`: %s", name ? name : "", message.c_str() );
@@ -11860,6 +11869,7 @@ bool Job::AddFireMediumFromSimulationImpl(
 	binding.chemModelNone=chem_model_none;
 	binding.isV2=isV2;
 	binding.thermalCutoffKelvin=thermalCutoffKelvin;
+	binding.chemScale=chemScale;
 	std::string error;
 	const Simulation::CacheState disk = Simulation::InspectCache( spec.cacheDir, std::size_t(256) << 20, error );
 	if( disk == Simulation::CacheState::Missing ) {
@@ -11894,7 +11904,7 @@ bool Job::AddFireMediumFromSimulationImpl(
 	const std::string manifest = ( spec.cacheDir / "manifest.cbor" ).string();
 	const bool added=AddFireMediumBoundImpl(name,manifest.c_str(),channel_carbon,channel_temperature,channel_condensed,
 		channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity,chem_model_none,
-		nullptr,false,channel_steam,isV2,thermalCutoffKelvin);
+		nullptr,false,channel_steam,isV2,thermalCutoffKelvin,chemScale);
 	if(added) {
 		Simulation::CacheSnapshot snapshot;
 		if(Simulation::CacheSnapshot::Open(spec.cacheDir,std::size_t(64)<<20,snapshot,error)) {
@@ -12727,7 +12737,7 @@ bool Job::RefreshFireSources(bool& changed,std::string& error)
   const bool hasFrames=open&&std::any_of(snapshot.Entries().begin(),snapshot.Entries().end(),[&](const auto& entry){return entry.output==binding.output;});
   if(hasFrames&&AddFireMediumBoundImpl(named.first.c_str(),(std::filesystem::path(binding.cacheRoot)/"manifest.cbor").string().c_str(),
    c[0].c_str(),c[1].c_str(),c[2].c_str(),c[3].c_str(),c[4].c_str(),c[5].c_str(),c[6].c_str(),c[7].c_str(),binding.chemModelNone,medium,true,
-   c[8].c_str(),binding.isV2,binding.thermalCutoffKelvin)) {
+   c[8].c_str(),binding.isV2,binding.thermalCutoffKelvin,binding.chemScale)) {
    binding.cacheKey=snapshot.Description().key;binding.cacheEpoch=snapshot.Description().epoch;
    medium->ConfigureSequenceSource(std::move(binding));changed=true;
   }else if(replaced) {

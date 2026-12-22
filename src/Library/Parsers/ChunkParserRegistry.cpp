@@ -10748,6 +10748,11 @@ namespace RISE
 						if( !std::isfinite(cutoff) || cutoff < 0.0 )
 							return refuse( "thermal_cutoff_kelvin must be a finite value >= 0" );
 					}
+					if( bag.Has("chem_scale") ) {
+						const double cs = bag.GetDouble("chem_scale");
+						if( !std::isfinite(cs) || cs < 0.0 )
+							return refuse( "chem_scale must be a finite value >= 0" );
+					}
 					if( !pJob.SetFireFidelityMode(bag.GetString("fidelity_mode").c_str()) )
 						return refuse( "fidelity_mode `" + bag.GetString("fidelity_mode") + "` is not accepted" );
 					// M4: exactly one of `sequence_manifest <path>` and `source <simulation>.<output>`.
@@ -10760,7 +10765,7 @@ namespace RISE
 						if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = why;
 						return false;
 					}
-					const bool useV2 = bag.Has("channel_steam") || bag.Has("thermal_cutoff_kelvin");
+					const bool useV2 = bag.Has("channel_steam") || bag.Has("thermal_cutoff_kelvin") || bag.Has("chem_scale");
 					if( useV2 ) {
 						FireMediumV2Options options;
 						options.channelCarbon = "carbon";
@@ -10774,6 +10779,7 @@ namespace RISE
 						options.channelSteam = bag.Has("channel_steam") ? "steam" : "";
 						options.chemModelNone = chemNone;
 						options.thermalCutoffKelvin = bag.Has("thermal_cutoff_kelvin") ? bag.GetDouble("thermal_cutoff_kelvin") : 500.0;
+						options.chemScale = bag.Has("chem_scale") ? bag.GetDouble("chem_scale") : 1.0;
 						if( hasSource )
 							return pJob.AddFireMediumFromSimulationV2(bag.GetString("name").c_str(),
 								bag.GetString("source").c_str(), options);
@@ -10823,6 +10829,7 @@ namespace RISE
 						{ auto& p=P(); p.name="channel_velocity"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"velocity"}; p.description="Optional velocity channel binding (`velocity`); enables motion blur"; }
 						{ auto& p=P(); p.name="channel_steam"; p.kind=ValueKind::Enum; p.required=false; p.enumValues={"steam"}; p.description="Optional condensed water-mist channel binding (`steam`); routes to V2 Mie water-mist optics"; }
 						{ auto& p=P(); p.name="thermal_cutoff_kelvin"; p.kind=ValueKind::Double; p.required=false; p.description="Optional visible-band thermal emission cutoff in Kelvin, a finite value >= 0 (default 500.0 K on V2; 0 disables it); selects the V2 job API"; }
+						{ auto& p=P(); p.name="chem_scale"; p.kind=ValueKind::Double; p.required=false; p.defaultValueHint="1.0"; p.description="Optional chemiluminescence multiplier >= 0 (default 1.0; 0 suppresses synthetic Bunsen chem emission on soot-dominated wood flames)"; }
 						return cd;
 					}();
 					return d;

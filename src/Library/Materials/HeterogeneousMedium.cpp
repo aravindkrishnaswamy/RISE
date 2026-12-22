@@ -2401,7 +2401,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const IPhaseFunction& phase,
 	const IScalarPainter* steamPainter,
 	const Scalar thermalCutoffKelvin,
-	const bool useV2PelThermalEmission
+	const bool useV2PelThermalEmission,
+	const Scalar chemScale
 	) :
   HeterogeneousMedium(
 	  TrackingSigmaTVisible( sceneUnitMeters, optics ),
@@ -2452,6 +2453,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_samplingCondMass( 0.0 ),
 	  m_samplingSteamMass( 0.0 ),
 	  m_thermalCutoffKelvin( (RISE::IsFiniteDouble(thermalCutoffKelvin) && thermalCutoffKelvin > 0.0) ? thermalCutoffKelvin : 0.0 ),
+	  m_chemScale( (RISE::IsFiniteDouble(chemScale) && chemScale >= 0.0) ? chemScale : 1.0 ),
 	  m_useV2PelThermalEmission( useV2PelThermalEmission ),
 	  m_effectiveAbsorptionAblation( NoEffectiveAbsorptionAblation ),
 	  m_emissionBinSize( 0, 0, 0 ),
@@ -2501,6 +2503,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		RISE::IsFiniteDouble( sceneUnitMeters ) &&
 		sceneUnitMeters > 0.0 && optics.IsValid() &&
 		RISE::IsFiniteDouble( thermalCutoffKelvin ) && thermalCutoffKelvin >= 0.0 &&
+		RISE::IsFiniteDouble( chemScale ) && chemScale >= 0.0 &&
 		m_sootEm >= 0.0 && m_sootDensity > 0.0 &&
 		m_sootAlbedoHot >= 0.0 && m_sootAlbedoHot < 1.0 &&
 		m_sootGHot > -1.0 && m_sootGHot < 1.0 &&
@@ -2691,7 +2694,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const IPhaseFunction& phase,
 	const std::string& sourceQualification,
 	const Scalar thermalCutoffKelvin,
-	const bool useV2PelThermalEmission
+	const bool useV2PelThermalEmission,
+	const Scalar chemScale
 	) :
 	MultichannelHeterogeneousMedium(
 		SequenceZeroPainter(),SequenceTemperaturePainter(),
@@ -2707,7 +2711,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		chemNormalizationIntervalsNM[2][0],chemNormalizationIntervalsNM[2][1],
 		volWidth,volHeight,volDepth,bboxMin,bboxMax,sceneUnitMeters,optics,phase,
 		frame.channels.count("steam") ? &SequenceZeroPainter() : nullptr,
-		thermalCutoffKelvin, useV2PelThermalEmission )
+		thermalCutoffKelvin, useV2PelThermalEmission, chemScale )
 {
 	m_sourceQualification = sourceQualification;
 	m_sequenceBacked = true;
@@ -2804,6 +2808,7 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() 
  clone->m_samplingCondMass=m_samplingCondMass;
  clone->m_samplingSteamMass=m_samplingSteamMass;
  clone->m_thermalCutoffKelvin=m_thermalCutoffKelvin;
+ clone->m_chemScale=m_chemScale;
  clone->m_useV2PelThermalEmission=m_useV2PelThermalEmission;
  clone->m_effectiveAbsorptionAblation=m_effectiveAbsorptionAblation;
  clone->m_emissionCellAlias=m_emissionCellAlias;
@@ -2916,6 +2921,7 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_samplingCondMass,other.m_samplingCondMass);
 	swap(m_samplingSteamMass,other.m_samplingSteamMass);
 	swap(m_thermalCutoffKelvin,other.m_thermalCutoffKelvin);
+	swap(m_chemScale,other.m_chemScale);
 	swap(m_useV2PelThermalEmission,other.m_useV2PelThermalEmission);
 	swap(m_effectiveAbsorptionAblation,other.m_effectiveAbsorptionAblation);
 	swap(m_emissionCellAlias,other.m_emissionCellAlias);
@@ -3228,7 +3234,7 @@ bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std:
 			m_pChemSPD[0],m_pChemSPD[1],m_pChemSPD[2],m_chemIntervalMin[0],m_chemIntervalMax[0],
 			m_chemIntervalMin[1],m_chemIntervalMax[1],m_chemIntervalMin[2],m_chemIntervalMax[2],
 			m_volWidth,m_volHeight,m_volDepth,m_bboxMin,m_bboxMax,m_sceneUnitMeters,m_optics,*m_pPhase,
-			m_scalarSources[6],m_thermalCutoffKelvin,m_useV2PelThermalEmission);
+			m_scalarSources[6],m_thermalCutoffKelvin,m_useV2PelThermalEmission,m_chemScale);
 		if(!candidate->IsValid()){candidate->release();return false;}
 		if(m_effectiveAbsorptionAblation!=NoEffectiveAbsorptionAblation &&
 			(!candidate->ForTest_SetEffectiveAbsorptionAblation(m_effectiveAbsorptionAblation) ||
@@ -3850,7 +3856,7 @@ bool MultichannelHeterogeneousMedium::BuildChemEmissionImportance()
 	m_chemEmissionImportance = 0.0;
 	m_minPositiveChemEmissionPdf = 0.0;
 
-	if( !m_pChemAccessor[0] || !m_pChemAccessor[1] || !m_pChemAccessor[2] ) {
+	if( !m_pChemAccessor[0] || !m_pChemAccessor[1] || !m_pChemAccessor[2] || m_chemScale <= 0.0 ) {
 		return true;
 	}
 	if( !m_pMajorantGrid ) {
@@ -3902,7 +3908,7 @@ bool MultichannelHeterogeneousMedium::BuildChemEmissionImportance()
 		Scalar(0.5) * (Scalar(1.0) + Scalar(1.0) / sqrt(Scalar(3.0)))
 	};
 	static const Scalar supportMix = Scalar(1.0) / Scalar(1024.0);
-	const Scalar scaleFactor = m_sceneUnitMeters / FOUR_PI;
+	const Scalar scaleFactor = ( m_sceneUnitMeters * m_chemScale ) / FOUR_PI;
 
 	std::atomic<bool> weightsOk( true );
 	Implementation::GlobalThreadPool().ParallelFor( m_volDepth,
@@ -5156,7 +5162,7 @@ Scalar MultichannelHeterogeneousMedium::GetChemEmissionNM(
 	const Scalar nm
 	) const
 {
-	if( !m_bound || !m_valid || !m_pChemAccessor[0] ) return 0.0;
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] || m_chemScale <= 0.0 ) return 0.0;
 	Scalar sourceSI = 0.0;
 	Scalar bands[3];
 	if( FetchFlatChem( pt, bands ) ) {
@@ -5169,7 +5175,7 @@ Scalar MultichannelHeterogeneousMedium::GetChemEmissionNM(
 		}
 	}
 	return sourceSI > 0.0
-		? m_sceneUnitMeters*sourceSI/FOUR_PI : 0.0;
+		? m_sceneUnitMeters*m_chemScale*sourceSI/FOUR_PI : 0.0;
 }
 
 Scalar MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentNM(
@@ -5180,7 +5186,7 @@ Scalar MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentNM(
 	ISampler& sampler
 	) const
 {
-	if( !m_bound || !m_valid || !m_pChemAccessor[0] ||
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] || m_chemScale <= 0.0 ||
 		!RISE::IsFiniteDouble(segmentStart) ||
 		!RISE::IsFiniteDouble(segmentEnd) || segmentEnd <= segmentStart ) {
 		return 0.0;
@@ -5634,7 +5640,7 @@ void MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentWeightedHWSS(
 	) const
 {
 	for( unsigned int w = 0; w < 4u; ++w ) outEmission[w] = 0.0;
-	if( !m_bound || !m_valid || !m_pChemAccessor[0] ||
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] || m_chemScale <= 0.0 ||
 		!RISE::IsFiniteDouble(segmentStart) ||
 		!RISE::IsFiniteDouble(segmentEnd) || segmentEnd <= segmentStart ) {
 		return;
@@ -5652,7 +5658,7 @@ void MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentWeightedHWSS(
 			spd[band][w] = active[w] ? NormalizedChemSPD( band, nms[w] ) : Scalar( 0.0 );
 		}
 	}
-	const Scalar unitScale = m_sceneUnitMeters / FOUR_PI;
+	const Scalar unitScale = ( m_sceneUnitMeters * m_chemScale ) / FOUR_PI;
 	auto evalChemAt = [&]( const Point3& pt, Scalar epsOut[4] ) -> bool {
 		Scalar bands[3];
 		if( !FetchFlatChem( pt, bands ) ) {

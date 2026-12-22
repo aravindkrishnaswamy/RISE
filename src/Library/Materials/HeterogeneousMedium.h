@@ -448,6 +448,7 @@ namespace RISE
 			bool chemModelNone = false;
 			bool isV2 = false;
 			Scalar thermalCutoffKelvin = 0.0;
+			Scalar chemScale = 1.0;
 		};
 	protected:
 		SequenceSourceBinding m_sequenceSource;
@@ -503,6 +504,7 @@ namespace RISE
 		Scalar m_samplingCondMass;
 		Scalar m_samplingSteamMass;
 		Scalar m_thermalCutoffKelvin;
+		Scalar m_chemScale;
 		bool m_useV2PelThermalEmission;
 		EffectiveAbsorptionAblation m_effectiveAbsorptionAblation;
 
@@ -765,7 +767,8 @@ namespace RISE
 			const IPhaseFunction& phase,
 			const std::string& sourceQualification = std::string(),
 			const Scalar thermalCutoffKelvin = 0.0,
-			const bool useV2PelThermalEmission = false
+			const bool useV2PelThermalEmission = false,
+			const Scalar chemScale = 1.0
 			);
 
 		MultichannelHeterogeneousMedium(
@@ -794,7 +797,8 @@ namespace RISE
 			const IPhaseFunction& phase,
 			const IScalarPainter* steamPainter = nullptr,
 			const Scalar thermalCutoffKelvin = 0.0,
-			const bool useV2PelThermalEmission = false
+			const bool useV2PelThermalEmission = false,
+			const Scalar chemScale = 1.0
 			);
 
 		MultichannelHeterogeneousMedium(

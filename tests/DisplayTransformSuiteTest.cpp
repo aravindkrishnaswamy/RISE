@@ -208,6 +208,37 @@ static void TestAgXScalar()
     std::cout << "  Passed!" << std::endl;
 }
 
+// ---- AgX primaries-aware (Apply(eDisplayTransform_AgX, ...)) ----
+
+static void TestAgXPrimaries()
+{
+    std::cout << "TestAgXPrimaries..." << std::endl;
+    // Neutral greys remain strictly achromatic and monotonic in [0, 1].
+    double prev = -1.0;
+    for( double g : { 0.0, 0.01, 0.18, 0.5, 1.0, 4.0, 16.0, 100.0 } ) {
+        RISEPel out = Apply( eDisplayTransform_AgX, RISEPel( g, g, g ) );
+        assert( out.r >= 0.0 && out.r <= 1.0 );
+        assert( IsClose( out.r, out.g, 1e-4 ) );
+        assert( IsClose( out.r, out.b, 1e-4 ) );
+        assert( out.r >= prev - 1e-12 );
+        prev = out.r;
+    }
+
+    // Intense orange-red fire radiance (R >> G >> B) must desaturate smoothly
+    // toward warm white-gold (B rises significantly rather than clipping to
+    // flat neon yellow as scalar per-channel curves do).
+    const RISEPel fireLow  = Apply( eDisplayTransform_AgX, RISEPel( 2.0, 0.4, 0.01 ) );
+    const RISEPel fireMid  = Apply( eDisplayTransform_AgX, RISEPel( 12.0, 2.4, 0.06 ) );
+    const RISEPel firePeak = Apply( eDisplayTransform_AgX, RISEPel( 120.0, 24.0, 0.6 ) );
+    assert( fireLow.r > fireLow.g && fireLow.g > fireLow.b );
+    assert( fireMid.r > fireMid.g && fireMid.g > fireMid.b && fireMid.b > 0.06 );
+    assert( firePeak.r >= firePeak.g && firePeak.g >= firePeak.b );
+    // Peak fire must roll off smoothly toward luminous warm white (blue lifted > 0.5)
+    assert( firePeak.b > 0.50 );
+    assert( firePeak.r <= 1.0 && firePeak.g <= 1.0 && firePeak.b <= 1.0 );
+    std::cout << "  Passed!" << std::endl;
+}
+
 // ---- Hable (Uncharted 2): published reference values ----
 
 static void TestHableReference()
@@ -259,6 +290,7 @@ int Run()
     TestReinhardFormula();
     TestACESReference();
     TestAgXScalar();
+    TestAgXPrimaries();
     TestHableReference();
     TestPerChannelIndependence();
     std::cout << "All DisplayTransform tests passed!" << std::endl;
