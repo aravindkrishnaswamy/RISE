@@ -125,7 +125,7 @@ The new renderer must not copy these. Where a scene shows the difference, the co
 
 Seen while loading all 468 maintained scenes with the library of 12 December. None of this has to do with the GPU.
 
-- **Files missing in this checkout:** the four `sponza_new*` scenes (media) and `pr` (mesh).
+- **Files that are not in the repository:** the models of the four `sponza_new*` scenes ([where they are](../LARGE_ASSETS.md)) and the mesh of `pr`.
 - **Meant to fail:** `thinlens_retired_keys` tests that old camera parameters are rejected.
 - **Broken:** `film_chunk` writes `color white` in an `omni_light`, which takes numbers.
 - **Need something first:** `simulated_cloth_drape` needs its simulation cache.

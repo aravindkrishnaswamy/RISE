@@ -93,7 +93,7 @@ Each phase ends with working scenes, a passed accuracy and speed gate, and a rev
 | 5 Bidirectional | VCM. BDPT as VCM without merging | 79 | 436 |
 | 6 Finish | Caustic solver, if still wanted. Old renderer removed as far as you agree | up to 81 | up to 461 |
 
-Of the 7 scenes in `Showcase`, 5 run after phase 2, `hearth` after phase 3 and `campfire_dousing_v2` after phase 4. Five of the 11 scenes of phase 1 lack files in this checkout (`pr` and the four Sponza scenes). Twelve scenes switch on path guiding. They render without it, with more noise but the same converged picture.
+Of the 7 scenes in `Showcase`, 5 run after phase 2, `hearth` after phase 3 and `campfire_dousing_v2` after phase 4. Five of the 11 scenes of phase 1 need files that are not in the repository: the four Sponza scenes ([where they are](LARGE_ASSETS.md)) and `pr`, whose mesh is missing. Twelve scenes switch on path guiding. They render without it, with more noise but the same converged picture.
 
 Phase 1 is deliberately wide and thin. It contains every risky mechanism once: generated programs, the three builds, the scheduler, the film and the denoiser. Its order never leaves two unknowns at the same time: first the new renderer against the old one on the CPU, then the GPU against the new renderer. It ends with three throwaway trials: a volume walk and a light-tracing pass, to prove that the path layout can carry phases 3 and 5, and `proximity` in `shelf_bunny`, because no expression I measured contained a geometry signal.
 
