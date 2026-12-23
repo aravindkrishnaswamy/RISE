@@ -122,4 +122,4 @@ Median [Blender Open Data](https://opendata.blender.org/benchmarks/query/?comput
 
 ## 11. Denoising
 
-[Open Image Denoise 2.5.0](https://github.com/RenderKit/oidn/releases/tag/v2.5.0) "fixed corrupted output on Apple M5 Pro/Max GPUs using Metal". RISE ships 2.4.1. The current version is 2.5.1. We could not reproduce the corruption, but the upgrade should come first. It can read and write Metal buffers directly, without copies.
+[Open Image Denoise 2.5.0](https://github.com/RenderKit/oidn/releases/tag/v2.5.0) "fixed corrupted output on Apple M5 Pro/Max GPUs using Metal". RISE ships 2.5.1, the current version. With 2.4.1 the corruption shows on an M5 Max ([MEASUREMENTS.md](MEASUREMENTS.md) section 1). It can read and write Metal buffers directly, without copies.

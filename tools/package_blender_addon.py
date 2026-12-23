@@ -136,7 +136,7 @@ def external_dependencies(bridge):
 
 
 def library_name(path):
-    """libOpenImageDenoise.2.4.1.dylib -> OpenImageDenoise, libtbb.so.12 -> tbb."""
+    """libOpenImageDenoise.2.5.1.dylib -> OpenImageDenoise, libtbb.so.12 -> tbb."""
     name = os.path.basename(path)
     if name.startswith("lib"):
         name = name[3:]

@@ -109,7 +109,7 @@ Two ideas measured well and get a fair trial where they matter. Phase 2 compares
 
 | | Package | Done when |
 |---|---|---|
-| 0.1 | Denoiser 2.4.1 to 2.5.1. The version in use spoils the top rows of the image on M5 Max, in 169 of 404 denoised scenes; its successor lists a fix | GPU and CPU denoiser agree at every image size the scenes use; denoiser tests pass |
+| 0.1 | Denoiser 2.4.1 to 2.5.1. 2.4.1 spoils the top rows of the image on M5 Max, in 169 of 404 denoised scenes; its successor lists a fix | GPU and CPU denoiser agree at every image size the scenes use; denoiser tests pass |
 | 0.2 | Three parts: (a) `seed` for all renders; (b) HDR comparison tool with its own tests; (c) the tests that repeat a render use `seed` | Same seed gives the same file, different seeds independent noise. The tool finds planted errors and stays quiet on equal images |
 | 0.3 | First the picture changes in today's renderer (texture lookup; glass on open sheets as far as you agree). Then the frozen copy, with switches for the other intended changes; reference images of the 27 acceptance scenes | Pictures before and after for each change. Tagged commit, stored program, 16 renders per scene, list of its known biases |
 | 0.4 | `.metal` files in make and Xcode, kernels embedded in the library | Clean builds without warnings, also for programs compiled at run time. The kernels compile for every Mac GPU from M1 to M6. The test of the build lists covers them. Android still builds |

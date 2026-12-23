@@ -17,7 +17,7 @@ http://www.openexr.com/
 oidn/  --  Intel Open Image Denoise (added 2026-04-29)
 ====================================================================
 
-OIDN is included as a git SUBMODULE pointing at v2.4.1 of
+OIDN is included as a git SUBMODULE pointing at v2.5.1 of
 https://github.com/RenderKit/oidn rather than as vendored source.
 Reason: at full source + trained weights + built-binary scope, OIDN
 is ~120 MB — disproportionate next to libpng / libtiff / openexr in

@@ -164,7 +164,7 @@ notable contrasts to RISE:
 - Lets OIDN auto-expose (does not set `inputScale`) — RISE matches.
 - Synchronous `oidnExecuteFilter` — RISE matches.
 
-OIDN README (v2.4.1) explicitly notes:
+OIDN README (v2.5.1) explicitly notes:
 
 > Weighted pixel sampling (sometimes called *splatting*) introduces correlation
 > between neighboring pixels, which causes the denoising to fail.
@@ -944,6 +944,27 @@ Any P0 or P1 change additionally needs:
 ---
 
 ## Decision log
+
+### 2026-12-22 — updated to OIDN 2.5.1
+
+- The submodule `extlib/oidn/source` and `extlib/oidn/fetch_prebuilt.sh` are
+  at v2.5.1.  An existing install is replaced by running `fetch_prebuilt.sh`
+  (or `build.sh`) again.
+- **Why.**  On an M5 Max, 2.4.1 on the Metal device returned wrong values in
+  the upper image rows at many image sizes, and not the same ones on every
+  run ([gpu/MEASUREMENTS.md](gpu/MEASUREMENTS.md) section 1).  The 2.5.0
+  release notes list a fix for corrupted output on M5 Pro / Max with Metal.
+- **Gate.**  `tests/OIDNDeviceAgreementTest.cpp` denoises the same input on
+  the Metal and CPU devices (six sizes, `fast` and `high`) and requires every
+  pixel within 5 % and two equal Metal runs.  2.5.1: 0.6 % at most.  2.4.1
+  fails it.  It skips where OIDN finds no Metal device.
+- **Memory.**  A standalone 1920 x 1080 denoise on Metal (colour + albedo +
+  normal, M5 Max) peaks at 1127 MB (`fast`) and 2166 MB (`high`) of process
+  footprint, against 798 and 1508 MB with 2.4.1.  RISE does not set
+  `maxMemoryMB`.
+- **Time** of one execute in the same setup, median of 30, five alternating
+  runs on a shared machine: `fast` 7.3 ms before and 7.1 ms after, `high`
+  26.7 and 26.3 ms.
 
 Append a dated entry whenever an item ships, gets re-scoped, gets a verdict
 from a reviewer, or has its priority moved. Most recent first.

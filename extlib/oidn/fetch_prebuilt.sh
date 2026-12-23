@@ -41,9 +41,9 @@ INSTALL_DIR="${SCRIPT_DIR}/install"
 # Pinned to the same release as the extlib/oidn/source submodule. Bump both
 # together; the checksums come from the release's published digests
 # (gh api repos/RenderKit/oidn/releases/tags/v<VERSION>).
-OIDN_VERSION="2.4.1"
-SHA256_arm64_macos="f1d7370bc09242bbd72d405b424ba240fd4d64103f3e607cdfeeaa2f2718cfb8"
-SHA256_x86_64_macos="b9addf2855ee36d7768fd02d4d540e64612096487bad302e608d04e639ae1584"
+OIDN_VERSION="2.5.1"
+SHA256_arm64_macos="98e0aca8e7ab69e9f4f0191582a500fd8b0d9085d68662f18ab6469e934a6efd"
+SHA256_x86_64_macos="a4341639005a33ce0d944bd7c771ce34de1465be7eb3189b7c3b5b0064429832"
 
 die() {
 	echo "ERROR: $*" >&2
