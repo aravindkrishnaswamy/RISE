@@ -3114,6 +3114,15 @@
 		6E309E0D79DAE5F81E2DD927 /* RadiometricCheckpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 106BE4C4F8F770EF76FEF14C /* RadiometricCheckpoint.cpp */; };
 		18F9EAC0B4E221DE8297D383 /* RadiometricFilm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A4765354AF41217912AC6466 /* RadiometricFilm.cpp */; };
 		74966D9EC096824BBE70FE11 /* PhysicalLightSpectrum.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 9CE320A4B2D7349B4E27ECCD /* PhysicalLightSpectrum.cpp */; };
+		4B45524E454C000000000021 /* KernelPlatform.h in Headers */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000001 /* KernelPlatform.h */; };
+		4B45524E454C000000000022 /* BuildCheck.h in Headers */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000002 /* BuildCheck.h */; };
+		4B45524E454C000000000024 /* KernelLibrary.h in Headers */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000004 /* KernelLibrary.h */; };
+		4B45524E454C000000000025 /* KernelLibraryMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000005 /* KernelLibraryMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
+		4B45524E454C000000000026 /* KernelLibraryData.S in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000006 /* KernelLibraryData.S */; };
+		4B45524E454C000000000035 /* KernelLibraryMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000005 /* KernelLibraryMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
+		4B45524E454C000000000036 /* KernelLibraryData.S in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000006 /* KernelLibraryData.S */; };
+		4B45524E454C000000000045 /* KernelLibraryMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000005 /* KernelLibraryMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
+		4B45524E454C000000000046 /* KernelLibraryData.S in Sources */ = {isa = PBXBuildFile; fileRef = 4B45524E454C000000000006 /* KernelLibraryData.S */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -4602,6 +4611,12 @@
 		9841BFFFB0E13104B88B1814 /* HyLIoSResolvedExperiment.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HyLIoS/HyLIoSResolvedExperiment.h; sourceTree = "<group>"; };
 		ADF64BEF802E79B5E2593F13 /* BeautyMoments.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BeautyMoments.cpp; sourceTree = "<group>"; };
 		4F7ACBD67B9C06888F28002C /* BeautyMoments.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BeautyMoments.h; sourceTree = "<group>"; };
+		4B45524E454C000000000001 /* KernelPlatform.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = KernelPlatform.h; sourceTree = "<group>"; };
+		4B45524E454C000000000002 /* BuildCheck.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = BuildCheck.h; sourceTree = "<group>"; };
+		4B45524E454C000000000003 /* BuildCheck.metal */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.metal; path = BuildCheck.metal; sourceTree = "<group>"; };
+		4B45524E454C000000000004 /* KernelLibrary.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = KernelLibrary.h; sourceTree = "<group>"; };
+		4B45524E454C000000000005 /* KernelLibraryMac.mm */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.objcpp; path = KernelLibraryMac.mm; sourceTree = "<group>"; };
+		4B45524E454C000000000006 /* KernelLibraryData.S */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.asm; path = KernelLibraryData.S; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -4844,6 +4859,7 @@
 				F27F095B069C42900069C9E5 /* PhotonMapping */,
 				F27F097A069C42900069C9E5 /* Polygon.h */,
 				F27F097B069C42900069C9E5 /* RasterImages */,
+				4B45524E454C000000000010 /* RenderCore */,
 				F27F0997069C42900069C9E5 /* Rendering */,
 				F27F09B0069C42900069C9E5 /* RISE_API.cpp */,
 				F27F09B1069C42900069C9E5 /* RISE_API.h */,
@@ -6480,6 +6496,35 @@
 			path = SceneEditor;
 			sourceTree = "<group>";
 		};
+		4B45524E454C000000000010 /* RenderCore */ = {
+			isa = PBXGroup;
+			children = (
+				4B45524E454C000000000011 /* kernel */,
+				4B45524E454C000000000012 /* metal */,
+			);
+			path = RenderCore;
+			sourceTree = "<group>";
+		};
+		4B45524E454C000000000011 /* kernel */ = {
+			isa = PBXGroup;
+			children = (
+				4B45524E454C000000000002 /* BuildCheck.h */,
+				4B45524E454C000000000001 /* KernelPlatform.h */,
+			);
+			path = kernel;
+			sourceTree = "<group>";
+		};
+		4B45524E454C000000000012 /* metal */ = {
+			isa = PBXGroup;
+			children = (
+				4B45524E454C000000000003 /* BuildCheck.metal */,
+				4B45524E454C000000000004 /* KernelLibrary.h */,
+				4B45524E454C000000000006 /* KernelLibraryData.S */,
+				4B45524E454C000000000005 /* KernelLibraryMac.mm */,
+			);
+			path = metal;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXHeadersBuildPhase section */
@@ -7381,6 +7426,9 @@
 				F92134AB162D0550F2183283 /* ZSobolSampler.h in Headers */,
 				F990E718DD40B6888AC735AD /* VolumeAccessor_Painter.h in Headers */,
 				F9698A868636198289A3C0C3 /* VolumeAccessor_TriCubic.h in Headers */,
+				4B45524E454C000000000021 /* KernelPlatform.h in Headers */,
+				4B45524E454C000000000022 /* BuildCheck.h in Headers */,
+				4B45524E454C000000000024 /* KernelLibrary.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -7391,8 +7439,9 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 6DBFAA1809C4D18F0048A09D /* Build configuration list for PBXNativeTarget "rise" */;
 			buildPhases = (
-				B1D000010000000000000001 /* Generate Renderer Build Identity */,
 				8DD76F630486A84900D96B5E /* Headers */,
+				B1D000010000000000000001 /* Generate Renderer Build Identity */,
+				4B45524E454C000000000051 /* Compile GPU Kernels */,
 				8DD76F640486A84900D96B5E /* Sources */,
 				8DD76F660486A84900D96B5E /* Frameworks */,
 				8DD76F690486A84900D96B5E /* CopyFiles */,
@@ -7412,6 +7461,7 @@
 			buildConfigurationList = F24B71CE2F52A212008304C4 /* Build configuration list for PBXNativeTarget "RISE-GUI" */;
 			buildPhases = (
 				B1D000020000000000000002 /* Generate Renderer Build Identity */,
+				4B45524E454C000000000052 /* Compile GPU Kernels */,
 				F24B71C22F52A211008304C4 /* Sources */,
 				F24B71C32F52A211008304C4 /* Frameworks */,
 				F24B71C42F52A211008304C4 /* Resources */,
@@ -7440,6 +7490,7 @@
 			buildConfigurationList = 02882B5B56131EC468D4BD60 /* Build configuration list for PBXNativeTarget "rise-sim" */;
 			buildPhases = (
 				FE774CFD5ED7AB77EC210387 /* Generate Renderer Build Identity */,
+				4B45524E454C000000000053 /* Compile GPU Kernels */,
 				42640659B1F2BC16B18E0CE1 /* Sources */,
 				B5B1B527448AB78E2D54DE9F /* Frameworks */,
 			);
@@ -7559,6 +7610,60 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "python3 \"$SRCROOT/../../../tools/generate_renderer_build_identity_header.py\" --repo-root \"$SRCROOT/../../..\" --output \"$DERIVED_FILE_DIR/RendererBuildIdentity.generated.h\" --fp-contraction \"$RISE_FP_CONTRACTION_MODE\" --optimization-mode \"$RISE_OPTIMIZATION_MODE\" --lto-mode \"$RISE_LTO_MODE\"";
+		};
+		4B45524E454C000000000051 /* Compile GPU Kernels */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/KernelLibrary.d";
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../../../build/scripts/compile_metal.sh",
+				"$(SRCROOT)/../../../src/Library/RenderCore/metal/BuildCheck.metal",
+			);
+			name = "Compile GPU Kernels";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/KernelLibrary.generated.inc",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../../../build/scripts/compile_metal.sh\" \"$DERIVED_FILE_DIR\"";
+		};
+		4B45524E454C000000000052 /* Compile GPU Kernels */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/KernelLibrary.d";
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../../../build/scripts/compile_metal.sh",
+				"$(SRCROOT)/../../../src/Library/RenderCore/metal/BuildCheck.metal",
+			);
+			name = "Compile GPU Kernels";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/KernelLibrary.generated.inc",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../../../build/scripts/compile_metal.sh\" \"$DERIVED_FILE_DIR\"";
+		};
+		4B45524E454C000000000053 /* Compile GPU Kernels */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/KernelLibrary.d";
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../../../build/scripts/compile_metal.sh",
+				"$(SRCROOT)/../../../src/Library/RenderCore/metal/BuildCheck.metal",
+			);
+			name = "Compile GPU Kernels";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/KernelLibrary.generated.inc",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../../../build/scripts/compile_metal.sh\" \"$DERIVED_FILE_DIR\"";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -8099,6 +8204,8 @@
 				6DFD32F80A0FBBAA00E99FBE /* EXRWriter.cpp in Sources */,
 				F2C5D5812F6EA5B300546C97 /* PSSMLTSampler.cpp in Sources */,
 				F96F28D398EE7B188AF466F6 /* Profiling.cpp in Sources */,
+				4B45524E454C000000000025 /* KernelLibraryMac.mm in Sources */,
+				4B45524E454C000000000026 /* KernelLibraryData.S in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -9243,6 +9350,8 @@
 				F24B74602F52A632008304C4 /* VolumeOp_MIP.h in Sources */,
 				F24B74612F52A632008304C4 /* ZuckerHummelOperator.h in Sources */,
 				F9283202CD42F3BC145CF3BB /* Profiling.cpp in Sources */,
+				4B45524E454C000000000035 /* KernelLibraryMac.mm in Sources */,
+				4B45524E454C000000000036 /* KernelLibraryData.S in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -9782,6 +9891,8 @@
 				6E309E0D79DAE5F81E2DD927 /* RadiometricCheckpoint.cpp in Sources */,
 				18F9EAC0B4E221DE8297D383 /* RadiometricFilm.cpp in Sources */,
 				74966D9EC096824BBE70FE11 /* PhysicalLightSpectrum.cpp in Sources */,
+				4B45524E454C000000000045 /* KernelLibraryMac.mm in Sources */,
+				4B45524E454C000000000046 /* KernelLibraryData.S in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

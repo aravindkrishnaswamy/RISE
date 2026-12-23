@@ -28,12 +28,13 @@ include Filelist
 # Make the object list for the library itself
 # Eval-harness E4: the library source list may contain an ObjC++ .mm (the
 # macOS platform-TLS leg, OS-gated in Filelist).  Map BOTH .cpp and .mm to
-# .o so the .mm's object lands in the library + gets a tracked .d.
-OBJLIB = $(patsubst %.mm,%.o,$(SRCLIB:.cpp=.o))
+# .o so the .mm's object lands in the library + gets a tracked .d.  The .S is
+# the data of the GPU kernels (macOS only).
+OBJLIB = $(patsubst %.S,%.o,$(patsubst %.mm,%.o,$(SRCLIB:.cpp=.o)))
 
 # r108 calibration derivation must execute in a process that cannot dispatch
 # Metal.  The dedicated link keeps the ordinary CPU library objects, replaces
-# all four production Metal legs with their honest unsupported stubs, and
+# all production Metal legs with their honest unsupported stubs, and
 # removes the Metal framework itself.  The post-link symbol/framework audit is
 # part of the target, not an optional source-hygiene test.
 ifdef IS_MACOS_BUILD
@@ -42,13 +43,16 @@ FIREPRODUCTIONNOMETALSTUBS = \
 	$(PATHLIBRARY)Utilities/FireProductionAdvectionUnsupported.o \
 	$(PATHLIBRARY)Utilities/FireProductionProjectionUnsupported.o \
 	$(PATHLIBRARY)Utilities/FireProductionForceUnsupported.o \
-	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerUnsupported.o
+	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerUnsupported.o \
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryUnsupported.o
 OBJLIB_NOMETAL = $(filter-out \
 	$(PATHLIBRARY)Utilities/FireProductionComputeMac.o \
 	$(PATHLIBRARY)Utilities/FireProductionAdvectionMac.o \
 	$(PATHLIBRARY)Utilities/FireProductionProjectionMac.o \
 	$(PATHLIBRARY)Utilities/FireProductionForceMac.o \
-	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.o,$(OBJLIB)) \
+	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.o \
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryMac.o \
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryData.o,$(OBJLIB)) \
 	$(FIREPRODUCTIONNOMETALSTUBS)
 LDLIBS_NOMETAL = $(subst -framework Metal,,$(LDLIBS))
 else
@@ -183,6 +187,37 @@ $(PATHLIBRARY)Job.o : $(RENDERER_BUILD_HEADER)
 # clean of a `make clean all`.
 $(RENDERER_BUILD_HEADER) :
 	@$(RENDERER_IDENTITY_GEN) --output $@ --lto-mode $(RENDERER_LTO)
+
+# The GPU kernels (macOS; SRCMETAL is empty elsewhere).  compile_metal.sh writes
+# them to KERNEL_DIR, and KernelLibraryData.S includes KERNEL_DATA to embed
+# them.  Like the build identity they are made when make reads this file, not
+# by a rule: the script rewrites KERNEL_DATA only when something in it changes,
+# so after a header was only touched nothing is assembled or linked again, and
+# `make -q` stays right.
+#
+# KERNEL_INPUTS lists every file and folder that the script used, as reported
+# by the compiler with -MMD; its date is the time the script started.
+KERNEL_DIR = $(PATHDEST)kernels/
+KERNEL_DATA = $(KERNEL_DIR)KernelLibrary.generated.inc
+KERNEL_INPUTS = $(KERNEL_DIR)KernelLibrary.inputs
+COMPILE_KERNELS = ../../../build/scripts/compile_metal.sh $(KERNEL_DIR) $(SRCMETAL)
+ifneq ($(strip $(SRCMETAL)),)
+ifeq ($(MAKE_SKIP_GENERATED),)
+KERNELS_CHANGED := $(findstring B,$(MAKE_FLAG_WORD))$(if $(wildcard $(KERNEL_DATA)),,missing)$(shell find Filelist $(SRCMETAL) `cat $(KERNEL_INPUTS) 2>/dev/null` -newer $(KERNEL_INPUTS) 2>&1 | head -1)
+ifneq ($(KERNELS_CHANGED),)
+$(info Compiling kernels)
+KERNELS_STATUS := $(shell $(COMPILE_KERNELS) || echo failed)
+ifneq ($(KERNELS_STATUS),)
+$(error compile_metal.sh failed, see above)
+endif
+endif
+endif
+# Only when it is missing: a dry run in a fresh tree, or after the clean of a
+# `make clean all`.
+$(KERNEL_DATA) :
+	@echo Compiling kernels
+	@$(COMPILE_KERNELS)
+endif
 
 # Rules section
 # Normally you would define target upstairs and build it here, but 
@@ -369,6 +404,11 @@ $(TESTOBJ_DIR)%.o : ../../../%.mm
 	@mkdir -p $(dir $@)
 	@echo "Compiling for tests (ObjC++): $<"
 	@$(CXX) $(TEST_CPPFLAGS) $(TEST_CXXFLAGS) $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
+
+$(TESTOBJ_DIR)%.o : ../../../%.S $(KERNEL_DATA)
+	@mkdir -p $(dir $@)
+	@echo "Assembling for tests: $<"
+	@$(CXX) $(CXXARCHFLAGS) $(CXXFLAGS_DEPS) -I$(KERNEL_DIR) -c $< -o $@
 
 # Library files with their own compile flags keep them in the test copy: every STRICT_FP_LIB_SRCS /
 # STRICT_FP_LIB_MM_SRCS translation unit compiles without fast-math or FP contraction here too
@@ -715,6 +755,12 @@ $(PATHTOOLS)fire_simulator.o : $(PATHTOOLS)fire_simulator.cpp
 	@echo "Compiling (ObjC++): $<"
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
 
+# KernelLibraryData.S, the data of the GPU kernels.  Its .incbin finds the files
+# through -I, but only the include file is listed in the .d; it changes whenever one of them does.
+%.o : %.S $(KERNEL_DATA)
+	@echo "Assembling: $<"
+	@$(CXX) $(CXXARCHFLAGS) $(CXXFLAGS_DEPS) -I$(KERNEL_DIR) -c $< -o $@
+
 # automatically generate source file dependencies
 
 depend:
@@ -741,6 +787,7 @@ clean:
 	@find $(CLEAN_OBJECT_DIRS) -type f \( -name '*.o' -o -name '*.d' \) -exec rm -f {} \;
 	@rm -rf $(PATHSRCS)ii_files
 	@rm -f $(RENDERER_BUILD_HEADER)
+	@rm -rf $(KERNEL_DIR)
 	@rm -rf $(PATHLIBRARY)Animation/ii_files
 	@rm -rf $(PATHLIBRARY)Cameras/ii_files
 	@rm -rf $(PATHLIBRARY)Functions/ii_files

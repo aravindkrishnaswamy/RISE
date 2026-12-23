@@ -5,6 +5,7 @@
 # Donner-Jensen SSS profile/shader-op share header-only Utilities/ExteriorIndexCache.h (DL-291).
 # Graded-index media share header-only Utilities/GradedIndexMedium.h (DL-09).
 # Time-indexed motion blur shares header-only Animation/TimeIndexedView.h (DL-465).
+# The GPU and CPU builds of the render core share the header-only code in RenderCore/kernel/.
 # -----------------------------------------------------------------------------
 # rise_sources.cmake
 #
@@ -457,6 +458,9 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Rendering/FrameSink.cpp"
     "${RISE_LIB}/Rendering/FileEncoderObserver.cpp"
     "${RISE_LIB}/Rendering/ViewportFrameStore.cpp"
+
+    # SRCLIBRENDERCORE: no GPU kernels on Android, only the stub that says so.
+    "${RISE_LIB}/RenderCore/metal/KernelLibraryUnsupported.cpp"
 
     # SRCLIBSHADEROPS
     "${RISE_LIB}/Shaders/SSS/PointSetOctree.cpp"

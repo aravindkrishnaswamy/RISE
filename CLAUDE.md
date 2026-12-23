@@ -5,6 +5,7 @@ Start with [README.md](README.md) for the repo map, [AGENTS.md](AGENTS.md) for t
 ## Quickstart
 
 - Linux/macOS main build: `make -C build/make/rise -j8 all` (`LTO=thin|full|off` on macOS; default `LTO=thin`, `make clean` when switching — see [docs/BUILD_FLAGS.md](docs/BUILD_FLAGS.md))
+- macOS builds need Xcode 27 or later and Apple's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`); `./bin/rise --kernel-check` shows whether the GPU kernels work
 - Linux/macOS single test: `make -C build/make/rise build-test/<TestName>` (note: `make all` does not relink tests; rebuild the test target after library edits)
 - Linux/macOS tests: `make -C build/make/rise -j8 tests` then `./run_all_tests.sh` (`--tier all|fast|extended` [default `all`], `--filter "<glob>"`, `--timeout <sec>`, `--jobs <n>` [default: one test per core; tests marked `exclusive` in `tests/test_schedule.tsv` run alone])
 - Slow fire gates (~1 h, Metal): only when fire code, shared simulation code or build configuration changes; list and rule in [AGENTS.md](AGENTS.md) "Build And Test"
@@ -51,6 +52,8 @@ When adding or removing any `.cpp` / `.h` under `src/Library/`, update all three
 1. `build/make/rise/Filelist` (Unix/Linux, canonical)
 2. `build/cmake/rise-android/rise_sources.cmake` (Android NDK)
 3. `build/XCode/rise/rise.xcodeproj/project.pbxproj` (`PBXBuildFile`, `PBXFileReference`, `PBXGroup`, and `Sources` / `Headers` build phases across library + GUI targets)
+
+A GPU kernel (`src/Library/RenderCore/metal/*.metal`) goes into `SRCMETAL` in the Filelist and, in the Xcode project, into a file reference and the inputs of all three "Compile GPU Kernels" phases ([docs/gpu/KERNEL_BUILD.md](docs/gpu/KERNEL_BUILD.md) section 2; `BuildParityTest` checks it).
 
 Windows/VS2022 is **unmaintained** (kept in tree, best effort): updating `build/VS2022/Library/Library.vcxproj` and its `.filters` is optional, and the test only prints their drift.
 

@@ -85,6 +85,11 @@ printf "render\nquit\n" | ./bin/rise scenes/Tests/Geometry/shapes.RISEscene
 ./run_scenes.sh
 ```
 
+On macOS, `make` and Xcode need Xcode 27 or later and Apple's Metal toolchain, which is
+a separate download: `xcodebuild -downloadComponent MetalToolchain`. It compiles the GPU
+kernels ([docs/gpu/KERNEL_BUILD.md](docs/gpu/KERNEL_BUILD.md)); `./bin/rise --kernel-check`
+shows whether they work on this Mac.
+
 Headless CLI flags include resolution, denoise, and camera overrides (`--width N`,
 `--height N`, `--pixel-ar X`, `--denoise` / `--no-denoise`, `--camera <name>`) and
 agent/MCP/eval modes (`--agent-stdio`, `--agent-stdio --mcp`,

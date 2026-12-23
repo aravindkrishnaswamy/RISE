@@ -87,7 +87,8 @@ Counters exist for material binding, shape, pose, spatial structure, light topol
 - `FrameStore` holds doubles in memory that is not page aligned.
 - Fire bakes, the denoiser and the viewport each create their own Metal device or queue today.
 - A process in a sandbox may see no Metal device at all. The fire solver has a report for that case (`DiscoveryFailure`).
-- `BuildParityTest` looks at `.cpp`, `.mm` and `.h` only. A `.metal` file missing from make or Xcode goes unnoticed until the test is extended.
+- A new `.metal` file belongs in make's `SRCMETAL` and in the Xcode project ([where](KERNEL_BUILD.md), section 2). `BuildParityTest` checks it.
+- A kernel header with the name of a system header (`Math.h`) breaks the app target. The build of the kernels refuses it.
 - Many tests get independent repeats of a render from `std::srand` or `SobolSamplerTestHooks::ValueSalt`. The new core ignores both, so such a test would average equal images and look certain. They must use `seed`.
 - Commit `a05b344df` of 2026-11-19 deleted 142 test files, among them the accuracy tests for thin film, coatings and grazing Fresnel. They are the right tests for moving those formulas.
 
@@ -97,9 +98,10 @@ Counters exist for material binding, shape, pose, spatial structure, light topol
 - A command buffer does not keep an intersection function table alive. Hold it until the work has finished.
 - `x != x` is optimised away in fast and relaxed math. Use `isnan` or bit tests; `isnan` and `isinf` worked in all three math modes.
 - Fast math is the compiler's default, and the Xcode project also sets `MTL_FAST_MATH = YES`. The mode is therefore written in the source (`#pragma METAL fp math_mode(...)`), which wins everywhere.
+- Metal returns no warnings for a program that compiles at run time. Tests ask for them with `SetKernelWarningsAreErrors`.
 - `atan2(0, 0)` is NaN with fast functions, where C++ returns 0.
 - Compensated sums and double-FP32 need a strict-math pragma around them.
-- 64-bit atomics offer only minimum and maximum. Use two 32-bit additions with carry.
+- 64-bit atomics offer only minimum and maximum, and M1 has none. Use two 32-bit additions with carry.
 - A path that one SIMD group stores and another loads needs an acquire and a release fence with `mem_device`, not only `mem_threadgroup`.
 - One function called as a shared binary slows down the whole kernel, even if it never runs. Final frames link everything in.
 - No SIMD group or cell may wait for another without a limit. Only M6 guarantees progress.

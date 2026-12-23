@@ -20,6 +20,23 @@ def c_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def kernel_source_hash(repo: pathlib.Path) -> str:
+    """SHA-256 over all GPU kernel sources, as build/scripts/compile_metal.sh computes it.
+
+    The script embeds the hash of what it compiled, so the two differ if a
+    kernel file is missing from a build list.
+    """
+    core = repo / "src" / "Library" / "RenderCore"
+    listing = hashlib.sha256()
+    for pattern in ("kernel/*.h", "metal/*.metal"):
+        for path in sorted(core.glob(pattern)):
+            if path.name.startswith("."):  # an editor's lock file; the script's *.h does not match it
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            listing.update(f"{digest}  {path.relative_to(core).as_posix()}\n".encode("utf-8"))
+    return listing.hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-root", required=True, type=pathlib.Path)
@@ -65,6 +82,7 @@ def main() -> int:
         f"#define RISE_BUILD_FP_CONTRACTION_MODE {c_string(args.fp_contraction)}\n"
         f"#define RISE_BUILD_OPTIMIZATION_MODE {c_string(args.optimization_mode)}\n"
         f"#define RISE_BUILD_LTO_MODE {c_string(args.lto_mode)}\n"
+        f"#define RISE_BUILD_KERNEL_SOURCE_SHA256 {c_string(kernel_source_hash(repo))}\n"
         "#endif\n"
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)

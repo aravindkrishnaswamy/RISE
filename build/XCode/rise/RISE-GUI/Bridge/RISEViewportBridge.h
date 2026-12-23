@@ -2159,6 +2159,10 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 /// Registers the library's built-in solvers once per process (idempotent).
 + (BOOL)registerBuiltinSolvers:(NSString * _Nullable * _Nullable)error;
 
+/// Runs the GPU kernels that show whether the build of the kernels works
+/// (RenderCore::RunKernelBuildCheck).  `report` has one line per check.
++ (BOOL)runKernelBuildCheck:(NSString * _Nullable * _Nullable)report;
+
 /// Library playback clock.  `fps` <= 0 plays at the timeline's frame spacing.
 - (BOOL)playbackPlayFps:(double)fps loop:(BOOL)loop NS_SWIFT_NAME(playbackPlay(fps:loop:));
 - (BOOL)playbackPause;

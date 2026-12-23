@@ -4,6 +4,7 @@ Scope: the optimisation and floating-point flags of the two macOS builds (`build
 `build/XCode/rise/rise.xcodeproj`), the trade between build speed, numerical accuracy and run-time speed, and what
 was changed. `docs/SIMULATION_PERFORMANCE.md` §10 raised the question ("a Deployment `rise-sim` may write different
 bytes than the make `rise_sim`"); this is the answer. Fire was first left out; §7 covers the fire tier, which was run later.
+The GPU kernels have their own flags: `docs/gpu/KERNEL_BUILD.md`.
 
 ## 1. Result in five lines
 

@@ -114,6 +114,7 @@
 #include "Painters/ExpressionPainter.h"	// Implementation::BuildExpressionProgramFromChunkFields (AddExpressionPainter)
 #include "Painters/RampPainter.h"	// Implementation::RampPainter::Stop (AddRampPainter)
 #include "Intersection/RayIntersectionGeometric.h"
+#include "RenderCore/metal/KernelLibrary.h"	// RenderCore::KernelSourceHashOfBuildIdentity
 #include <cctype>
 #include <cstdlib>
 #include <atomic>   // Facet 5 slice 1a: process-global CST head-uuid mint (NextCstHeadUuid)
@@ -128,6 +129,7 @@
 #define RISE_BUILD_FP_CONTRACTION_MODE ""
 #define RISE_BUILD_OPTIMIZATION_MODE ""
 #define RISE_BUILD_LTO_MODE ""
+#define RISE_BUILD_KERNEL_SOURCE_SHA256 ""
 #endif
 
 #ifndef NO_PNG_SUPPORT
@@ -1740,6 +1742,11 @@ namespace RISE
 		RISECBOR64::Bytes& bytes,std::string& identity )
 	{
 		return BuildRendererBuildIdentity(bytes,identity);
+	}
+
+	const char* RenderCore::KernelSourceHashOfBuildIdentity()
+	{
+		return RISE_BUILD_KERNEL_SOURCE_SHA256;
 	}
 
 	//! Creates a new empty job

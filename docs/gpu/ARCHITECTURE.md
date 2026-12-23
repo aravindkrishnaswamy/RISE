@@ -1,6 +1,6 @@
 # The new render core: architecture
 
-**Status:** design of 2026-12-22 for phases 0 and 1, with the hooks that later phases need. Nothing here is implemented.
+**Status:** design of 2026-12-22 for phases 0 and 1, with the hooks that later phases need. Implemented so far: the build of the kernels ([KERNEL_BUILD.md](KERNEL_BUILD.md)).
 **Read with:** [plan](../GPU_MIGRATION_PLAN.md) (what and why), [porting checklist](PORTING_CHECKLIST.md) (rules that must not get lost), [measurements](MEASUREMENTS.md) (evidence).
 **Changing it:** a package may deviate where the code proves this document wrong. It then changes this document in the same commit and says why.
 
@@ -12,7 +12,7 @@ src/Library/RenderCore/
   scene/     host: flat records, builder, Describe helpers, snapshots
   program/   host: painter programs, Metal code generator, CPU interpreter
   cpu/       host: ray tree, drivers that run the path step on CPU threads
-  metal/     device service, acceleration structures, pipelines, kernel entry points
+  metal/     embedded kernel library, device service, acceleration structures, pipelines, kernel entry points
   host/      rasterizer class, choice of device, film to FrameStore, progress and cancel
 ```
 
@@ -61,6 +61,7 @@ A program is a small function without side effects, generated from a painter gra
 
 - **One definition.** Painter classes write a typed list of operations. Types keep reflectance, radiance and physical numbers apart, because they are converted to wavelengths differently. The Metal generator and the CPU interpreter read the same list.
 - **Identity.** The hash of the structure. Numbers are parameters in a buffer, so moving a slider never compiles anything.
+- **Compiled at run time against the kernel headers that RISE contains as text**, with the same language version and math as the kernels of the build. In tests a warning is an error. How: [KERNEL_BUILD.md](KERNEL_BUILD.md), section 4.
 - **A surface program returns a closure record**: normal, frame, a bit set of lobes and their parameters. At most 256 bytes, usually 128. Everything that depends only on the hit is resolved here, once: textures, energy tables, wavelength conversion.
 - **Shared code works on closures**: value and density for a pair of directions, sample one lobe. Two densities on purpose: the chosen lobe's for the throughput, all lobes' for the weights.
 - **Cheap programs are merged.** The generator counts operations. All programs below a threshold become one function with a `switch`, which counts as one program for the scheduler.

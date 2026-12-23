@@ -49,6 +49,7 @@
 #include "../Library/Parsers/StdOutProgress.h"
 #include "../Library/Rendering/ViewportFrameStore.h"
 #include "../Library/Rendering/FrameStore.h"
+#include "../Library/RenderCore/metal/KernelLibrary.h"
 #include "CliOptions.h"
 
 //
@@ -647,6 +648,17 @@ int main( int argc, char** argv )
 		const int rc = RISE::Agent::RunRenderJobWorker( argv[2] );
 		GlobalLogCleanupAndShutdown();
 		return rc;
+	}
+
+	// `rise --kernel-check` runs the small GPU kernels that show whether the
+	// build of the kernels works, on this Mac and with this macOS.  Exit
+	// code 0 if every check passed.
+	if( argc == 2 && strcmp( argv[1], "--kernel-check" ) == 0 ) {
+		std::string report;
+		const bool passed = RISE::RenderCore::RunKernelBuildCheck( report );
+		std::cout << report << std::flush;
+		GlobalLogCleanupAndShutdown();
+		return passed ? 0 : 1;
 	}
 
 	// Doc 92 S8: `rise mcp ...` is a SUBCOMMAND, recognised before any flag
