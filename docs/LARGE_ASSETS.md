@@ -78,10 +78,16 @@ go.
 | In `Scenes/` | What | Master copy |
 |---|---|---|
 | `FeatureBased/Geometry/` | the four `sponza_new*.RISEscene` files | this repository; after changing one here, copy it there again |
-| `Internal/` | the gitignored `scenes/Internal/`, which uses `risemesh/internal/` | **not there yet** (2026-12-22): not on the Windows machine, so add it from a Mac that has it |
+| `Internal/` | the gitignored `scenes/Internal/` (20 scenes), which uses `risemesh/internal/` | the store, since 2026-12-22, because the repository does not track them; after changing one, copy it there again |
 
 A scene that needs a stored model must name it by its `models/...` path, never by
 an absolute path.
+
+The `Internal/` scenes were brought up to the current scene format when they were
+stored, and 18 of the 20 load cleanly. Three textures they use are lost: `pool` needs
+`textures/greenmarble.png` and `textures/stonetile.png`, and `scout` needs
+`textures/scout_tex.png`. Those two scenes load only in part until the textures
+are found and stored.
 
 ## Archives
 
