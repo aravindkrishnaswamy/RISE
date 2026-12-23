@@ -208,22 +208,22 @@ int main()
 			double largest = 0;
 			for( int y = 0; y < h; ++y ) {
 				for( int x = 0; x < w; ++x ) {
-					double pixel = 0;
+					bool differs = false;
 					for( int c = 0; c < 3; ++c ) {
 						const size_t i = ( static_cast<size_t>( y ) * w + x ) * 3 + c;
 						const double d = std::fabs( static_cast<double>( first[i] ) - onCpu[i] )
 							/ ( std::fabs( static_cast<double>( onCpu[i] ) ) + 0.01 );
-						// A NaN must count as a difference.
-						if( !( d <= pixel ) ) {
-							pixel = d;
+						// Written so that a NaN counts as a difference.
+						if( !( d <= 0.05 ) ) {
+							differs = true;
+						}
+						if( d > largest ) {
+							largest = d;
 						}
 					}
-					if( !( pixel <= 0.05 ) ) {
+					if( differs ) {
 						++off;
 						lastRow = y;
-					}
-					if( !( pixel <= largest ) ) {
-						largest = pixel;
 					}
 				}
 			}

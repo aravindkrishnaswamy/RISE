@@ -945,6 +945,9 @@ Any P0 or P1 change additionally needs:
 
 ## Decision log
 
+Append a dated entry whenever an item ships, gets re-scoped, gets a verdict
+from a reviewer, or has its priority moved. Most recent first.
+
 ### 2026-12-22 — updated to OIDN 2.5.1
 
 - The submodule `extlib/oidn/source` and `extlib/oidn/fetch_prebuilt.sh` are
@@ -965,9 +968,6 @@ Any P0 or P1 change additionally needs:
 - **Time** of one execute in the same setup, median of 30, five alternating
   runs on a shared machine: `fast` 7.3 ms before and 7.1 ms after, `high`
   26.7 and 26.3 ms.
-
-Append a dated entry whenever an item ships, gets re-scoped, gets a verdict
-from a reviewer, or has its priority moved. Most recent first.
 
 ### 2026-11-12 — OIDN-P2-1 shipped (`--denoise` / `--no-denoise` CLI override)
 - Reopened and shipped `OIDN-P2-1` as part of Tier `0.3.3` to allow headless
