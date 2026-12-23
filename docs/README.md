@@ -26,6 +26,7 @@ implementation backlog is [ROADMAP.md](ROADMAP.md).
 - [BUILD_FLAGS.md](BUILD_FLAGS.md): measured `make` and Xcode fast-math / strict-FP32 / LTO flag parity (`LTO=thin|full|off`, default thin)
 - [CROSS_PLATFORM_CI.md](CROSS_PLATFORM_CI.md): Windows (MSVC) and Android (NDK arm64) compile/build status and workflow
 - [SCENE_CONVENTIONS.md](SCENE_CONVENTIONS.md): canonical scene-authoring semantics and common portability traps
+- [LARGE_ASSETS.md](LARGE_ASSETS.md): where the big models that are not in the repository live (New Sponza, XYZ RGB scans) and how to copy them
 - [BEAUTY_ADAPTIVE_MOMENTS.md](BEAUTY_ADAPTIVE_MOMENTS.md): compensated beauty luminance moments, adaptive convergence, and producer parity
 - [DEBT_LEDGER.md](DEBT_LEDGER.md): repository-wide correctness debt ledger (361 `DL-*` rows: 339 closed, 3 fixed pending review, 1 active open `DL-634`, 18 parked; plus 23 `DL-R*` and 7 `DR-*`)
 - [LEGACY_DEPRECATION_ASSESSMENT.md](LEGACY_DEPRECATION_ASSESSMENT.md): canonical frozen/deprecated tier policy for legacy shader-dispatch rasterizers, legacy non-PBR materials, and frozen legacy surfaces

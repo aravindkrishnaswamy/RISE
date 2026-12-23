@@ -24,6 +24,8 @@ Navigation aid for LLM-powered contributors. Use [README.txt](README.txt) for hi
 
 Simulation work (cloth, rigid, liquid, fire, groups, caches): read [docs/SIMULATION_SOLVER_CONTRACT.md](docs/SIMULATION_SOLVER_CONTRACT.md), [docs/SIMULATION_GUI_STATUS.md](docs/SIMULATION_GUI_STATUS.md), and [docs/SIMULATION_PERFORMANCE.md](docs/SIMULATION_PERFORMANCE.md). Fire/smoke solver specifics and open problems live in [docs/FIRE_SMOKE_STATUS.md](docs/FIRE_SMOKE_STATUS.md).
 
+Large models that are not in the repository (New Sponza, the XYZ RGB scans, `models/risemesh/internal`) have one shared home in the owner's Google Drive: read [docs/LARGE_ASSETS.md](docs/LARGE_ASSETS.md) before downloading one or reporting it missing.
+
 Active work is mainly in `src/Library`, `src/RISE`, `scenes/FeatureBased`, `scenes/Tests`, `tests`, and `build/make/rise`. `src/DRISE`, `src/PRISE`, `src/3DSMax`, `build/VS2005` and the SGI / Solaris make configs are FROZEN legacy surfaces (kept, unsupported, may not build; docs/LEGACY_DEPRECATION_ASSESSMENT.md §13), and `src/RISE/risempi.cpp` is a legacy sidecar.
 
 ## Core Mental Model

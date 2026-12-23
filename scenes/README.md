@@ -20,6 +20,10 @@ Before writing a new scene from scratch — and especially before debugging one 
 
 The most common scene-authoring bug is `directional_light.direction` — RISE uses the FROM-surface-TO-light convention, NOT the shine-direction convention used by some foreign tools. Get this wrong and camera-facing surfaces render unlit.
 
+## Large External Assets
+
+The `sponza_new*` scenes and the gitignored `scenes/Internal/` need models that are not in the repository. [docs/LARGE_ASSETS.md](../docs/LARGE_ASSETS.md) says where they are and how to copy them.
+
 ## Root-Level Runtime Scene
 
 `pr.RISEscene` remains at the root because the CLI loads it when launched

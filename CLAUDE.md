@@ -21,6 +21,8 @@ printf "render\nquit\n" | ./bin/rise scenes/Tests/Geometry/shapes.RISEscene
 
 (`shapes.RISEscene` renders with `pathtracing_pel_rasterizer`; legacy rasterizer/material tiers are documented in [docs/SCENE_CONVENTIONS.md](docs/SCENE_CONVENTIONS.md) §11.4.)
 
+Large models that are not in the repo (New Sponza, XYZ RGB scans, `models/risemesh/internal`) live in one shared Google Drive folder: see [docs/LARGE_ASSETS.md](docs/LARGE_ASSETS.md).
+
 ### One-time setup: OIDN with GPU support (extlib submodule)
 
 OIDN is shipped as a git submodule at `extlib/oidn/source` so RISE links against an in-tree install with GPU device backends enabled (Metal on macOS; CUDA / HIP / SYCL toggles on Windows). System OIDN installs from Homebrew, vcpkg, etc. are typically built with CPU device only — RISE's denoise then silently runs on CPU. Full background in [docs/OIDN.md](docs/OIDN.md).
