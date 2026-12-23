@@ -130,15 +130,20 @@ namespace RISE
 				bool inComment = false;
 				int conditions = 0;
 				for( int number=1; std::getline( lines, line ); ++number ) {
+					const bool commentBefore = inComment;
 					const std::string directive = Directive( line, inComment );
 					const std::string include = Included( directive );
+					// What a replaced line keeps: the end of a comment that began before
+					// it, and the beginning of one that goes on after it.
+					const std::string commentEnd = commentBefore ? "*/" : "";
+					const std::string commentBegin = inComment ? " /*" : "";
 					if( StartsWith( directive, "if" ) ) {
 						++conditions;
 					} else if( StartsWith( directive, "endif" ) ) {
 						--conditions;
 					} else if( StartsWith( directive, "pragma" ) && directive.find( "once" ) != std::string::npos ) {
 						// True for every header here, and a warning in a main file.
-						line.clear();
+						line = commentEnd + commentBegin;
 					} else if( !include.empty() && include[0] != '<' ) {
 						const std::string where = name + ":" + std::to_string( number ) + ": #" + directive + ": ";
 						if( include[0] != '"' ) {
@@ -160,14 +165,14 @@ namespace RISE
 							error = where + "a kernel header cannot be included inside #if";
 							return false;
 						}
-						line.clear();
+						line = commentEnd + commentBegin;
 						if( included.insert( file ).second ) {
 							const std::string path = "RenderCore/kernel/" + file;
-							expanded += "# 1 \"" + path + "\" 1\n";
+							expanded += commentEnd + "\n# 1 \"" + path + "\" 1\n";
 							if( !Expand( std::string( header->text, header->size ), path, included, expanded, error ) ) {
 								return false;
 							}
-							line = "# " + std::to_string( number + 1 ) + " \"" + name + "\" 2";
+							line = "# " + std::to_string( number + 1 ) + " \"" + name + "\" 2" + commentBegin;
 						}
 					}
 					expanded += line + "\n";

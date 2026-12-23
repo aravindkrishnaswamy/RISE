@@ -30,6 +30,8 @@ def kernel_source_hash(repo: pathlib.Path) -> str:
     listing = hashlib.sha256()
     for pattern in ("kernel/*.h", "metal/*.metal"):
         for path in sorted(core.glob(pattern)):
+            if path.name.startswith("."):  # an editor's lock file; the script's *.h does not match it
+                continue
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             listing.update(f"{digest}  {path.relative_to(core).as_posix()}\n".encode("utf-8"))
     return listing.hexdigest()

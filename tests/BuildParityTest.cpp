@@ -296,6 +296,19 @@ static std::vector<std::string> Includes( const std::string& source )
 	return files;
 }
 
+// True if the first line of code, apart from #pragma once, is an #include.
+static bool StartsWithInclude( const std::string& source )
+{
+	std::istringstream lines( StripCommentsPreservingLayout( source ) );
+	std::string line;
+	while( std::getline( lines, line ) ) {
+		const std::vector<std::string> words = SplitWhitespace( line );
+		if( words.empty() || words == std::vector<std::string>{ "#pragma", "once" } ) { continue; }
+		return !Includes( line ).empty();
+	}
+	return false;
+}
+
 static void CheckGpuKernels( const fs::path& repoRoot )
 {
 	const fs::path core = repoRoot / "src" / "Library" / "RenderCore";
@@ -425,9 +438,10 @@ static void CheckGpuKernels( const fs::path& repoRoot )
 	{
 		std::vector<std::string> bad;
 		for( const std::string& k : kernels ) {
-			const std::vector<std::string> includes = Includes( SlurpFile( core / "metal" / k ) );
-			if( includes.empty() || includes[0].compare( 0, 11, "\"../kernel/" ) != 0 ) {
-				bad.push_back( k + ": the first include is not a kernel header" );
+			const std::string source = SlurpFile( core / "metal" / k );
+			const std::vector<std::string> includes = Includes( source );
+			if( !StartsWithInclude( source ) || includes[0].compare( 0, 11, "\"../kernel/" ) != 0 ) {
+				bad.push_back( k + ": the first line of code does not include a kernel header" );
 			}
 			for( const std::string& i : includes ) {
 				const std::string name = i.size() > 12 ? i.substr( 11, i.size() - 12 ) : std::string();
@@ -438,8 +452,9 @@ static void CheckGpuKernels( const fs::path& repoRoot )
 		}
 		for( const std::string& h : headers ) {
 			if( h == "KernelPlatform.h" ) { continue; }
-			const std::vector<std::string> includes = Includes( SlurpFile( core / "kernel" / h ) );
-			if( includes.empty() ) { bad.push_back( h + ": does not include KernelPlatform.h" ); }
+			const std::string source = SlurpFile( core / "kernel" / h );
+			const std::vector<std::string> includes = Includes( source );
+			if( !StartsWithInclude( source ) ) { bad.push_back( h + ": the first line after #pragma once does not include a kernel header" ); }
 			for( const std::string& i : includes ) {
 				if( i[0] != '"' || !headers.count( i.substr( 1, i.size() - 2 ) ) ) {
 					bad.push_back( h + ": includes " + i + ", which is not in RenderCore/kernel" );

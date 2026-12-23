@@ -171,6 +171,13 @@ static void TestIncludes()
 		"spaces, comments and Windows line ends" );
 	Check( expand( "// #include \"Missing.h\"\n/*\n#include \"Missing.h\"\n*/\nint a = 1'000; /*\n#include \"Missing.h\"\n*/\n" ) &&
 		Contains( text, "\n#include \"Missing.h\"\n" ), "comments stay as they are" );
+	const std::string between = "#include \"BuildCheck.h\"\nkernel void k( device float* x [[buffer(0)]] ) { x[0] = rcm::BuildCheckAdd( x[0], 1 ); }\n";
+	Check( TryCompileKernelProgram( "#include \"KernelPlatform.h\" /* a\n b */\n" + between, "comment after", error ),
+		"a comment that begins on a replaced line: " + error );
+	Check( TryCompileKernelProgram( "/* a\n b */ #include \"KernelPlatform.h\"\n" + between, "comment before", error ),
+		"a comment that ends on a replaced line: " + error );
+	Check( !TryCompileKernelProgram( "/* a\n b */ #include \"KernelPlatform.h\" /* c\n d */\nint x = missing;\n", "comments", error ) &&
+		Contains( error, "comments:4:" ), "lines keep their numbers around such comments: " + error );
 	Check( expand( "#include <metal_atomic>\n" ) && Contains( text, "\n#include <metal_atomic>\n" ), "headers of Metal stay as they are" );
 	Check( expand( "#import \"KernelPlatform.h\"\n" ) && occurrences( platform ) == 1, "#import works like #include" );
 	for( const char* line : { "#include NAME", "#include", "#include \\\n\"BuildCheck.h\"", "#include_next \"BuildCheck.h\"",

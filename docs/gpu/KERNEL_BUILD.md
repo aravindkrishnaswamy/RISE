@@ -35,7 +35,7 @@ RenderCore/metal/*.metal   entry points    --+--> build/scripts/compile_metal.sh
 
 `BuildParityTest` fails if one of these is missing, also for a file that is in no list at all. Only the Headers phase is not checked.
 
-- A kernel header starts with `#pragma once` and includes only headers of its folder. A `.metal` file includes one of them before anything else. This way the math mode comes before all code.
+- A kernel header starts with `#pragma once` and includes only headers of its folder. A `.metal` file includes one of them before anything else. This way the math mode comes before all code. `BuildParityTest` checks the first line of code of every file.
 - A kernel header must not have the name of a system header. The app target searches every folder under `src/Library`, and file names ignore case: with a `Math.h` in `kernel/`, Apple's own headers no longer compile. The script refuses such a name.
 - No macros with `-D`. Metal's headers have template parameters called `K`, `T` and `N`. Use function constants, or a macro in a kernel header that starts with `RC_` or `RISE_`.
 
