@@ -690,7 +690,7 @@ class BlenderDependencyNoticeTest(unittest.TestCase):
             self.assertFalse(runtime.match(name), name)
 
     def test_library_name(self):
-        self.assertEqual(package_blender_addon.library_name("libOpenImageDenoise.2.4.1.dylib"),
+        self.assertEqual(package_blender_addon.library_name("libOpenImageDenoise.2.5.1.dylib"),
                          "OpenImageDenoise")
         self.assertEqual(package_blender_addon.library_name("/x/libtbb.so.12"), "tbb")
         self.assertEqual(package_blender_addon.library_name("libopenvdb.dylib"), "openvdb")

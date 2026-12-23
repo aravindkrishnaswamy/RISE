@@ -535,7 +535,7 @@ crystal orb, 960 x 540, `pathtracing_pel_rasterizer`, 64 spp, OIDN on, 2026-11-2
 HDR (before the output's tone mapping), beauty + first-hit albedo + normal accumulated inline
 over the frame's samples (`cleanAux`; `oidn_prefilter accurate` prefilters them),
 `oidn_quality auto` (BALANCED here), Metal on Apple Silicon.  OIDN has no temporal mode: the
-vendored 2.4.1 README says of `RT` that "it is *not* temporally stable"
+vendored 2.5.1 README says of `RT` that "it is *not* temporally stable"
 ([OIDN.md](OIDN.md), OIDN-P3-2).
 
 **Sample patterns (`animation_options sample_seed`).**  Before 2026-11-28 an animation frame

@@ -91,7 +91,7 @@ if(NOT DEFINED OIDN_DIR)
        OR EXISTS "${_oidn_extlib}/lib/libOpenImageDenoise.so")
         set(OIDN_DIR "${_oidn_extlib}")
     else()
-        set(OIDN_DIR "C:/Dev/oidn-2.4.1.x64.windows")
+        set(OIDN_DIR "C:/Dev/oidn-2.5.1.x64.windows")
     endif()
 endif()
 

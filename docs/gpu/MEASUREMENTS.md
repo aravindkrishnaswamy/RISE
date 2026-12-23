@@ -49,7 +49,7 @@ Where the time goes in the slow scenes:
 | `shelf_bunny` | 125 ms | |
 | Five others | 2 to 25 ms | |
 
-**The denoiser spoils the top rows on this Mac, today.** RISE ships OIDN 2.4.1 and lets it run on the GPU. On this M5 Max its result is wrong in the upper rows, down to row 29, at 61 of the 107 image sizes our scenes use, among them 800 x 600, 800 x 800 and 640 x 480. Between 300 and 6,000 pixels are off by more than 5 %, by 20 to 60 % at worst in most sizes. Two runs on the same input differ. OIDN on the CPU does not have the fault, and neither do 256², 512², 1024² and 1920 x 1080 on the GPU. 169 of 404 denoised scenes have an affected size. In `glass_pavilion`, rendered with RISE itself, it shows as a bright band along the top left edge. OIDN 2.5.0 lists a fix for "corrupted output" on M5 Pro and Max. Until the update, `oidn_device cpu` avoids it. So does padding the image to a multiple of 128 x 64: none of the 62 padded sizes showed the fault.
+**Denoiser 2.4.1 spoils the top rows on this Mac.** It is the version RISE shipped until package 0.1, running on the GPU. On this M5 Max its result is wrong in the upper rows, down to row 29, at 61 of the 107 image sizes our scenes use, among them 800 x 600, 800 x 800 and 640 x 480. Between 300 and 6,000 pixels are off by more than 5 %, by 20 to 60 % at worst in most sizes. Two runs on the same input differ. OIDN on the CPU does not have the fault, and neither do 256², 512², 1024² and 1920 x 1080 on the GPU. 169 of 404 denoised scenes have an affected size. In `glass_pavilion`, rendered with RISE itself, it shows as a bright band along the top left edge. OIDN 2.5.0 lists a fix for "corrupted output" on M5 Pro and Max. With 2.4.1, `oidn_device cpu` avoids it, and so does padding the image to a multiple of 128 x 64: none of the 62 padded sizes showed the fault. RISE now ships 2.5.1: the same program over the scenes' sizes (1600 x 1600 skipped) finds no affected size among 107.
 
 **Free gain on the CPU, independent of the GPU work.** The expression interpreter spends most of its time in noise that hashes 216 lattice points per octave where 64 are needed. The same program compiled to C++ with 64 hashes runs 20.9 instead of 6.8 million evaluations per second (3.1x) and agrees to 1e-13.
 
@@ -371,6 +371,8 @@ Text that compiles is not yet fast. The GGX formulas themselves run at 25,000 to
 |---|---:|---:|---:|
 | 1920 x 1080 | 27 ms | 12.5 ms | 7.3 ms |
 | 3840 x 2160 | 118 ms | 52 ms | 30 ms |
+
+  With 2.5.1 one execute at 1920 x 1080 takes the same time within 0.4 ms (`fast` and `high`), and the process peaks about 40 % higher in memory: 1127 against 798 MB (`fast`), 2166 against 1508 MB (`high`).
 
 ## 8. What was not measured
 
