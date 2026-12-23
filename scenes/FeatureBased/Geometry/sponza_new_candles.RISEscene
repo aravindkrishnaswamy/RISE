@@ -16,14 +16,14 @@ RISE ASCII SCENE 7
 #                                                                                                           #
 #                   This scene file expects the asset at:                                                   #
 #                                                                                                           #
-#                     C:/Users/micro/Downloads/main_sponza/main_sponza/                                     #
+#                     models/gltf/NewSponza/main_sponza/                                                    #
 #                       ├── NewSponza_Main_glTF_003.gltf                                                    #
 #                       ├── NewSponza_Main_glTF_003.bin                                                     #
 #                       └── textures/                                                                       #
 #                            └── *.png  (137 files — albedo / metalness / roughness / normal)               #
 #                                                                                                           #
-#                   Update the `file` parameter in the `gltf_import` block below to point at                #
-#                   wherever you put the .gltf.                                                             #
+#                   Paths resolve through RISE_MEDIA_PATH (the repository root).  Copy the                  #
+#                   packages there from the shared store: see docs/LARGE_ASSETS.md.                         #
 #                                                                                                           #
 #                   What you should see in a healthy render:                                                #
 #                     - The familiar Sponza atrium viewed from outside the entrance, looking                #
@@ -239,7 +239,7 @@ file_rasterizeroutput
 
 gltf_import
 {
-	file				C:/Users/micro/Downloads/main_sponza/main_sponza/NewSponza_Main_glTF_003.gltf
+	file				models/gltf/NewSponza/main_sponza/NewSponza_Main_glTF_003.gltf
 	name_prefix			sponza
 	import_meshes		TRUE
 	import_materials	TRUE
@@ -328,7 +328,7 @@ gltf_import
 
 gltf_import
 {
-	file				C:/Users/micro/Downloads/pkg_d_10k_candles/pkg_d_10k_candles/NewSponza_4_Combined_glTF.gltf
+	file				models/gltf/NewSponza/pkg_d_10k_candles/NewSponza_4_Combined_glTF.gltf
 	name_prefix			sponza_candles
 	import_meshes		TRUE
 	import_materials	TRUE
