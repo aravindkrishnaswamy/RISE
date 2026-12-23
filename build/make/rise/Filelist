@@ -5,6 +5,7 @@
 # Donner-Jensen SSS profile/shader-op share header-only Utilities/ExteriorIndexCache.h (DL-291).
 # Graded-index media share header-only Utilities/GradedIndexMedium.h (DL-09).
 # Time-indexed motion blur shares header-only Animation/TimeIndexedView.h (DL-465).
+# The GPU and CPU builds of the render core share the header-only code in RenderCore/kernel/.
 ##################################################################################################
 #
 #  Filelist for Realistic Image Synthesis Engine (R.I.S.E)
@@ -636,6 +637,21 @@ SRCLIBSCENEEDITOR =\
 	$(PATHLIBRARY)SceneEditor/GraphLayout.cpp						\
 	$(PATHLIBRARY)SceneEditor/GraphLayoutSidecar.cpp
 
+# The render core (docs/gpu/ARCHITECTURE.md).  On macOS
+# build/scripts/compile_metal.sh compiles the GPU kernels in SRCMETAL, and
+# KernelLibraryData.S embeds the result.  Other platforms have no GPU kernels.
+ifdef IS_MACOS_BUILD
+SRCMETAL =\
+	$(PATHLIBRARY)RenderCore/metal/BuildCheck.metal
+
+SRCLIBRENDERCORE =\
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryMac.mm			\
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryData.S
+else
+SRCLIBRENDERCORE =\
+	$(PATHLIBRARY)RenderCore/metal/KernelLibraryUnsupported.cpp
+endif
+
 # Miscellaneous stuff
 SRCLIBMISC =\
 	$(PATHLIBRARY)DetectorSpheres/DetectorSphere.cpp				\
@@ -673,6 +689,7 @@ SRCLIB =\
 	$(SRCLIBPARSERS)				\
 	$(SRCLIBSCENEEDITORSUGGESTIONS)	\
 	$(SRCLIBSCENEEDITOR)			\
+	$(SRCLIBRENDERCORE)				\
 	$(SRCLIBMISC)					\
 	$(SRCLIBSCENEMANAGEMENT)		\
 	$(SRCLIBEXTLIB)

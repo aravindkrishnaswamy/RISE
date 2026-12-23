@@ -31,6 +31,7 @@
 #include "Agent/AgentRpc.h"
 #include "Agent/AgentChatCodecs.h"          // Arc 77 Phase 2 GUI wiring: MakeChatImageGenerator (imagine_scene)
 #include "Agent/ChatHttpTransport.h"        // Arc 77 Phase 2 GUI wiring: CreateSystemChatHttpTransport
+#include "RenderCore/metal/KernelLibrary.h"
 
 #include <atomic>
 #include <functional>
@@ -3648,6 +3649,13 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     char err[1024] = {0};
     const bool ok = RISE_API_RegisterBuiltinSolvers(err, sizeof(err));
     if (!ok && error) *error = RISEM5String(err);
+    return ok ? YES : NO;
+}
+
++ (BOOL)runKernelBuildCheck:(NSString * _Nullable * _Nullable)report {
+    std::string text;
+    const bool ok = RenderCore::RunKernelBuildCheck(text);
+    if (report) *report = RISEM5String(text.c_str());
     return ok ? YES : NO;
 }
 

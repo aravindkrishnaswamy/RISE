@@ -330,6 +330,7 @@ enum RISEApplicationMain {
         // Entering SwiftUI.App.main() first registers with AppKit.
         ViewportReattachProbe.runIfRequested()
         SimulationProbes.runIfRequested()
+        KernelProbe.runIfRequested()
         RISEApp.main()
     }
 }

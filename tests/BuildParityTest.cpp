@@ -11,9 +11,11 @@
 //      6. Windows Qt6 Theme:: symbol cross-check
 //      7. Three maintained build lists (+ informational VS2022) src/Library/ parity + MSVC /utf-8/ODR flags +
 //         project.pbxproj graph integrity
-//      8. Metal ARC contract on FireProduction*Mac.mm in project.pbxproj
+//      8. Metal ARC contract on the *Mac.mm files with Metal objects in project.pbxproj
 //      9. Strict-FP translation-unit parity (Makefile STRICT_FP_LIB_SRCS vs vcxproj,
 //         pbxproj, rise-android; STRICT_FP_TESTS vs rise-tests)
+//      10. GPU kernels: make and every Xcode target give all .metal files to
+//          build/scripts/compile_metal.sh, and no other platform sees them
 //
 //  Split from SourceHygieneTest.cpp (dropping brittle prose/doc/GUI-substring
 //  policing while keeping every structural build & portability invariant).
@@ -245,6 +247,208 @@ static std::string Join( const std::set<std::string>& s )
 	std::string out;
 	for( const std::string& e : s ) { out += ( out.empty() ? "" : ", " ) + e; }
 	return out;
+}
+
+static bool EndsWith( const std::string& s, const std::string& ending )
+{
+	return s.size() >= ending.size() && s.compare( s.size() - ending.size(), ending.size(), ending ) == 0;
+}
+
+// ---- GPU kernels (RenderCore/metal/*.metal and the headers in RenderCore/kernel/) ----
+
+// The object with this id in project.pbxproj; empty if there is none.
+static std::string PbxObject( const std::string& pbx, const std::string& id )
+{
+	const std::size_t begin = pbx.find( "\n\t\t" + id + " /*" );
+	const std::size_t end = begin == std::string::npos ? begin : pbx.find( "\n\t\t};", begin );
+	return end == std::string::npos ? std::string() : pbx.substr( begin, end - begin );
+}
+
+// The entries of a list `name = ( ... );` of a project.pbxproj object, without quotes and commas.
+static std::vector<std::string> PbxList( const std::string& object, const std::string& name )
+{
+	std::vector<std::string> entries;
+	const std::string opening = "\n\t\t\t" + name + " = (\n";
+	const std::size_t begin = object.find( opening );
+	const std::size_t end = begin == std::string::npos ? begin : object.find( "\n\t\t\t);", begin );
+	if( end == std::string::npos ) { return entries; }
+	std::istringstream lines( object.substr( begin + opening.size(), end - begin - opening.size() ) );
+	std::string line;
+	while( std::getline( lines, line ) ) {
+		line.erase( 0, line.find_first_not_of( " \t\"" ) );
+		line.erase( line.find_last_not_of( " \t\"," ) + 1 );
+		entries.push_back( line );
+	}
+	return entries;
+}
+
+// The files that a source includes, in order, with their quotes or angle brackets.
+static std::vector<std::string> Includes( const std::string& source )
+{
+	std::vector<std::string> files;
+	std::istringstream lines( StripCommentsPreservingLayout( source ) );
+	const std::regex include( "^\\s*#\\s*(?:include|import)\\s*([\"<][^\">]+[\">]).*" );
+	std::string line;
+	std::smatch match;
+	while( std::getline( lines, line ) ) {
+		if( std::regex_match( line, match, include ) ) { files.push_back( match[1] ); }
+	}
+	return files;
+}
+
+static void CheckGpuKernels( const fs::path& repoRoot )
+{
+	const fs::path core = repoRoot / "src" / "Library" / "RenderCore";
+	std::set<std::string> kernels, headers;
+	bool allInMetalFolder = true;
+	for( const fs::directory_entry& e : fs::recursive_directory_iterator( repoRoot / "src" ) ) {
+		if( e.path().extension() != ".metal" ) { continue; }
+		kernels.insert( e.path().filename().string() );
+		if( e.path().parent_path() != core / "metal" ) {
+			allInMetalFolder = false;
+			std::cout << "  gpu-kernels: not in RenderCore/metal: " << e.path().generic_string() << std::endl;
+		}
+	}
+	for( const fs::directory_entry& e : fs::directory_iterator( core / "kernel" ) ) {
+		if( e.path().extension() == ".h" ) { headers.insert( e.path().filename().string() ); }
+	}
+	Check( !kernels.empty() && allInMetalFolder, "gpu-kernels: every .metal file is in src/Library/RenderCore/metal" );
+	Check( headers.count( "KernelPlatform.h" ) == 1, "gpu-kernels: RenderCore/kernel/KernelPlatform.h exists" );
+
+	const std::string metalFolder = "src/Library/RenderCore/metal/";
+	const auto checkList = [&]( const std::set<std::string>& listed, const std::string& list ) {
+		for( const std::string& k : kernels ) {
+			if( !listed.count( k ) ) { std::cout << "  gpu-kernels: " << list << " lacks " << k << std::endl; }
+		}
+		for( const std::string& l : listed ) {
+			if( !kernels.count( l ) ) { std::cout << "  gpu-kernels: " << list << " names a file that does not exist: " << l << std::endl; }
+		}
+		Check( listed == kernels, "gpu-kernels: " + list + " has exactly the .metal files of RenderCore/metal" );
+	};
+
+	// make: SRCMETAL, in the part of Filelist that only macOS reads.
+	{
+		std::string macPart, otherPart, line;
+		std::vector<bool> macOnly;
+		std::istringstream lines( SlurpFile( repoRoot / "build" / "make" / "rise" / "Filelist" ) );
+		while( std::getline( lines, line ) ) {
+			line = line.substr( 0, line.find( '#' ) );
+			const std::vector<std::string> words = SplitWhitespace( line );
+			const std::string first = words.empty() ? std::string() : words[0];
+			if( first == "ifdef" || first == "ifndef" || first == "ifeq" || first == "ifneq" ) {
+				macOnly.push_back( first == "ifdef" && words.size() == 2 && words[1] == "IS_MACOS_BUILD" );
+			} else if( first == "else" && !macOnly.empty() ) {
+				macOnly.back() = false;
+			} else if( first == "endif" && !macOnly.empty() ) {
+				macOnly.pop_back();
+			} else {
+				const bool mac = std::find( macOnly.begin(), macOnly.end(), true ) != macOnly.end();
+				( mac ? macPart : otherPart ) += line + "\n";
+			}
+		}
+		std::vector<std::string> tokens;
+		const bool haveList = MakefileVariableTokens( macPart, "SRCMETAL", tokens );
+		Check( haveList, "gpu-kernels: Filelist sets SRCMETAL once, for macOS only" );
+		std::set<std::string> listed;
+		const std::string prefix = "$(PATHLIBRARY)RenderCore/metal/";
+		for( const std::string& t : tokens ) {
+			listed.insert( t.compare( 0, prefix.size(), prefix ) == 0 ? t.substr( prefix.size() ) : t );
+		}
+		checkList( listed, "SRCMETAL in build/make/rise/Filelist" );
+		bool clean = !Contains( otherPart, "SRCMETAL" );
+		for( const std::string& t : SplitWhitespace( otherPart ) ) {
+			clean = clean && !EndsWith( t, ".metal" ) && !EndsWith( t, ".S" );
+		}
+		Check( clean, "gpu-kernels: Filelist names no .metal and no .S file for other platforms" );
+		const std::string makefile = SlurpFile( repoRoot / "build" / "make" / "rise" / "Makefile" );
+		Check( Contains( makefile, "build/scripts/compile_metal.sh $(KERNEL_DIR) $(SRCMETAL)" ),
+			"gpu-kernels: the Makefile gives SRCMETAL to build/scripts/compile_metal.sh" );
+	}
+
+	// Android.
+	{
+		const fs::path folder = repoRoot / "build" / "cmake" / "rise-android";
+		const std::string cmake = StripCMakeComments( SlurpFile( folder / "CMakeLists.txt" ) ) +
+			StripCMakeComments( SlurpFile( folder / "rise_sources.cmake" ) );
+		Check( !Contains( cmake, "compile_metal" ) && !Contains( cmake, ".metal\"" ) && !Contains( cmake, ".S\"" ),
+			"gpu-kernels: the Android build knows nothing of them" );
+	}
+
+	// Xcode: a script phase in each target, before the phase that compiles KernelLibraryData.S.
+	{
+		const std::string pbx = SlurpFile( repoRoot / "build" / "XCode" / "rise" / "rise.xcodeproj" / "project.pbxproj" );
+		for( const std::string& k : kernels ) {
+			Check( Contains( pbx, "lastKnownFileType = sourcecode.metal; path = " + k + ";" ),
+				"gpu-kernels: project.pbxproj has a file reference for " + k );
+		}
+		Check( !Contains( pbx, ".metal in Sources */" ),
+			"gpu-kernels: no Xcode target compiles a .metal file itself, with Xcode's own options" );
+
+		const std::size_t begin = pbx.find( "/* Begin PBXNativeTarget section */" );
+		const std::size_t end = begin == std::string::npos ? begin : pbx.find( "/* End PBXNativeTarget section */", begin );
+		const std::string section = end == std::string::npos ? std::string() : pbx.substr( begin, end - begin );
+		const std::regex object( "\n\t\t([0-9A-Z]{24}) /\\* ([^*]+) \\*/ = \\{" );
+		int targets = 0;
+		for( std::sregex_iterator t( section.begin(), section.end(), object ), none; t != none; ++t ) {
+			const std::string target = "Xcode target " + ( *t )[2].str();
+			const std::vector<std::string> phases = PbxList( PbxObject( pbx, ( *t )[1] ), "buildPhases" );
+			std::size_t sourcesAt = phases.size(), scriptAt = phases.size();
+			std::string script;
+			for( std::size_t i = 0; i < phases.size(); ++i ) {
+				const std::string phase = PbxObject( pbx, phases[i].substr( 0, 24 ) );
+				if( Contains( phase, "isa = PBXSourcesBuildPhase;" ) ) { sourcesAt = i; }
+				if( Contains( phase, "$SRCROOT/../../../build/scripts/compile_metal.sh" ) ) { scriptAt = i; script = phase; }
+			}
+			++targets;
+			Check( scriptAt < sourcesAt && sourcesAt < phases.size(), "gpu-kernels: " + target + " runs compile_metal.sh before it compiles" );
+			std::set<std::string> listed;
+			bool scriptIsInput = false;
+			for( const std::string& input : PbxList( script, "inputPaths" ) ) {
+				const std::string root = "$(SRCROOT)/../../../";
+				if( input == root + "build/scripts/compile_metal.sh" ) {
+					scriptIsInput = true;
+				} else {
+					const std::string prefix = root + metalFolder;
+					listed.insert( input.compare( 0, prefix.size(), prefix ) == 0 ? input.substr( prefix.size() ) : input );
+				}
+			}
+			checkList( listed, "the script phase of " + target );
+			Check( scriptIsInput && Contains( script, "dependencyFile = \"$(DERIVED_FILE_DIR)/KernelLibrary.d\";" ) &&
+				PbxList( script, "outputPaths" ) == std::vector<std::string>{ "$(DERIVED_FILE_DIR)/KernelLibrary.generated.inc" },
+				"gpu-kernels: " + target + " compiles the kernels again when the script or a kernel header changes" );
+		}
+		Check( targets >= 3, "gpu-kernels: project.pbxproj has the targets rise, RISE-GUI and rise-sim" );
+	}
+
+	// The hash of the kernel sources covers RenderCore/ only, and a program compiled at run time sees only the
+	// kernel headers.  KernelPlatform.h sets the math mode, so it comes before all other code.
+	{
+		std::vector<std::string> bad;
+		for( const std::string& k : kernels ) {
+			const std::vector<std::string> includes = Includes( SlurpFile( core / "metal" / k ) );
+			if( includes.empty() || includes[0].compare( 0, 11, "\"../kernel/" ) != 0 ) {
+				bad.push_back( k + ": the first include is not a kernel header" );
+			}
+			for( const std::string& i : includes ) {
+				const std::string name = i.size() > 12 ? i.substr( 11, i.size() - 12 ) : std::string();
+				if( i[0] == '"' && ( i.compare( 0, 11, "\"../kernel/" ) != 0 || !headers.count( name ) ) ) {
+					bad.push_back( k + ": includes " + i + ", which is not in RenderCore/kernel" );
+				}
+			}
+		}
+		for( const std::string& h : headers ) {
+			if( h == "KernelPlatform.h" ) { continue; }
+			const std::vector<std::string> includes = Includes( SlurpFile( core / "kernel" / h ) );
+			if( includes.empty() ) { bad.push_back( h + ": does not include KernelPlatform.h" ); }
+			for( const std::string& i : includes ) {
+				if( i[0] != '"' || !headers.count( i.substr( 1, i.size() - 2 ) ) ) {
+					bad.push_back( h + ": includes " + i + ", which is not in RenderCore/kernel" );
+				}
+			}
+		}
+		for( const std::string& b : bad ) { std::cout << "  gpu-kernels: " << b << std::endl; }
+		Check( bad.empty(), "gpu-kernels: kernel sources include only headers of RenderCore/kernel, and those first" );
+	}
 }
 
 int main()
@@ -1608,8 +1812,7 @@ int main()
 						++q;
 					}
 					const std::string tail = filelistTxt.substr( s, q - s );
-					if( ( tail.size() > 4 && tail.substr( tail.size() - 4 ) == ".cpp" ) ||
-					    ( tail.size() > 3 && tail.substr( tail.size() - 3 ) == ".mm" ) ) {
+					if( EndsWith( tail, ".cpp" ) || EndsWith( tail, ".mm" ) || EndsWith( tail, ".S" ) ) {
 						flCpp.insert( it->second + tail );
 					}
 				}
@@ -1851,6 +2054,8 @@ int main()
 				"Utilities/FireProductionProjectionMac.mm",
 				"Utilities/FireProductionAdvectionMac.mm",
 				"Simulation/Fire/PremixedBurnerMac.mm",
+				"RenderCore/metal/KernelLibraryMac.mm",
+				"RenderCore/metal/KernelLibraryData.S",
 				"Agent/TlsTransportWin.cpp",
 				"DetectorSpheres/AdaptiveDetectorSphere.cpp",
 				"DetectorSpheres/CircularDiskDetector.cpp",
@@ -1881,6 +2086,8 @@ int main()
 				"Utilities/FireProductionProjectionMac.mm",
 				"Utilities/FireProductionAdvectionMac.mm",
 				"Simulation/Fire/PremixedBurnerMac.mm",
+				"RenderCore/metal/KernelLibraryMac.mm",
+				"RenderCore/metal/KernelLibraryData.S",
 				"Agent/TlsTransportUnsupported.cpp",
 				"ManagedJob.cpp"
 			};
@@ -1892,6 +2099,7 @@ int main()
 				"Utilities/FireProductionProjectionUnsupported.cpp",
 				"Utilities/FireProductionAdvectionUnsupported.cpp",
 				"Simulation/Fire/PremixedBurnerUnsupported.cpp",
+				"RenderCore/metal/KernelLibraryUnsupported.cpp",
 				"Agent/TlsTransportWin.cpp",
 				"ManagedJob.cpp",
 				"Rendering/PixelBasedSpectralIntegratingRasterizerRGB.cpp",
@@ -1909,7 +2117,7 @@ int main()
 				const std::string ext = de.path().extension().string();
 				std::string rel = fs::relative( de.path(), libDir ).generic_string();
 				const std::string base = de.path().filename().string();
-				if( ext == ".cpp" || ext == ".mm" ) {
+				if( ext == ".cpp" || ext == ".mm" || ext == ".S" ) {
 					if( flExempt.find( rel ) == flExempt.end() && flCpp.find( rel ) == flCpp.end() ) {
 						missingBuildRefs.push_back( "Filelist missing: " + rel );
 					}
@@ -2115,14 +2323,16 @@ int main()
 				std::cout << "  build-parity (windows, informational): " << m << std::endl;
 			}
 			Check( maintainedMissing.empty(),
-			       "maintained-build-list-parity: every non-exempt src/Library/**/*.{cpp,mm,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, and project.pbxproj (refs + Sources phases)" );
+			       "maintained-build-list-parity: every non-exempt src/Library/**/*.{cpp,mm,S,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, and project.pbxproj (refs + Sources phases)" );
 			WindowsInfo( windowsMissing.empty(),
 			       "vs2022-parity: every src/Library/**/*.{cpp,h} is present in Library.vcxproj" );
 		}
 	}
 
 
-	// Metal ARC contract for FireProduction*Mac.mm (folded from tools/test_fire_metal_arc_contract.py)
+	CheckGpuKernels( repoRoot );
+
+	// Metal ARC contract for the *Mac.mm files with Metal objects (folded from tools/test_fire_metal_arc_contract.py)
 	{
 		const std::string pbxTxt = SlurpFile( repoRoot / "build" / "XCode" / "rise" / "rise.xcodeproj" / "project.pbxproj" );
 		const char* kArcFiles[] = {
@@ -2130,7 +2340,8 @@ int main()
 			"Utilities/FireProductionProjectionMac.mm",
 			"Utilities/FireProductionForceMac.mm",
 			"Utilities/FireProductionComputeMac.mm",
-			"Simulation/Fire/PremixedBurnerMac.mm"
+			"Simulation/Fire/PremixedBurnerMac.mm",
+			"RenderCore/metal/KernelLibraryMac.mm"
 		};
 		for( const char* relPath : kArcFiles ) {
 			const std::string src = SlurpFile( repoRoot / "src" / "Library" / relPath );
