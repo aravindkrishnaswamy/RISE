@@ -722,13 +722,13 @@ namespace Suite_CstDeriveGoldenTest {
 //        or a scene that derives to nothing), OR
 //    (b) its derive emits ANY diagnostic (a chunk failed to apply -- typically a
 //        media-missing mesh/texture, e.g. pr.RISEscene's missing chair.rawmesh), OR
-//    (c) its TEXT references an ABSOLUTE filesystem path (SceneIsMachineSpecific
-//        below) -- e.g. the sponza_new* scenes point at the author's local
-//        C:/Users/... glTF.  (c) exists because (b) alone is machine-DEPENDENT
-//        for such scenes: on the one machine where the absolute path resolves
-//        they derive cleanly and would either bake that machine's state into a
-//        golden generated there or report as spurious UNCOVERED against a
-//        golden generated elsewhere.  The classifier skips them symmetrically
+//    (c) its TEXT references an ABSOLUTE filesystem path or a GITIGNORED asset
+//        folder (SceneIsMachineSpecific below) -- e.g. the sponza_new* scenes
+//        read models/gltf/, which each machine copies from a shared store.
+//        (c) exists because (b) alone is machine-DEPENDENT for such scenes: on
+//        a machine that has the asset they derive cleanly and would either bake
+//        that machine's state into a golden generated there or report as
+//        spurious UNCOVERED against a golden generated elsewhere.  The classifier skips them symmetrically
 //        on every machine, in generate AND in verify's coverage sweep.
 //  Case (b) matters for TRUST + PORTABILITY: legacy hard-fails those same scenes
 //  (no legacy dump was ever produced -> the CST derive was NEVER validated by the
@@ -935,16 +935,19 @@ std::vector<std::string> EnumerateCorpus() {
 	return paths;
 }
 
-// A scene whose text references an ABSOLUTE filesystem path is machine-specific
-// BY CONSTRUCTION: whether it derives depends on which machine runs the test
-// (the sponza_new* scenes point at the author's local C:/Users/... glTF -- they
-// emit a media-missing diagnostic everywhere else but derive CLEANLY on that
-// one machine, showing up there as 4 UNCOVERED).  Such a derive can never be
-// portably captured in the golden, so both the generator and the verify
-// coverage sweep skip it -- classified by the PROPERTY (an absolute path in the
+// A scene whose text references an ABSOLUTE filesystem path, or an asset folder
+// this repository gitignores, is machine-specific BY CONSTRUCTION: whether it
+// derives depends on which machine runs the test (the sponza_new* scenes read
+// models/gltf/, copied per machine from the shared store in
+// docs/LARGE_ASSETS.md -- they emit a media-missing diagnostic without it but
+// derive CLEANLY on a machine that has it, showing up there as 4 UNCOVERED).
+// Such a derive can never be portably captured in the golden, so both the
+// generator and the verify coverage sweep skip it -- classified by the PROPERTY (such a path in the
 // scene source), not by scene name, preserving the no-hardcoded-skip-list rule.
 // Matches a drive-letter absolute ("C:/", "C:\") or a POSIX user-area absolute
-// ("/Users/", "/home/", "/Volumes/") at a token boundary.  A false positive
+// ("/Users/", "/home/", "/Volumes/") or a gitignored asset folder (keep
+// kIgnoredAssets equal to the /models entries in .gitignore) at a token
+// boundary.  A false positive
 // (say, a comment quoting such a path) merely excludes that scene from golden
 // coverage on every machine symmetrically -- visible in the --generate diff.
 bool SceneIsMachineSpecific( const std::string& scenePath ) {
@@ -960,6 +963,9 @@ bool SceneIsMachineSpecific( const std::string& scenePath ) {
 			for( const char* p : kUserAreas )
 				if( text.compare( i, std::strlen( p ), p ) == 0 ) return true;
 		}
+		static const char* kIgnoredAssets[] = { "models/gltf/", "models/risemesh/internal/" };
+		for( const char* p : kIgnoredAssets )
+			if( text.compare( i, std::strlen( p ), p ) == 0 ) return true;
 	}
 	return false;
 }
@@ -1077,7 +1083,7 @@ int Generate() {
 	int covered = 0, skippedEmpty = 0, skippedDiag = 0, skippedMachine = 0;
 	const std::string& empty = EmptyDump();
 	for( const std::string& path : paths ) {
-		if( SceneIsMachineSpecific( path ) ) { ++skippedMachine; std::printf( "  SKIP (machine-specific -- references an absolute filesystem path) %s\n", path.c_str() ); continue; }
+		if( SceneIsMachineSpecific( path ) ) { ++skippedMachine; std::printf( "  SKIP (machine-specific -- references an absolute path or a gitignored asset folder) %s\n", path.c_str() ); continue; }
 		size_t diagCount = 0;
 		const std::string dump = DeriveDump( path, &diagCount );
 		if( diagCount > 0 ) { ++skippedDiag; std::printf( "  SKIP (derive diagnostic -- media-missing / chunk-apply-fail) %s\n", path.c_str() ); continue; }

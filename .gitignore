@@ -56,6 +56,9 @@ extlib/*/*.vcxproj.filters
 /scenes/Internal
 /models/risemesh/internal
 
+# Large glTF assets copied from the shared store (docs/LARGE_ASSETS.md)
+/models/gltf
+
 # Python bytecode caches (tools/migrate_scenes_v5_to_v7.py etc.)
 __pycache__/
 *.pyc
