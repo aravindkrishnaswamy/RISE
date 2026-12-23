@@ -24,6 +24,15 @@ Before prioritizing new work, note what is **complete in production** as of late
 
 ---
 
+## GPU Renderer (started 2026-12-22)
+
+RISE gets a new render core that runs on Apple GPUs through Metal and, from the same source, on the CPU. Plan, phases and decisions: [GPU_MIGRATION_PLAN.md](GPU_MIGRATION_PLAN.md). Rules for work in parallel:
+
+- New rendering features may still land in today's renderer until the phase that ports their area starts (fire and smoke: phase 3). Bug fixes always go into both.
+- Once the new core matches today's renderer, it replaces it. No old code is removed without a separate yes from the owner.
+
+---
+
 ## Unmaintained Platforms
 
 **Windows (VS2022 + Qt6 `RISE-GUI`, `run_all_tests.ps1`, `.github/workflows/cross-platform-compile.yml`) is UNMAINTAINED** by owner directive: the code stays in tree, builds are best effort, and nothing is gated on them. New `src/Library/` files need only the three maintained build lists (`Filelist`, Android `rise_sources.cmake`, Xcode `project.pbxproj`; `build/VS2022` is optional), Windows parity checks in `BuildParityTest` / `AbiAndCodeInvariantsTest` print informational results only, and Mac-to-Qt GUI parity is no longer an expectation. Windows roadmap items are kept for reference and will not be scheduled unless the owner reverses this: Qt6 `NamedViewsPanel` / Credential Manager interactive QA, `SimulationsPanel`, the remaining Qt GUI parity rows in [GUI_ROADMAP.md](GUI_ROADMAP.md), and native MSVC test runs. Android is unaffected.

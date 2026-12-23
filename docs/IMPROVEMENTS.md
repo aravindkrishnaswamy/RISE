@@ -1448,7 +1448,7 @@ These are interesting but should not displace the ranked items above:
 - **NeRF / 3D Gaussian Splatting:** Scene acquisition tools, not rendering improvements.
 - **Polarization:** 1.5-2x overhead, invisible to humans in standard rendering. Only if a specific scientific visualization need arises.
 - **Full MLT overhaul (RJMCMC, delayed rejection):** PSSMLT is already implemented. Marginal gains do not justify the complexity for most scenes.
-- **GPU / wavefront execution:** Feature gaps come first, not execution-model gaps.
+- ~~**GPU / wavefront execution:** Feature gaps come first, not execution-model gaps.~~ Reversed by the owner on 2026-12-22: see [GPU_MIGRATION_PLAN.md](GPU_MIGRATION_PLAN.md).
 - **Neural BRDFs / neural radiance caching:** Niche applications (measured material compression, interactive preview). Not a priority for reference-quality offline rendering.
 
 ---
